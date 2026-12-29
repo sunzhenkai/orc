@@ -129,7 +129,13 @@ export const TUI_EN = {
   'tui.mission.todosFailed': ' · {count} failed',
   'tui.mission.todosBlocked': ' · {count} blocked',
   'tui.mission.todosControls': '· Ctrl+O expand · Ctrl+B board',
-  'tui.mission.moreTodos': '… +{count} more steps (Ctrl+O or Ctrl+B)',
+  'tui.mission.todosControlsExpanded': '· Ctrl+O collapse · Ctrl+B board',
+  'tui.mission.moreTodos': '… +{count} more steps (Ctrl+O expand · Ctrl+B board)',
+  'tui.mission.moreTodosFocused':
+    '… {count} steps hidden (active/next shown · Ctrl+O expand · Ctrl+B board)',
+  'tui.mission.moreTodosViewport': '… +{count} more steps (viewport height · Ctrl+B board)',
+  'tui.mission.moreTodosViewportFocused':
+    '… {count} steps hidden (viewport height · active/next shown · Ctrl+B board)',
   'tui.mission.stuckHint':
     '⚠ Still running ({prefix} {dur}) · suspected stuck{reason} · Esc pause · Ctrl+X main',
   'tui.mission.runningHint': 'Running ({prefix} {dur}){detail} · Esc pause · Ctrl+X main',
@@ -675,7 +681,13 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.mission.todosFailed': ' · {count} 失败',
   'tui.mission.todosBlocked': ' · {count} 阻塞',
   'tui.mission.todosControls': '· Ctrl+O 展开 · Ctrl+B 看板',
-  'tui.mission.moreTodos': '… 另有 {count} 步 (Ctrl+O 或 Ctrl+B 查看)',
+  'tui.mission.todosControlsExpanded': '· Ctrl+O 收起 · Ctrl+B 看板',
+  'tui.mission.moreTodos': '… 另有 {count} 步（Ctrl+O 展开 · Ctrl+B 看板）',
+  'tui.mission.moreTodosFocused':
+    '… 已折叠 {count} 步（优先显示进行中/待办 · Ctrl+O 展开 · Ctrl+B 看板）',
+  'tui.mission.moreTodosViewport': '… 窗口高度受限另有 {count} 步（Ctrl+B 看板查看全部）',
+  'tui.mission.moreTodosViewportFocused':
+    '… 窗口高度受限隐藏 {count} 步（已优先显示进行中/待办 · Ctrl+B 看板查看全部）',
   'tui.mission.stuckHint':
     '⚠ 仍在运行 ({prefix} {dur}) · 疑似卡死{reason} · Esc 暂停 · Ctrl+X 回主会话',
   'tui.mission.runningHint': '运行中 ({prefix} {dur}){detail} · Esc 暂停 · Ctrl+X 回主会话',

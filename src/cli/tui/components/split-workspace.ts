@@ -71,6 +71,17 @@ function renderFeedScrollBanner(width: number, linesBelow: number): string {
   return fitWidth(palette.bold(palette.task(t('tui.split.moreBelowMini', { count: linesBelow }))), safeWidth);
 }
 
+interface HeightBudgetedComponent extends Component {
+  renderWithinHeight(width: number, maxHeight: number): string[];
+}
+
+function isHeightBudgetedComponent(child: Component): child is HeightBudgetedComponent {
+  return (
+    'renderWithinHeight' in child &&
+    typeof (child as { renderWithinHeight?: unknown }).renderWithinHeight === 'function'
+  );
+}
+
 /**
  * Fixed-viewport TUI workspace layout orchestrating:
  * - Left column split into an independently scrollable top feed pane (`LaunchDeck + Feed`)
@@ -84,6 +95,7 @@ function renderFeedScrollBanner(width: number, linesBelow: number): string {
 export class SplitWorkspaceComponent implements Component {
   readonly topColumn: Container;
   readonly bottomColumn: Container;
+  private readonly bottomChildrenList: readonly Component[];
   private sidebarEnabled: boolean;
   private scrollOffset = 0;
   private lastTopLinesCount = 0;
@@ -106,6 +118,7 @@ export class SplitWorkspaceComponent implements Component {
       this.topColumn.addChild(child);
     }
     this.bottomColumn = new Container();
+    this.bottomChildrenList = [...bottomChildren];
     for (const child of bottomChildren) {
       this.bottomColumn.addChild(child);
     }
@@ -198,7 +211,47 @@ export class SplitWorkspaceComponent implements Component {
   }
 
   private renderMainColumn(width: number, availBodyRows: number, geometryChanged: boolean): string[] {
-    const bottomLines = this.bottomColumn.render(width);
+    const renderedByIndex: (string[] | undefined)[] = new Array(this.bottomChildrenList.length);
+    const budgetedIndices: number[] = [];
+    let fixedBottomHeight = 0;
+
+    for (let i = 0; i < this.bottomChildrenList.length; i += 1) {
+      const child = this.bottomChildrenList[i]!;
+      if (isHeightBudgetedComponent(child)) {
+        budgetedIndices.push(i);
+      } else {
+        const lines = child.render(width);
+        renderedByIndex[i] = lines;
+        fixedBottomHeight += lines.length;
+      }
+    }
+
+    if (budgetedIndices.length > 0) {
+      const minFeedRows = availBodyRows >= 14 ? 3 : availBodyRows >= 10 ? 2 : 0;
+      const maxSafeBudget = Math.max(1, availBodyRows - fixedBottomHeight);
+      let remainingBudget = Math.min(
+        maxSafeBudget,
+        Math.max(6, availBodyRows - fixedBottomHeight - minFeedRows),
+      );
+      for (let b = 0; b < budgetedIndices.length; b += 1) {
+        const idx = budgetedIndices[b]!;
+        const child = this.bottomChildrenList[idx]! as HeightBudgetedComponent;
+        const remainingCount = budgetedIndices.length - b;
+        const childBudget = Math.max(1, Math.floor(remainingBudget / remainingCount));
+        const lines = child.renderWithinHeight(width, childBudget);
+        renderedByIndex[idx] = lines;
+        remainingBudget = Math.max(0, remainingBudget - lines.length);
+      }
+    }
+
+    const bottomLines: string[] = [];
+    for (let i = 0; i < renderedByIndex.length; i += 1) {
+      const lines = renderedByIndex[i];
+      if (lines && lines.length > 0) {
+        bottomLines.push(...lines);
+      }
+    }
+
     const effectiveBottom =
       bottomLines.length > availBodyRows
         ? bottomLines.slice(bottomLines.length - availBodyRows)

@@ -158,6 +158,333 @@ function nextActionHint(
   return t('tui.mission.policyHint', { policy: formatWorkSessionPolicyCompact(session.policy) });
 }
 
+export const COMPACT_MAX_TODO_ROWS = 6;
+
+export interface FlattenedTaskTreeEntry {
+  readonly index: number;
+  readonly node: SessionTaskTreeNode;
+  readonly parentIndex: number | undefined;
+  readonly depth: number;
+  readonly isAttached: boolean;
+}
+
+export interface SelectVisibleTaskRowsOptions {
+  readonly attachedKey?: string;
+  readonly runningSinceByTaskKey?: ReadonlyMap<string, number>;
+}
+
+export interface VisibleTaskRowSelection {
+  readonly flat: readonly FlattenedTaskTreeEntry[];
+  readonly selectedIndices: readonly number[];
+  readonly totalNodes: number;
+  readonly shownNodes: number;
+  readonly hiddenCount: number;
+  readonly hiddenBefore: number;
+  readonly hiddenMiddle: number;
+  readonly hiddenAfter: number;
+}
+
+function flattenTaskTree(
+  roots: readonly SessionTaskTreeNode[],
+  attachedKey?: string,
+): FlattenedTaskTreeEntry[] {
+  const flat: FlattenedTaskTreeEntry[] = [];
+  const visit = (
+    nodes: readonly SessionTaskTreeNode[],
+    parentIndex: number | undefined,
+    depth: number,
+  ): void => {
+    for (const node of nodes) {
+      const index = flat.length;
+      const isAttached = Boolean(attachedKey && node.key === attachedKey);
+      flat.push({
+        index,
+        node,
+        parentIndex,
+        depth,
+        isAttached,
+      });
+      if (node.children.length > 0) {
+        visit(node.children, index, depth + 1);
+      }
+    }
+  };
+  visit(roots, undefined, 0);
+  return flat;
+}
+
+function isLiveRunningTask(
+  node: SessionTaskTreeNode,
+  runningSinceByTaskKey?: ReadonlyMap<string, number>,
+): boolean {
+  if (!runningSinceByTaskKey || runningSinceByTaskKey.size === 0) return false;
+  return (
+    runningSinceByTaskKey.has(node.id) ||
+    Boolean(node.key && runningSinceByTaskKey.has(node.key))
+  );
+}
+
+/**
+ * Selects up to `maxRows` task-tree indices using priority-aware windowing so active,
+ * waiting-approval, attached, failed/blocked, and upcoming pending tasks are never
+ * pushed out by completed/skipped history.
+ */
+export function selectVisibleTaskRowIndices(
+  roots: readonly SessionTaskTreeNode[],
+  maxRows: number,
+  options?: SelectVisibleTaskRowsOptions,
+): VisibleTaskRowSelection {
+  const attachedKey = options?.attachedKey;
+  const runningSinceByTaskKey = options?.runningSinceByTaskKey;
+  const flat = flattenTaskTree(roots, attachedKey);
+  const totalNodes = flat.length;
+
+  if (totalNodes === 0 || maxRows <= 0) {
+    return {
+      flat,
+      selectedIndices: [],
+      totalNodes,
+      shownNodes: 0,
+      hiddenCount: totalNodes,
+      hiddenBefore: 0,
+      hiddenMiddle: 0,
+      hiddenAfter: totalNodes,
+    };
+  }
+
+  if (totalNodes <= maxRows) {
+    const allIndices = flat.map((entry) => entry.index);
+    return {
+      flat,
+      selectedIndices: allIndices,
+      totalNodes,
+      shownNodes: totalNodes,
+      hiddenCount: 0,
+      hiddenBefore: 0,
+      hiddenMiddle: 0,
+      hiddenAfter: 0,
+    };
+  }
+
+  const limit = Math.max(0, Math.floor(maxRows));
+  const selected = new Set<number>();
+  const trySelect = (idx: number): boolean => {
+    if (selected.has(idx)) return true;
+    if (selected.size >= limit) return false;
+    selected.add(idx);
+    return true;
+  };
+
+  const isActive = (entry: FlattenedTaskTreeEntry): boolean =>
+    entry.node.status === 'in_progress' ||
+    isLiveRunningTask(entry.node, runningSinceByTaskKey);
+
+  const activeIndices: number[] = [];
+  const hasActiveDescendant = new Set<number>();
+  for (const entry of flat) {
+    if (isActive(entry)) {
+      activeIndices.push(entry.index);
+      let p = entry.parentIndex;
+      while (p !== undefined) {
+        hasActiveDescendant.add(p);
+        p = flat[p]!.parentIndex;
+      }
+    }
+  }
+
+  const activeLeaves: FlattenedTaskTreeEntry[] = [];
+  const activeContainers: FlattenedTaskTreeEntry[] = [];
+  for (const idx of activeIndices) {
+    const entry = flat[idx]!;
+    if (hasActiveDescendant.has(idx)) {
+      activeContainers.push(entry);
+    } else {
+      activeLeaves.push(entry);
+    }
+  }
+  activeContainers.sort((a, b) => b.depth - a.depth || a.index - b.index);
+
+  const allAttentionIndices: number[] = [];
+  for (const entry of flat) {
+    if (
+      entry.isAttached ||
+      entry.node.status === 'waiting_approval' ||
+      isActive(entry) ||
+      entry.node.status === 'failed' ||
+      entry.node.status === 'blocked'
+    ) {
+      allAttentionIndices.push(entry.index);
+    }
+  }
+
+  const selectedAttentionOrder: number[] = [];
+  const selectAttention = (idx: number): void => {
+    const had = selected.has(idx);
+    if (trySelect(idx) && !had) {
+      selectedAttentionOrder.push(idx);
+    }
+  };
+
+  // (a) Attached task
+  for (const entry of flat) {
+    if (entry.isAttached) selectAttention(entry.index);
+  }
+
+  // (b) Waiting-approval tasks
+  for (const entry of flat) {
+    if (entry.node.status === 'waiting_approval') selectAttention(entry.index);
+  }
+
+  // (c) Active (in_progress / live-running) tasks: leaves first, then containers
+  for (const entry of activeLeaves) {
+    selectAttention(entry.index);
+  }
+  for (const entry of activeContainers) {
+    selectAttention(entry.index);
+  }
+
+  // (d) Failed and blocked tasks (failed before downstream blocked)
+  for (const entry of flat) {
+    if (entry.node.status === 'failed') selectAttention(entry.index);
+  }
+  for (const entry of flat) {
+    if (entry.node.status === 'blocked') selectAttention(entry.index);
+  }
+
+  // (e) Immediate parent (1 level up) of each selected active/attention node
+  for (const idx of selectedAttentionOrder) {
+    if (selected.size >= limit) break;
+    const p = flat[idx]!.parentIndex;
+    if (p !== undefined) {
+      trySelect(p);
+    }
+  }
+
+  // (f) Reserve up to 2 upcoming pending tasks after earliest active/attention index (wrap if needed)
+  const earliestAttentionIndex =
+    allAttentionIndices.length > 0 ? allAttentionIndices[0]! : -1;
+  const pendingAfter: number[] = [];
+  const pendingBefore: number[] = [];
+  for (const entry of flat) {
+    if (entry.node.status !== 'pending' || entry.isAttached || isActive(entry)) continue;
+    if (earliestAttentionIndex < 0 || entry.index > earliestAttentionIndex) {
+      pendingAfter.push(entry.index);
+    } else {
+      pendingBefore.push(entry.index);
+    }
+  }
+  const orderedPending = [...pendingAfter, ...pendingBefore];
+  const reservedPending: number[] = [];
+  for (const idx of orderedPending) {
+    if (reservedPending.length >= 2 || selected.size >= limit) break;
+    if (!selected.has(idx) && trySelect(idx)) {
+      reservedPending.push(idx);
+    }
+  }
+
+  // (g) Remaining ancestor chains of selected nodes (bottom-up, level-by-level round-robin)
+  if (selected.size < limit && selected.size > 0) {
+    const ancestorSeeds: number[] = [
+      ...selectedAttentionOrder,
+      ...reservedPending,
+      ...[...selected].filter(
+        (idx) => !selectedAttentionOrder.includes(idx) && !reservedPending.includes(idx),
+      ),
+    ];
+    const cursors = ancestorSeeds.map((idx) => flat[idx]!.parentIndex);
+    let progressed = true;
+    while (progressed && selected.size < limit) {
+      progressed = false;
+      for (let s = 0; s < cursors.length && selected.size < limit; s += 1) {
+        let anc = cursors[s];
+        while (anc !== undefined && selected.has(anc)) {
+          anc = flat[anc]!.parentIndex;
+        }
+        if (anc !== undefined) {
+          if (trySelect(anc)) {
+            progressed = true;
+          }
+          cursors[s] = flat[anc]!.parentIndex;
+        } else {
+          cursors[s] = undefined;
+        }
+      }
+    }
+  }
+
+  // (h) Remaining pending tasks (after frontier, then earlier; include immediate parent if space allows)
+  for (const idx of orderedPending) {
+    if (selected.size >= limit) break;
+    if (selected.has(idx)) continue;
+    trySelect(idx);
+    const p = flat[idx]!.parentIndex;
+    if (p !== undefined && !selected.has(p) && selected.size < limit) {
+      trySelect(p);
+    }
+  }
+
+  // (i) Remaining terminal tasks closest to the active/pending frontier
+  if (selected.size < limit) {
+    const earliestPendingIndex = flat.findIndex(
+      (entry) => entry.node.status === 'pending' && !entry.isAttached && !isActive(entry),
+    );
+    let anchorIndex: number;
+    if (earliestAttentionIndex >= 0 && earliestPendingIndex >= 0) {
+      anchorIndex = Math.min(earliestAttentionIndex, earliestPendingIndex);
+    } else if (earliestAttentionIndex >= 0) {
+      anchorIndex = earliestAttentionIndex;
+    } else if (earliestPendingIndex >= 0) {
+      anchorIndex = earliestPendingIndex;
+    } else {
+      anchorIndex = totalNodes - 1;
+    }
+
+    for (let i = anchorIndex; i >= 0 && selected.size < limit; i -= 1) {
+      trySelect(i);
+    }
+    for (let i = anchorIndex + 1; i < totalNodes && selected.size < limit; i += 1) {
+      trySelect(i);
+    }
+  }
+
+  const selectedIndices = [...selected].sort((a, b) => a - b);
+  const shownNodes = selectedIndices.length;
+  const hiddenCount = totalNodes - shownNodes;
+  let hiddenBefore = 0;
+  let hiddenAfter = 0;
+  let hiddenMiddle = 0;
+  if (shownNodes === 0) {
+    hiddenAfter = totalNodes;
+  } else {
+    const firstShown = selectedIndices[0]!;
+    const lastShown = selectedIndices[selectedIndices.length - 1]!;
+    hiddenBefore = firstShown;
+    hiddenAfter = totalNodes - 1 - lastShown;
+    hiddenMiddle = Math.max(0, hiddenCount - hiddenBefore - hiddenAfter);
+  }
+
+  return {
+    flat,
+    selectedIndices,
+    totalNodes,
+    shownNodes,
+    hiddenCount,
+    hiddenBefore,
+    hiddenMiddle,
+    hiddenAfter,
+  };
+}
+
+interface RenderedTaskTreeRows {
+  readonly lines: string[];
+  readonly totalNodes: number;
+  readonly shownNodes: number;
+  readonly hiddenCount: number;
+  readonly hiddenBefore: number;
+  readonly hiddenMiddle: number;
+  readonly hiddenAfter: number;
+}
+
 function renderTaskTreeRows(
   roots: readonly SessionTaskTreeNode[],
   bar: string,
@@ -167,74 +494,126 @@ function renderTaskTreeRows(
   runningSinceByTaskKey: ReadonlyMap<string, number>,
   activeToolByTaskKey: ReadonlyMap<string, string>,
   spinnerTick: number,
-): { readonly lines: string[]; readonly totalNodes: number; readonly shownNodes: number } {
-  const lines: string[] = [];
-  let totalNodes = 0;
-  let shownNodes = 0;
+): RenderedTaskTreeRows {
+  const selection = selectVisibleTaskRowIndices(roots, maxLines, {
+    ...(attachedKey !== undefined ? { attachedKey } : {}),
+    runningSinceByTaskKey,
+  });
+  const { flat, selectedIndices, totalNodes, shownNodes, hiddenCount, hiddenBefore, hiddenMiddle, hiddenAfter } =
+    selection;
 
-  const visit = (nodes: readonly SessionTaskTreeNode[], prefix: string): void => {
-    for (let i = 0; i < nodes.length; i += 1) {
-      const node = nodes[i]!;
-      totalNodes += 1;
-      const isLast = i === nodes.length - 1;
-      const connector = node.depth === 0 ? '' : isLast ? '└─ ' : '├─ ';
-      if (lines.length < maxLines) {
-        const isAttached = Boolean(node.key && node.key === attachedKey);
-        const keyStr = node.key
-          ? isAttached
-            ? `${palette.emeraldPill(` ${node.key} `)} `
-            : `${palette.subtask(`[${node.key}]`)} `
-          : '';
-        const title =
-          node.status === 'done'
-            ? palette.muted(node.title)
-            : node.status === 'in_progress'
-              ? palette.bold(palette.ink(node.title))
-              : palette.ink(node.title);
-        const deps = node.dependsOn.length > 0 ? palette.subtle(` ←${node.dependsOn.join(',')}`) : '';
-        const originTag =
-          node.taskKind === 'proposal'
-            ? palette.warn(' ?prop')
-            : node.origin === 'dynamic'
-              ? palette.subtle(' +dyn')
-              : '';
-        const roleTag = node.roleId ? palette.info(` @${node.roleId}`) : '';
-        const bindTag = node.binding ? palette.muted(` (${formatBinding(node.binding)})`) : '';
-        const startedMs =
-          runningSinceByTaskKey.get(node.id) ??
-          (node.key ? runningSinceByTaskKey.get(node.key) : undefined);
-        const liveTool =
-          activeToolByTaskKey.get(node.id) ??
-          (node.key ? activeToolByTaskKey.get(node.key) : undefined);
-        const runtime =
-          node.status === 'waiting_approval'
-            ? palette.bold(palette.stuck(t('tui.mission.waitingApproval')))
-            : node.status === 'in_progress' && startedMs
-              ? palette.running(
-                  ` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`,
-                )
-              : node.status === 'failed' && node.error
-                ? palette.err(` · ${formatCompactTaskError(node.error)}`)
-                : node.note
-                  ? palette.subtle(` — ${node.note}`)
-                  : '';
-        lines.push(
-          fitWidth(
-            `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(node.status, spinnerTick)} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
-            safeWidth,
-          ),
-        );
-        shownNodes += 1;
-      }
-      if (node.children.length > 0) {
-        const nextPrefix = node.depth === 0 ? '  ' : `${prefix}${isLast ? '   ' : '│  '}`;
-        visit(node.children, nextPrefix);
+  if (shownNodes === 0) {
+    return {
+      lines: [],
+      totalNodes,
+      shownNodes,
+      hiddenCount,
+      hiddenBefore,
+      hiddenMiddle,
+      hiddenAfter,
+    };
+  }
+
+  const selectedSet = new Set(selectedIndices);
+  const visibleRoots: number[] = [];
+  const visibleChildren = new Map<number, number[]>();
+
+  for (const idx of selectedIndices) {
+    let anc = flat[idx]!.parentIndex;
+    while (anc !== undefined && !selectedSet.has(anc)) {
+      anc = flat[anc]!.parentIndex;
+    }
+    if (anc === undefined) {
+      visibleRoots.push(idx);
+    } else {
+      const list = visibleChildren.get(anc);
+      if (list) list.push(idx);
+      else visibleChildren.set(anc, [idx]);
+    }
+  }
+
+  const lines: string[] = [];
+
+  const visitInduced = (indices: readonly number[], inducedDepth: number, prefix: string): void => {
+    for (let i = 0; i < indices.length; i += 1) {
+      const idx = indices[i]!;
+      const entry = flat[idx]!;
+      const node = entry.node;
+      const isLastVisibleSibling = i === indices.length - 1;
+      const connector =
+        inducedDepth === 0
+          ? entry.depth === 0
+            ? ''
+            : '↳ '
+          : isLastVisibleSibling
+            ? '└─ '
+            : '├─ ';
+
+      const keyStr = node.key
+        ? entry.isAttached
+          ? `${palette.emeraldPill(` ${node.key} `)} `
+          : `${palette.subtask(`[${node.key}]`)} `
+        : '';
+      const title =
+        node.status === 'done'
+          ? palette.muted(node.title)
+          : node.status === 'in_progress'
+            ? palette.bold(palette.ink(node.title))
+            : palette.ink(node.title);
+      const deps = node.dependsOn.length > 0 ? palette.subtle(` ←${node.dependsOn.join(',')}`) : '';
+      const originTag =
+        node.taskKind === 'proposal'
+          ? palette.warn(' ?prop')
+          : node.origin === 'dynamic'
+            ? palette.subtle(' +dyn')
+            : '';
+      const roleTag = node.roleId ? palette.info(` @${node.roleId}`) : '';
+      const bindTag = node.binding ? palette.muted(` (${formatBinding(node.binding)})`) : '';
+      const startedMs =
+        runningSinceByTaskKey.get(node.id) ??
+        (node.key ? runningSinceByTaskKey.get(node.key) : undefined);
+      const liveTool =
+        activeToolByTaskKey.get(node.id) ??
+        (node.key ? activeToolByTaskKey.get(node.key) : undefined);
+      const runtime =
+        node.status === 'waiting_approval'
+          ? palette.bold(palette.stuck(t('tui.mission.waitingApproval')))
+          : node.status === 'in_progress' && startedMs
+            ? palette.running(
+                ` · ${formatDurationMs(Date.now() - startedMs)}${liveTool ? ` · ${liveTool}` : ''}`,
+              )
+            : node.status === 'failed' && node.error
+              ? palette.err(` · ${formatCompactTaskError(node.error)}`)
+              : node.note
+                ? palette.subtle(` — ${node.note}`)
+                : '';
+
+      lines.push(
+        fitWidth(
+          `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(node.status, spinnerTick)} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
+          safeWidth,
+        ),
+      );
+
+      const children = visibleChildren.get(idx);
+      if (children && children.length > 0) {
+        const nextPrefix =
+          inducedDepth === 0 ? '  ' : `${prefix}${isLastVisibleSibling ? '   ' : '│  '}`;
+        visitInduced(children, inducedDepth + 1, nextPrefix);
       }
     }
   };
 
-  visit(roots, '');
-  return { lines, totalNodes, shownNodes };
+  visitInduced(visibleRoots, 0, '');
+  return {
+    lines,
+    totalNodes,
+    shownNodes,
+    hiddenCount,
+    hiddenBefore,
+    hiddenMiddle,
+    hiddenAfter,
+  };
 }
 
 /**
@@ -256,7 +635,11 @@ export class MissionStripComponent implements Component {
     // Recomputed on render
   }
 
-  render(width: number): string[] {
+  renderWithinHeight(width: number, maxHeight: number): string[] {
+    return this.render(width, maxHeight);
+  }
+
+  render(width: number, maxHeight?: number): string[] {
     const {
       session,
       plan,
@@ -336,25 +719,67 @@ export class MissionStripComponent implements Component {
     if (taskTree && taskTree.flat.length > 0) {
       const { summary } = taskTree;
       const scopeNote = !session && taskScopeLabel ? ` · ${taskScopeLabel}` : '';
-      const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.failed > 0 ? palette.err(t('tui.mission.todosFailed', { count: summary.failed })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''} ${palette.subtle(t('tui.mission.todosControls'))}`;
+      const controlsKey = expandDetails
+        ? 'tui.mission.todosControlsExpanded'
+        : 'tui.mission.todosControls';
+      const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.failed > 0 ? palette.err(t('tui.mission.todosFailed', { count: summary.failed })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''} ${palette.subtle(t(controlsKey))}`;
       lines.push(fitWidth(taskHeader, safeWidth));
 
-      const maxRows = expandDetails ? 16 : 6;
+      const nonTodoChromeRows =
+        (session && visualState ? 1 : 0) +
+        1 + // todos header
+        (session && roleSummary && roleSummary.length > 0 ? 1 : 0) +
+        (session ? 1 : 0) +
+        1; // trailing blank line
+      const boundedMaxHeight =
+        maxHeight !== undefined && Number.isFinite(maxHeight) ? Math.floor(maxHeight) : undefined;
+      const totalTreeNodes = taskTree.flat.length;
+
+      let maxTodoRows: number;
+      if (expandDetails) {
+        if (boundedMaxHeight === undefined) {
+          maxTodoRows = Number.POSITIVE_INFINITY;
+        } else {
+          const availTodoRows = boundedMaxHeight - nonTodoChromeRows;
+          maxTodoRows =
+            totalTreeNodes <= availTodoRows
+              ? totalTreeNodes
+              : Math.max(1, availTodoRows - 1);
+        }
+      } else if (boundedMaxHeight === undefined) {
+        maxTodoRows = COMPACT_MAX_TODO_ROWS;
+      } else {
+        const availTodoRows = boundedMaxHeight - nonTodoChromeRows;
+        const effectiveCap = Math.min(COMPACT_MAX_TODO_ROWS, availTodoRows);
+        maxTodoRows =
+          totalTreeNodes <= effectiveCap
+            ? totalTreeNodes
+            : Math.max(1, Math.min(COMPACT_MAX_TODO_ROWS, availTodoRows - 1));
+      }
+
       const rendered = renderTaskTreeRows(
         taskTree.roots,
         bar,
         safeWidth,
-        maxRows,
+        maxTodoRows,
         attachedTaskKey,
         runningSinceByTaskKey,
         activeToolByTaskKey,
         spinnerTick,
       );
       lines.push(...rendered.lines);
-      if (rendered.totalNodes > rendered.shownNodes) {
+      if (rendered.hiddenCount > 0) {
+        const hasFocusedSkip = rendered.hiddenBefore > 0 || rendered.hiddenMiddle > 0;
+        const moreKey = expandDetails
+          ? hasFocusedSkip
+            ? 'tui.mission.moreTodosViewportFocused'
+            : 'tui.mission.moreTodosViewport'
+          : hasFocusedSkip
+            ? 'tui.mission.moreTodosFocused'
+            : 'tui.mission.moreTodos';
         lines.push(
           fitWidth(
-            `${bar}   ${palette.subtle(t('tui.mission.moreTodos', { count: rendered.totalNodes - rendered.shownNodes }))}`,
+            `${bar}   ${palette.subtle(t(moreKey, { count: rendered.hiddenCount }))}`,
             safeWidth,
           ),
         );
