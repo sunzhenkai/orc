@@ -9,6 +9,7 @@ import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
+import { OrcIpcServer, type IpcContextScope } from '../adapters/ipc/orc-ipc-server.js';
 import {
   formatDecisionLogsReport,
   formatDecisionStatusReport,
@@ -76,6 +77,7 @@ import {
   formatAgentPresetSpec,
   formatBinding,
   formatWorkSessionPolicyCompact,
+  isWorkSessionWorkspaceWriteGated,
   parseBindingSpec,
   parseDecisionConfidenceStrict,
   parseDecisionScenarioStrict,
@@ -90,15 +92,18 @@ import {
   parseWorkSessionVerificationModeStrict,
   stripBindingPermission,
   type AgentBinding,
+  type OutputMode,
   type PermissionMode,
   type ProviderKind,
   type ReasoningEffort,
   type SessionArchiveFilter,
+  type WorkSession,
   type WorkSessionPolicyPatch,
 } from '../domain/types.js';
+import type { AgentMode, AgentPluginContext } from '../plugins/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
 import { createTerminalPermissionPrompt, startChatRepl, type ReplOptions } from './repl.js';
-import { startMissionDeckTui } from './tui/app.js';
+import { resolveOrcBinPath, startMissionDeckTui } from './tui/app.js';
 
 function resolveCliBinding(
   app: OrcApp,
@@ -154,6 +159,176 @@ async function withCliPermissionPrompt<T>(
     return await fn(createTerminalPermissionPrompt(rl));
   } finally {
     rl.close();
+  }
+}
+
+interface CliIpcServerOptions {
+  readonly domainSlug?: string;
+  readonly workSessionId?: string;
+  readonly sessionCode?: string;
+  readonly taskKey?: string;
+  readonly permissionMode?: PermissionMode;
+  readonly outputMode?: OutputMode;
+  readonly onAskPermission?: InteractivePermissionPrompt;
+}
+
+async function withCliIpcServer<T>(
+  app: OrcApp,
+  options: CliIpcServerOptions,
+  fn: (ipc: OrcIpcServer) => Promise<T>,
+): Promise<T> {
+  const fallbackDomain = app.domains.resolve(options.domainSlug);
+  const defaultPermissionMode = options.permissionMode ?? app.getUiPreferences().permissionMode;
+
+  const isWorkSessionWriteGatedById = (workSessionId: string | undefined): boolean => {
+    if (!workSessionId) return false;
+    const liveSession = app.store.getWorkSessionById(workSessionId);
+    if (!liveSession) return false;
+    const plan = app.store.getSessionPlan(
+      liveSession.id,
+      liveSession.activePlanVersion ?? undefined,
+    );
+    return isWorkSessionWorkspaceWriteGated(liveSession, {
+      hasApprovedPlan: plan?.status === 'approved',
+    });
+  };
+
+  const ipc = new OrcIpcServer({
+    registry: app.plugins,
+    getContext: (scope?: IpcContextScope): AgentPluginContext => {
+      const wsId = scope?.workSessionId ?? options.workSessionId;
+      const wsCode = scope?.sessionCode ?? options.sessionCode;
+      if (wsId || wsCode) {
+        const scopedWs = wsId
+          ? app.store.getWorkSessionById(wsId)
+          : app.store.getWorkSessionByRef(wsCode!);
+        if (scopedWs) {
+          const scopedDomain = app.store.getDomainById(scopedWs.domainId) ?? fallbackDomain;
+          const scopedSessionId = scope?.sessionId ?? scopedWs.transcriptSessionId;
+          const hook = app.turnHooks.get(scopedSessionId);
+          const taskKey = scope?.taskKey ?? options.taskKey;
+          return {
+            mode: taskKey ? 'task_worker' : 'work_session',
+            domainId: scopedDomain.id,
+            domainSlug: scopedDomain.slug,
+            sessionId: scopedSessionId,
+            workSessionId: scopedWs.id,
+            sessionCode: scopedWs.code,
+            ...(taskKey ? { taskKey } : {}),
+            cwd: scopedWs.cwd,
+            permissionMode: options.permissionMode ?? scopedWs.permissionMode ?? defaultPermissionMode,
+            ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+            ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
+            ...(hook?.onWorkSessionDispatched
+              ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
+              : {}),
+            ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+          };
+        }
+      }
+      if (scope?.sessionId) {
+        const scopedSession = app.store.getSession(scope.sessionId);
+        if (scopedSession) {
+          const scopedDomain = app.store.getDomainById(scopedSession.domainId) ?? fallbackDomain;
+          const scopedMode: AgentMode =
+            scopedSession.kind === 'main'
+              ? 'main'
+              : scopedSession.kind === 'task_worker'
+                ? 'task_worker'
+                : 'work_session';
+          const linkedWs = scopedSession.workSessionId
+            ? app.store.getWorkSessionById(scopedSession.workSessionId)
+            : undefined;
+          const hook = app.turnHooks.get(scopedSession.id);
+          return {
+            mode: scopedMode,
+            domainId: scopedDomain.id,
+            domainSlug: scopedDomain.slug,
+            sessionId: scopedSession.id,
+            ...(linkedWs ? { workSessionId: linkedWs.id, sessionCode: linkedWs.code } : {}),
+            ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
+            cwd: scopedSession.cwd,
+            permissionMode:
+              options.permissionMode ?? scopedSession.binding?.permissionMode ?? defaultPermissionMode,
+            ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+            ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
+            ...(hook?.onWorkSessionDispatched
+              ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
+              : {}),
+            ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+          };
+        }
+      }
+      return {
+        mode: options.taskKey ? 'task_worker' : 'work_session',
+        domainId: fallbackDomain.id,
+        domainSlug: fallbackDomain.slug,
+        sessionId: scope?.sessionId ?? '',
+        ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+        cwd: fallbackDomain.defaultCwd ?? process.cwd(),
+        permissionMode: defaultPermissionMode,
+        ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+      };
+    },
+    onAskPermission: () => options.onAskPermission,
+    isWorkspaceReadOnly: (scope?: IpcContextScope) => {
+      if (scope?.sessionId) {
+        const s = app.store.getSession(scope.sessionId);
+        if (s?.kind === 'main') return true;
+      }
+      const targetId =
+        scope?.workSessionId ??
+        (scope?.sessionCode ? app.store.getWorkSessionByRef(scope.sessionCode)?.id : undefined) ??
+        options.workSessionId ??
+        (options.sessionCode ? app.store.getWorkSessionByRef(options.sessionCode)?.id : undefined);
+      if (targetId) {
+        return isWorkSessionWriteGatedById(targetId);
+      }
+      return false;
+    },
+    getDangerGuard: () => app.getUiPreferences().dangerGuard,
+  });
+
+  const buildWorkSessionMcpBridge = (ws: WorkSession) => {
+    if (!ipc.url || !ipc.configPath) return undefined;
+    const scope: IpcContextScope = {
+      sessionId: ws.transcriptSessionId,
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+    };
+    return {
+      mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+      extraEnvOverrides: ipc.buildEnvOverrides(scope),
+    };
+  };
+
+  try {
+    await ipc.start();
+    app.workSessionRunner.setDefaultRuntimeProviders({
+      buildMcpBridge: buildWorkSessionMcpBridge,
+      ...(options.onAskPermission ? { onAskPermission: () => options.onAskPermission } : {}),
+    });
+    app.sessionTasks.setDefaultTaskMcpBridgeProvider((ws, task) => {
+      if (!ipc.url || !ipc.configPath) return undefined;
+      const scope: IpcContextScope = {
+        ...(task.workerSessionId ? { sessionId: task.workerSessionId } : {}),
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        taskKey: task.key ?? task.id,
+      };
+      return {
+        mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        extraEnvOverrides: ipc.buildEnvOverrides(scope),
+      };
+    });
+    app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(buildWorkSessionMcpBridge);
+    return await fn(ipc);
+  } finally {
+    app.workSessionRunner.setDefaultRuntimeProviders({});
+    app.sessionTasks.setDefaultTaskMcpBridgeProvider(undefined);
+    app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(undefined);
+    await ipc.close().catch(() => {});
   }
 }
 
@@ -2192,13 +2367,24 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
           : undefined;
-        const handle = app.workSessionRunner.dispatchTurn({
-          sessionRef: resolved.id,
-          input: prompt,
-          displayInput: prompt,
-          ...(permissionMode ? { permissionMode } : {}),
-        });
-        const finished = await handle.promise;
+        const finished = await withCliIpcServer(
+          app,
+          {
+            ...(opts.domain ? { domainSlug: opts.domain } : {}),
+            workSessionId: resolved.id,
+            sessionCode: resolved.code,
+            ...(permissionMode ? { permissionMode } : {}),
+          },
+          async () => {
+            const handle = app.workSessionRunner.dispatchTurn({
+              sessionRef: resolved.id,
+              input: prompt,
+              displayInput: prompt,
+              ...(permissionMode ? { permissionMode } : {}),
+            });
+            return handle.promise;
+          },
+        );
         const latestHandoff = app.handoffs.getLatestForSession(finished.session.id);
         if (opts.json) {
           printJson({ session: finished.session, handoff: latestHandoff ?? null });
@@ -2523,9 +2709,19 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const overrideBinding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
           : undefined;
-        const res = await app.sessionTasks.splitSessionWithAgent(sessionRef, {
-          ...(overrideBinding ? { overrideBinding } : {}),
-        });
+        const wsForSplit = app.store.getWorkSessionByRef(sessionRef);
+        const res = await withCliIpcServer(
+          app,
+          {
+            ...(wsForSplit
+              ? { workSessionId: wsForSplit.id, sessionCode: wsForSplit.code }
+              : {}),
+          },
+          () =>
+            app.sessionTasks.splitSessionWithAgent(sessionRef, {
+              ...(overrideBinding ? { overrideBinding } : {}),
+            }),
+        );
         if (opts.json) {
           printJson(res);
           return;
@@ -2570,40 +2766,51 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           effectivePermissionMode,
           Boolean(opts.json),
           (onAskPermission) =>
-            app.sessionTasks.runSessionTasks(sessionRef, {
-              concurrency,
-              ...(permissionMode ? { permissionMode } : {}),
-              ...(onAskPermission ? { onAskPermission } : {}),
-              continueOnError: Boolean(opts.continueOnError),
-              enterWaiting: Boolean(opts.waitGate),
-              ...(renderer ? { onDirectEvent: (_ws, ev) => renderer.onEvent(ev) } : {}),
-              onTaskStart: (task, agentRef, model) => {
-                if (!opts.json) {
-                  process.stdout.write(
-                    `\n${fmt.bold(`==> [${task.key ?? task.id.slice(0, 8)}] ${task.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
-                  );
-                }
+            withCliIpcServer(
+              app,
+              {
+                ...(wsForPerm
+                  ? { workSessionId: wsForPerm.id, sessionCode: wsForPerm.code }
+                  : {}),
+                permissionMode: effectivePermissionMode,
+                ...(onAskPermission ? { onAskPermission } : {}),
               },
-              ...(renderer ? { onTaskEvent: (_task, ev) => renderer.onEvent(ev) } : {}),
-              onTaskFinish: (task, warnings) => {
-                if (!opts.json) {
-                  renderer?.flush();
-                  for (const w of warnings)
-                    process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
-                  process.stdout.write(
-                    `${fmt.green(`✓ [${task.key ?? task.id.slice(0, 8)}] completed`)}\n`,
-                  );
-                }
-              },
-              onTaskError: (task, err) => {
-                if (!opts.json) {
-                  renderer?.flush();
-                  process.stdout.write(
-                    `${fmt.red(`✗ [${task.key ?? task.id.slice(0, 8)}] failed: ${err}`)}\n`,
-                  );
-                }
-              },
-            }),
+              () =>
+                app.sessionTasks.runSessionTasks(sessionRef, {
+                  concurrency,
+                  ...(permissionMode ? { permissionMode } : {}),
+                  ...(onAskPermission ? { onAskPermission } : {}),
+                  continueOnError: Boolean(opts.continueOnError),
+                  enterWaiting: Boolean(opts.waitGate),
+                  ...(renderer ? { onDirectEvent: (_ws, ev) => renderer.onEvent(ev) } : {}),
+                  onTaskStart: (task, agentRef, model) => {
+                    if (!opts.json) {
+                      process.stdout.write(
+                        `\n${fmt.bold(`==> [${task.key ?? task.id.slice(0, 8)}] ${task.title}`)} ${fmt.dim(`(${agentRef}${model ? `@${model}` : ''})`)}\n`,
+                      );
+                    }
+                  },
+                  ...(renderer ? { onTaskEvent: (_task, ev) => renderer.onEvent(ev) } : {}),
+                  onTaskFinish: (task, warnings) => {
+                    if (!opts.json) {
+                      renderer?.flush();
+                      for (const w of warnings)
+                        process.stdout.write(`${fmt.yellow(`Warning: ${w}`)}\n`);
+                      process.stdout.write(
+                        `${fmt.green(`✓ [${task.key ?? task.id.slice(0, 8)}] completed`)}\n`,
+                      );
+                    }
+                  },
+                  onTaskError: (task, err) => {
+                    if (!opts.json) {
+                      renderer?.flush();
+                      process.stdout.write(
+                        `${fmt.red(`✗ [${task.key ?? task.id.slice(0, 8)}] failed: ${err}`)}\n`,
+                      );
+                    }
+                  },
+                }),
+            ),
         );
         renderer?.flush();
 
@@ -2669,16 +2876,27 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         const { resumed, finished } = await withCliPermissionPrompt(
           effectivePermissionMode,
           Boolean(opts.json),
-          async (onAskPermission) => {
-            const dispatched = app.workSessionRunner.dispatchResume({
-              sessionRef: resolved.id,
-              ...(opts.prompt ? { userNote: String(opts.prompt) } : {}),
-              ...(permissionMode ? { permissionMode } : {}),
-              ...(onAskPermission ? { onAskPermission: () => onAskPermission } : {}),
-            });
-            const done = await dispatched.handle.promise;
-            return { resumed: dispatched, finished: done };
-          },
+          (onAskPermission) =>
+            withCliIpcServer(
+              app,
+              {
+                ...(opts.domain ? { domainSlug: opts.domain } : {}),
+                workSessionId: resolved.id,
+                sessionCode: resolved.code,
+                permissionMode: effectivePermissionMode,
+                ...(onAskPermission ? { onAskPermission } : {}),
+              },
+              async () => {
+                const dispatched = app.workSessionRunner.dispatchResume({
+                  sessionRef: resolved.id,
+                  ...(opts.prompt ? { userNote: String(opts.prompt) } : {}),
+                  ...(permissionMode ? { permissionMode } : {}),
+                  ...(onAskPermission ? { onAskPermission: () => onAskPermission } : {}),
+                });
+                const done = await dispatched.handle.promise;
+                return { resumed: dispatched, finished: done };
+              },
+            ),
         );
         const finalTasks = app.sessionTasks.listTasks(finished.session.id);
         if (finished.session.status === 'failed') process.exitCode = 1;
@@ -2832,16 +3050,26 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         const renderer = opts.json ? undefined : createStreamRenderer();
-        const runRes = await app.sessionTasks.runTask(ws.id, created.id, {
-          ...(permissionMode ? { permissionMode } : {}),
-          ...(renderer
-            ? {
-                callbacks: {
-                  onTaskEvent: (_t, ev) => renderer.onEvent(ev),
-                },
-              }
-            : {}),
-        });
+        const runRes = await withCliIpcServer(
+          app,
+          {
+            workSessionId: ws.id,
+            sessionCode: ws.code,
+            taskKey: created.key ?? created.id,
+            ...(permissionMode ? { permissionMode } : {}),
+          },
+          () =>
+            app.sessionTasks.runTask(ws.id, created.id, {
+              ...(permissionMode ? { permissionMode } : {}),
+              ...(renderer
+                ? {
+                    callbacks: {
+                      onTaskEvent: (_t, ev) => renderer.onEvent(ev),
+                    },
+                  }
+                : {}),
+            }),
+        );
         renderer?.flush();
         if (opts.json) {
           printJson(runRes);
@@ -2962,16 +3190,28 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ? parsePermissionModeStrict(String(opts.permission))
           : undefined;
         const renderer = opts.json ? undefined : createStreamRenderer();
-        const res = await app.sessionTasks.runTask(sessionRef, taskKey, {
-          ...(permissionMode ? { permissionMode } : {}),
-          ...(renderer
-            ? {
-                callbacks: {
-                  onTaskEvent: (_t, ev) => renderer.onEvent(ev),
-                },
-              }
-            : {}),
-        });
+        const wsForTaskRun = app.store.getWorkSessionByRef(sessionRef);
+        const res = await withCliIpcServer(
+          app,
+          {
+            ...(wsForTaskRun
+              ? { workSessionId: wsForTaskRun.id, sessionCode: wsForTaskRun.code }
+              : {}),
+            taskKey,
+            ...(permissionMode ? { permissionMode } : {}),
+          },
+          () =>
+            app.sessionTasks.runTask(sessionRef, taskKey, {
+              ...(permissionMode ? { permissionMode } : {}),
+              ...(renderer
+                ? {
+                    callbacks: {
+                      onTaskEvent: (_t, ev) => renderer.onEvent(ev),
+                    },
+                  }
+                : {}),
+            }),
+        );
         renderer?.flush();
         if (opts.json) {
           printJson(res);
@@ -3002,17 +3242,29 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             })
           : undefined;
         const renderer = opts.json ? undefined : createStreamRenderer();
-        const res = await app.sessionTasks.retryTask(sessionRef, taskKey, {
-          ...(newBinding ? { newBinding } : {}),
-          ...(permissionMode ? { permissionMode } : {}),
-          ...(renderer
-            ? {
-                callbacks: {
-                  onTaskEvent: (_t, ev) => renderer.onEvent(ev),
-                },
-              }
-            : {}),
-        });
+        const wsForTaskRetry = app.store.getWorkSessionByRef(sessionRef);
+        const res = await withCliIpcServer(
+          app,
+          {
+            ...(wsForTaskRetry
+              ? { workSessionId: wsForTaskRetry.id, sessionCode: wsForTaskRetry.code }
+              : {}),
+            taskKey,
+            ...(permissionMode ? { permissionMode } : {}),
+          },
+          () =>
+            app.sessionTasks.retryTask(sessionRef, taskKey, {
+              ...(newBinding ? { newBinding } : {}),
+              ...(permissionMode ? { permissionMode } : {}),
+              ...(renderer
+                ? {
+                    callbacks: {
+                      onTaskEvent: (_t, ev) => renderer.onEvent(ev),
+                    },
+                  }
+                : {}),
+            }),
+        );
         renderer?.flush();
         if (opts.json) {
           printJson(res);
@@ -3048,10 +3300,23 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         const renderer = opts.json ? undefined : createStreamRenderer();
-        const res = await app.sessionTasks.chatWithTaskWorker(sessionRef, taskKey, message, {
-          ...(permissionMode ? { permissionMode } : {}),
-          ...(renderer ? { onEvent: renderer.onEvent } : {}),
-        });
+        const wsForTaskChat = app.store.getWorkSessionByRef(sessionRef);
+        const res = await withCliIpcServer(
+          app,
+          {
+            ...(wsForTaskChat
+              ? { workSessionId: wsForTaskChat.id, sessionCode: wsForTaskChat.code }
+              : {}),
+            taskKey,
+            ...(permissionMode ? { permissionMode } : {}),
+            ...(outputMode ? { outputMode } : {}),
+          },
+          () =>
+            app.sessionTasks.chatWithTaskWorker(sessionRef, taskKey, message, {
+              ...(permissionMode ? { permissionMode } : {}),
+              ...(renderer ? { onEvent: renderer.onEvent } : {}),
+            }),
+        );
         renderer?.flush();
         if (opts.json) {
           printJson(res);

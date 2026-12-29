@@ -455,8 +455,14 @@ export class ChatService {
           }
         : undefined;
 
+    if (effectiveAgentMode === 'work_session' && !pluginsReachable && !isWorkspaceReadOnly?.()) {
+      preWarnings.push(
+        'WorkSession internal orc MCP tools are not mounted; skipping work_session_orchestration_only write gate to avoid deadlock (workspace read-only, permission mode, and dangerGuard remain enforced).',
+      );
+    }
+
     const isOrchestrationOnly =
-      effectiveAgentMode === 'work_session' ? () => true : undefined;
+      effectiveAgentMode === 'work_session' && pluginsReachable ? () => true : undefined;
 
     const effectiveDangerGuard = options.dangerGuard ?? this.resolveDangerGuard();
     const currentPhaseGate = resolveLivePhaseGate();

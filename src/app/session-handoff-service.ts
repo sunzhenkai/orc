@@ -206,34 +206,273 @@ export function isPlaceholderQuickReplyAction(action: {
   return true;
 }
 
+const QUICK_ACTION_LABEL_MAX_LEN = 22;
+const LABEL_PREFIX_BOUNDARY_RE = /[\s，,；;：:。！？!?（(）)\[\]—–\-/、·|]/u;
+const LEADING_DIFF_PUNCT_RE = /^[，,；;：:。！？!?（(\[—–\-\s/、·|]+/u;
+const TRAILING_PREFIX_PUNCT_RE = /[，,；;：:。！？!?（(\[—–\-\s/、·|]+$/u;
+const PROMPT_OPTION_LEAD_RE =
+  /^\s*(?:\[\d+\]|(?:选|选项|方案|Option\s*)\s*\d+\s*[:：.)、-]?|\d+[.)、:：]\s*)\s*/iu;
+
+interface SanitizedReplyCandidate {
+  readonly rawLabel: string;
+  label: string;
+  readonly rawPrompt: string;
+  readonly prompt: string;
+  readonly description?: string;
+  readonly recommended?: boolean;
+}
+
+function cleanQuickActionLabelText(raw: string): string {
+  return stripMarkdownNoise(raw)
+    .replace(RECOMMENDED_MARKER_RE, '')
+    .replace(/^[-:：—–\s]+/u, '')
+    .trim();
+}
+
+function cleanPromptForLabelSource(prompt: string): string {
+  const withoutLead = prompt.trim().replace(PROMPT_OPTION_LEAD_RE, '').trim();
+  return cleanQuickActionLabelText(stripQuestionOptionLead(withoutLead || prompt));
+}
+
+function clipQuickActionLabelText(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function cleanDiffFragment(raw: string): string {
+  let cleaned = raw.replace(LEADING_DIFF_PUNCT_RE, '').trim();
+  while (
+    (cleaned.endsWith('）') && !cleaned.includes('（')) ||
+    (cleaned.endsWith(')') && !cleaned.includes('(')) ||
+    (cleaned.endsWith(']') && !cleaned.includes('['))
+  ) {
+    cleaned = cleaned.slice(0, -1).trim();
+  }
+  return cleanQuickActionLabelText(cleaned);
+}
+
+function computeCommonPrefixBoundary(sources: readonly string[], maxLen: number): number {
+  if (sources.length < 2) return 0;
+  const first = sources[0]!;
+  let lcpLen = first.length;
+  for (let i = 1; i < sources.length; i += 1) {
+    const cur = sources[i]!;
+    const limit = Math.min(lcpLen, cur.length);
+    let j = 0;
+    while (j < limit && first[j]!.toLowerCase() === cur[j]!.toLowerCase()) {
+      j += 1;
+    }
+    lcpLen = j;
+    if (lcpLen === 0) return 0;
+  }
+
+  const prevChar = first[lcpLen - 1] ?? '';
+  const allAtBoundaryAfter = sources.every(
+    (s) => lcpLen >= s.length || LABEL_PREFIX_BOUNDARY_RE.test(s[lcpLen]!),
+  );
+  if (LABEL_PREFIX_BOUNDARY_RE.test(prevChar) || allAtBoundaryAfter) {
+    return lcpLen;
+  }
+
+  for (let i = lcpLen - 1; i >= 0; i -= 1) {
+    if (LABEL_PREFIX_BOUNDARY_RE.test(first[i]!)) {
+      return i + 1;
+    }
+  }
+
+  return lcpLen > maxLen - 6 ? Math.max(0, lcpLen - 2) : 0;
+}
+
+function selectDisambiguationSources(
+  entries: readonly SanitizedReplyCandidate[],
+  indices: readonly number[],
+): string[] | undefined {
+  const hasDistinctValues = (vals: readonly string[]): boolean =>
+    vals.every((v) => v.length > 0) && new Set(vals.map((v) => v.toLowerCase())).size > 1;
+
+  const rawLabels = indices.map((i) => entries[i]!.rawLabel);
+  if (hasDistinctValues(rawLabels)) return rawLabels;
+
+  const descriptions = indices.map((i) => cleanQuickActionLabelText(entries[i]!.description ?? ''));
+  if (hasDistinctValues(descriptions)) return descriptions;
+
+  const prompts = indices.map((i) => cleanPromptForLabelSource(entries[i]!.rawPrompt));
+  if (hasDistinctValues(prompts)) return prompts;
+
+  return undefined;
+}
+
+function disambiguateCollisionGroup(
+  entries: SanitizedReplyCandidate[],
+  indices: readonly number[],
+  maxLen: number,
+): boolean {
+  const sources = selectDisambiguationSources(entries, indices);
+  if (!sources) return false;
+
+  // Fast path: if every distinguishing source already fits within maxLen and is unique, use it directly
+  if (
+    sources.every((s) => s.length <= maxLen) &&
+    new Set(sources.map((s) => s.toLowerCase())).size === sources.length
+  ) {
+    for (let k = 0; k < indices.length; k += 1) {
+      entries[indices[k]!]!.label = sources[k]!;
+    }
+    return true;
+  }
+
+  const boundaryLen = computeCommonPrefixBoundary(sources, maxLen);
+  const rawPrefix = sources[0]!.slice(0, boundaryLen);
+  const prefixStem = cleanQuickActionLabelText(
+    rawPrefix.replace(TRAILING_PREFIX_PUNCT_RE, '').trim(),
+  );
+  const keepShortPrefix = prefixStem.length > 0 && prefixStem.length <= 8;
+  const diffBudget = keepShortPrefix ? maxLen - prefixStem.length - 1 : maxLen;
+
+  const formatDiff = (source: string, avoidClauseSplit: boolean): string => {
+    if (source.length <= maxLen) return source;
+    const diff = cleanDiffFragment(source.slice(boundaryLen));
+    if (!diff) {
+      return avoidClauseSplit
+        ? clipQuickActionLabelText(source, maxLen)
+        : trimQuickActionLabel(source, maxLen);
+    }
+    if (keepShortPrefix) {
+      const trimmedDiff = avoidClauseSplit
+        ? clipQuickActionLabelText(diff, diffBudget)
+        : trimQuickActionLabel(diff, diffBudget);
+      return trimmedDiff ? `${prefixStem}：${trimmedDiff}` : clipQuickActionLabelText(source, maxLen);
+    }
+    if (diff.length < 4 && prefixStem.length > 0) {
+      const tailBudget = Math.min(6, Math.max(0, maxLen - diff.length - 1));
+      if (tailBudget >= 2) {
+        return `${clipQuickActionLabelText(prefixStem, tailBudget)}：${diff}`;
+      }
+    }
+    return avoidClauseSplit
+      ? clipQuickActionLabelText(diff, maxLen)
+      : trimQuickActionLabel(diff, maxLen);
+  };
+
+  let proposed = sources.map((s) => formatDiff(s, false));
+  // If clause-splitting inside diff caused another collision, fall back to direct clipping
+  if (new Set(proposed.map((p) => p.trim().toLowerCase())).size < proposed.length) {
+    const directProposed = sources.map((s) => formatDiff(s, true));
+    if (
+      new Set(directProposed.map((p) => p.trim().toLowerCase())).size >
+      new Set(proposed.map((p) => p.trim().toLowerCase())).size
+    ) {
+      proposed = directProposed;
+    }
+  }
+
+  let changed = false;
+  for (let k = 0; k < indices.length; k += 1) {
+    const idx = indices[k]!;
+    const next = proposed[k]!;
+    if (next && next !== entries[idx]!.label) {
+      entries[idx]!.label = next;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function disambiguateContextualReplyLabels(
+  entries: SanitizedReplyCandidate[],
+  maxLen = QUICK_ACTION_LABEL_MAX_LEN,
+): void {
+  if (entries.length < 2) return;
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    const groups = new Map<string, number[]>();
+    for (let i = 0; i < entries.length; i += 1) {
+      const key = entries[i]!.label.trim().toLowerCase();
+      const bucket = groups.get(key);
+      if (bucket) {
+        bucket.push(i);
+      } else {
+        groups.set(key, [i]);
+      }
+    }
+
+    let anyChanged = false;
+    for (const indices of groups.values()) {
+      if (indices.length < 2) continue;
+      if (disambiguateCollisionGroup(entries, indices, maxLen)) {
+        anyChanged = true;
+      }
+    }
+    if (!anyChanged) break;
+  }
+
+  // Hard invariant: never emit duplicate normalized labels among sibling reply options
+  const usedLabels = new Set<string>();
+  for (const entry of entries) {
+    let key = entry.label.trim().toLowerCase();
+    if (!usedLabels.has(key)) {
+      usedLabels.add(key);
+      continue;
+    }
+    let seq = 2;
+    let candidate = entry.label;
+    while (usedLabels.has(key)) {
+      const suffix = ` (${seq})`;
+      const base = clipQuickActionLabelText(entry.label, Math.max(1, maxLen - suffix.length));
+      candidate = `${base}${suffix}`;
+      key = candidate.trim().toLowerCase();
+      seq += 1;
+    }
+    entry.label = candidate;
+    usedLabels.add(key);
+  }
+}
+
 function sanitizeContextualReplyActions(
   replies: readonly SessionQuickAction[],
   maxCount = MAX_CONTEXTUAL_REPLY_ACTIONS,
 ): SessionQuickAction[] {
-  const out: SessionQuickAction[] = [];
+  const candidates: SanitizedReplyCandidate[] = [];
   const seenPrompts = new Set<string>();
   for (const item of replies) {
-    if (out.length >= maxCount) break;
+    if (candidates.length >= maxCount) break;
     if (item.kind !== 'reply') continue;
-    const prompt = (item.prompt ?? '').trim();
-    const label = trimQuickActionLabel(item.label, 22);
-    if (!prompt || !label) continue;
-    if (isPlaceholderQuickReplyAction({ label, prompt, ...(item.description ? { description: item.description } : {}) })) {
+    const rawPrompt = (item.prompt ?? '').trim();
+    const rawLabel = cleanQuickActionLabelText(item.label);
+    const label = trimQuickActionLabel(rawLabel, QUICK_ACTION_LABEL_MAX_LEN);
+    if (!rawPrompt || !label) continue;
+    if (
+      isPlaceholderQuickReplyAction({
+        label,
+        prompt: rawPrompt,
+        ...(item.description ? { description: item.description } : {}),
+      })
+    ) {
       continue;
     }
-    const key = prompt.toLowerCase();
+    const key = rawPrompt.toLowerCase();
     if (seenPrompts.has(key)) continue;
     seenPrompts.add(key);
-    out.push({
-      id: String(out.length + 1),
+    candidates.push({
+      rawLabel,
       label,
-      kind: 'reply',
-      prompt: clipText(prompt, 360),
+      rawPrompt,
+      prompt: clipText(rawPrompt, 360),
       ...(item.description?.trim() ? { description: clipText(item.description.trim(), 88) } : {}),
       ...(item.recommended ? { recommended: true } : {}),
     });
   }
-  return out;
+
+  disambiguateContextualReplyLabels(candidates, QUICK_ACTION_LABEL_MAX_LEN);
+
+  return candidates.map((entry, idx) => ({
+    id: String(idx + 1),
+    label: entry.label,
+    kind: 'reply',
+    prompt: entry.prompt,
+    ...(entry.description ? { description: entry.description } : {}),
+    ...(entry.recommended ? { recommended: true } : {}),
+  }));
 }
 
 function stripQuestionOptionLead(text: string): string {
@@ -242,17 +481,16 @@ function stripQuestionOptionLead(text: string): string {
   return stripped.length >= 3 ? stripped : trimmed;
 }
 
-function trimQuickActionLabel(raw: string, maxLen = 22): string {
-  const clean = stripMarkdownNoise(raw)
-    .replace(RECOMMENDED_MARKER_RE, '')
-    .replace(/^[-:：—–\s]+/u, '')
-    .trim();
+function trimQuickActionLabel(raw: string, maxLen = QUICK_ACTION_LABEL_MAX_LEN): string {
+  const clean = cleanQuickActionLabelText(raw);
   if (!clean) return '';
-  // Prefer the lead phrase before parenthetical details, Chinese clause punctuation, or long dashes
-  const lead = clean.split(/[（(，；;]|——| — /u)[0]?.trim() || clean;
-  const target = lead.length >= 4 ? lead : clean;
-  if (target.length <= maxLen) return target;
-  return `${target.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  if (clean.length <= maxLen) return clean;
+  // Only split on parenthetical details, Chinese clause punctuation, or long dashes when exceeding maxLen
+  const lead = clean.split(/[（(，；;]|——| — /u)[0]?.trim() || '';
+  if (lead.length >= 4 && lead.length <= maxLen) {
+    return lead;
+  }
+  return clipQuickActionLabelText(clean, maxLen);
 }
 
 /**
@@ -484,7 +722,7 @@ export function extractReplyQuickActionsFromText(rawText?: string): SessionQuick
   for (const opt of chosen) {
     const cleanRaw = stripMarkdownNoise(opt.text).replace(RECOMMENDED_MARKER_RE, '').trim();
     const cleanFull = stripQuestionOptionLead(cleanRaw);
-    const label = trimQuickActionLabel(cleanFull, 22);
+    const label = cleanQuickActionLabelText(cleanFull);
     if (!label) continue;
     rawExtracted.push({
       id: String(opt.num),
@@ -509,7 +747,7 @@ function normalizeContextualReplyActions(
   const candidates: SessionQuickAction[] = [];
   for (const item of rawActions) {
     const prompt = item.prompt.trim();
-    const label = trimQuickActionLabel(item.label, 22);
+    const label = cleanQuickActionLabelText(item.label);
     if (!prompt || !label) continue;
     candidates.push({
       id: String(candidates.length + 1),

@@ -1148,6 +1148,22 @@ export class OrcTuiController {
 
     this.tui.addChild(this.workspaceLayout);
 
+    this.app.workSessionRunner.setDefaultRuntimeProviders({
+      buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
+      onAskPermission: (ws) =>
+        this.createPermissionPrompt({
+          workSessionId: ws.id,
+          sessionCode: ws.code,
+          sessionTitle: ws.title,
+          sessionId: ws.transcriptSessionId,
+          sessionKind: 'work',
+        }),
+    });
+    this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(this.buildTaskWorkerMcpBridgeLazy());
+    this.app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(
+      this.buildWorkSessionMcpBridgeLazy(),
+    );
+
     this.composer.editor.onSubmit = (text) => {
       void this.handleSubmit(text);
     };
@@ -4015,7 +4031,7 @@ export class OrcTuiController {
           return;
         }
         this.setSidebarFocused(false);
-        this.resumeSessionInUi(action.sessionCode);
+        void this.resumeSessionInUi(action.sessionCode);
         return;
       case 'pause_session':
         if (this.busy) {
@@ -4377,11 +4393,12 @@ export class OrcTuiController {
 
   private buildMainMcpBridgeSync(ipc: OrcIpcServer | undefined): (session: Session) => SessionMcpBridgePayload | undefined {
     return (session: Session) => {
-      if (!ipc?.url) return undefined;
+      const server = (ipc?.url && ipc?.configPath ? ipc : undefined) ?? this.ipcServer;
+      if (!server?.url || !server?.configPath) return undefined;
       const scope: IpcContextScope = { sessionId: session.id };
       return {
-        mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
-        extraEnvOverrides: ipc.buildEnvOverrides(scope),
+        mcpServers: [server.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        extraEnvOverrides: server.buildEnvOverrides(scope),
       };
     };
   }
@@ -4390,7 +4407,8 @@ export class OrcTuiController {
     ipc: OrcIpcServer | undefined,
   ): (ws: WorkSession, task: SessionTask) => SessionMcpBridgePayload | undefined {
     return (ws: WorkSession, task: SessionTask) => {
-      if (!ipc?.url) return undefined;
+      const server = (ipc?.url && ipc?.configPath ? ipc : undefined) ?? this.ipcServer;
+      if (!server?.url || !server?.configPath) return undefined;
       const scope: IpcContextScope = {
         ...(task.workerSessionId ? { sessionId: task.workerSessionId } : {}),
         workSessionId: ws.id,
@@ -4398,24 +4416,48 @@ export class OrcTuiController {
         taskKey: task.key ?? task.id,
       };
       return {
-        mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
-        extraEnvOverrides: ipc.buildEnvOverrides(scope),
+        mcpServers: [server.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        extraEnvOverrides: server.buildEnvOverrides(scope),
       };
     };
   }
 
   private buildWorkSessionMcpBridgeSync(ipc: OrcIpcServer | undefined): (ws: WorkSession) => SessionMcpBridgePayload | undefined {
     return (ws: WorkSession) => {
-      if (!ipc?.url) return undefined;
+      const server = (ipc?.url && ipc?.configPath ? ipc : undefined) ?? this.ipcServer;
+      if (!server?.url || !server?.configPath) return undefined;
       const scope: IpcContextScope = {
         sessionId: ws.transcriptSessionId,
         workSessionId: ws.id,
         sessionCode: ws.code,
       };
       return {
-        mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
-        extraEnvOverrides: ipc.buildEnvOverrides(scope),
+        mcpServers: [server.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        extraEnvOverrides: server.buildEnvOverrides(scope),
       };
+    };
+  }
+
+  private buildWorkSessionMcpBridgeLazy(): (
+    ws: WorkSession,
+  ) => Promise<SessionMcpBridgePayload | undefined> {
+    return async (ws: WorkSession) => {
+      if (this.closed || this.app.isClosed()) return undefined;
+      const ipc = await this.ensureIpcServer().catch(() => undefined);
+      if (this.closed || this.app.isClosed()) return undefined;
+      return this.buildWorkSessionMcpBridgeSync(ipc)(ws);
+    };
+  }
+
+  private buildTaskWorkerMcpBridgeLazy(): (
+    ws: WorkSession,
+    task: SessionTask,
+  ) => Promise<SessionMcpBridgePayload | undefined> {
+    return async (ws: WorkSession, task: SessionTask) => {
+      if (this.closed || this.app.isClosed()) return undefined;
+      const ipc = await this.ensureIpcServer().catch(() => undefined);
+      if (this.closed || this.app.isClosed()) return undefined;
+      return this.buildTaskWorkerMcpBridgeSync(ipc)(ws, task);
     };
   }
 
@@ -5096,7 +5138,7 @@ export class OrcTuiController {
 
         case 'resume': {
           const parsed = parseSessionContextResumeArgs(rest);
-          this.resumeSessionInUi(target.code, {
+          void this.resumeSessionInUi(target.code, {
             ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
             ...(parsed.resetFailed ? { resetFailed: true } : {}),
             keepFocus: true,
@@ -5400,7 +5442,7 @@ export class OrcTuiController {
           ? resolveTarget(head, 'all')
           : this.app.store.getWorkSessionByRef(selectedSessionCode);
         if (!target) return;
-        this.resumeSessionInUi(target.code, {
+        void this.resumeSessionInUi(target.code, {
           ...(resumePrompt ? { prompt: resumePrompt } : {}),
           ...(retryFailed ? { resetFailed: true } : {}),
           keepFocus: true,
@@ -5775,7 +5817,7 @@ export class OrcTuiController {
 
       case 'resume_session': {
         const overlay = this.activeInboxOverlay;
-        this.resumeSessionInUi(action.sessionCode, {
+        void this.resumeSessionInUi(action.sessionCode, {
           ...(action.prompt ? { prompt: action.prompt } : {}),
           ...(action.resetFailed ? { resetFailed: true } : {}),
           keepFocus: true,
@@ -5901,7 +5943,7 @@ export class OrcTuiController {
         });
         return;
       case 'resume':
-        this.resumeSessionInUi(handoff.sessionCode, { keepFocus: true });
+        void this.resumeSessionInUi(handoff.sessionCode, { keepFocus: true });
         return;
       case 'inspect':
         if (this.busy) {
@@ -6481,8 +6523,9 @@ export class OrcTuiController {
   }
 
   private async ensureIpcServer(): Promise<OrcIpcServer> {
-    if (this.ipcServer?.url) return this.ipcServer;
+    if (this.closed) throw new Error('OrcIpcServer is closed');
     if (this.ipcServerStartPromise) return this.ipcServerStartPromise;
+    if (this.ipcServer?.url && this.ipcServer?.configPath) return this.ipcServer;
 
     const startPromise = (async (): Promise<OrcIpcServer> => {
       if (!this.ipcServer) {
@@ -6622,8 +6665,24 @@ export class OrcTuiController {
         });
       }
       const server = this.ipcServer;
-      if (!server.url) {
-        await server.start();
+      if (!server.url || !server.configPath) {
+        try {
+          await server.start();
+        } catch (err) {
+          await server.close().catch(() => {});
+          if (this.ipcServer === server) this.ipcServer = undefined;
+          if (!this.closed) {
+            this.app.issueLog.recordRuntimeError({
+              level: 'warn',
+              source: 'other',
+              code: 'IPC_SERVER_START_FAILED',
+              error: err,
+              message: `Failed to start orc IPC server: ${err instanceof Error ? err.message : String(err)}`,
+              domainSlug: this.domain.slug,
+            });
+          }
+          throw err;
+        }
       }
       if (!this.closed) {
         this.app.workSessionRunner.setDefaultRuntimeProviders({
@@ -6639,6 +6698,9 @@ export class OrcTuiController {
         });
         this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(
           this.buildTaskWorkerMcpBridgeSync(server),
+        );
+        this.app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(
+          this.buildWorkSessionMcpBridgeSync(server),
         );
       }
       if (this.closed) {
@@ -6971,7 +7033,7 @@ export class OrcTuiController {
         return;
       case 'resume_session':
         this.closeOverlay();
-        this.resumeSessionInUi(action.sessionCode);
+        void this.resumeSessionInUi(action.sessionCode);
         return;
       case 'pause_session': {
         this.pauseSessionInUi(action.sessionCode);
@@ -7114,7 +7176,7 @@ export class OrcTuiController {
         reasoningEffort: this.reasoningEffort,
         outputMode: this.outputMode,
         processControl: this.buildProcessControlPort(),
-        buildMcpBridge: this.buildWorkSessionMcpBridgeSync(this.ipcServer),
+        buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
         onAskPermission: (ws) =>
           this.createPermissionPrompt({
             workSessionId: ws.id,
@@ -7219,6 +7281,9 @@ export class OrcTuiController {
       this.attachedTask = undefined;
       this.loadActiveSessionHistory({ deferLiveAttach: options.bg });
     }
+
+    await this.ensureIpcServer().catch(() => undefined);
+    if (this.closed || this.app.isClosed()) return;
 
     if (options.bg) {
       try {
@@ -7389,6 +7454,9 @@ export class OrcTuiController {
     options: { readonly bg: boolean },
   ): Promise<void> {
     const key = task.key ?? task.id;
+
+    await this.ensureIpcServer().catch(() => undefined);
+    if (this.closed || this.app.isClosed()) return;
 
     if (options.bg) {
       try {
@@ -10022,7 +10090,7 @@ export class OrcTuiController {
     );
     const attachedFiles = atRes.references.map((r) => r.relPath);
     const activeInfo = this.resolveActiveBindingInfo();
-    const ipc = activeInfo.harnessKind === 'acp' ? await this.ensureIpcServer().catch(() => undefined) : this.ipcServer;
+    if (this.closed || this.app.isClosed()) return;
     const processControl = this.buildProcessControlPort();
 
     const dispChoiceLabel =
@@ -10077,7 +10145,7 @@ export class OrcTuiController {
       outputMode: this.outputMode,
       injectWorkspaceContext: this.injectWorkspaceContext,
       processControl,
-      buildMcpBridge: this.buildWorkSessionMcpBridgeSync(ipc),
+      buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
       onAskPermission: (ws) =>
         this.createPermissionPrompt({
           workSessionId: ws.id,
@@ -11357,10 +11425,7 @@ export class OrcTuiController {
         .filter((s): s is string => Boolean(s && s.trim()))
         .join('\n\n') || undefined;
 
-    const ipc =
-      activeInfo.harnessKind === 'acp'
-        ? await this.ensureIpcServer().catch(() => undefined)
-        : this.ipcServer;
+    const ipc = await this.ensureIpcServer().catch(() => undefined);
     if (this.closed || this.app.isClosed()) return;
 
     const skillScanSource = turnOptions?.skipSkillDetection
@@ -13224,14 +13289,14 @@ export class OrcTuiController {
             };
             if (!head) {
               if (this.activeWorkSession) {
-                this.resumeSessionInUi(this.activeWorkSession.code, resumeOpts);
+                void this.resumeSessionInUi(this.activeWorkSession.code, resumeOpts);
               } else {
                 this.openWorkSessionQuickPicker({
                   title: `Resume WorkSession (${this.domain.slug})`,
                   sessions: this.app.workSessions.listWorkSessions(this.domain.slug, false, {
                     archived: 'all',
                   }),
-                  onSelect: (code) => this.resumeSessionInUi(code, resumeOpts),
+                  onSelect: (code) => void this.resumeSessionInUi(code, resumeOpts),
                 });
               }
               return;
@@ -13239,7 +13304,7 @@ export class OrcTuiController {
             this.resolveWorkSessionForTuiAction(head, {
               pickerTitle: `Resume WorkSession (${this.domain.slug})`,
               archived: 'all',
-              onResolved: (s) => this.resumeSessionInUi(s.code, resumeOpts),
+              onResolved: (s) => void this.resumeSessionInUi(s.code, resumeOpts),
             });
             return;
           } else if (rest === 'run' || rest.startsWith('run ')) {
@@ -14161,7 +14226,7 @@ export class OrcTuiController {
 
       case 'resume': {
         const parsed = parseSessionContextResumeArgs(rest);
-        this.resumeSessionInUi(ws.code, {
+        void this.resumeSessionInUi(ws.code, {
           ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
           ...(parsed.resetFailed ? { resetFailed: true } : {}),
         });
@@ -14291,6 +14356,7 @@ export class OrcTuiController {
       this.tui.setFocus(this.composer);
       this.tui.start();
       void this.refreshWorkspaceAndDiagnostics();
+      void this.ensureIpcServer().catch(() => undefined);
     });
     await (this.herdrReleasePromise ?? this.herdr.release());
     if (this.ipcClosePromise) {
@@ -14453,12 +14519,13 @@ export class OrcTuiController {
       clearInterval(this.spinnerTimer);
       this.spinnerTimer = undefined;
     }
+    this.app.workSessionRunner.setDefaultRuntimeProviders({});
+    this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(undefined);
+    this.app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(undefined);
+    this.ipcServerStartPromise = undefined;
     if (this.ipcServer) {
       const srv = this.ipcServer;
       this.ipcServer = undefined;
-      this.ipcServerStartPromise = undefined;
-      this.app.workSessionRunner.setDefaultRuntimeProviders({});
-      this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(undefined);
       this.ipcClosePromise = srv.close().catch(() => {});
     }
     this.setMouseTrackingEnabled(false);

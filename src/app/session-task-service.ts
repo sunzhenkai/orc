@@ -65,7 +65,11 @@ export interface TaskMcpBridgePayload {
 export type TaskMcpBridgeProvider = (
   session: WorkSession,
   task: SessionTask,
-) => TaskMcpBridgePayload | undefined;
+) => TaskMcpBridgePayload | undefined | Promise<TaskMcpBridgePayload | undefined>;
+
+export type WorkSessionMcpBridgeProvider = (
+  session: WorkSession,
+) => TaskMcpBridgePayload | undefined | Promise<TaskMcpBridgePayload | undefined>;
 
 const SplitTaskItemSchema = z.object({
   key: z.string().min(1),
@@ -516,6 +520,7 @@ export class SessionTaskService {
   private readonly worktrees: WorktreeService | undefined;
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
+  private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
   private readonly listeners = new Set<(event: SessionTaskServiceEvent) => void>();
 
   constructor(
@@ -560,6 +565,10 @@ export class SessionTaskService {
 
   setDefaultTaskMcpBridgeProvider(provider?: TaskMcpBridgeProvider): void {
     this.defaultTaskMcpBridgeProvider = provider;
+  }
+
+  setDefaultWorkSessionMcpBridgeProvider(provider?: WorkSessionMcpBridgeProvider): void {
+    this.defaultWorkSessionMcpBridgeProvider = provider;
   }
 
   // ---- Lightweight Hierarchical Tree API ----
@@ -1590,6 +1599,7 @@ export class SessionTaskService {
       sourceDoc,
     ].join('\n');
 
+    const wsMcp = await this.defaultWorkSessionMcpBridgeProvider?.(session);
     const res = await this.chat.sendMessage({
       sessionId: session.transcriptSessionId,
       workSessionId: session.id,
@@ -1601,6 +1611,8 @@ export class SessionTaskService {
       ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onEvent ? { onEvent: options.onEvent } : {}),
+      ...(wsMcp?.mcpServers ? { mcpServers: wsMcp.mcpServers } : {}),
+      ...(wsMcp?.extraEnvOverrides ? { extraEnvOverrides: wsMcp.extraEnvOverrides } : {}),
     });
 
     const rawJson = extractJsonArrayFromText(res.reply.content);
@@ -1850,7 +1862,7 @@ export class SessionTaskService {
     this.emitTasksChanged('work_session', session.id);
     options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
     const brief = this.buildWorkerBrief(session, plan, started, allTasks);
-    const taskMcp = this.defaultTaskMcpBridgeProvider?.(session, started);
+    const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, started);
 
     try {
       const result = await this.chat.sendMessage({
@@ -2074,6 +2086,7 @@ export class SessionTaskService {
     ];
 
     try {
+      const wsMcp = await this.defaultWorkSessionMcpBridgeProvider?.(active);
       const res = await this.chat.sendMessage({
         sessionId: active.transcriptSessionId,
         workSessionId: active.id,
@@ -2090,6 +2103,8 @@ export class SessionTaskService {
             }
           : {}),
         ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+        ...(wsMcp?.mcpServers ? { mcpServers: wsMcp.mcpServers } : {}),
+        ...(wsMcp?.extraEnvOverrides ? { extraEnvOverrides: wsMcp.extraEnvOverrides } : {}),
       });
 
       const empty = detectEmptyOrInterruptedTurn({
@@ -2647,7 +2662,7 @@ export class SessionTaskService {
     const found = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!found) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
     const task = this.ensureWorkerSession(session, found);
-    const taskMcp = this.defaultTaskMcpBridgeProvider?.(session, task);
+    const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, task);
     const res = await this.chat.sendMessage({
       sessionId: task.workerSessionId!,
       workSessionId: session.id,

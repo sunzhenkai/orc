@@ -262,7 +262,9 @@ export interface DispatchWorkSessionTurnOptions {
   readonly injectWorkspaceContext?: boolean;
   readonly systemPromptOverride?: string;
   readonly processControl?: OrcProcessControlPort;
-  readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
+  readonly buildMcpBridge?: (
+    session: WorkSession,
+  ) => SessionMcpBridgePayload | undefined | Promise<SessionMcpBridgePayload | undefined>;
   readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
   readonly emitHandoff?: boolean;
   readonly skipUserMessagePersist?: boolean;
@@ -309,7 +311,9 @@ export interface DispatchWorkSessionResumeOptions {
   readonly reasoningEffort?: ReasoningEffort;
   readonly outputMode?: OutputMode;
   readonly processControl?: OrcProcessControlPort;
-  readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
+  readonly buildMcpBridge?: (
+    session: WorkSession,
+  ) => SessionMcpBridgePayload | undefined | Promise<SessionMcpBridgePayload | undefined>;
   readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
   readonly emitHandoff?: boolean;
 }
@@ -325,7 +329,9 @@ export interface ApprovePlanAndContinueOptions {
   readonly reasoningEffort?: ReasoningEffort;
   readonly outputMode?: OutputMode;
   readonly processControl?: OrcProcessControlPort;
-  readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
+  readonly buildMcpBridge?: (
+    session: WorkSession,
+  ) => SessionMcpBridgePayload | undefined | Promise<SessionMcpBridgePayload | undefined>;
   readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
   readonly emitHandoff?: boolean;
 }
@@ -378,7 +384,9 @@ export class WorkSessionRunner {
   private readonly listeners = new Set<(event: WorkSessionRunnerEvent) => void>();
   private workSessionServiceUnsubscribe: (() => void) | undefined;
   private defaultMcpBridgeProvider:
-    | ((session: WorkSession) => SessionMcpBridgePayload | undefined)
+    | ((
+        session: WorkSession,
+      ) => SessionMcpBridgePayload | undefined | Promise<SessionMcpBridgePayload | undefined>)
     | undefined;
   private defaultAskPermissionProvider:
     | ((session: WorkSession) => InteractivePermissionPrompt | undefined)
@@ -438,7 +446,9 @@ export class WorkSessionRunner {
    * automatically inherit scoped MCP access and interactive approvals.
    */
   setDefaultRuntimeProviders(providers: {
-    readonly buildMcpBridge?: (session: WorkSession) => SessionMcpBridgePayload | undefined;
+    readonly buildMcpBridge?: (
+    session: WorkSession,
+  ) => SessionMcpBridgePayload | undefined | Promise<SessionMcpBridgePayload | undefined>;
     readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
   }): void {
     this.defaultMcpBridgeProvider = providers.buildMcpBridge;
@@ -994,8 +1004,8 @@ export class WorkSessionRunner {
         }
 
         const mcp =
-          currentOptions.buildMcpBridge?.(currentSession) ??
-          this.defaultMcpBridgeProvider?.(currentSession);
+          (await currentOptions.buildMcpBridge?.(currentSession)) ??
+          (await this.defaultMcpBridgeProvider?.(currentSession));
         const onAskBase =
           currentOptions.onAskPermission?.(currentSession) ??
           this.defaultAskPermissionProvider?.(currentSession);

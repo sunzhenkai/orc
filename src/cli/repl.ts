@@ -363,6 +363,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   });
 
   let replIpcServer: OrcIpcServer | undefined;
+  let replIpcServerStartPromise: Promise<OrcIpcServer> | undefined;
+  let replClosed = false;
   app.syncActiveLocale(options.language);
 
   const currentAgentMode = (): AgentMode => {
@@ -472,95 +474,131 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   });
 
   const ensureReplIpcServer = async (): Promise<OrcIpcServer> => {
-    if (!replIpcServer) {
-      replIpcServer = new OrcIpcServer({
-        registry: app.plugins,
-        getContext: (scope) => {
-          const scopedSessionId = scope?.sessionId ?? currentSessionId();
-          const hook = app.turnHooks.get(scopedSessionId);
-          if (scope?.workSessionId || scope?.sessionCode) {
-            const scopedWs = scope.workSessionId
-              ? app.store.getWorkSessionById(scope.workSessionId)
-              : app.store.getWorkSessionByRef(scope.sessionCode!);
-            if (scopedWs) {
-              const scopedDomain = app.store.getDomainById(scopedWs.domainId) ?? domain;
-              return {
-                mode: scope.taskKey ? 'task_worker' : 'work_session',
-                domainId: scopedDomain.id,
-                domainSlug: scopedDomain.slug,
-                sessionId: scope.sessionId ?? scopedWs.transcriptSessionId,
-                workSessionId: scopedWs.id,
-                sessionCode: scopedWs.code,
-                ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
-                cwd: scopedWs.cwd,
-                permissionMode: scopedWs.permissionMode ?? permissionMode,
-                outputMode,
-                processControl: buildReplProcessControl(),
-                ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
-                ...(hook?.onWorkSessionDispatched
-                  ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
-                  : {}),
-                onAskPermission,
-              };
+    if (replClosed) throw new Error('OrcIpcServer is closed');
+    if (replIpcServerStartPromise) return replIpcServerStartPromise;
+    if (replIpcServer?.url && replIpcServer?.configPath) return replIpcServer;
+
+    const startPromise = (async (): Promise<OrcIpcServer> => {
+      if (!replIpcServer) {
+        replIpcServer = new OrcIpcServer({
+          registry: app.plugins,
+          getContext: (scope) => {
+            const scopedSessionId = scope?.sessionId ?? currentSessionId();
+            const hook = app.turnHooks.get(scopedSessionId);
+            if (scope?.workSessionId || scope?.sessionCode) {
+              const scopedWs = scope.workSessionId
+                ? app.store.getWorkSessionById(scope.workSessionId)
+                : app.store.getWorkSessionByRef(scope.sessionCode!);
+              if (scopedWs) {
+                const scopedDomain = app.store.getDomainById(scopedWs.domainId) ?? domain;
+                return {
+                  mode: scope.taskKey ? 'task_worker' : 'work_session',
+                  domainId: scopedDomain.id,
+                  domainSlug: scopedDomain.slug,
+                  sessionId: scope.sessionId ?? scopedWs.transcriptSessionId,
+                  workSessionId: scopedWs.id,
+                  sessionCode: scopedWs.code,
+                  ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
+                  cwd: scopedWs.cwd,
+                  permissionMode: scopedWs.permissionMode ?? permissionMode,
+                  outputMode,
+                  processControl: buildReplProcessControl(),
+                  ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
+                  ...(hook?.onWorkSessionDispatched
+                    ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
+                    : {}),
+                  onAskPermission,
+                };
+              }
             }
+            return {
+              mode: currentAgentMode(),
+              domainId: domain.id,
+              domainSlug: domain.slug,
+              sessionId: scopedSessionId,
+              ...(activeWorkSession
+                ? { workSessionId: activeWorkSession.id, sessionCode: activeWorkSession.code }
+                : {}),
+              ...(attachedTask ? { taskKey: attachedTask.key ?? attachedTask.id } : {}),
+              cwd: currentCwd(),
+              permissionMode,
+              outputMode,
+              processControl: buildReplProcessControl(),
+              ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
+              ...(hook?.onWorkSessionDispatched
+                ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
+                : {}),
+              onAskPermission,
+            };
+          },
+          onAskPermission: () => onAskPermission,
+          getDangerGuard: () => app.getUiPreferences().dangerGuard,
+        });
+      }
+      const server = replIpcServer;
+      if (!server.url || !server.configPath) {
+        try {
+          await server.start();
+        } catch (err) {
+          await server.close().catch(() => {});
+          if (replIpcServer === server) replIpcServer = undefined;
+          if (!replClosed) {
+            app.issueLog.recordRuntimeError({
+              level: 'warn',
+              source: 'other',
+              code: 'IPC_SERVER_START_FAILED',
+              error: err,
+              message: `Failed to start orc REPL IPC server: ${err instanceof Error ? err.message : String(err)}`,
+              domainSlug: domain.slug,
+            });
           }
-          return {
-            mode: currentAgentMode(),
-            domainId: domain.id,
-            domainSlug: domain.slug,
-            sessionId: scopedSessionId,
-            ...(activeWorkSession
-              ? { workSessionId: activeWorkSession.id, sessionCode: activeWorkSession.code }
-              : {}),
-            ...(attachedTask ? { taskKey: attachedTask.key ?? attachedTask.id } : {}),
-            cwd: currentCwd(),
-            permissionMode,
-            outputMode,
-            processControl: buildReplProcessControl(),
-            ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
-            ...(hook?.onWorkSessionDispatched
-              ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
-              : {}),
-            onAskPermission,
-          };
-        },
-        onAskPermission: () => onAskPermission,
-        getDangerGuard: () => app.getUiPreferences().dangerGuard,
-      });
-    }
-    if (!replIpcServer.url) {
-      await replIpcServer.start();
-    }
-    const ipcRef = replIpcServer;
-    app.workSessionRunner.setDefaultRuntimeProviders({
-      buildMcpBridge: (ws) => {
-        if (!ipcRef.url) return undefined;
+          throw err;
+        }
+      }
+      if (replClosed) throw new Error('OrcIpcServer is closed');
+      const buildWorkSessionMcpBridge = (ws: WorkSession) => {
+        const active = (server.url && server.configPath ? server : undefined) ?? replIpcServer;
+        if (!active?.url || !active?.configPath) return undefined;
         const scope = {
           sessionId: ws.transcriptSessionId,
           workSessionId: ws.id,
           sessionCode: ws.code,
         };
         return {
-          mcpServers: [ipcRef.buildMcpServerConfig(resolveOrcBinPath(), scope)],
-          extraEnvOverrides: ipcRef.buildEnvOverrides(scope),
+          mcpServers: [active.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+          extraEnvOverrides: active.buildEnvOverrides(scope),
         };
-      },
-      onAskPermission: () => onAskPermission,
-    });
-    app.sessionTasks.setDefaultTaskMcpBridgeProvider((ws, task) => {
-      if (!ipcRef.url) return undefined;
-      const scope = {
-        ...(task.workerSessionId ? { sessionId: task.workerSessionId } : {}),
-        workSessionId: ws.id,
-        sessionCode: ws.code,
-        taskKey: task.key ?? task.id,
       };
-      return {
-        mcpServers: [ipcRef.buildMcpServerConfig(resolveOrcBinPath(), scope)],
-        extraEnvOverrides: ipcRef.buildEnvOverrides(scope),
-      };
-    });
-    return replIpcServer;
+      app.workSessionRunner.setDefaultRuntimeProviders({
+        buildMcpBridge: buildWorkSessionMcpBridge,
+        onAskPermission: () => onAskPermission,
+      });
+      app.sessionTasks.setDefaultTaskMcpBridgeProvider((ws, task) => {
+        const active = (server.url && server.configPath ? server : undefined) ?? replIpcServer;
+        if (!active?.url || !active?.configPath) return undefined;
+        const scope = {
+          ...(task.workerSessionId ? { sessionId: task.workerSessionId } : {}),
+          workSessionId: ws.id,
+          sessionCode: ws.code,
+          taskKey: task.key ?? task.id,
+        };
+        return {
+          mcpServers: [active.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+          extraEnvOverrides: active.buildEnvOverrides(scope),
+        };
+      });
+      app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(buildWorkSessionMcpBridge);
+      return server;
+    })();
+
+    replIpcServerStartPromise = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (replIpcServerStartPromise === startPromise) {
+        replIpcServerStartPromise = undefined;
+      }
+    }
   };
 
   const herdr = options.herdrReporter ?? createHerdrAgentReporter();
@@ -819,6 +857,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   };
 
   const runChatTurn = async (promptText: string): Promise<void> => {
+    await ensureReplIpcServer().catch(() => undefined);
     if (attachedTask && activeWorkSession) {
       const renderer = createStreamRenderer({
         ...(options.showThinking ? { showThinking: true } : {}),
@@ -913,6 +952,44 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     resumed: Boolean(options.sessionId || options.workSessionRef),
   });
 
+  const buildReplWorkSessionMcpBridgeLazy = async (ws: WorkSession) => {
+    if (replClosed || app.isClosed()) return undefined;
+    const active = await ensureReplIpcServer().catch(() => undefined);
+    if (replClosed || app.isClosed() || !active?.url || !active?.configPath) return undefined;
+    const scope = {
+      sessionId: ws.transcriptSessionId,
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+    };
+    return {
+      mcpServers: [active.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+      extraEnvOverrides: active.buildEnvOverrides(scope),
+    };
+  };
+
+  const buildReplTaskMcpBridgeLazy = async (ws: WorkSession, task: SessionTask) => {
+    if (replClosed || app.isClosed()) return undefined;
+    const active = await ensureReplIpcServer().catch(() => undefined);
+    if (replClosed || app.isClosed() || !active?.url || !active?.configPath) return undefined;
+    const scope = {
+      ...(task.workerSessionId ? { sessionId: task.workerSessionId } : {}),
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+      taskKey: task.key ?? task.id,
+    };
+    return {
+      mcpServers: [active.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+      extraEnvOverrides: active.buildEnvOverrides(scope),
+    };
+  };
+
+  app.workSessionRunner.setDefaultRuntimeProviders({
+    buildMcpBridge: buildReplWorkSessionMcpBridgeLazy,
+    onAskPermission: () => onAskPermission,
+  });
+  app.sessionTasks.setDefaultTaskMcpBridgeProvider(buildReplTaskMcpBridgeLazy);
+  app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(buildReplWorkSessionMcpBridgeLazy);
+
   try {
     while (true) {
       syncHerdrSession();
@@ -962,6 +1039,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               continue;
             }
             const explicitPresetTitle = hasExplicitPresetLaunchTitle(rest);
+            await ensureReplIpcServer().catch(() => undefined);
             const handle = app.workSessionRunner.dispatchTurn({
               domainSlug: domain.slug,
               preset,
@@ -1038,6 +1116,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             if (cmdName === 'resume') {
               const parsed = parseSessionContextResumeArgs(rest);
               attachedTask = undefined;
+              await ensureReplIpcServer().catch(() => undefined);
               const resumed = app.workSessionRunner.dispatchResume({
                 sessionRef: activeWorkSession.id,
                 ...(parsed.prompt ? { userNote: parsed.prompt } : {}),
@@ -1638,6 +1717,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   const target = app.workSessions.resolveWorkSessionOrThrow(targetQuery, {
                     domainSlug: domain.slug,
                   });
+                  await ensureReplIpcServer().catch(() => undefined);
                   const handle = app.workSessionRunner.dispatchTurn({
                     sessionRef: target.id,
                     domainSlug: domain.slug,
@@ -1753,6 +1833,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 } else {
                   activeWorkSession = target;
                   attachedTask = undefined;
+                  await ensureReplIpcServer().catch(() => undefined);
                   const resumed = app.workSessionRunner.dispatchResume({
                     sessionRef: target.id,
                     ...(resumePrompt ? { userNote: resumePrompt } : {}),
@@ -2103,6 +2184,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   return;
                 }
                 if (bg) {
+                  await ensureReplIpcServer().catch(() => undefined);
                   const handle = app.workSessionRunner.dispatchRunSingleTask({
                     sessionRef: activeWorkSession.id,
                     taskRef: target.id,
@@ -2390,6 +2472,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   if (parsedRun.taskRef) {
                     await runSingleTaskInRepl(parsedRun.taskRef, parsedRun.bg);
                   } else if (parsedRun.bg) {
+                    await ensureReplIpcServer().catch(() => undefined);
                     const handle = app.workSessionRunner.dispatchRunTasks({
                       sessionRef: activeWorkSession.id,
                       concurrency: parsedRun.concurrency,
@@ -3029,6 +3112,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
                   );
                 } else {
+                  await ensureReplIpcServer().catch(() => undefined);
                   const handle = app.workSessionRunner.dispatchTurn({
                     sessionRef: target.id,
                     domainSlug: domain.slug,
@@ -4315,14 +4399,21 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       }
     }
   } finally {
+    replClosed = true;
     disposeProcessErrorHooks();
     rl.off('SIGINT', handleSigint);
     process.off('SIGINT', handleSigint);
     process.off('SIGTERM', onSignal);
     process.off('SIGHUP', onSignal);
     rl.close();
+    app.workSessionRunner.setDefaultRuntimeProviders({});
+    app.sessionTasks.setDefaultTaskMcpBridgeProvider(undefined);
+    app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(undefined);
+    replIpcServerStartPromise = undefined;
     if (replIpcServer) {
-      await replIpcServer.close();
+      const srv = replIpcServer;
+      replIpcServer = undefined;
+      await srv.close().catch(() => {});
     }
     await herdr.release();
   }

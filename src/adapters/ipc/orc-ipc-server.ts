@@ -103,6 +103,9 @@ export class OrcIpcServer {
   private server: http.Server | undefined;
   private boundUrl: string | undefined;
   private configFilePath: string | undefined;
+  private closed = false;
+  private closePromise: Promise<void> | undefined;
+  private startPromise: Promise<string> | undefined;
   private readonly sessionAllowedTiers = new Map<string, AllowedTierEntry>();
 
   constructor(private readonly options: OrcIpcServerOptions) {
@@ -139,38 +142,71 @@ export class OrcIpcServer {
   }
 
   async start(): Promise<string> {
-    if (this.boundUrl) return this.boundUrl;
-    const server = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
-    });
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', () => {
-        server.off('error', reject);
-        resolve();
+    if (this.closed) throw new Error('OrcIpcServer is closed');
+    if (this.boundUrl && this.configFilePath) return this.boundUrl;
+    if (this.startPromise) return this.startPromise;
+
+    const pending = (async (): Promise<string> => {
+      const server = http.createServer((req, res) => {
+        void this.handleRequest(req, res);
       });
-    });
-    const addr = server.address();
-    if (!addr || typeof addr === 'string') {
-      server.close();
-      throw new Error('Failed to bind orc IPC server to loopback port');
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.off('error', reject);
+          resolve();
+        });
+      });
+      const cfgPath = path.join(
+        os.tmpdir(),
+        `orc-ipc-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`,
+      );
+      let url: string;
+      try {
+        if (this.closed) throw new Error('OrcIpcServer is closed');
+        const addr = server.address();
+        if (!addr || typeof addr === 'string') {
+          throw new Error('Failed to bind orc IPC server to loopback port');
+        }
+        url = `http://127.0.0.1:${addr.port}`;
+        await fs.writeFile(
+          cfgPath,
+          JSON.stringify({ url, token: this.token, pid: process.pid }),
+          { encoding: 'utf8', mode: 0o600 },
+        );
+        if (this.closed) throw new Error('OrcIpcServer is closed');
+      } catch (err) {
+        await fs.rm(cfgPath, { force: true }).catch(() => {});
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections?.();
+        });
+        throw err;
+      }
+      this.server = server;
+      this.configFilePath = cfgPath;
+      this.boundUrl = url;
+      return url;
+    })();
+
+    this.startPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.startPromise === pending) {
+        this.startPromise = undefined;
+      }
     }
-    this.server = server;
-    this.boundUrl = `http://127.0.0.1:${addr.port}`;
-    const cfgPath = path.join(
-      os.tmpdir(),
-      `orc-ipc-${process.pid}-${crypto.randomBytes(6).toString('hex')}.json`,
-    );
-    await fs.writeFile(
-      cfgPath,
-      JSON.stringify({ url: this.boundUrl, token: this.token, pid: process.pid }),
-      { encoding: 'utf8', mode: 0o600 },
-    );
-    this.configFilePath = cfgPath;
-    return this.boundUrl;
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    this.closed = true;
+    return (this.closePromise ??= this.finishClose());
+  }
+
+  private async finishClose(): Promise<void> {
+    const pendingStart = this.startPromise;
+    if (pendingStart) await pendingStart.catch(() => {});
     const srv = this.server;
     const cfgPath = this.configFilePath;
     this.server = undefined;
@@ -208,7 +244,7 @@ export class OrcIpcServer {
   }
 
   buildEnvOverrides(scope?: IpcContextScope): Readonly<Record<string, string>> {
-    if (!this.configFilePath) return {};
+    if (!this.boundUrl || !this.configFilePath) return {};
     return {
       ORC_IPC_CONFIG: this.configFilePath,
       ...(scope?.sessionId ? { ORC_IPC_SESSION_ID: scope.sessionId } : {}),
