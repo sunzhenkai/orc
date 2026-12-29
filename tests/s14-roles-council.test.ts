@@ -78,7 +78,7 @@ function seedProvidersAndAcp(app: ReturnType<typeof createOrcApp>) {
 }
 
 describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Council consensus', () => {
-  it('parses leading @role invocations, inline @council[:preset], and ignores code blocks or @path', () => {
+  it('parses leading @role invocations only and ignores mid-sentence, quoted, multiline, code or @path mentions', () => {
     expect(parseRoleInvocation('@explorer find all sqlite migrations')).toEqual({
       roleId: 'explorer',
       prompt: 'find all sqlite migrations',
@@ -94,22 +94,38 @@ describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Cou
       isInline: false,
     });
 
-    expect(parseRoleInvocation('请用 @council 评估一下方案 A 和方案 B')).toEqual({
-      roleId: 'council',
-      prompt: '请用 评估一下方案 A 和方案 B',
-      rawToken: '@council',
-      isInline: true,
-    });
+    for (const input of [
+      '@council',
+      '  @council 评估一下方案',
+      '@council\n评估一下方案',
+      '@explorer\nfind exports',
+    ]) {
+      const inv = parseRoleInvocation(input);
+      expect(inv, input).not.toBeNull();
+      expect(inv!.isInline).toBe(false);
+      if (input.startsWith('@explorer')) expect(inv!.roleId).toBe('explorer');
+      else expect(inv!.roleId).toBe('council');
+    }
 
-    // Mid-sentence non-council roles should NOT accidentally trigger
-    expect(parseRoleInvocation('we should let @explorer handle search later')).toBeNull();
-
-    // Code spans / fenced code blocks should NOT trigger inline @council
-    expect(parseRoleInvocation('mentioning `@council` in backticks')).toBeNull();
-    expect(parseRoleInvocation('```txt\n@council test\n```')).toBeNull();
-
-    // File paths should NOT trigger role invocations
-    expect(parseRoleInvocation('@src/app/orc-app.ts explain this')).toBeNull();
+    // Mid-sentence @council (and other roles) should NOT trigger
+    for (const input of [
+      '请用 @council 评估一下方案 A 和方案 B',
+      'orc 的 @council 是干嘛的？',
+      'we should let @explorer handle search later',
+      'let @oracle review and @reviewer check, @designer polish, @fixer patch, @orchestrator split',
+      'orc 的 \'@council (Council · 多模型共识) inherit\' 这个是干嘛的?',
+      '"@council 评估方案"',
+      '“@council 评估方案”',
+      '‘@council:fast 评估方案’',
+      '之前对话：\n用户: 你好\n助手: 可以用 @council 试试\n用户: @council:default 再来一次',
+      '@explorer:fast should fail because non-council preset is unsupported',
+      'mentioning `@council` in backticks',
+      '```txt\n@council test\n```',
+      '@src/app/orc-app.ts explain this',
+      '见 @src/council.ts 里的 @council',
+    ]) {
+      expect(parseRoleInvocation(input), input).toBeNull();
+    }
 
     expect(extractRoleMentionNames('@oracle review @src/app/orc-app.ts with @council')).toEqual([
       'oracle',

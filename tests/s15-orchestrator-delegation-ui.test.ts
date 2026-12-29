@@ -5,7 +5,7 @@ import type { Terminal } from '@mariozechner/pi-tui';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { buildCli } from '../src/cli/bin.js';
-import { OrcTuiController } from '../src/cli/tui/app.js';
+import { OrcTuiController, classifyBusySubmission } from '../src/cli/tui/app.js';
 import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
 import { BoardOverlayComponent } from '../src/cli/tui/components/board-overlay.js';
 import { highlightSkillTokensInEditorLine } from '../src/cli/tui/components/composer-dock.js';
@@ -280,7 +280,7 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
       }
 
       // 3. Direct @council invocation runs seats in parallel + master synthesis and renders seat cards
-      await ctrl.handleSubmit('帮我用 @council 评审 @sample.ts');
+      await ctrl.handleSubmit('@council 评审 @sample.ts');
       const items = ctrl.feed.getItems();
       const ast = [...items].reverse().find((i) => i.kind === 'assistant');
       expect(ast && ast.kind === 'assistant').toBe(true);
@@ -316,6 +316,51 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
       expect(boardText).toContain('@explorer');
 
       ctrl.stop();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('does not hijack mid-sentence or quoted @council via runCouncilTurn and classifies busy mid-sentence @council as immediate', async () => {
+    expect(
+      classifyBusySubmission('请用 @council 评估一下方案 A 和方案 B', {
+        mainOnlyRunning: true,
+        hasActiveWorkSession: false,
+      }),
+    ).toEqual({ kind: 'immediate', affectsNextTurn: false });
+
+    const dir = await makeTempDir('orc-tui-council-leading-only-');
+    const bridge = new FakeBridge(async (req) => ({
+      text: `Answer(${req.binding.model ?? req.binding.providerId})`,
+    }));
+    // Intentionally leave council seats unconfigured: a hijack would render @council:default failure cards
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      const term = new MemoryTerminal(124, 36);
+      const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
+      ctrl.tui.start();
+      try {
+        for (const input of [
+          '请用 @council 评估一下方案 A 和方案 B',
+          'orc 的 \'@council (Council · 多模型共识) inherit\' 这个是干嘛的?',
+          '历史对话：\n甲: 看看\n乙: @council:default 评估一下',
+        ]) {
+          const before = ctrl.feed.getItems().length;
+          await ctrl.handleSubmit(input);
+          const added = ctrl.feed.getItems().slice(before);
+          const councilCards = added.filter(
+            (i) => i.kind === 'assistant' && i.agentLabel.includes('@council'),
+          );
+          expect(councilCards, input).toEqual([]);
+          const assistantText = added
+            .filter((i) => i.kind === 'assistant')
+            .map((i) => `${i.agentLabel} ${i.text}`)
+            .join('\n');
+          expect(assistantText).not.toContain('@council:default');
+        }
+      } finally {
+        ctrl.stop();
+      }
     } finally {
       await app.close();
     }

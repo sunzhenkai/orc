@@ -13,15 +13,12 @@ export interface RoleInvocation {
 const LEADING_ROLE_REGEX =
   /^@([A-Za-z][A-Za-z0-9_-]*)(?::([A-Za-z0-9_-]+))?(?:\s+([\s\S]*)|$)$/u;
 
-const INLINE_COUNCIL_REGEX =
-  /(?:^|[\s(（])(@council(?::([A-Za-z0-9_-]+))?)(?=$|[\s)）,.，。:;!?！？])/iu;
-
 const ROLE_TOKEN_SCAN_REGEX =
   /(?:^|[\s(（])@([A-Za-z][A-Za-z0-9_-]*)(?::([A-Za-z0-9_-]+))?(?=$|[\s)）,.，。:;!?！？])/gu;
 
 /**
  * Replaces fenced code blocks and inline code spans with same-length spaces so
- * inline `@council` detection never fires on code samples.
+ * `extractRoleMentionNames` never highlights tokens inside code samples.
  */
 function maskCodeSpans(text: string): string {
   return text
@@ -32,9 +29,10 @@ function maskCodeSpans(text: string): string {
 /**
  * Parses an explicit `@role` invocation from user input:
  * - Leading `@orchestrator`, `@explorer`, `@oracle`, `@reviewer`, `@council[:preset]`, `@designer`, `@fixer`
- * - Inline `@council[:preset]` anywhere outside code blocks/spans
+ *   (only at the start of trimmed input, for all 7 built-in roles)
  *
- * Returns `null` for ordinary prompts or `@path` file references.
+ * Returns `null` for mid-sentence mentions, quoted/pasted text, ordinary prompts, or `@path` file references.
+ * `RoleInvocation.isInline` is retained for type compatibility and is always `false`.
  */
 export function parseRoleInvocation(rawInput: string): RoleInvocation | null {
   const trimmed = rawInput.trim();
@@ -58,26 +56,6 @@ export function parseRoleInvocation(rawInput: string): RoleInvocation | null {
         isInline: false,
       };
     }
-  }
-
-  // Inline `@council` / `@council:<preset>` trigger outside code blocks
-  const masked = maskCodeSpans(trimmed);
-  const inlineMatch = INLINE_COUNCIL_REGEX.exec(masked);
-  if (inlineMatch?.[1]) {
-    const tokenInMasked = inlineMatch[1];
-    const tokenIdx = inlineMatch.index + inlineMatch[0].indexOf(tokenInMasked);
-    const rawToken = trimmed.slice(tokenIdx, tokenIdx + tokenInMasked.length);
-    const presetRaw = inlineMatch[2]?.trim().toLowerCase();
-    const before = trimmed.slice(0, tokenIdx).trimEnd();
-    const after = trimmed.slice(tokenIdx + rawToken.length).trimStart();
-    const cleanedPrompt = [before, after].filter(Boolean).join(' ').trim();
-    return {
-      roleId: 'council',
-      ...(presetRaw ? { preset: presetRaw } : {}),
-      prompt: cleanedPrompt || trimmed,
-      rawToken,
-      isInline: true,
-    };
   }
 
   return null;
