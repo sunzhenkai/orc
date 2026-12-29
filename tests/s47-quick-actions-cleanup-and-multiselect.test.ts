@@ -404,10 +404,13 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         expect(initialPlain).not.toContain('保持现状');
         expect(initialPlain).not.toContain('我提供文案路径');
 
-        // Focus Quick Action Bar (Shift+Tab), toggle [1] with Space, toggle [3] with digit '3' while checked!
+        // Focus Quick Action Bar (Shift+Tab): recommended [1] is pre-checked; Space toggles [1] off/on, digit '3' toggles [3]!
+        expect(overlay.getSelectedReplyIds()).toEqual(['1']);
         term.sendInput('\x1b[Z');
         expect(overlay.getFocusArea()).toBe('actions');
-        term.sendInput(' '); // checks 1
+        term.sendInput(' '); // unchecks pre-selected 1
+        expect(overlay.getSelectedReplyIds()).toEqual([]);
+        term.sendInput(' '); // re-checks 1
         expect(overlay.getSelectedReplyIds()).toEqual(['1']);
         term.sendInput('3'); // in multi-select mode, digit moves focus to 3 and toggles 3 instead of single-firing!
         expect(overlay.getSelectedActionIndex()).toBe(2);
@@ -591,7 +594,10 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         const picker = capturedPicker!;
 
         // List order starts with newest pending handoff (S-1 has 3 replies + 4 system = 7 items; then S-2)
-        // Toggle item 0 (reply 1) via Space (empty query), move down to item 1 (reply 2) and toggle via Tab
+        // Recommended item 0 (reply 1) is pre-checked; Space toggles it off/on, move down to item 1 (reply 2) and toggle via Tab
+        expect(picker.getSelectedIds()).toHaveLength(1);
+        picker.handleInput(' ');
+        expect(picker.getSelectedIds()).toHaveLength(0);
         picker.handleInput(' ');
         expect(picker.getSelectedIds()).toHaveLength(1);
         picker.handleInput('\x1b[B'); // down -> reply 2
@@ -649,16 +655,20 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         await app.workSessionRunner.waitForSessions(['S-2']);
         expect(dispatchedPrompts[3]!.input).toBe('100个文件都要查');
 
-        // 6. Single-select zero regression in `$do` picker: pressing Enter with 0 checked items executes immediately
+        // 6. Single-select zero regression in `$do` picker: clearing pre-selected recommended item via Backspace
+        //    and pressing Enter on non-recommended item 2 executes immediately in single-select mode
         await waitFor(() => ctrl.getPendingHandoffCount() === 1);
         capturedPicker = undefined;
         await ctrl.handleSubmit('$do');
         expect(capturedPicker).toBeInstanceOf(FuzzyPickerModal);
+        expect(capturedPicker!.getSelectedIds()).toHaveLength(1);
+        capturedPicker!.handleInput('\x7f'); // Backspace clears checked items
         expect(capturedPicker!.getSelectedIds()).toEqual([]);
+        capturedPicker!.handleInput('\x1b[B'); // move down to non-recommended reply 2
         capturedPicker!.handleInput('\r');
         await waitFor(() => dispatchedPrompts.length === 5);
         await app.workSessionRunner.waitForSessions(['S-2']);
-        expect(dispatchedPrompts[4]!.input).toContain('清理缓存');
+        expect(dispatchedPrompts[4]!.input).toContain('刷新索引');
       } finally {
         ctrl.stop();
       }

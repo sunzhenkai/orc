@@ -772,16 +772,19 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(quickActions.map((a) => a.id)).toEqual(['1', '2', 'done', 'open', 'ack', 'cancel']);
     expect(overlay.getFocusArea()).toBe('composer');
 
-    // 1. Empty composer Tab enters Quick Action Bar at index 0 (even though index 1 is recommended)
-    //    and subsequent Tabs walk through every disposition in order.
+    // 1. Recommended option 2 (index 1) is pre-selected on open; empty composer Tab enters Quick Action Bar
+    //    at recommended/checked index 1, and subsequent Tabs walk through remaining dispositions in order.
+    expect(overlay.getSelectedReplyIds()).toEqual(['2']);
     overlay.handleInput('\t');
     expect(overlay.getFocusArea()).toBe('actions');
-    expect(overlay.getSelectedActionIndex()).toBe(0);
+    expect(overlay.getSelectedActionIndex()).toBe(1);
     expect(overlay.getComposerEditor().focused).toBe(false);
 
-    // Check option 1 via Space, then Tab all the way to the last disposition
+    // Move left to option 1 and check it via Space, then Tab all the way to the last disposition
+    overlay.handleInput('\x1b[D');
+    expect(overlay.getSelectedActionIndex()).toBe(0);
     overlay.handleInput(' ');
-    expect(overlay.getSelectedReplyIds()).toEqual(['1']);
+    expect(overlay.getSelectedReplyIds()).toEqual(['2', '1']);
 
     for (let idx = 1; idx < quickActions.length; idx += 1) {
       overlay.handleInput('\t');
@@ -796,11 +799,9 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(overlay.getComposerEditor().focused).toBe(true);
     expect(actions).toEqual([]);
 
-    // 3. Pressing Tab again re-enters at index 0; one more Tab + Enter executes action 2
+    // 3. Pressing Tab again re-enters at recommended index 1; Enter immediately executes action 2
     overlay.handleInput('\t');
     expect(overlay.getFocusArea()).toBe('actions');
-    expect(overlay.getSelectedActionIndex()).toBe(0);
-    overlay.handleInput('\t');
     expect(overlay.getSelectedActionIndex()).toBe(1);
     overlay.handleInput('\r');
     expect(actions).toHaveLength(1);

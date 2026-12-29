@@ -92,6 +92,7 @@ import {
   formatQuickActionsCompact,
   isPostCompletionQuickAction,
   parseQuickActionSelectionSpec,
+  resolveDefaultRecommendedSelection,
   resolveEffectiveQuickActions,
 } from '../../app/session-handoff-service.js';
 import {
@@ -6863,10 +6864,23 @@ export class OrcTuiController {
       readonly action: SessionQuickAction;
     }>[] = [];
     const showPost = this.app.postCompletion.getConfig().showDoneQuickActions;
-    for (const h of handoffs) {
+    let initialSelectedId: string | undefined;
+    let initialSelectedIds: string[] | undefined;
+    for (let hIdx = 0; hIdx < handoffs.length; hIdx += 1) {
+      const h = handoffs[hIdx]!;
       const actions = resolveEffectiveQuickActions(h, {
         includeDonePostCompletionActions: showPost,
       });
+      if (hIdx === 0) {
+        const { focusIndex, checkedActionIds } = resolveDefaultRecommendedSelection(actions);
+        const focusedAction = actions[focusIndex];
+        if (focusedAction) {
+          initialSelectedId = `${h.id}:${focusedAction.id}`;
+        }
+        if (checkedActionIds.length > 0) {
+          initialSelectedIds = checkedActionIds.map((id) => `${h.id}:${id}`);
+        }
+      }
       for (const action of actions) {
         items.push({
           id: `${h.id}:${action.id}`,
@@ -6892,8 +6906,9 @@ export class OrcTuiController {
       `${handoffs.length} pending session(s) · Tab/Space 多选 · Enter 执行`,
       undefined,
       undefined,
-      undefined,
+      initialSelectedId,
       {
+        ...(initialSelectedIds ? { initialSelectedIds } : {}),
         canToggle: (item) =>
           item.value.action.kind === 'reply' || isPostCompletionQuickAction(item.value.action),
         getIncompatibleReason: (candidate, selected) => {

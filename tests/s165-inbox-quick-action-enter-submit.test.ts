@@ -391,8 +391,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     const waitingHarness = makeOverlay(waitingHandoff);
     waitingHarness.overlay.handleInput('\x1b[Z');
 
-    // Space checks [1], then pressing '2' and '3' toggles without submitting
-    waitingHarness.overlay.handleInput(' ');
+    // Recommended [1] is pre-checked; verify it, then pressing '2' and '3' toggles without submitting
     expect(waitingHarness.overlay.getSelectedReplyIds()).toEqual(['1']);
     waitingHarness.overlay.handleInput('2');
     expect(waitingHarness.overlay.getSelectedReplyIds()).toEqual(['1', '2']);
@@ -457,8 +456,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     const doneHarness = makeOverlay(doneWithReplies);
     doneHarness.overlay.handleInput('\x1b[Z');
 
-    // Cross-group guard: select reply '1' via Space, then press 'w' -> refuses mixing groups & does NOT submit
-    doneHarness.overlay.handleInput(' ');
+    // Cross-group guard: recommended reply '1' is pre-checked, then press 'w' -> refuses mixing groups & does NOT submit
     expect(doneHarness.overlay.getSelectedReplyIds()).toEqual(['1']);
     doneHarness.overlay.handleInput('w');
     expect(doneHarness.overlay.getSelectedReplyIds()).toEqual(['1']);

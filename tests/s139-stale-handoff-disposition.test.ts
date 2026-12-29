@@ -566,11 +566,13 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     // Switch viewMode to 'full' using Ctrl+O (\x0f)
     overlay.handleInput('\x0f');
     expect(overlay.getViewMode()).toBe('full');
-    // Switch focus to actions via Shift+Tab (\x1b[Z) since composer has draft, toggle multiselect on action 0 via Space (' '), and move right to index 1
-    overlay.handleInput('\x1b[Z');
-    overlay.handleInput(' ');
-    overlay.handleInput('\x1b[C');
+    // Switch focus to actions via Shift+Tab (\x1b[Z) since composer has draft; recommended option '1' is pre-selected.
+    // Move right to index 1 ('2') and check it via Space (' ') so user has custom multi-select state ['1', '2'].
     expect(overlay.getSelectedReplyIds()).toEqual(['1']);
+    overlay.handleInput('\x1b[Z');
+    overlay.handleInput('\x1b[C');
+    overlay.handleInput(' ');
+    expect(overlay.getSelectedReplyIds()).toEqual(['1', '2']);
     expect(overlay.getSelectedActionIndex()).toBe(1);
 
     selectionChanges.length = 0;
@@ -598,18 +600,21 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     expect(overlay.getSelectedHandoff()?.id).toBe('hof_v2');
     expect(overlay.getDetailScrollOffset()).toBe(0);
     expect(overlay.getViewMode()).toBe('summary');
-    expect(overlay.getSelectedReplyIds()).toEqual([]);
+    expect(overlay.getSelectedReplyIds()).toEqual(['2']);
     expect(overlay.getFeedback()).toBeUndefined();
     expect(overlay.getSelectedActionIndex()).toBe(1);
     expect(selectionChanges).toEqual(['hof_v2']);
     // Uncommitted draft for the same session MUST be preserved
     expect(overlay.getComposerEditor().getText()).toBe('未提交的追问草稿');
 
-    // 3. Same handoff.id refreshed (metadata update only) keeps scroll/viewMode and does not re-trigger onSelectionChanged
+    // 3. Same handoff.id refreshed (metadata update only) keeps scroll/viewMode & user-edited selectedReplyIds and does not re-trigger onSelectionChanged
     selectionChanges.length = 0;
     overlay.render(120);
     overlay.handleInput('\x0f'); // switch to full
+    overlay.handleInput('\x1b[D'); // move left to '1'
+    overlay.handleInput(' '); // user toggles '1' on -> ['2', '1']
     expect(overlay.getViewMode()).toBe('full');
+    expect(overlay.getSelectedReplyIds()).toEqual(['2', '1']);
     overlay.updateData({
       domainSlug: 'personal',
       busy: false,
@@ -617,6 +622,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
       fullReplyByWorkSessionId: new Map([[hofV2.workSessionId, fullReplyV2]]),
     });
     expect(overlay.getViewMode()).toBe('full');
+    expect(overlay.getSelectedReplyIds()).toEqual(['2', '1']);
     expect(selectionChanges).toEqual([]);
     expect(actions).toHaveLength(0);
   });
