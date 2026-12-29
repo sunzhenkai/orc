@@ -19,11 +19,13 @@ import {
   extractShellCommandFromRequest,
 } from '../domain/readonly-shell.js';
 import {
+  aggregateTokenUsage,
   buildAcpShapeGuardrailUnlockedDirective,
   buildAcpTurnPhaseGateDirective,
   buildRedactedPermissionRequestedPayload,
   DEFAULT_UI_PREFERENCES,
   isWorkSessionWorkspaceWriteGated,
+  mergeLiveHarnessUsage,
   normalizePermissionMode,
   redactPermissionSummary,
   resolveEffectivePhaseGate,
@@ -72,6 +74,7 @@ export interface SendMessageOptions {
   readonly systemPromptOverride?: string;
   readonly agentMode?: AgentMode;
   readonly workSessionId?: string;
+  readonly sessionTaskId?: string;
   readonly sessionCode?: string;
   readonly taskKey?: string;
   readonly leaseToken?: string;
@@ -225,20 +228,7 @@ export class ChatService {
 
   getSessionUsageSummary(sessionId: string): SessionUsageSummary {
     const messages = this.store.listMessages(sessionId);
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let totalTokens = 0;
-    let turns = 0;
-    let toolCalls = 0;
-    for (const msg of messages) {
-      if (!msg.usage) continue;
-      inputTokens += msg.usage.inputTokens ?? 0;
-      outputTokens += msg.usage.outputTokens ?? 0;
-      totalTokens +=
-        msg.usage.totalTokens ?? (msg.usage.inputTokens ?? 0) + (msg.usage.outputTokens ?? 0);
-      turns += msg.usage.turns ?? 0;
-      toolCalls += msg.usage.toolCalls ?? 0;
-    }
+    const agg = aggregateTokenUsage(messages.map((m) => m.usage));
 
     let contextTokens = 0;
     let hasContextTokens = false;
@@ -347,11 +337,17 @@ export class ChatService {
 
     return {
       messageCount: messages.length,
-      inputTokens,
-      outputTokens,
-      totalTokens,
-      turns,
-      toolCalls,
+      inputTokens: agg.inputTokens,
+      uncachedInputTokens: agg.uncachedInputTokens,
+      outputTokens: agg.outputTokens,
+      totalTokens: agg.totalTokens,
+      cacheReadTokens: agg.cacheReadTokens,
+      cacheWriteTokens: agg.cacheWriteTokens,
+      thoughtTokens: agg.thoughtTokens,
+      ...(agg.cacheHitRate !== undefined ? { cacheHitRate: agg.cacheHitRate } : {}),
+      turns: agg.turns,
+      toolCalls: agg.toolCalls,
+      runCount: agg.runCount,
       contextTokens,
       ...(contextWindow !== undefined ? { contextWindow } : {}),
     };
@@ -472,10 +468,11 @@ export class ChatService {
     const effectivePermissionMode: PermissionMode =
       resolved.binding.permissionMode ?? options.permissionMode ?? 'ask';
 
+    const resolvedSessionTaskId = options.sessionTaskId ?? session.sessionTaskId;
     const run = this.store.createRun({
       sessionId: session.id,
       ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
-      ...(session.sessionTaskId ? { sessionTaskId: session.sessionTaskId } : {}),
+      ...(resolvedSessionTaskId ? { sessionTaskId: resolvedSessionTaskId } : {}),
       harnessKind: resolved.binding.harnessKind,
       agentRef: resolved.agentRef,
       ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
@@ -644,6 +641,7 @@ export class ChatService {
     let liveAcpSessionId: string | undefined = effectiveAcpSessionId;
     let streamedText = '';
     let streamedThinking = '';
+    let latestStreamUsage: HarnessUsage | undefined;
     let toolStartedCount = 0;
     let toolCompletedCount = 0;
     const activeTools = new Map<string, string>();
@@ -767,6 +765,8 @@ export class ChatService {
           } else if (event.type === 'tool.completed') {
             toolCompletedCount += 1;
             activeTools.delete(event.toolCallId);
+          } else if (event.type === 'usage.updated') {
+            latestStreamUsage = mergeLiveHarnessUsage(latestStreamUsage, event.usage);
           } else if (event.type === 'permission.requested') {
             const { request } = event;
             const redactedPayload = buildRedactedPermissionRequestedPayload(request, {
@@ -949,12 +949,14 @@ export class ChatService {
               ...(streamedThinking.trim()
                 ? { thinking: streamedThinking.trim().slice(-2000) }
                 : {}),
+              ...(latestStreamUsage ? { usage: latestStreamUsage } : {}),
             });
           }
         }
 
         this.store.finishRun(run.id, {
           status: isAborted ? 'cancelled' : 'failed',
+          ...(latestStreamUsage ? { usage: latestStreamUsage } : {}),
           error: message,
         });
         this.store.appendRunEvent(

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { HarnessEvent } from 'harnix';
+import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
 import type { AgentExecutionPort, InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import {
@@ -51,8 +51,10 @@ import {
   type SessionTaskTreeNode,
   type SpecialistRoleId,
   type StoredMessage,
+  type TokenUsageStats,
   type WorkerEntry,
   type WorkSession,
+  type WorkSessionTokenUsageSummary,
 } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { ChatService, SendMessageOptions } from './chat-service.js';
@@ -296,6 +298,7 @@ export interface TaskWaveTaskReport {
   readonly artifacts: readonly string[];
   readonly error?: string;
   readonly durationMs?: number;
+  readonly tokenUsage?: TokenUsageStats;
 }
 
 export interface TaskWaveRemainingTaskSummary {
@@ -365,7 +368,7 @@ export interface RunSessionTasksResult {
   readonly pauseReason?: string;
   readonly directReply?: string;
   readonly directThinking?: string;
-  readonly directUsage?: { readonly inputTokens?: number; readonly outputTokens?: number; readonly totalTokens?: number; readonly turns?: number };
+  readonly directUsage?: HarnessUsage;
   readonly directAgentRef?: string;
   readonly directModel?: string;
   readonly directWarnings?: readonly string[];
@@ -383,6 +386,7 @@ export interface WorkSessionOverview {
   readonly tree: SessionTaskTreeSnapshot;
   readonly runs: readonly RunRecord[];
   readonly delegations: readonly RoleDelegationRecord[];
+  readonly tokenUsage: WorkSessionTokenUsageSummary;
 }
 
 export interface SessionTaskServiceOptions {
@@ -1012,6 +1016,7 @@ export class SessionTaskService {
     const tree = this.getTree('work_session', session.id);
     const runs = this.store.listRuns({ workSessionId: session.id, limit: 50 });
     const delegations = this.store.listRoleDelegations({ workSessionId: session.id, limit: 50 });
+    const tokenUsage = this.workSessions.getWorkSessionTokenUsage(session.id);
     return {
       session,
       ...(activePlan ? { activePlan } : {}),
@@ -1020,7 +1025,12 @@ export class SessionTaskService {
       tree,
       runs,
       delegations,
+      tokenUsage,
     };
+  }
+
+  getTaskTokenUsage(taskId: string): TokenUsageStats {
+    return this.store.getSessionTaskTokenUsage(taskId);
   }
 
   getLogs(
@@ -2265,6 +2275,7 @@ export class SessionTaskService {
       const workerOptions: SendMessageOptions = {
         sessionId: started.workerSessionId!,
         workSessionId: session.id,
+        sessionTaskId: started.id,
         sessionCode: session.code,
         ...(started.key ? { taskKey: started.key } : {}),
         agentMode: 'task_worker',
@@ -2805,6 +2816,7 @@ export class SessionTaskService {
                 ? rawOutput
                 : `${rawOutput.slice(0, 2397).trimEnd()}...`
               : undefined;
+          const taskTokenUsage = this.store.getSessionTaskTokenUsage(fresh.id);
           executed.push({
             id: fresh.id,
             ...(fresh.key ? { key: fresh.key } : {}),
@@ -2825,6 +2837,7 @@ export class SessionTaskService {
             artifacts: fresh.artifacts,
             ...(fresh.error ? { error: fresh.error } : {}),
             durationMs,
+            ...(taskTokenUsage.totalTokens > 0 ? { tokenUsage: taskTokenUsage } : {}),
           });
         });
       }
@@ -3657,6 +3670,7 @@ export class SessionTaskService {
     const res = await this.chat.sendMessage({
       sessionId: task.workerSessionId!,
       workSessionId: session.id,
+      sessionTaskId: task.id,
       sessionCode: session.code,
       ...(task.key ? { taskKey: task.key } : {}),
       agentMode: 'task_worker',

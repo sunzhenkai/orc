@@ -10,6 +10,7 @@ import {
   buildDynamicStageRail,
   buildWorkflowStepRail,
   formatBinding,
+  formatTokenUsageCompact,
   formatWorkSessionPolicyCompact,
   formatWorkSessionPresetBadge,
   formatWorktreeShortBadge,
@@ -19,6 +20,7 @@ import {
   type SessionTaskKind,
   type SessionTaskStatus,
   type SessionTaskTreeNode,
+  type TokenUsageStats,
   type WorkSession,
 } from '../../../domain/types.js';
 import { t } from '../../../i18n/index.js';
@@ -59,6 +61,8 @@ export interface MissionStripState {
   readonly liveMeta?: SessionSidebarLiveMeta;
   readonly totalDurationMs?: number;
   readonly isTotalDurationLive?: boolean;
+  readonly sessionTokenUsage?: TokenUsageStats;
+  readonly taskTokenUsageById?: ReadonlyMap<string, TokenUsageStats>;
   readonly spinnerTick?: number;
 }
 
@@ -508,6 +512,7 @@ function renderTaskTreeRows(
   runningSinceByTaskKey: ReadonlyMap<string, number>,
   activeToolByTaskKey: ReadonlyMap<string, string>,
   spinnerTick: number,
+  taskTokenUsageById?: ReadonlyMap<string, TokenUsageStats>,
 ): RenderedTaskTreeRows {
   const selection = selectVisibleTaskRowIndices(roots, maxLines, {
     ...(attachedKey !== undefined ? { attachedKey } : {}),
@@ -604,12 +609,26 @@ function renderTaskTreeRows(
                 ? palette.subtle(` — ${node.note}`)
                 : '';
 
-      lines.push(
-        fitWidth(
-          `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(displayStatus, spinnerTick, { taskKind: node.taskKind })} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`,
-          safeWidth,
-        ),
-      );
+      const baseLine = `${bar}   ${palette.faint(`${prefix}${connector}`)}${styledTaskIcon(displayStatus, spinnerTick, { taskKind: node.taskKind })} ${keyStr}${title}${originTag}${deps}${roleTag}${bindTag}${runtime}`;
+      const taskTok = taskTokenUsageById?.get(node.id);
+      let tokSuffix = '';
+      if (taskTok && taskTok.totalTokens > 0) {
+        const baseWidth = visibleWidth(baseLine);
+        const fullTok = formatTokenUsageCompact(taskTok);
+        const fullTag = fullTok ? ` ${palette.subtle('·')} ${palette.subtle(fullTok)}` : '';
+        const ultraTok = formatTokenUsageCompact(taskTok, {
+          ultraCompact: true,
+          includeTotal: false,
+        });
+        const ultraTag = ultraTok ? ` ${palette.subtle('·')} ${palette.subtle(ultraTok)}` : '';
+        if (fullTag && baseWidth + visibleWidth(fullTag) <= safeWidth) {
+          tokSuffix = fullTag;
+        } else if (ultraTag && baseWidth + visibleWidth(ultraTag) <= safeWidth) {
+          tokSuffix = ultraTag;
+        }
+      }
+
+      lines.push(fitWidth(`${baseLine}${tokSuffix}`, safeWidth));
 
       const children = visibleChildren.get(idx);
       if (children && children.length > 0) {
@@ -674,6 +693,8 @@ export class MissionStripComponent implements Component {
       liveMeta,
       totalDurationMs,
       isTotalDurationLive,
+      sessionTokenUsage,
+      taskTokenUsageById,
       spinnerTick = 0,
     } = this.state;
 
@@ -742,27 +763,79 @@ export class MissionStripComponent implements Component {
               return ` ${palette.subtle('·')} ${totalDurStyled}`;
             })()
           : '';
-      const rightWithRail = totalDurSuffix ? `${rail}${totalDurSuffix}` : rail;
-      const availWithRail = safeWidth - visibleWidth(prefix) - visibleWidth(rightWithRail) - 2;
-      if (availWithRail >= 12) {
-        const shownTitle =
-          visibleWidth(cleanTitle) > availWithRail
-            ? truncateToWidth(cleanTitle, availWithRail, '…', false)
-            : cleanTitle;
-        lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}  ${rightWithRail}`, safeWidth));
-      } else if (totalDurSuffix) {
-        const availWithDur = safeWidth - visibleWidth(prefix) - visibleWidth(totalDurSuffix) - 1;
-        if (availWithDur >= 8) {
+      const fullTokSuffix =
+        sessionTokenUsage && sessionTokenUsage.totalTokens > 0
+          ? (() => {
+              const s = formatTokenUsageCompact(sessionTokenUsage, { includeTotal: true });
+              return s ? ` ${palette.subtle('·')} ${palette.muted(s)}` : '';
+            })()
+          : '';
+      const ultraTokSuffix =
+        sessionTokenUsage && sessionTokenUsage.totalTokens > 0
+          ? (() => {
+              const s = formatTokenUsageCompact(sessionTokenUsage, { ultraCompact: true });
+              return s ? ` ${palette.subtle('·')} ${palette.muted(s)}` : '';
+            })()
+          : '';
+      const rightBase = totalDurSuffix ? `${rail}${totalDurSuffix}` : rail;
+      const rightCandidates = [
+        ...(fullTokSuffix ? [`${rightBase}${fullTokSuffix}`] : []),
+        ...(ultraTokSuffix && ultraTokSuffix !== fullTokSuffix
+          ? [`${rightBase}${ultraTokSuffix}`]
+          : []),
+        rightBase,
+      ];
+      let headerRendered = false;
+      for (const rightCandidate of rightCandidates) {
+        const avail = safeWidth - visibleWidth(prefix) - visibleWidth(rightCandidate) - 2;
+        if (avail >= 12) {
           const shownTitle =
-            visibleWidth(cleanTitle) > availWithDur
-              ? truncateToWidth(cleanTitle, availWithDur, '…', false)
+            visibleWidth(cleanTitle) > avail
+              ? truncateToWidth(cleanTitle, avail, '…', false)
               : cleanTitle;
-          lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}${totalDurSuffix}`, safeWidth));
-        } else {
-          lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rightWithRail}`, safeWidth));
+          lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}  ${rightCandidate}`, safeWidth));
+          headerRendered = true;
+          break;
         }
-      } else {
-        lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rail}`, safeWidth));
+      }
+      if (!headerRendered) {
+        if (totalDurSuffix) {
+          const durWithTok = ultraTokSuffix ? `${totalDurSuffix}${ultraTokSuffix}` : '';
+          const availWithDurTok = durWithTok
+            ? safeWidth - visibleWidth(prefix) - visibleWidth(durWithTok) - 1
+            : -1;
+          if (durWithTok && availWithDurTok >= 10) {
+            const shownTitle =
+              visibleWidth(cleanTitle) > availWithDurTok
+                ? truncateToWidth(cleanTitle, availWithDurTok, '…', false)
+                : cleanTitle;
+            lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}${durWithTok}`, safeWidth));
+          } else {
+            const availWithDur = safeWidth - visibleWidth(prefix) - visibleWidth(totalDurSuffix) - 1;
+            if (availWithDur >= 8) {
+              const shownTitle =
+                visibleWidth(cleanTitle) > availWithDur
+                  ? truncateToWidth(cleanTitle, availWithDur, '…', false)
+                  : cleanTitle;
+              lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}${totalDurSuffix}`, safeWidth));
+            } else {
+              lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rightBase}`, safeWidth));
+            }
+          }
+        } else if (ultraTokSuffix) {
+          const availWithTok = safeWidth - visibleWidth(prefix) - visibleWidth(ultraTokSuffix) - 1;
+          if (availWithTok >= 10) {
+            const shownTitle =
+              visibleWidth(cleanTitle) > availWithTok
+                ? truncateToWidth(cleanTitle, availWithTok, '…', false)
+                : cleanTitle;
+            lines.push(fitWidth(`${prefix}${styleTitle(shownTitle)}${ultraTokSuffix}`, safeWidth));
+          } else {
+            lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rail}`, safeWidth));
+          }
+        } else {
+          lines.push(fitWidth(`${prefix}${styleTitle(cleanTitle)}  ${rail}`, safeWidth));
+        }
       }
     }
 
@@ -816,6 +889,7 @@ export class MissionStripComponent implements Component {
         runningSinceByTaskKey,
         activeToolByTaskKey,
         spinnerTick,
+        taskTokenUsageById,
       );
       lines.push(...rendered.lines);
       if (rendered.hiddenCount > 0) {

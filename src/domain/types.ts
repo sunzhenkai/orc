@@ -15,6 +15,22 @@ export type PluginToolTier = 'readonly' | 'tracking' | 'orchestrator_plan' | 'si
 
 export type { OutputMode } from './output-mode.js';
 export {
+  aggregateTokenUsage,
+  EMPTY_TOKEN_USAGE_STATS,
+  EMPTY_WORK_SESSION_TOKEN_USAGE_SUMMARY,
+  formatTokenUsageCompact,
+  formatTokenUsageDetailed,
+  formatWorkSessionUsageBreakdown,
+  mergeLiveHarnessUsage,
+  mergeTokenUsageStats,
+  normalizeUsageRecord,
+  sumHarnessUsages,
+  type FormatTokenUsageCompactOptions,
+  type TokenUsageStats,
+  type UsageRecordInput,
+  type WorkSessionTokenUsageSummary,
+} from './token-usage.js';
+export {
   DEFAULT_FALLBACK_LOCALE,
   DEFAULT_LANGUAGE_PREFERENCE,
   detectSystemLocale,
@@ -598,10 +614,16 @@ export type StoredUsage = HarnessUsage & {
 export interface SessionUsageSummary {
   readonly messageCount: number;
   readonly inputTokens: number;
+  readonly uncachedInputTokens: number;
   readonly outputTokens: number;
   readonly totalTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly thoughtTokens: number;
+  readonly cacheHitRate?: number;
   readonly turns: number;
   readonly toolCalls: number;
+  readonly runCount?: number;
   readonly contextTokens: number;
   readonly contextWindow?: number;
 }

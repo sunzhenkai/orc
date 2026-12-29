@@ -199,14 +199,27 @@ export function createSessionTasksPlugin(
             try {
               const scope = resolveScope(ctx, workSessions, args);
               const tree = sessionTasks.getTree(scope.scopeType, scope.scopeId);
+              const sessionTokenUsage =
+                scope.scopeType === 'work_session'
+                  ? workSessions.getWorkSessionTokenUsage(scope.scopeId)
+                  : undefined;
+              const tasksWithUsage = tree.flat.map((t) => {
+                const taskUsage =
+                  scope.scopeType === 'work_session'
+                    ? (sessionTokenUsage?.byTaskId[t.id] ??
+                        (t.workerSessionId ? sessionTasks.getTaskTokenUsage(t.id) : undefined))
+                    : undefined;
+                return taskUsage && taskUsage.totalTokens > 0 ? { ...t, tokenUsage: taskUsage } : t;
+              });
               return {
                 content: JSON.stringify(
                   {
                     scopeType: tree.scopeType,
                     scopeId: tree.scopeId,
                     summary: tree.summary,
+                    ...(sessionTokenUsage ? { sessionTokenUsage } : {}),
                     formatted: formatSessionTaskTreeLines(tree.roots, { showIds: true }),
-                    tasks: tree.flat,
+                    tasks: tasksWithUsage,
                   },
                   null,
                   2,

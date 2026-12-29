@@ -1,16 +1,25 @@
-import { isKeyRepeat, matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
+import {
+  isKeyRepeat,
+  matchesKey,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+  type Component,
+} from '@mariozechner/pi-tui';
 import type { SessionTaskTreeSnapshot } from '../../../app/session-task-service.js';
 import {
   isTaskActivelyExecuting,
   resolveTaskNodeDisplayStatus,
 } from '../../../domain/session-task-tree.js';
-import type {
-  BoardTab,
-  SessionCheckpoint,
-  SessionTaskStatus,
-  SessionTaskTreeNode,
-  WorkerEntry,
-  WorkSession,
+import {
+  formatTokenUsageCompact,
+  type BoardTab,
+  type SessionCheckpoint,
+  type SessionTaskStatus,
+  type SessionTaskTreeNode,
+  type TokenUsageStats,
+  type WorkerEntry,
+  type WorkSession,
 } from '../../../domain/types.js';
 import { t, type MessageKey } from '../../../i18n/index.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
@@ -41,6 +50,7 @@ export interface BoardSessionRow {
   readonly hasApprovedPlan?: boolean;
   readonly hasPendingDraftPlan?: boolean;
   readonly isShapeAlignmentPending?: boolean;
+  readonly tokenUsage?: TokenUsageStats;
   readonly isActive: boolean;
 }
 
@@ -60,8 +70,11 @@ export interface BoardData {
   readonly runningSinceByTaskKey: ReadonlyMap<string, number>;
   readonly activeToolByTaskKey: ReadonlyMap<string, string>;
   readonly liveByWorkSessionId?: ReadonlyMap<string, SessionSidebarLiveMeta>;
+  readonly taskTokenUsageById?: ReadonlyMap<string, TokenUsageStats>;
   readonly spinnerTick?: number;
 }
+
+export type BoardOverlayData = BoardData;
 
 export type ArchiveSortOrder = 'desc' | 'asc';
 
@@ -667,10 +680,30 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
                 )
               : '';
           const wt = ws.worktree?.status === 'active' ? palette.subtle(` ⎇${ws.worktree.branch}`) : '';
+          const tokStr =
+            row.tokenUsage && row.tokenUsage.totalTokens > 0
+              ? formatTokenUsageCompact(row.tokenUsage, { ultraCompact: true })
+              : '';
+          const tokTag = tokStr ? palette.muted(` ${tokStr}`) : '';
           const time = palette.subtle(` ${formatRelativeTime(ws.updatedAt)}`);
           const marker = idx === sel ? palette.task('▸') : row.isActive ? palette.chat('●') : ' ';
+          const prefix = `${marker} ${palette.bold(palette.task(ws.code))} ${styleTag} ${badge} `;
+          const cleanTitle = sanitizeInlineText(ws.title);
+          const fullSuffix = `${taskProgress}${tokTag}${wt}${time}`;
+          const compactSuffix = `${taskProgress}${tokTag}${time}`;
+          const chosenSuffix =
+            visibleWidth(prefix) + visibleWidth(fullSuffix) + 8 <= innerWidth
+              ? fullSuffix
+              : visibleWidth(prefix) + visibleWidth(compactSuffix) + 8 <= innerWidth
+                ? compactSuffix
+                : `${taskProgress}${time}`;
+          const titleAvail = Math.max(4, innerWidth - visibleWidth(prefix) - visibleWidth(chosenSuffix));
+          const clippedTitle =
+            visibleWidth(cleanTitle) > titleAvail
+              ? truncateToWidth(cleanTitle, titleAvail, '…', false)
+              : cleanTitle;
           const line = fitWidth(
-            `${marker} ${palette.bold(palette.task(ws.code))} ${styleTag} ${badge} ${palette.ink(sanitizeInlineText(ws.title))}${taskProgress}${wt}${time}`,
+            `${prefix}${palette.ink(clippedTitle)}${chosenSuffix}`,
             innerWidth,
           );
           bodyLines.push(idx === sel ? palette.selectedRow(line) : line);
@@ -722,8 +755,34 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
                 ? `${palette.warn('?prop')} `
                 : '';
             const roleTag = row.node.roleId ? palette.info(` @${row.node.roleId}`) : '';
+            const taskTok = this.data.taskTokenUsageById?.get(row.node.id);
+            const fullTok =
+              taskTok && taskTok.totalTokens > 0 ? formatTokenUsageCompact(taskTok) : '';
+            const ultraTok =
+              taskTok && taskTok.totalTokens > 0
+                ? formatTokenUsageCompact(taskTok, { ultraCompact: true, includeTotal: false })
+                : '';
+            const prefix = `${marker} ${palette.faint(`${row.prefix}${row.connector}`)}${icon} ${fold}${keyTag}`;
+            const fullSuffix = fullTok
+              ? `${roleTag} ${palette.subtle('·')} ${palette.subtle(fullTok)}`
+              : roleTag;
+            const ultraSuffix = ultraTok
+              ? `${roleTag} ${palette.subtle('·')} ${palette.subtle(ultraTok)}`
+              : roleTag;
+            const chosenSuffix =
+              fullTok && visibleWidth(prefix) + visibleWidth(fullSuffix) + 8 <= innerWidth
+                ? fullSuffix
+                : ultraTok && visibleWidth(prefix) + visibleWidth(ultraSuffix) + 8 <= innerWidth
+                  ? ultraSuffix
+                  : roleTag;
+            const titleAvail = Math.max(4, innerWidth - visibleWidth(prefix) - visibleWidth(chosenSuffix));
+            const cleanNodeTitle = sanitizeInlineText(row.node.title);
+            const clippedNodeTitle =
+              visibleWidth(cleanNodeTitle) > titleAvail
+                ? truncateToWidth(cleanNodeTitle, titleAvail, '…', false)
+                : cleanNodeTitle;
             const line = fitWidth(
-              `${marker} ${palette.faint(`${row.prefix}${row.connector}`)}${icon} ${fold}${keyTag}${palette.ink(row.node.title)}${roleTag}`,
+              `${prefix}${palette.ink(clippedNodeTitle)}${chosenSuffix}`,
               innerWidth,
             );
             bodyLines.push(idx === sel ? palette.selectedRow(line) : line);
@@ -734,9 +793,31 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
               (w.taskId ? this.data.runningSinceByTaskKey.get(w.taskId) : undefined) ??
               (w.taskKey ? this.data.runningSinceByTaskKey.get(w.taskKey) : undefined);
             const dur = started ? palette.running(` ${formatDurationMs(Date.now() - started)}`) : '';
+            const workerTok = w.taskId ? this.data.taskTokenUsageById?.get(w.taskId) : undefined;
+            const fullTok =
+              workerTok && workerTok.totalTokens > 0 ? formatTokenUsageCompact(workerTok) : '';
+            const ultraTok =
+              workerTok && workerTok.totalTokens > 0
+                ? formatTokenUsageCompact(workerTok, { ultraCompact: true, includeTotal: false })
+                : '';
             const key = w.taskKey ? `:${w.taskKey}` : w.specialistRole ? ` @${w.specialistRole}` : '';
+            const prefix = `${marker} ${palette.bold(palette.info(`${w.sessionCode}${key}`))} ${badge} ${palette.muted(w.effectiveAgentLabel)} `;
+            const fullSuffix = `${fullTok ? ` ${palette.subtle('·')} ${palette.subtle(fullTok)}` : ''}${dur}`;
+            const ultraSuffix = `${ultraTok ? ` ${palette.subtle('·')} ${palette.subtle(ultraTok)}` : ''}${dur}`;
+            const chosenSuffix =
+              fullTok && visibleWidth(prefix) + visibleWidth(fullSuffix) + 8 <= innerWidth
+                ? fullSuffix
+                : ultraTok && visibleWidth(prefix) + visibleWidth(ultraSuffix) + 8 <= innerWidth
+                  ? ultraSuffix
+                  : dur;
+            const titleAvail = Math.max(4, innerWidth - visibleWidth(prefix) - visibleWidth(chosenSuffix));
+            const cleanWorkerTitle = sanitizeInlineText(w.taskTitle ?? w.sessionTitle);
+            const clippedWorkerTitle =
+              visibleWidth(cleanWorkerTitle) > titleAvail
+                ? truncateToWidth(cleanWorkerTitle, titleAvail, '…', false)
+                : cleanWorkerTitle;
             const line = fitWidth(
-              `${marker} ${palette.bold(palette.info(`${w.sessionCode}${key}`))} ${badge} ${palette.muted(w.effectiveAgentLabel)} ${palette.ink(sanitizeInlineText(w.taskTitle ?? w.sessionTitle))}${dur}`,
+              `${prefix}${palette.ink(clippedWorkerTitle)}${chosenSuffix}`,
               innerWidth,
             );
             bodyLines.push(idx === sel ? palette.selectedRow(line) : line);
@@ -778,8 +859,29 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
             const visual = resolveWorkSessionVisualState(ws.status);
             const badge = formatWorkSessionStatusBadge(visual, 0);
             const conn = row.isLastInGroup ? '└─' : '├─';
+            const archTokStr =
+              row.row.tokenUsage && row.row.tokenUsage.totalTokens > 0
+                ? formatTokenUsageCompact(row.row.tokenUsage, { ultraCompact: true })
+                : '';
+            const archTokTag = archTokStr ? ` ${palette.muted(archTokStr)}` : '';
+            const archPrefix = `${marker} ${palette.faint(conn)} ${palette.bold(palette.muted(ws.code))} ${badge} `;
+            const archTimeSuffix = row.timeLabel ? ` ${palette.subtle(row.timeLabel)}` : '';
+            const archFullSuffix = `${archTokTag}${archTimeSuffix}`;
+            const chosenArchSuffix =
+              archTokTag && visibleWidth(archPrefix) + visibleWidth(archFullSuffix) + 8 <= innerWidth
+                ? archFullSuffix
+                : archTimeSuffix;
+            const cleanArchTitle = sanitizeInlineText(ws.title);
+            const archTitleAvail = Math.max(
+              4,
+              innerWidth - visibleWidth(archPrefix) - visibleWidth(chosenArchSuffix),
+            );
+            const clippedArchTitle =
+              visibleWidth(cleanArchTitle) > archTitleAvail
+                ? truncateToWidth(cleanArchTitle, archTitleAvail, '…', false)
+                : cleanArchTitle;
             const line = fitWidth(
-              `${marker} ${palette.faint(conn)} ${palette.bold(palette.muted(ws.code))} ${badge} ${palette.ink(sanitizeInlineText(ws.title))} ${palette.subtle(row.timeLabel)}`,
+              `${archPrefix}${palette.ink(clippedArchTitle)}${chosenArchSuffix}`,
               innerWidth,
             );
             bodyLines.push(idx === sel ? palette.selectedRow(line) : line);

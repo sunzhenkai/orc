@@ -97,6 +97,15 @@ import {
   extractFinishedRunIntervals,
   type WorkSessionDurationSummary,
 } from '../../domain/session-duration.js';
+import {
+  aggregateTokenUsage,
+  EMPTY_TOKEN_USAGE_STATS,
+  EMPTY_WORK_SESSION_TOKEN_USAGE_SUMMARY,
+  mergeTokenUsageStats,
+  normalizeUsageRecord,
+  type TokenUsageStats,
+  type WorkSessionTokenUsageSummary,
+} from '../../domain/token-usage.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
 
 function nowIso(): string {
@@ -110,6 +119,16 @@ function newId(prefix: string): string {
 function parseJson<T>(raw: unknown): T | undefined {
   if (typeof raw !== 'string' || !raw.trim()) return undefined;
   return JSON.parse(raw) as T;
+}
+
+function parseStoredUsage(raw: unknown): StoredUsage | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as StoredUsage) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function asString(v: unknown): string {
@@ -1519,6 +1538,10 @@ export class SqliteStore {
         }
       }
     }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_runs_work_session ON runs(work_session_id);
+      CREATE INDEX IF NOT EXISTS idx_runs_session_task ON runs(session_task_id);
+    `);
     return pendingMigrations.length > 0 && initialApplied.size > 0;
   }
 
@@ -3342,6 +3365,285 @@ export class SqliteStore {
       finishedIntervals,
       fallbackCompletedDurationMs,
     };
+  }
+
+  getWorkSessionTokenUsageSummary(workSessionId: string): WorkSessionTokenUsageSummary {
+    const runRows = this.db
+      .prepare(
+        'SELECT session_task_id, agent_ref, usage_json FROM runs WHERE work_session_id = ? AND usage_json IS NOT NULL',
+      )
+      .all(workSessionId) as Array<Record<string, unknown>>;
+
+    const orchestratorUsages: TokenUsageStats[] = [];
+    const taskUsages: TokenUsageStats[] = [];
+    const delegationUsages: TokenUsageStats[] = [];
+    const byTaskLists = new Map<string, TokenUsageStats[]>();
+    let validRunUsageCount = 0;
+
+    for (const row of runRows) {
+      const usage = parseStoredUsage(row['usage_json']);
+      if (!usage) continue;
+      const normalized = normalizeUsageRecord(usage);
+      if (normalized.runCount === 0) continue;
+      validRunUsageCount += 1;
+
+      const sessionTaskId = asOptString(row['session_task_id']);
+      const agentRef = asString(row['agent_ref']);
+      const isDelegation = usage.externalContext === true || agentRef.startsWith('council:');
+
+      if (isDelegation) {
+        delegationUsages.push(normalized);
+      } else if (sessionTaskId) {
+        taskUsages.push(normalized);
+        let list = byTaskLists.get(sessionTaskId);
+        if (!list) {
+          list = [];
+          byTaskLists.set(sessionTaskId, list);
+        }
+        list.push(normalized);
+      } else {
+        orchestratorUsages.push(normalized);
+      }
+    }
+
+    if (validRunUsageCount === 0) {
+      const wsRow = this.db
+        .prepare('SELECT transcript_session_id FROM work_sessions WHERE id = ?')
+        .get(workSessionId) as { transcript_session_id?: string } | undefined;
+      const transcriptSessionId = asOptString(wsRow?.transcript_session_id);
+      if (transcriptSessionId) {
+        const msgRows = this.db
+          .prepare(
+            'SELECT usage_json FROM messages WHERE session_id = ? AND usage_json IS NOT NULL',
+          )
+          .all(transcriptSessionId) as Array<Record<string, unknown>>;
+        for (const row of msgRows) {
+          const usage = parseStoredUsage(row['usage_json']);
+          if (!usage) continue;
+          const normalized = normalizeUsageRecord(usage);
+          if (normalized.runCount === 0) continue;
+          if (usage.externalContext === true) {
+            delegationUsages.push(normalized);
+          } else {
+            orchestratorUsages.push(normalized);
+          }
+        }
+      }
+    }
+
+    if (
+      orchestratorUsages.length === 0 &&
+      taskUsages.length === 0 &&
+      delegationUsages.length === 0
+    ) {
+      return EMPTY_WORK_SESSION_TOKEN_USAGE_SUMMARY;
+    }
+
+    const orchestrator = aggregateTokenUsage(orchestratorUsages);
+    const tasks = aggregateTokenUsage(taskUsages);
+    const delegations = aggregateTokenUsage(delegationUsages);
+    const byTaskId: Record<string, TokenUsageStats> = {};
+    for (const [taskId, list] of byTaskLists.entries()) {
+      byTaskId[taskId] = aggregateTokenUsage(list);
+    }
+    const total = mergeTokenUsageStats(mergeTokenUsageStats(orchestrator, tasks), delegations);
+
+    return {
+      total,
+      orchestrator,
+      tasks,
+      delegations,
+      byTaskId,
+    };
+  }
+
+  getWorkSessionsTokenUsageMap(
+    workSessionIds: readonly string[],
+  ): Map<string, TokenUsageStats> {
+    const result = new Map<string, TokenUsageStats>();
+    const uniqueIds = [...new Set(workSessionIds.filter((id) => Boolean(id)))];
+    if (uniqueIds.length === 0) return result;
+
+    const byWs = new Map<string, TokenUsageStats[]>();
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT work_session_id, usage_json FROM runs WHERE work_session_id IN (${placeholders}) AND usage_json IS NOT NULL`,
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const wsId = asOptString(row['work_session_id']);
+        if (!wsId) continue;
+        const usage = parseStoredUsage(row['usage_json']);
+        if (!usage) continue;
+        const normalized = normalizeUsageRecord(usage);
+        if (normalized.runCount === 0) continue;
+        let list = byWs.get(wsId);
+        if (!list) {
+          list = [];
+          byWs.set(wsId, list);
+        }
+        list.push(normalized);
+      }
+    }
+
+    const missingIds = uniqueIds.filter((id) => !byWs.has(id));
+    if (missingIds.length > 0) {
+      for (let i = 0; i < missingIds.length; i += chunkSize) {
+        const chunk = missingIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const msgRows = this.db
+          .prepare(
+            `SELECT ws.id AS work_session_id, m.usage_json
+             FROM work_sessions ws
+             JOIN messages m ON m.session_id = ws.transcript_session_id
+             WHERE ws.id IN (${placeholders}) AND m.usage_json IS NOT NULL`,
+          )
+          .all(...chunk) as Array<Record<string, unknown>>;
+        for (const row of msgRows) {
+          const wsId = asOptString(row['work_session_id']);
+          if (!wsId) continue;
+          const usage = parseStoredUsage(row['usage_json']);
+          if (!usage) continue;
+          const normalized = normalizeUsageRecord(usage);
+          if (normalized.runCount === 0) continue;
+          let list = byWs.get(wsId);
+          if (!list) {
+            list = [];
+            byWs.set(wsId, list);
+          }
+          list.push(normalized);
+        }
+      }
+    }
+
+    for (const id of uniqueIds) {
+      const list = byWs.get(id);
+      result.set(id, list && list.length > 0 ? aggregateTokenUsage(list) : EMPTY_TOKEN_USAGE_STATS);
+    }
+    return result;
+  }
+
+  getTaskTokenUsageMapByWorkSessions(
+    workSessionIds: readonly string[],
+  ): Map<string, TokenUsageStats> {
+    const result = new Map<string, TokenUsageStats>();
+    const uniqueIds = [...new Set(workSessionIds.filter((id) => Boolean(id)))];
+    if (uniqueIds.length === 0) return result;
+
+    const byTask = new Map<string, TokenUsageStats[]>();
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT session_task_id, agent_ref, usage_json
+           FROM runs
+           WHERE work_session_id IN (${placeholders})
+             AND session_task_id IS NOT NULL
+             AND usage_json IS NOT NULL`,
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const taskId = asOptString(row['session_task_id']);
+        if (!taskId) continue;
+        const usage = parseStoredUsage(row['usage_json']);
+        if (!usage) continue;
+        const agentRef = asString(row['agent_ref']);
+        if (usage.externalContext === true || agentRef.startsWith('council:')) continue;
+        const normalized = normalizeUsageRecord(usage);
+        if (normalized.runCount === 0) continue;
+        let list = byTask.get(taskId);
+        if (!list) {
+          list = [];
+          byTask.set(taskId, list);
+        }
+        list.push(normalized);
+      }
+    }
+
+    for (const [taskId, list] of byTask.entries()) {
+      const agg = aggregateTokenUsage(list);
+      if (agg.totalTokens > 0) {
+        result.set(taskId, agg);
+      }
+    }
+    return result;
+  }
+
+  getSessionTaskTokenUsage(taskId: string): TokenUsageStats {
+    const runRows = this.db
+      .prepare('SELECT usage_json FROM runs WHERE session_task_id = ?')
+      .all(taskId) as Array<Record<string, unknown>>;
+
+    if (runRows.length > 0) {
+      const usages: TokenUsageStats[] = [];
+      for (const row of runRows) {
+        const usage = parseStoredUsage(row['usage_json']);
+        if (!usage) continue;
+        const normalized = normalizeUsageRecord(usage);
+        if (normalized.runCount > 0) usages.push(normalized);
+      }
+      return usages.length > 0 ? aggregateTokenUsage(usages) : EMPTY_TOKEN_USAGE_STATS;
+    }
+
+    const taskRow = this.db
+      .prepare('SELECT worker_session_id FROM session_tasks WHERE id = ?')
+      .get(taskId) as { worker_session_id?: string | null } | undefined;
+    const workerSessionId = asOptString(taskRow?.worker_session_id);
+    if (!workerSessionId) return EMPTY_TOKEN_USAGE_STATS;
+
+    const sharedRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM session_tasks WHERE worker_session_id = ? AND id != ?')
+      .get(workerSessionId, taskId) as { cnt?: number } | undefined;
+    if (asNumber(sharedRow?.cnt) > 0) return EMPTY_TOKEN_USAGE_STATS;
+
+    const msgRows = this.db
+      .prepare('SELECT usage_json FROM messages WHERE session_id = ? AND usage_json IS NOT NULL')
+      .all(workerSessionId) as Array<Record<string, unknown>>;
+    const usages: TokenUsageStats[] = [];
+    for (const row of msgRows) {
+      const usage = parseStoredUsage(row['usage_json']);
+      if (!usage) continue;
+      const normalized = normalizeUsageRecord(usage);
+      if (normalized.runCount > 0) usages.push(normalized);
+    }
+    return usages.length > 0 ? aggregateTokenUsage(usages) : EMPTY_TOKEN_USAGE_STATS;
+  }
+
+  getMainSessionTokenUsage(sessionId: string): TokenUsageStats {
+    const runRows = this.db
+      .prepare(
+        'SELECT usage_json FROM runs WHERE session_id = ? AND work_session_id IS NULL AND usage_json IS NOT NULL',
+      )
+      .all(sessionId) as Array<Record<string, unknown>>;
+
+    const runUsages: TokenUsageStats[] = [];
+    for (const row of runRows) {
+      const usage = parseStoredUsage(row['usage_json']);
+      if (!usage) continue;
+      const normalized = normalizeUsageRecord(usage);
+      if (normalized.runCount > 0) runUsages.push(normalized);
+    }
+    if (runUsages.length > 0) {
+      return aggregateTokenUsage(runUsages);
+    }
+
+    const msgRows = this.db
+      .prepare('SELECT usage_json FROM messages WHERE session_id = ? AND usage_json IS NOT NULL')
+      .all(sessionId) as Array<Record<string, unknown>>;
+    const msgUsages: TokenUsageStats[] = [];
+    for (const row of msgRows) {
+      const usage = parseStoredUsage(row['usage_json']);
+      if (!usage) continue;
+      const normalized = normalizeUsageRecord(usage);
+      if (normalized.runCount > 0) msgUsages.push(normalized);
+    }
+    return msgUsages.length > 0 ? aggregateTokenUsage(msgUsages) : EMPTY_TOKEN_USAGE_STATS;
   }
 
   listRunEvents(runId: string): RunEventRecord[] {

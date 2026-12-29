@@ -36,6 +36,7 @@ import {
   type SessionPlan,
   type SessionStyle,
   type TaskComplexity,
+  type TokenUsageStats,
   type UiPreferences,
   type WorkflowStep,
   type WorkflowStepStatus,
@@ -46,6 +47,7 @@ import {
   type WorkSessionQueryResolution,
   type WorkSessionSearchMatch,
   type WorkSessionStatus,
+  type WorkSessionTokenUsageSummary,
   type WorkSessionTransitionActor,
   type WorkSessionTransitionContext,
   type WorkSessionTransitionRecord,
@@ -1136,5 +1138,21 @@ export class WorkSessionService {
       ...(activeStartedAtMs !== undefined ? { activeStartedAtMs } : {}),
       ...(nowMs !== undefined ? { nowMs } : {}),
     });
+  }
+
+  getWorkSessionTokenUsage(workSessionId: string): WorkSessionTokenUsageSummary {
+    return this.store.getWorkSessionTokenUsageSummary(workSessionId);
+  }
+
+  getWorkSessionsTokenUsageMap(
+    workSessionIds: readonly string[],
+  ): Map<string, TokenUsageStats> {
+    return this.store.getWorkSessionsTokenUsageMap(workSessionIds);
+  }
+
+  getTaskTokenUsageMapByWorkSessions(
+    workSessionIds: readonly string[],
+  ): Map<string, TokenUsageStats> {
+    return this.store.getTaskTokenUsageMapByWorkSessions(workSessionIds);
   }
 }

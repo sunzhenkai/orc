@@ -15,6 +15,7 @@ import {
   buildWorkflowStepsPromptLines,
   buildWorkSessionPresetSystemDirective,
   buildWorktreePolicyLines,
+  EMPTY_TOKEN_USAGE_STATS,
   extractSuggestedSessionTitle,
   formatWorkSessionPolicyCompact,
   isSpecialistRoleId,
@@ -343,6 +344,9 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                     .searchWorkSessions(query, { domainSlug: ctx.domainSlug, archived })
                     .map((m) => m.item)
                 : app.workSessions.listWorkSessions(ctx.domainSlug, false, { archived });
+              const tokenUsageMap = app.workSessions.getWorkSessionsTokenUsageMap(
+                items.map((s) => s.id),
+              );
               return {
                 content: JSON.stringify(
                   items.map((s) => ({
@@ -355,6 +359,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                     archivedAt: s.archivedAt ?? null,
                     worktree: s.worktree?.branch ?? null,
                     updatedAt: s.updatedAt,
+                    tokenUsage: tokenUsageMap.get(s.id) ?? EMPTY_TOKEN_USAGE_STATS,
                   })),
                   null,
                   2,

@@ -80,9 +80,13 @@ import {
   type SpecialistRoleId,
 } from '../domain/roles.js';
 import {
+  EMPTY_TOKEN_USAGE_STATS,
   formatAgentPresetSpec,
   formatBinding,
+  formatTokenUsageCompact,
+  formatTokenUsageDetailed,
   formatWorkSessionPolicyCompact,
+  formatWorkSessionUsageBreakdown,
   isWorkSessionWorkspaceWriteGated,
   parseBindingSpec,
   parseDecisionConfidenceStrict,
@@ -2022,25 +2026,39 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               })
               .map((m) => m.item)
           : app.workSessions.listWorkSessions(opts.domain, Boolean(opts.all), { archived });
+        const usageMap = app.workSessions.getWorkSessionsTokenUsageMap(sessions.map((s) => s.id));
         if (opts.json) {
-          printJson({ sessions });
+          printJson({
+            sessions: sessions.map((s) => ({
+              ...s,
+              tokenUsage: usageMap.get(s.id) ?? EMPTY_TOKEN_USAGE_STATS,
+            })),
+          });
           return;
         }
         process.stdout.write(
           sessions.length > 0
             ? `${renderTable(
-                ['Code', 'Style', 'Status', 'Archived', 'Permission', 'Policy', 'Plan', 'Title', 'CWD'],
-                sessions.map((s) => [
-                  s.autoCreated ? `${s.code}*` : s.code,
-                  s.policy.style,
-                  s.status,
-                  s.archivedAt ? s.archivedAt.slice(0, 16).replace('T', ' ') : '-',
-                  s.permissionMode ?? '-',
-                  formatWorkSessionPolicyCompact(s.policy),
-                  s.activePlanVersion ? `v${s.activePlanVersion}` : '-',
-                  s.title.slice(0, 40),
-                  s.cwd,
-                ]),
+                ['Code', 'Style', 'Status', 'Archived', 'Permission', 'Policy', 'Plan', t('cli.col.tokens'), 'Title', 'CWD'],
+                sessions.map((s) => {
+                  const tok = usageMap.get(s.id) ?? EMPTY_TOKEN_USAGE_STATS;
+                  const tokCell =
+                    tok.totalTokens > 0
+                      ? formatTokenUsageCompact(tok, { ultraCompact: true })
+                      : '-';
+                  return [
+                    s.autoCreated ? `${s.code}*` : s.code,
+                    s.policy.style,
+                    s.status,
+                    s.archivedAt ? s.archivedAt.slice(0, 16).replace('T', ' ') : '-',
+                    s.permissionMode ?? '-',
+                    formatWorkSessionPolicyCompact(s.policy),
+                    s.activePlanVersion ? `v${s.activePlanVersion}` : '-',
+                    tokCell,
+                    s.title.slice(0, 40),
+                    s.cwd,
+                  ];
+                }),
               )}\n`
             : `${fmt.dim('(No work sessions found)')}\n`,
         );
@@ -2186,11 +2204,20 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           return;
         }
         const wtShowLine = formatSessionWorktreeLine(overview.session.worktree);
+        const showTokens = overview.tokenUsage;
+        const showBreakdown =
+          showTokens.tasks.totalTokens > 0 || showTokens.delegations.totalTokens > 0
+            ? formatWorkSessionUsageBreakdown(showTokens)
+            : '';
         process.stdout.write(
           `${fmt.bold(`${overview.session.code}: ${overview.session.title}`)}  style=${fmt.cyan(overview.session.policy.style)}  status=${fmt.yellow(overview.session.status)}${overview.session.archivedAt ? `  archived=${overview.session.archivedAt}` : ''}  permission=${overview.session.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatWorkSessionPolicyCompact(overview.session.policy)}${overview.session.autoCreated ? '  [auto]' : ''}\n` +
             `allowed-next: ${allowedNextStatuses.join(', ') || '(none)'}\n` +
             `cwd: ${overview.session.cwd}\n` +
             (wtShowLine ? `worktree: ${fmt.cyan(wtShowLine)}\n` : '') +
+            (showTokens.total.totalTokens > 0
+              ? `Tokens: ${formatTokenUsageDetailed(showTokens.total)}\n`
+              : '') +
+            (showBreakdown ? `Breakdown: ${showBreakdown}\n` : '') +
             `goal: ${overview.session.goal}\n` +
             (overview.session.routeReason ? `route-reason: ${overview.session.routeReason}\n` : '') +
             (overview.session.verificationSummary
@@ -2206,15 +2233,22 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         if (overview.tasks.length > 0) {
           process.stdout.write(
             `${renderTable(
-              ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', 'Title'],
-              overview.tasks.map((task) => [
-                task.key ?? task.id.slice(0, 8),
-                task.status,
-                task.dependsOn.join(',') || '-',
-                task.binding ? formatBinding(task.binding) : task.roleId ? `role:${task.roleId}` : '-',
-                String(task.attempts),
-                task.title.slice(0, 40),
-              ]),
+              ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', t('cli.col.tokens'), 'Title'],
+              overview.tasks.map((task) => {
+                const tok =
+                  showTokens.byTaskId[task.id] ??
+                  (task.workerSessionId ? app.sessionTasks.getTaskTokenUsage(task.id) : undefined);
+                const tokCell = tok && tok.totalTokens > 0 ? formatTokenUsageCompact(tok) : '-';
+                return [
+                  task.key ?? task.id.slice(0, 8),
+                  task.status,
+                  task.dependsOn.join(',') || '-',
+                  task.binding ? formatBinding(task.binding) : task.roleId ? `role:${task.roleId}` : '-',
+                  String(task.attempts),
+                  tokCell,
+                  task.title.slice(0, 40),
+                ];
+              }),
             )}\n\n`,
           );
         }
@@ -2985,27 +3019,45 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
       await withApp(async (app) => {
-        const tasks = app.sessionTasks.listTasks(sessionRef);
+        const ws = app.workSessions.getWorkSession(sessionRef);
+        const tasks = app.sessionTasks.listTasks(ws.id);
+        const sessionTokenUsage = app.workSessions.getWorkSessionTokenUsage(ws.id);
+        const resolveTaskUsage = (task: (typeof tasks)[number]) =>
+          sessionTokenUsage.byTaskId[task.id] ??
+          (task.workerSessionId
+            ? app.sessionTasks.getTaskTokenUsage(task.id)
+            : EMPTY_TOKEN_USAGE_STATS);
         if (opts.json) {
-          printJson({ tasks });
+          printJson({
+            sessionTokenUsage,
+            tasks: tasks.map((task) => {
+              const tokenUsage = resolveTaskUsage(task);
+              return tokenUsage.totalTokens > 0 ? { ...task, tokenUsage } : task;
+            }),
+          });
           return;
         }
         process.stdout.write(
           tasks.length > 0
             ? `${renderTable(
-                ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', 'Title'],
-                tasks.map((task) => [
-                  task.key ?? task.id.slice(0, 8),
-                  task.status,
-                  task.dependsOn.join(',') || '-',
-                  task.binding
-                    ? formatBinding(task.binding)
-                    : task.roleId
-                      ? `role:${task.roleId}`
-                      : '-',
-                  String(task.attempts),
-                  task.title,
-                ]),
+                ['Key', 'Status', 'Depends', 'Agent + Model', 'Attempts', t('cli.col.tokens'), 'Title'],
+                tasks.map((task) => {
+                  const tok = resolveTaskUsage(task);
+                  const tokCell = tok.totalTokens > 0 ? formatTokenUsageCompact(tok) : '-';
+                  return [
+                    task.key ?? task.id.slice(0, 8),
+                    task.status,
+                    task.dependsOn.join(',') || '-',
+                    task.binding
+                      ? formatBinding(task.binding)
+                      : task.roleId
+                        ? `role:${task.roleId}`
+                        : '-',
+                    String(task.attempts),
+                    tokCell,
+                    task.title,
+                  ];
+                }),
               )}\n`
             : `${fmt.dim('(No tasks in this work session)')}\n`,
         );

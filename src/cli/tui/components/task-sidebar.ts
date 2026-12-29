@@ -5,12 +5,14 @@ import {
   type Component,
   type Focusable,
 } from '@mariozechner/pi-tui';
+import type { HarnessUsage } from 'harnix';
 import {
   isPendingWorkerProposal,
   isTaskWaitingUserApproval,
   resolveTaskNodeDisplayStatus,
 } from '../../../domain/session-task-tree.js';
 import {
+  formatTokenUsageCompact,
   formatWorkSessionPresetBadge,
   scoreWorkSessionCandidate,
   searchWorkSessionCandidates,
@@ -19,6 +21,7 @@ import {
   type SessionTaskKind,
   type SessionTaskStatus,
   type SessionTaskTreeNode,
+  type TokenUsageStats,
   type WorkSession,
   type WorkSessionSearchCandidate,
 } from '../../../domain/types.js';
@@ -41,6 +44,7 @@ export interface SidebarRunningTaskMeta {
   readonly agentLabel?: string;
   readonly startedAt?: number;
   readonly activeTool?: string;
+  readonly usage?: HarnessUsage;
 }
 
 export interface SidebarActiveRoleEntry {
@@ -87,8 +91,13 @@ export interface TaskSidebarState {
   readonly busy: boolean;
   readonly liveByWorkSessionId?: ReadonlyMap<string, SessionSidebarLiveMeta>;
   readonly pendingHandoffByWorkSessionId?: ReadonlyMap<string, SessionHandoffView>;
+  readonly taskTokenUsageById?: ReadonlyMap<string, TokenUsageStats>;
+  readonly mainTokenUsage?: TokenUsageStats;
   readonly spinnerTick?: number;
 }
+
+export type SessionSidebarRow = BoardSessionRow;
+export type SessionSidebarState = TaskSidebarState;
 
 export type TaskSidebarAction =
   | { readonly type: 'select_main' }
@@ -439,6 +448,7 @@ function renderSidebarTaskRow(
   isAttached: boolean,
   isSelected = false,
   runningMeta?: SidebarRunningTaskMeta,
+  tokenUsage?: TokenUsageStats,
 ): string {
   const { node, prefix, connector } = item;
   const displayStatus = resolveTaskNodeDisplayStatus(node);
@@ -520,13 +530,23 @@ function renderSidebarTaskRow(
     includeStatusTail = innerWidth - leftWidth - statusWidth >= 8;
   }
 
+  const tokStr =
+    tokenUsage && tokenUsage.totalTokens > 0
+      ? formatTokenUsageCompact(tokenUsage, { ultraCompact: true, includeTotal: false })
+      : '';
+  const tokTail = tokStr ? ` ${palette.subtle(tokStr)}` : '';
+  const tokWidth = visibleWidth(tokTail);
+  const availBeforeTok =
+    innerWidth -
+    leftWidth -
+    (includeRoleTail ? roleWidth : 0) -
+    (includeDurTail ? durWidth : 0) -
+    (includeStatusTail ? statusWidth : 0);
+  const includeTokTail = Boolean(tokTail) && availBeforeTok - tokWidth >= 8;
+
   const titleBudget = Math.max(
     4,
-    innerWidth -
-      leftWidth -
-      (includeRoleTail ? roleWidth : 0) -
-      (includeDurTail ? durWidth : 0) -
-      (includeStatusTail ? statusWidth : 0),
+    availBeforeTok - (includeTokTail ? tokWidth : 0),
   );
   const cleanTitle = sanitizeInlineText(node.title);
   const clippedTitle =
@@ -537,7 +557,7 @@ function renderSidebarTaskRow(
     taskKind: node.taskKind,
   });
   return fitWidth(
-    `${leftCore}${styledTitle}${includeRoleTail ? roleTail : ''}${includeDurTail ? durTail : ''}${includeStatusTail ? statusTail : ''}`,
+    `${leftCore}${styledTitle}${includeRoleTail ? roleTail : ''}${includeDurTail ? durTail : ''}${includeTokTail ? tokTail : ''}${includeStatusTail ? statusTail : ''}`,
     innerWidth,
   );
 }
@@ -1412,7 +1432,19 @@ export class TaskSidebarComponent implements Component, Focusable {
         ? palette.info(`q:${main.queuedCount}`)
         : palette.subtle('ready');
     const mainPrefix = mainFocusedRow ? palette.task('▸') : main?.isActive ? palette.chat('┃') : ' ';
-    const mainLine = fitWidth(`${mainPrefix} ${mainIcon} ${mainTag} ${mainRight}`, innerWidth);
+    const mainBase = `${mainPrefix} ${mainIcon} ${mainTag} ${mainRight}`;
+    const mainTokStr =
+      this.state.mainTokenUsage && this.state.mainTokenUsage.totalTokens > 0
+        ? formatTokenUsageCompact(this.state.mainTokenUsage, {
+            ultraCompact: true,
+            includeTotal: false,
+          })
+        : '';
+    const mainTokSuffix =
+      mainTokStr && visibleWidth(mainBase) + visibleWidth(` · ${mainTokStr}`) <= innerWidth
+        ? ` ${palette.subtle('·')} ${palette.subtle(mainTokStr)}`
+        : '';
+    const mainLine = fitWidth(`${mainBase}${mainTokSuffix}`, innerWidth);
     const panelRowForMain = 2 + lines.length; // 1-indexed screen row (+1 top border +1 1-indexed)
     this.renderedRowTargets.set(panelRowForMain, { kind: 'main' });
     lines.push(mainFocusedRow ? palette.selectedRow(mainLine) : mainLine);
@@ -1605,7 +1637,7 @@ export class TaskSidebarComponent implements Component, Focusable {
           const taskProgressBadge = hasTaskProgress
             ? `${drow.isCollapsed ? '▸' : ''}${row.completedTasks}/${row.totalTasks}`
             : '';
-          const metaTail = live
+          const baseMetaTail = live
             ? `${hasTaskProgress ? ` ${palette.subtle(taskProgressBadge)}` : ''} ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}`
             : hasTaskProgress
               ? ` ${palette.subtle(taskProgressBadge)}`
@@ -1613,6 +1645,22 @@ export class TaskSidebarComponent implements Component, Focusable {
                 ? ` ${palette.subtle(presetLabel)}`
                 : '';
           const leftCore = `${cursor} ${icon} ${codeText} ${styleTag}${unreadMark} `;
+          const rowTokStr =
+            row.tokenUsage && row.tokenUsage.totalTokens > 0
+              ? formatTokenUsageCompact(row.tokenUsage, {
+                  ultraCompact: true,
+                  includeTotal: false,
+                })
+              : '';
+          const rowTokTail = rowTokStr ? ` ${palette.subtle(rowTokStr)}` : '';
+          const includeRowTok =
+            Boolean(rowTokTail) &&
+            innerWidth -
+              visibleWidth(leftCore) -
+              visibleWidth(baseMetaTail) -
+              visibleWidth(rowTokTail) >=
+              6;
+          const metaTail = `${baseMetaTail}${includeRowTok ? rowTokTail : ''}`;
           const titleBudget = Math.max(
             3,
             innerWidth - visibleWidth(leftCore) - visibleWidth(metaTail),
@@ -1676,6 +1724,7 @@ export class TaskSidebarComponent implements Component, Focusable {
               drow.item.node.key === this.state.attachedTaskKey,
           );
           const isTaskSelected = this.selectedTaskId === drow.item.node.id;
+          const taskTokenUsage = this.state.taskTokenUsageById?.get(drow.item.node.id);
           const taskText = renderSidebarTaskRow(
             drow.item,
             innerWidth,
@@ -1683,6 +1732,7 @@ export class TaskSidebarComponent implements Component, Focusable {
             isAttached,
             isTaskSelected,
             runningMeta,
+            taskTokenUsage,
           );
           const panelRow = 2 + lines.length;
           this.renderedRowTargets.set(panelRow, {

@@ -86,8 +86,13 @@ import { parseRoleAssignReference } from '../domain/roles.js';
 import { formatSettingUsage, resolveSettingCommand } from '../domain/setting-command.js';
 import {
   assessDangerousAction,
+  EMPTY_TOKEN_USAGE_STATS,
   extractSuggestedSessionTitle,
   formatAgentPresetSpec,
+  formatTokenUsageCompact,
+  formatTokenUsageDetailed,
+  formatWorkSessionUsageBreakdown,
+  type TokenUsageStats,
   formatBinding,
   formatPostCompletionActionsCommand,
   formatWorkSessionPolicyCompact,
@@ -270,7 +275,10 @@ async function confirmArchiveSessionInRepl(
   return true;
 }
 
-function renderSessionTaskTable(tasks: readonly SessionTask[]): string {
+function renderSessionTaskTable(
+  tasks: readonly SessionTask[],
+  tokenUsageByTaskId?: Readonly<Record<string, TokenUsageStats>>,
+): string {
   if (tasks.length === 0) return fmt.dim(t('repl.noSubtasks'));
   return renderTable(
     [
@@ -278,19 +286,29 @@ function renderSessionTaskTable(tasks: readonly SessionTask[]): string {
       t('cli.col.status'),
       t('cli.col.depends'),
       t('cli.col.agentModel'),
+      t('cli.col.tokens'),
       t('cli.col.title'),
     ],
-    tasks.map((s) => [
-      s.key ?? s.id.slice(0, 8),
-      s.status,
-      s.dependsOn.join(',') || '-',
-      s.binding ? formatBinding(s.binding) : s.roleId ? `role:${s.roleId}` : '-',
-      s.title.slice(0, 44),
-    ]),
+    tasks.map((s) => {
+      const tok = tokenUsageByTaskId?.[s.id];
+      const tokText = tok && tok.totalTokens > 0 ? formatTokenUsageCompact(tok) : '-';
+      return [
+        s.key ?? s.id.slice(0, 8),
+        s.status,
+        s.dependsOn.join(',') || '-',
+        s.binding ? formatBinding(s.binding) : s.roleId ? `role:${s.roleId}` : '-',
+        tokText,
+        s.title.slice(0, 44),
+      ];
+    }),
   );
 }
 
-function formatTaskTreeLines(roots: readonly SessionTaskTreeNode[], depth = 0): string[] {
+function formatTaskTreeLines(
+  roots: readonly SessionTaskTreeNode[],
+  depth = 0,
+  tokenUsageByTaskId?: Readonly<Record<string, TokenUsageStats>>,
+): string[] {
   const lines: string[] = [];
   for (const node of roots) {
     const indent = '  '.repeat(depth);
@@ -307,9 +325,11 @@ function formatTaskTreeLines(roots: readonly SessionTaskTreeNode[], depth = 0): 
     const keyPart = node.key ? `${node.key} ` : '';
     const workerPart =
       node.binding ? ` (${formatBinding(node.binding)})` : node.roleId ? ` (@${node.roleId})` : '';
-    lines.push(`${indent}${mark} ${keyPart}${node.title}${workerPart}`);
+    const tok = tokenUsageByTaskId?.[node.id];
+    const tokPart = tok && tok.totalTokens > 0 ? ` · ${fmt.dim(formatTokenUsageCompact(tok))}` : '';
+    lines.push(`${indent}${mark} ${keyPart}${node.title}${workerPart}${tokPart}`);
     if (node.children.length > 0) {
-      lines.push(...formatTaskTreeLines(node.children, depth + 1));
+      lines.push(...formatTaskTreeLines(node.children, depth + 1, tokenUsageByTaskId));
     }
   }
   return lines;
@@ -1214,8 +1234,17 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const ov = app.sessionTasks.getOverview(activeWorkSession.id);
               activeWorkSession = ov.session;
               const allowedNext = app.workSessions.getAllowedNextStatuses(ov.session.id);
+              const tokenSummary = ov.tokenUsage;
+              const tokenBreakdown =
+                tokenSummary.tasks.totalTokens > 0 || tokenSummary.delegations.totalTokens > 0
+                  ? formatWorkSessionUsageBreakdown(tokenSummary)
+                  : '';
               process.stdout.write(
                 `${fmt.bold(`${ov.session.code}: ${ov.session.title}`)}  style=${fmt.cyan(ov.session.policy.style)}  status=${fmt.yellow(ov.session.status)}  policy=${formatWorkSessionPolicyCompact(ov.session.policy)}${ov.session.autoCreated ? ' [auto]' : ''}  cwd=${ov.session.cwd}\n` +
+                  (tokenSummary.total.totalTokens > 0
+                    ? `Tokens: ${formatTokenUsageDetailed(tokenSummary.total)}\n`
+                    : '') +
+                  (tokenBreakdown ? `Breakdown: ${tokenBreakdown}\n` : '') +
                   `allowed-next: ${allowedNext.join(', ') || '(none)'}\n` +
                   `${fmt.dim(ov.session.goal)}\n\n`,
               );
@@ -1224,7 +1253,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   `${fmt.bold(`Plan v${ov.activePlan.version} (${ov.activePlan.status}):`)}\n${ov.activePlan.markdown}\n\n`,
                 );
               }
-              process.stdout.write(`${renderSessionTaskTable(ov.tasks)}\n\n`);
+              process.stdout.write(
+                `${renderSessionTaskTable(ov.tasks, tokenSummary.byTaskId)}\n\n`,
+              );
               continue;
             }
             if (cmdName === 'policy') {
@@ -1542,19 +1573,30 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 const sessions = app.workSessions.listWorkSessions(domain.slug, false, {
                   archived: archivedFilter,
                 });
+                const usageMap = app.workSessions.getWorkSessionsTokenUsageMap(
+                  sessions.map((s) => s.id),
+                );
                 process.stdout.write(
                   sessions.length > 0
                     ? `${renderTable(
-                        ['Code', 'Style', 'Status', 'Archived', 'Policy', 'Plan', 'Title'],
-                        sessions.map((s) => [
-                          activeWorkSession?.id === s.id ? `* ${s.code}` : s.code,
-                          s.policy.style,
-                          s.status,
-                          s.archivedAt ? s.archivedAt.slice(0, 16).replace('T', ' ') : '-',
-                          formatWorkSessionPolicyCompact(s.policy),
-                          s.activePlanVersion ? `v${s.activePlanVersion}` : '-',
-                          s.title.slice(0, 44),
-                        ]),
+                        ['Code', 'Style', 'Status', 'Archived', 'Policy', 'Plan', t('cli.col.tokens'), 'Title'],
+                        sessions.map((s) => {
+                          const tok = usageMap.get(s.id) ?? EMPTY_TOKEN_USAGE_STATS;
+                          const tokCell =
+                            tok.totalTokens > 0
+                              ? formatTokenUsageCompact(tok, { ultraCompact: true })
+                              : '-';
+                          return [
+                            activeWorkSession?.id === s.id ? `* ${s.code}` : s.code,
+                            s.policy.style,
+                            s.status,
+                            s.archivedAt ? s.archivedAt.slice(0, 16).replace('T', ' ') : '-',
+                            formatWorkSessionPolicyCompact(s.policy),
+                            s.activePlanVersion ? `v${s.activePlanVersion}` : '-',
+                            tokCell,
+                            s.title.slice(0, 44),
+                          ];
+                        }),
                       )}\n\n`
                     : `${fmt.dim(archivedFilter === 'only' ? '(No archived work sessions in this domain)' : '(No work sessions in this domain — type a prompt directly or use $ship/$fix/$session new)')}\n\n`,
                 );
@@ -1695,9 +1737,18 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   }
                   const allowedNext = app.workSessions.getAllowedNextStatuses(ov.session.id);
                   const wtLine = formatSessionWorktreeLine(ov.session.worktree);
+                  const tokenSummary = ov.tokenUsage;
+                  const tokenBreakdown =
+                    tokenSummary.tasks.totalTokens > 0 || tokenSummary.delegations.totalTokens > 0
+                      ? formatWorkSessionUsageBreakdown(tokenSummary)
+                      : '';
                   process.stdout.write(
                     `${fmt.bold(`${ov.session.code}: ${ov.session.title}`)}  style=${fmt.cyan(ov.session.policy.style)}  status=${fmt.yellow(ov.session.status)}  policy=${formatWorkSessionPolicyCompact(ov.session.policy)}${ov.session.autoCreated ? ' [auto]' : ''}  cwd=${ov.session.cwd}\n` +
                       (wtLine ? `worktree: ${fmt.cyan(wtLine)}\n` : '') +
+                      (tokenSummary.total.totalTokens > 0
+                        ? `Tokens: ${formatTokenUsageDetailed(tokenSummary.total)}\n`
+                        : '') +
+                      (tokenBreakdown ? `Breakdown: ${tokenBreakdown}\n` : '') +
                       `allowed-next: ${allowedNext.join(', ') || '(none)'}\n` +
                       `${fmt.dim(ov.session.goal)}\n\n`,
                   );
@@ -1706,7 +1757,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                       `${fmt.bold(`Plan v${ov.activePlan.version} (${ov.activePlan.status}):`)}\n${ov.activePlan.markdown}\n\n`,
                     );
                   }
-                  process.stdout.write(`${renderSessionTaskTable(ov.tasks)}\n\n`);
+                  process.stdout.write(
+                    `${renderSessionTaskTable(ov.tasks, tokenSummary.byTaskId)}\n\n`,
+                  );
                 }
               } else if (sub === 'policy') {
                 if (!activeWorkSession) {
@@ -2014,9 +2067,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     process.stdout.write(`${res.directReply.trimEnd()}\n`);
                   }
                   activeWorkSession = res.session;
+                  const runTokByTaskId = app.workSessions.getWorkSessionTokenUsage(
+                    activeWorkSession.id,
+                  ).byTaskId;
                   process.stdout.write(
                     `\n${fmt.bold(`Session ${activeWorkSession.code} finished with status: ${activeWorkSession.status}`)}\n` +
-                      (res.tasks.length > 0 ? `${renderSessionTaskTable(res.tasks)}\n\n` : '\n'),
+                      (res.tasks.length > 0
+                        ? `${renderSessionTaskTable(res.tasks, runTokByTaskId)}\n\n`
+                        : '\n'),
                   );
                 }
               } else if (sub === 'rm' || sub === 'delete' || sub === 'del') {
@@ -2337,8 +2395,21 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 if (snap.roots.length === 0) {
                   process.stdout.write(`${fmt.dim(`(No tasks in ${scope.label})`)}\n\n`);
                 } else {
+                  const wsUsage =
+                    scope.scopeType === 'work_session'
+                      ? app.workSessions.getWorkSessionTokenUsage(scope.scopeId)
+                      : undefined;
+                  const byTaskId: Record<string, TokenUsageStats> = { ...(wsUsage?.byTaskId ?? {}) };
+                  if (scope.scopeType === 'work_session') {
+                    for (const item of snap.flat) {
+                      if (!byTaskId[item.id] && item.workerSessionId) {
+                        const fallbackTok = app.sessionTasks.getTaskTokenUsage(item.id);
+                        if (fallbackTok.totalTokens > 0) byTaskId[item.id] = fallbackTok;
+                      }
+                    }
+                  }
                   process.stdout.write(
-                    `${fmt.bold(`Tasks (${scope.label})`)}\n${formatTaskTreeLines(snap.roots).join('\n')}\n\n`,
+                    `${fmt.bold(`Tasks (${scope.label})`)}\n${formatTaskTreeLines(snap.roots, 0, byTaskId).join('\n')}\n\n`,
                   );
                 }
               } else if (sub === 'add' || sub === 'new' || sub === 'start') {
@@ -2614,8 +2685,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                       process.stdout.write(`${res.directReply.trimEnd()}\n`);
                     }
                     activeWorkSession = res.session;
+                    const taskRunTokById = app.workSessions.getWorkSessionTokenUsage(
+                      activeWorkSession.id,
+                    ).byTaskId;
                     process.stdout.write(
-                      `\n${fmt.bold(`Session ${activeWorkSession.code} -> ${activeWorkSession.status}`)}\n${renderSessionTaskTable(res.tasks)}\n\n`,
+                      `\n${fmt.bold(`Session ${activeWorkSession.code} -> ${activeWorkSession.status}`)}\n${renderSessionTaskTable(res.tasks, taskRunTokById)}\n\n`,
                     );
                   }
                 }
@@ -3346,9 +3420,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   signal,
                 }),
               );
+              const splitTokById = app.workSessions.getWorkSessionTokenUsage(
+                activeWorkSession.id,
+              ).byTaskId;
               process.stdout.write(
                 `${fmt.green(`Split ${activeWorkSession.code} into ${res.tasks.length} task(s):`)}\n` +
-                  `${renderSessionTaskTable(res.tasks)}\n` +
+                  `${renderSessionTaskTable(res.tasks, splitTokById)}\n` +
                   `${fmt.dim('Use $assign <key> <kind:id[@model]> to customize per-task worker, then $run.')}\n\n`,
               );
               continue;
@@ -3441,9 +3518,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 process.stdout.write(`${res.directReply.trimEnd()}\n`);
               }
               activeWorkSession = res.session;
+              const topRunTokById = app.workSessions.getWorkSessionTokenUsage(
+                activeWorkSession.id,
+              ).byTaskId;
               process.stdout.write(
                 `\n${fmt.bold(`Session ${activeWorkSession.code} finished with status: ${activeWorkSession.status}`)}\n` +
-                  (res.tasks.length > 0 ? `${renderSessionTaskTable(res.tasks)}\n\n` : '\n'),
+                  (res.tasks.length > 0
+                    ? `${renderSessionTaskTable(res.tasks, topRunTokById)}\n\n`
+                    : '\n'),
               );
               continue;
             }

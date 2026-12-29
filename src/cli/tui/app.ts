@@ -21,6 +21,7 @@ import type {
   HarnessEvent,
   HarnessKind,
   HarnessSlashCommand,
+  HarnessUsage,
   PermissionRequest,
 } from 'harnix';
 import { formatAgentErrorMessage } from '../../adapters/acp/acp-compat.js';
@@ -148,9 +149,17 @@ import {
 } from '../../domain/session-duration.js';
 import {
   DEFAULT_UI_PREFERENCES,
+  EMPTY_TOKEN_USAGE_STATS,
+  EMPTY_WORK_SESSION_TOKEN_USAGE_SUMMARY,
   formatPostCompletionActionsCommand,
   formatPostCompletionActionsLabelZh,
+  formatTokenUsageCompact,
+  formatTokenUsageDetailed,
+  formatWorkSessionUsageBreakdown,
+  mergeLiveHarnessUsage,
+  mergeTokenUsageStats,
   normalizePostCompletionActions,
+  normalizeUsageRecord,
   POST_COMPLETION_ACTION_SPECS,
   REASONING_EFFORT_OPTIONS,
   REASONING_EFFORTS,
@@ -200,8 +209,10 @@ import {
   type SessionTaskTreeNode,
   type StoredMessage,
   type TaskComplexity,
+  type TokenUsageStats,
   type WorkSession,
   type WorkSessionPreset,
+  type WorkSessionTokenUsageSummary,
 } from '../../domain/types.js';
 import {
   formatWorkspaceInitGitignorePrompt,
@@ -1028,13 +1039,22 @@ export class OrcTuiController {
   private fgLiveUsage:
     | {
         readonly sessionId: string;
+        readonly workSessionId?: string;
+        readonly taskId?: string;
         contextTokens?: number;
         contextWindow?: number;
+        usage?: HarnessUsage;
       }
     | undefined;
   private cachedSessionFinishedIntervalsForId = '';
   private cachedSessionFinishedIntervals: readonly DurationInterval[] = [];
   private cachedSessionFallbackDurationMs = 0;
+  private cachedWorkSessionTokenUsageForId = '';
+  private cachedWorkSessionTokenUsage: WorkSessionTokenUsageSummary =
+    EMPTY_WORK_SESSION_TOKEN_USAGE_SUMMARY;
+  private cachedMainSessionTokenUsageForId = '';
+  private cachedMainSessionTokenUsage: TokenUsageStats = EMPTY_TOKEN_USAGE_STATS;
+  private cachedTaskTokenUsageById = new Map<string, TokenUsageStats>();
   private streamRedrawTimer: ReturnType<typeof setTimeout> | undefined;
 
   private workspaceSnapshot: WorkspaceSnapshot | undefined;
@@ -1257,7 +1277,14 @@ export class OrcTuiController {
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       } else if (ev.kind === 'task_event') {
         const key = ev.task.id;
-        if (ev.event.type === 'tool.started') {
+        if (ev.event.type === 'run.started') {
+          const prev = this.runningTaskMetaById.get(key);
+          if (prev?.usage !== undefined) {
+            const { usage: _cleared, ...rest } = prev;
+            this.runningTaskMetaById.set(key, rest);
+          }
+          this.invalidateTokenUsageCaches(ev.workSessionId);
+        } else if (ev.event.type === 'tool.started') {
           this.activeToolByTaskKey.set(key, ev.event.toolName);
           const prev = this.runningTaskMetaById.get(key);
           if (prev) {
@@ -1274,11 +1301,21 @@ export class OrcTuiController {
           }
           this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
           this.renderLiveTick();
+        } else if (ev.event.type === 'usage.updated') {
+          const prev = this.runningTaskMetaById.get(key);
+          if (prev) {
+            const merged = mergeLiveHarnessUsage(prev.usage, ev.event.usage);
+            if (merged) {
+              this.runningTaskMetaById.set(key, { ...prev, usage: merged });
+              this.scheduleStreamRedraw();
+            }
+          }
         }
       } else if (ev.kind === 'task_finished' || ev.kind === 'task_failed') {
         this.runningSinceByTaskKey.delete(ev.task.id);
         this.activeToolByTaskKey.delete(ev.task.id);
         this.runningTaskMetaById.delete(ev.task.id);
+        this.invalidateTokenUsageCaches(ev.workSessionId);
         this.syncWorkingIndicators();
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       } else if (ev.kind === 'tasks_changed') {
@@ -1627,8 +1664,27 @@ export class OrcTuiController {
     if (forceRefresh || this.sessionsDirty) {
       const active = this.app.workSessions.listWorkSessions(this.domain.slug);
       const archived = this.app.workSessions.listArchivedWorkSessions(this.domain.slug);
-      this.cachedSessionRows = this.mapWorkSessionsToBoardRows(active);
-      this.cachedArchivedSessionRows = this.mapWorkSessionsToBoardRows(archived);
+      const allIds = [...active, ...archived].map((s) => s.id);
+      const sessionUsageMap = this.app.workSessions.getWorkSessionsTokenUsageMap(allIds);
+      const rawTaskUsageMap = this.app.workSessions.getTaskTokenUsageMapByWorkSessions(allIds);
+      const rawByTaskId: Record<string, TokenUsageStats> = {};
+      for (const [taskId, stats] of rawTaskUsageMap.entries()) {
+        rawByTaskId[taskId] = stats;
+      }
+      const freshTaskTokenMap = new Map<string, TokenUsageStats>();
+      this.cachedSessionRows = this.mapWorkSessionsToBoardRows(
+        active,
+        sessionUsageMap,
+        rawByTaskId,
+        freshTaskTokenMap,
+      );
+      this.cachedArchivedSessionRows = this.mapWorkSessionsToBoardRows(
+        archived,
+        sessionUsageMap,
+        rawByTaskId,
+        freshTaskTokenMap,
+      );
+      this.cachedTaskTokenUsageById = freshTaskTokenMap;
       this.cachedMainTaskTree = this.app.sessionTasks.getTree('main', this.mainSession.id).roots;
       this.sessionsDirty = false;
     } else {
@@ -1762,6 +1818,260 @@ export class OrcTuiController {
       .totalDurationMs;
   }
 
+  private invalidateTokenUsageCaches(workSessionId?: string): void {
+    if (!workSessionId || this.cachedWorkSessionTokenUsageForId === workSessionId) {
+      this.cachedWorkSessionTokenUsageForId = '';
+    }
+    this.cachedMainSessionTokenUsageForId = '';
+  }
+
+  private getCachedWorkSessionTokenUsage(
+    workSessionId: string,
+    forceRefresh = false,
+  ): WorkSessionTokenUsageSummary {
+    if (forceRefresh || this.cachedWorkSessionTokenUsageForId !== workSessionId) {
+      this.cachedWorkSessionTokenUsage =
+        this.app.workSessions.getWorkSessionTokenUsage(workSessionId);
+      this.cachedWorkSessionTokenUsageForId = workSessionId;
+    }
+    return this.cachedWorkSessionTokenUsage;
+  }
+
+  private rollUpTaskTokenUsage(
+    roots: readonly SessionTaskTreeNode[],
+    byTaskId: Readonly<Record<string, TokenUsageStats>>,
+    target: Map<string, TokenUsageStats>,
+  ): void {
+    const visit = (node: SessionTaskTreeNode): TokenUsageStats => {
+      let acc = byTaskId[node.id] ?? EMPTY_TOKEN_USAGE_STATS;
+      for (const child of node.children) {
+        acc = mergeTokenUsageStats(acc, visit(child));
+      }
+      if (acc.totalTokens > 0) {
+        target.set(node.id, acc);
+      }
+      return acc;
+    };
+    for (const root of roots) {
+      visit(root);
+    }
+    for (const [taskId, stats] of Object.entries(byTaskId)) {
+      if (stats.totalTokens > 0 && !target.has(taskId)) {
+        target.set(taskId, stats);
+      }
+    }
+  }
+
+  private resolveWorkSessionTokenUsage(
+    workSessionId: string,
+    liveMeta?: SessionSidebarLiveMeta,
+    forceRefresh = false,
+    taskRoots?: readonly SessionTaskTreeNode[],
+  ): {
+    readonly summary: WorkSessionTokenUsageSummary;
+    readonly taskTokenUsageById: ReadonlyMap<string, TokenUsageStats>;
+  } {
+    const persisted = this.getCachedWorkSessionTokenUsage(workSessionId, forceRefresh);
+    let orchestrator = persisted.orchestrator;
+    let tasks = persisted.tasks;
+    const delegations = persisted.delegations;
+    const byTaskId: Record<string, TokenUsageStats> = { ...persisted.byTaskId };
+
+    // Merge active streaming WorkSession turn (only while still streaming to avoid double-counting)
+    const liveView = this.app.workSessionRunner.getLiveView(workSessionId);
+    if (liveView && liveView.stream.status === 'streaming' && liveView.stream.usage) {
+      const liveNorm = normalizeUsageRecord(liveView.stream.usage);
+      if (liveNorm.totalTokens > 0) {
+        orchestrator = mergeTokenUsageStats(orchestrator, liveNorm);
+      }
+    }
+
+    // Merge active running task workers' live usage
+    const mergedTaskIds = new Set<string>();
+    if (liveMeta?.runningTasksById) {
+      for (const [taskId, meta] of liveMeta.runningTasksById.entries()) {
+        const liveUsage = meta.usage ?? this.runningTaskMetaById.get(taskId)?.usage;
+        if (!liveUsage) continue;
+        const liveNorm = normalizeUsageRecord(liveUsage);
+        if (liveNorm.totalTokens <= 0) continue;
+        mergedTaskIds.add(taskId);
+        tasks = mergeTokenUsageStats(tasks, liveNorm);
+        byTaskId[taskId] = mergeTokenUsageStats(
+          byTaskId[taskId] ?? EMPTY_TOKEN_USAGE_STATS,
+          liveNorm,
+        );
+      }
+    }
+
+    // Merge active foreground turn (e.g. attached task direct chat or foreground WorkSession turn)
+    if (this.fgLiveUsage?.usage && this.fgLiveUsage.workSessionId === workSessionId) {
+      const fgNorm = normalizeUsageRecord(this.fgLiveUsage.usage);
+      if (fgNorm.totalTokens > 0) {
+        if (this.fgLiveUsage.taskId) {
+          if (!mergedTaskIds.has(this.fgLiveUsage.taskId)) {
+            tasks = mergeTokenUsageStats(tasks, fgNorm);
+            byTaskId[this.fgLiveUsage.taskId] = mergeTokenUsageStats(
+              byTaskId[this.fgLiveUsage.taskId] ?? EMPTY_TOKEN_USAGE_STATS,
+              fgNorm,
+            );
+          }
+        } else if (!liveView || liveView.stream.status !== 'streaming') {
+          orchestrator = mergeTokenUsageStats(orchestrator, fgNorm);
+        }
+      }
+    }
+
+    const total = mergeTokenUsageStats(mergeTokenUsageStats(orchestrator, tasks), delegations);
+    const summary: WorkSessionTokenUsageSummary = {
+      total,
+      orchestrator,
+      tasks,
+      delegations,
+      byTaskId,
+    };
+
+    const taskTokenUsageById = new Map<string, TokenUsageStats>();
+    const roots =
+      taskRoots ??
+      this.cachedSessionRows.find((r) => r.session.id === workSessionId)?.taskTree ??
+      [];
+    this.rollUpTaskTokenUsage(roots, byTaskId, taskTokenUsageById);
+    return { summary, taskTokenUsageById };
+  }
+
+  private resolveMainSessionTokenUsage(
+    mainSessionId: string,
+    forceRefresh = false,
+  ): TokenUsageStats {
+    if (forceRefresh || this.cachedMainSessionTokenUsageForId !== mainSessionId) {
+      this.cachedMainSessionTokenUsage =
+        this.app.store.getMainSessionTokenUsage(mainSessionId);
+      this.cachedMainSessionTokenUsageForId = mainSessionId;
+    }
+    let total = this.cachedMainSessionTokenUsage;
+    const mainLive = this.app.mainRunner.getLiveView(this.domain.id);
+    if (
+      mainLive &&
+      mainLive.sessionId === mainSessionId &&
+      mainLive.stream.status === 'streaming' &&
+      mainLive.stream.usage
+    ) {
+      const liveNorm = normalizeUsageRecord(mainLive.stream.usage);
+      if (liveNorm.totalTokens > 0) {
+        total = mergeTokenUsageStats(total, liveNorm);
+      }
+    } else if (
+      this.fgLiveUsage?.sessionId === mainSessionId &&
+      this.fgLiveUsage.usage &&
+      !this.fgLiveUsage.workSessionId
+    ) {
+      const fgNorm = normalizeUsageRecord(this.fgLiveUsage.usage);
+      if (fgNorm.totalTokens > 0) {
+        total = mergeTokenUsageStats(total, fgNorm);
+      }
+    }
+    return total;
+  }
+
+  private withLiveSessionTokenUsage(
+    sessionRows: readonly BoardSessionRow[],
+    liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta>,
+  ): readonly BoardSessionRow[] {
+    let changed = false;
+    const next = sessionRows.map((row) => {
+      const wsId = row.session.id;
+      const liveView = this.app.workSessionRunner.getLiveView(wsId);
+      const liveMeta = liveByWorkSessionId.get(wsId);
+      const hasLiveStream = Boolean(
+        liveView && liveView.stream.status === 'streaming' && liveView.stream.usage,
+      );
+      const hasLiveTaskUsage = Boolean(
+        liveMeta?.runningTasksById &&
+          [...liveMeta.runningTasksById.entries()].some(
+            ([tid, m]) => Boolean(m.usage ?? this.runningTaskMetaById.get(tid)?.usage),
+          ),
+      );
+      const hasFgUsage = Boolean(
+        this.fgLiveUsage?.usage && this.fgLiveUsage.workSessionId === wsId,
+      );
+      if (!hasLiveStream && !hasLiveTaskUsage && !hasFgUsage) {
+        return row;
+      }
+      let acc = row.tokenUsage ?? EMPTY_TOKEN_USAGE_STATS;
+      if (hasLiveStream && liveView?.stream.usage) {
+        acc = mergeTokenUsageStats(acc, normalizeUsageRecord(liveView.stream.usage));
+      }
+      const seenTasks = new Set<string>();
+      if (liveMeta?.runningTasksById) {
+        for (const [tid, m] of liveMeta.runningTasksById.entries()) {
+          const u = m.usage ?? this.runningTaskMetaById.get(tid)?.usage;
+          if (!u) continue;
+          seenTasks.add(tid);
+          acc = mergeTokenUsageStats(acc, normalizeUsageRecord(u));
+        }
+      }
+      if (hasFgUsage && this.fgLiveUsage?.usage) {
+        if (!this.fgLiveUsage.taskId || !seenTasks.has(this.fgLiveUsage.taskId)) {
+          if (this.fgLiveUsage.taskId || !hasLiveStream) {
+            acc = mergeTokenUsageStats(acc, normalizeUsageRecord(this.fgLiveUsage.usage));
+          }
+        }
+      }
+      if (acc.totalTokens > 0 && acc !== row.tokenUsage) {
+        changed = true;
+        return { ...row, tokenUsage: acc };
+      }
+      return row;
+    });
+    return changed ? next : sessionRows;
+  }
+
+  private buildMergedTaskTokenUsageMap(
+    sessionRows: readonly BoardSessionRow[],
+    liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta>,
+  ): ReadonlyMap<string, TokenUsageStats> {
+    const map = new Map<string, TokenUsageStats>(this.cachedTaskTokenUsageById);
+    if (this.activeWorkSession) {
+      const resolved = this.resolveWorkSessionTokenUsage(
+        this.activeWorkSession.id,
+        liveByWorkSessionId.get(this.activeWorkSession.id),
+        false,
+      );
+      for (const [tid, stats] of resolved.taskTokenUsageById.entries()) {
+        map.set(tid, stats);
+      }
+    }
+    for (const row of sessionRows) {
+      const liveMeta = liveByWorkSessionId.get(row.session.id);
+      if (!liveMeta?.runningTasksById) continue;
+      if (this.activeWorkSession?.id === row.session.id) continue;
+      const byTaskId: Record<string, TokenUsageStats> = {};
+      for (const [tid, stats] of map.entries()) {
+        byTaskId[tid] = stats;
+      }
+      let touched = false;
+      for (const [tid, meta] of liveMeta.runningTasksById.entries()) {
+        const u = meta.usage ?? this.runningTaskMetaById.get(tid)?.usage;
+        if (!u) continue;
+        const norm = normalizeUsageRecord(u);
+        if (norm.totalTokens <= 0) continue;
+        touched = true;
+        byTaskId[tid] = mergeTokenUsageStats(
+          byTaskId[tid] ?? EMPTY_TOKEN_USAGE_STATS,
+          norm,
+        );
+      }
+      if (touched && row.taskTree && row.taskTree.length > 0) {
+        this.rollUpTaskTokenUsage(row.taskTree, byTaskId, map);
+      } else if (touched) {
+        for (const [tid, stats] of Object.entries(byTaskId)) {
+          if (stats.totalTokens > 0) map.set(tid, stats);
+        }
+      }
+    }
+    return map;
+  }
+
   private buildLaunchDeckData(
     liveByWorkSessionId: ReadonlyMap<string, SessionSidebarLiveMeta> = this.buildLiveSessionMetaMap(),
     sessionRows: readonly BoardSessionRow[] = this.getSessionRows(),
@@ -1865,6 +2175,9 @@ export class OrcTuiController {
       const duration = this.activeWorkSession
         ? this.resolveWorkSessionTotalDuration(this.activeWorkSession.id, liveMeta, false)
         : undefined;
+      const tokenResolved = this.activeWorkSession
+        ? this.resolveWorkSessionTokenUsage(this.activeWorkSession.id, liveMeta, false)
+        : undefined;
       return {
         ...(this.activeWorkSession ? { session: this.activeWorkSession } : {}),
         tasks: [] as readonly SessionTask[],
@@ -1877,6 +2190,12 @@ export class OrcTuiController {
           ? { totalDurationMs: duration.totalDurationMs }
           : {}),
         ...(duration !== undefined ? { isTotalDurationLive: duration.isLive } : {}),
+        ...(tokenResolved && tokenResolved.summary.total.totalTokens > 0
+          ? { sessionTokenUsage: tokenResolved.summary.total }
+          : {}),
+        ...(tokenResolved && tokenResolved.taskTokenUsageById.size > 0
+          ? { taskTokenUsageById: tokenResolved.taskTokenUsageById }
+          : {}),
         spinnerTick: this.spinnerTick,
       };
     }
@@ -1906,6 +2225,12 @@ export class OrcTuiController {
       liveMeta,
       !options?.cachedDurationOnly,
     );
+    const tokenResolved = this.resolveWorkSessionTokenUsage(
+      ov.session.id,
+      liveMeta,
+      !options?.cachedDurationOnly,
+      taskTree.roots,
+    );
     return {
       session: ov.session,
       ...(ov.activePlan ? { plan: ov.activePlan } : {}),
@@ -1926,6 +2251,12 @@ export class OrcTuiController {
         ? { totalDurationMs: duration.totalDurationMs }
         : {}),
       isTotalDurationLive: duration.isLive,
+      ...(tokenResolved.summary.total.totalTokens > 0
+        ? { sessionTokenUsage: tokenResolved.summary.total }
+        : {}),
+      ...(tokenResolved.taskTokenUsageById.size > 0
+        ? { taskTokenUsageById: tokenResolved.taskTokenUsageById }
+        : {}),
       spinnerTick: this.spinnerTick,
     };
   }
@@ -2041,6 +2372,27 @@ export class OrcTuiController {
           !(options?.cachedOnly || options?.cachedDurationOnly),
         )
       : undefined;
+    const refreshTokenCache = !(options?.cachedOnly || options?.cachedDurationOnly);
+    const sessionTokenUsage: TokenUsageStats | undefined = this.activeWorkSession
+      ? (() => {
+          const resolved = this.resolveWorkSessionTokenUsage(
+            this.activeWorkSession.id,
+            activeLiveMeta,
+            refreshTokenCache,
+          );
+          if (this.attachedTask) {
+            const taskTok = resolved.taskTokenUsageById.get(this.attachedTask.id);
+            return taskTok && taskTok.totalTokens > 0 ? taskTok : undefined;
+          }
+          return resolved.summary.total.totalTokens > 0 ? resolved.summary.total : undefined;
+        })()
+      : (() => {
+          const mainTok = this.resolveMainSessionTokenUsage(
+            this.mainSession.id,
+            refreshTokenCache,
+          );
+          return mainTok.totalTokens > 0 ? mainTok : undefined;
+        })();
 
     return {
       mode,
@@ -2057,6 +2409,7 @@ export class OrcTuiController {
       ...(gitBadge ? { gitBadge } : {}),
       sessionTokens,
       ...(contextWindow && contextWindow > 0 ? { contextWindow } : {}),
+      ...(sessionTokenUsage ? { sessionTokenUsage } : {}),
       ...(this.activeWorkSession
         ? sessionTotalDurationMs !== undefined
           ? { sessionTotalDurationMs }
@@ -2243,8 +2596,29 @@ export class OrcTuiController {
     };
   }
 
-  private mapWorkSessionsToBoardRows(sessions: readonly WorkSession[]): BoardSessionRow[] {
-    return sessions.map((session) => {
+  private mapWorkSessionsToBoardRows(
+    sessions: readonly WorkSession[],
+    preloadedSessionUsageMap?: ReadonlyMap<string, TokenUsageStats>,
+    preloadedRawTaskUsageById?: Readonly<Record<string, TokenUsageStats>>,
+    targetTaskTokenMap?: Map<string, TokenUsageStats>,
+  ): BoardSessionRow[] {
+    const tokenUsageMap =
+      preloadedSessionUsageMap ??
+      this.app.workSessions.getWorkSessionsTokenUsageMap(sessions.map((s) => s.id));
+    const rawByTaskId: Readonly<Record<string, TokenUsageStats>> =
+      preloadedRawTaskUsageById ??
+      (() => {
+        const fetched = this.app.workSessions.getTaskTokenUsageMapByWorkSessions(
+          sessions.map((s) => s.id),
+        );
+        const rec: Record<string, TokenUsageStats> = {};
+        for (const [taskId, stats] of fetched.entries()) {
+          rec[taskId] = stats;
+        }
+        return rec;
+      })();
+    const taskTokenTarget = targetTaskTokenMap ?? new Map<string, TokenUsageStats>();
+    const rows = sessions.map((session) => {
       const taskTree = this.app.sessionTasks.getTree('work_session', session.id);
       const hasWaitingApprovalTask = taskTree.flat.some((t) => isTaskWaitingUserApproval(t));
       const latestCheckpoint = this.app.checkpoints.getLatest(session.id);
@@ -2257,6 +2631,17 @@ export class OrcTuiController {
       const shapeFlags = this.computeShapeAlignmentFlags(session);
       const isShapeAlignmentPending =
         shapeFlags.isShapeFirstTurn || shapeFlags.isShapeAwaitingConfirm;
+      const tokenUsage = tokenUsageMap.get(session.id);
+      if (taskTree.flat.length > 0 && tokenUsage && tokenUsage.totalTokens > 0) {
+        const scopedByTaskId: Record<string, TokenUsageStats> = {};
+        for (const task of taskTree.flat) {
+          const stats = rawByTaskId[task.id];
+          if (stats && stats.totalTokens > 0) {
+            scopedByTaskId[task.id] = stats;
+          }
+        }
+        this.rollUpTaskTokenUsage(taskTree.roots, scopedByTaskId, taskTokenTarget);
+      }
       return {
         session,
         completedTasks: taskTree.summary.done,
@@ -2268,9 +2653,14 @@ export class OrcTuiController {
         ...(hasApprovedPlan ? { hasApprovedPlan: true } : {}),
         ...(hasPendingDraftPlan ? { hasPendingDraftPlan: true } : {}),
         ...(isShapeAlignmentPending ? { isShapeAlignmentPending: true } : {}),
+        ...(tokenUsage && tokenUsage.totalTokens > 0 ? { tokenUsage } : {}),
         isActive: this.activeWorkSession?.id === session.id,
       };
     });
+    if (!targetTaskTokenMap) {
+      this.cachedTaskTokenUsageById = taskTokenTarget;
+    }
+    return rows;
   }
 
   private compactSidebarRoleDetail(
@@ -2678,10 +3068,16 @@ export class OrcTuiController {
     const pendingHandoffByWorkSessionId = new Map<string, SessionHandoffView>(
       pendingHandoffs.map((h) => [h.workSessionId, h]),
     );
+    const liveSessions = this.withLiveSessionTokenUsage(sessionRows, liveByWorkSessionId);
+    const taskTokenUsageById = this.buildMergedTaskTokenUsageMap(
+      liveSessions,
+      liveByWorkSessionId,
+    );
+    const mainTokenUsage = this.resolveMainSessionTokenUsage(this.mainSession.id, false);
     return {
       domainSlug: this.domain.slug,
       main: this.buildMainSidebarMeta(),
-      sessions: sessionRows,
+      sessions: liveSessions,
       ...(this.activeWorkSession ? { activeWorkSessionId: this.activeWorkSession.id } : {}),
       ...(this.attachedTask?.key ? { attachedTaskKey: this.attachedTask.key } : {}),
       totalPendingNoticeCount: pendingHandoffs.length,
@@ -2689,6 +3085,8 @@ export class OrcTuiController {
       busy: this.busy,
       liveByWorkSessionId,
       pendingHandoffByWorkSessionId,
+      ...(taskTokenUsageById.size > 0 ? { taskTokenUsageById } : {}),
+      ...(mainTokenUsage.totalTokens > 0 ? { mainTokenUsage } : {}),
       spinnerTick: this.spinnerTick,
     };
   }
@@ -2765,6 +3163,15 @@ export class OrcTuiController {
         ws.id,
         this.collectWorkSessionActiveStartTimes(ws.id, liveBySessionId.get(ws.id)),
       );
+      const tokenSummary = this.resolveWorkSessionTokenUsage(
+        ws.id,
+        liveBySessionId.get(ws.id),
+        true,
+      ).summary;
+      const tokenBreakdown =
+        tokenSummary.tasks.totalTokens > 0 || tokenSummary.delegations.totalTokens > 0
+          ? formatWorkSessionUsageBreakdown(tokenSummary)
+          : '';
       const ctxParts: string[] = [
         t('tui.app.ctxHeadingOverview'),
         t('tui.app.ctxCodeStatus', {
@@ -2775,6 +3182,16 @@ export class OrcTuiController {
         }),
         ...(totalDurationMs > 0
           ? [t('tui.app.ctxDuration', { dur: formatDurationMs(totalDurationMs) })]
+          : []),
+        ...(tokenSummary.total.totalTokens > 0
+          ? [
+              t('tui.app.ctxTokens', {
+                tokens: formatTokenUsageDetailed(tokenSummary.total),
+              }),
+            ]
+          : []),
+        ...(tokenBreakdown
+          ? [t('tui.app.ctxTokenBreakdown', { breakdown: tokenBreakdown })]
           : []),
         t('tui.app.ctxDir', { cwd: ws.cwd }),
         t('tui.app.ctxGoal', { goal: ws.goal.replace(/\s+/gu, ' ').trim().slice(0, 320) }),
@@ -4830,6 +5247,7 @@ export class OrcTuiController {
       return;
     }
     if (ev.kind === 'offloaded') {
+      this.invalidateTokenUsageCaches();
       this.sessionsDirty = true;
       this.completionsDirty = true;
       this.cancelPendingApprovalsForSession(ev.sessionId);
@@ -4858,6 +5276,7 @@ export class OrcTuiController {
 
     // finished
     const finished = ev.event;
+    this.invalidateTokenUsageCaches();
     this.cancelPendingApprovalsForSession(finished.sessionId);
     if (finished.domainId === this.domain.id) {
       const latestMain = this.app.store.getSession(finished.sessionId);
@@ -4976,6 +5395,7 @@ export class OrcTuiController {
     }
     if (ev.kind === 'task_finished') {
       const { task, outcome, error, warnings, sessionCode, workSessionId } = ev.event;
+      this.invalidateTokenUsageCaches(workSessionId);
       const key = task.key ?? task.id;
       this.runningSinceByTaskKey.delete(key);
       this.activeToolByTaskKey.delete(key);
@@ -5003,6 +5423,7 @@ export class OrcTuiController {
       return;
     }
     if (ev.kind === 'cancelled') {
+      this.invalidateTokenUsageCaches(ev.workSessionId);
       this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
       this.cancelPendingApprovalsForWorkSession(ev.workSessionId);
       this.clearPermissionApprovals(ev.workSessionId);
@@ -5012,6 +5433,9 @@ export class OrcTuiController {
       return;
     }
     if (ev.kind === 'updated') {
+      if (!ev.view.stream.usage && this.cachedWorkSessionTokenUsageForId === ev.workSessionId) {
+        this.invalidateTokenUsageCaches(ev.workSessionId);
+      }
       if (ev.view.suspectedStuck) {
         const verdict =
           ev.view.healthAssessment?.verdict ??
@@ -5063,6 +5487,7 @@ export class OrcTuiController {
 
     // finished
     const finished = ev.event;
+    this.invalidateTokenUsageCaches(finished.session.id);
     this.notifiedStuckAlertKeyBySessionId.delete(finished.session.id);
     this.cancelPendingApprovalsForWorkSession(finished.session.id);
     this.clearPermissionApprovals(finished.session.id);
@@ -7400,15 +7825,21 @@ export class OrcTuiController {
       this.cachedBoardWorkers = workers;
     }
 
+    const liveSessions = this.withLiveSessionTokenUsage(sessionRows, liveByWorkSessionId);
+    const taskTokenUsageById = this.buildMergedTaskTokenUsageMap(
+      liveSessions,
+      liveByWorkSessionId,
+    );
     return {
       domainSlug: this.domain.slug,
-      sessions: sessionRows,
+      sessions: liveSessions,
       archivedSessions: this.getArchivedSessionRows(!options?.cachedOnly && this.sessionsDirty),
       taskScopes,
       workers,
       runningSinceByTaskKey: this.runningSinceByTaskKey,
       activeToolByTaskKey: this.activeToolByTaskKey,
       liveByWorkSessionId,
+      ...(taskTokenUsageById.size > 0 ? { taskTokenUsageById } : {}),
       spinnerTick: this.spinnerTick,
     };
   }
@@ -7823,6 +8254,10 @@ export class OrcTuiController {
         if (res.directUsage?.totalTokens) {
           directFeedItem.tokens = res.directUsage.totalTokens;
         }
+        if (res.directUsage) {
+          directFeedItem.usage = res.directUsage;
+        }
+        this.invalidateTokenUsageCaches(res.session.id);
         if (res.directWarnings && res.directWarnings.length > 0) {
           directFeedItem.warnings.push(...res.directWarnings);
         }
@@ -8354,11 +8789,20 @@ export class OrcTuiController {
       ov.session.id,
       this.collectWorkSessionActiveStartTimes(ov.session.id, liveMeta),
     );
+    const tokenSummary = this.resolveWorkSessionTokenUsage(ov.session.id, liveMeta, true).summary;
+    const tokenBreakdown =
+      tokenSummary.tasks.totalTokens > 0 || tokenSummary.delegations.totalTokens > 0
+        ? formatWorkSessionUsageBreakdown(tokenSummary)
+        : '';
     const lines = [
       `Style: ${ov.session.policy.style}  |  Policy: ${formatWorkSessionPolicyCompact(ov.session.policy)}  |  Permission: ${ov.session.permissionMode ?? `${this.permissionMode} (inherited)`}${ov.session.autoCreated ? '  |  Auto-offloaded' : ''}`,
       `Status: ${ov.session.status}${ov.session.archivedAt ? ` (archived ${ov.session.archivedAt})` : ''}  |  Next: ${allowedNext.join(', ') || '(none)'}`,
       `CWD: ${ov.session.cwd}`,
       ...(wtLine ? [`Worktree: ${wtLine}`] : []),
+      ...(tokenSummary.total.totalTokens > 0
+        ? [`Tokens: ${formatTokenUsageDetailed(tokenSummary.total)}`]
+        : []),
+      ...(tokenBreakdown ? [`Breakdown: ${tokenBreakdown}`] : []),
       `Goal: ${ov.session.goal}`,
       ...(ov.session.routeReason ? [`Route: ${ov.session.routeReason}`] : []),
       ...(ov.session.verificationSummary ? [`Verification: ${ov.session.verificationSummary}`] : []),
@@ -8387,10 +8831,12 @@ export class OrcTuiController {
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       return;
     }
+    const taskTok = this.app.sessionTasks.getTaskTokenUsage(task.id);
     const lines = [
       `Status: ${task.status}  |  Attempts: ${task.attempts}${task.roleId ? `  |  Role: @${task.roleId}` : ''}`,
       `Session: ${sessionCode}${task.workerSessionId ? `  |  Worker session: ${task.workerSessionId}` : ''}`,
       `Binding: ${formatBinding(task.binding)}`,
+      ...(taskTok.totalTokens > 0 ? [`Tokens: ${formatTokenUsageDetailed(taskTok)}`] : []),
       ...(task.dependsOn.length > 0 ? [`Depends on: ${task.dependsOn.join(', ')}`] : []),
       `Objective: ${task.objective || '(none)'}`,
       ...(task.acceptance ? [`Acceptance: ${task.acceptance}`] : []),
@@ -8414,6 +8860,7 @@ export class OrcTuiController {
 
   private selectEntity(target: { kind: 'domain' | 'work_session' | 'task'; id: string }): void {
     try {
+      this.invalidateTokenUsageCaches();
       if (target.kind === 'domain') {
         this.domain = this.app.domains.use(target.id);
         this.activeWorkSession = undefined;
@@ -10241,7 +10688,11 @@ export class OrcTuiController {
   private attachStreamToFeedItem(
     feedItem: AssistantFeedItem,
     subtaskKey?: string,
-    options?: { readonly contextSessionId?: string },
+    options?: {
+      readonly contextSessionId?: string;
+      readonly workSessionId?: string;
+      readonly taskId?: string;
+    },
   ): (event: HarnessEvent) => void {
     return (event: HarnessEvent) => {
       switch (event.type) {
@@ -10340,6 +10791,8 @@ export class OrcTuiController {
           break;
         }
         case 'usage.updated': {
+          const mergedFeedUsage = mergeLiveHarnessUsage(feedItem.usage, event.usage);
+          if (mergedFeedUsage) feedItem.usage = mergedFeedUsage;
           const inTok = event.usage.inputTokens ?? 0;
           const cacheRead = event.usage.cacheReadTokens ?? 0;
           const cacheWrite = event.usage.cacheWriteTokens ?? 0;
@@ -10354,10 +10807,18 @@ export class OrcTuiController {
                   ? event.usage.contextTokens
                   : 0;
           if (tot > 0) feedItem.tokens = tot;
-          if (options?.contextSessionId) {
-            const ctxSessionId = options.contextSessionId;
+          if (options?.contextSessionId || options?.taskId) {
+            const ctxSessionId = options.contextSessionId ?? `task:${options.taskId}`;
             if (this.fgLiveUsage?.sessionId !== ctxSessionId) {
-              this.fgLiveUsage = { sessionId: ctxSessionId };
+              this.fgLiveUsage = {
+                sessionId: ctxSessionId,
+                ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                ...(options.taskId ? { taskId: options.taskId } : {}),
+              };
+            }
+            const mergedFgUsage = mergeLiveHarnessUsage(this.fgLiveUsage.usage, event.usage);
+            if (mergedFgUsage) {
+              this.fgLiveUsage.usage = mergedFgUsage;
             }
             const ctxTok =
               event.usage.contextTokens ??
@@ -10383,7 +10844,10 @@ export class OrcTuiController {
         case 'run.completed':
           feedItem.livenessNote = undefined;
           feedItem.suspectedStuck = undefined;
-          if (options?.contextSessionId && this.fgLiveUsage?.sessionId === options.contextSessionId) {
+          if (
+            (options?.contextSessionId && this.fgLiveUsage?.sessionId === options.contextSessionId) ||
+            (options?.taskId && this.fgLiveUsage?.taskId === options.taskId)
+          ) {
             this.fgLiveUsage = undefined;
           }
           break;
@@ -10392,7 +10856,10 @@ export class OrcTuiController {
           feedItem.suspectedStuck = undefined;
           feedItem.status = 'error';
           feedItem.errorMessage = event.error.message;
-          if (options?.contextSessionId && this.fgLiveUsage?.sessionId === options.contextSessionId) {
+          if (
+            (options?.contextSessionId && this.fgLiveUsage?.sessionId === options.contextSessionId) ||
+            (options?.taskId && this.fgLiveUsage?.taskId === options.taskId)
+          ) {
             this.fgLiveUsage = undefined;
           }
           break;
@@ -11009,6 +11476,8 @@ export class OrcTuiController {
       const totalTok =
         res.usage.totalTokens ?? ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
       if (totalTok > 0) feedItem.tokens = totalTok;
+      feedItem.usage = res.usage;
+      this.invalidateTokenUsageCaches(activeWsIdForSpecialist);
       feedItem.durationMs = Date.now() - startedAt;
       feedItem.warnings.push(...res.warnings);
       feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
@@ -11125,6 +11594,8 @@ export class OrcTuiController {
       const totalTok =
         res.usage.totalTokens ?? ((res.usage.inputTokens ?? 0) + (res.usage.outputTokens ?? 0));
       if (totalTok > 0) feedItem.tokens = totalTok;
+      feedItem.usage = res.usage;
+      this.invalidateTokenUsageCaches(this.activeWorkSession?.id);
       feedItem.durationMs = Date.now() - startedAt;
       feedItem.warnings.push(...res.warnings);
       feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
@@ -12238,8 +12709,15 @@ export class OrcTuiController {
           feedItem,
           taskKey,
           this.attachedTask.workerSessionId
-            ? { contextSessionId: this.attachedTask.workerSessionId }
-            : undefined,
+            ? {
+                contextSessionId: this.attachedTask.workerSessionId,
+                workSessionId: this.activeWorkSession.id,
+                taskId: this.attachedTask.id,
+              }
+            : {
+                workSessionId: this.activeWorkSession.id,
+                taskId: this.attachedTask.id,
+              },
         );
         const onAskPermission = this.createPermissionPrompt(this.currentApprovalSourceMeta());
 
@@ -12259,8 +12737,14 @@ export class OrcTuiController {
           this.attachedTask = result.task;
         }
         this.cachedSessionUsageForId = '';
+        this.invalidateTokenUsageCaches(this.activeWorkSession.id);
         if (!feedItem.text && result.reply.content) feedItem.text = result.reply.content;
         if (!feedItem.thinking && result.reply.thinking) feedItem.thinking = result.reply.thinking;
+        if (result.reply.usage) {
+          feedItem.usage = result.reply.usage;
+          const replyNorm = normalizeUsageRecord(result.reply.usage);
+          if (replyNorm.totalTokens > 0) feedItem.tokens = replyNorm.totalTokens;
+        }
         feedItem.durationMs = Date.now() - startedAt;
         feedItem.warnings.push(...result.warnings);
         feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
@@ -12289,6 +12773,7 @@ export class OrcTuiController {
           if (refreshed) this.attachedTask = refreshed;
         }
         this.cachedSessionUsageForId = '';
+        this.invalidateTokenUsageCaches(this.activeWorkSession?.id);
         this.setBusy(false, '', busyOutcome);
       }
       return;
@@ -13902,13 +14387,20 @@ export class OrcTuiController {
             const sessions = this.app.workSessions.listWorkSessions(this.domain.slug, false, {
               archived: archivedFilter,
             });
+            const sessionTokMap = this.app.workSessions.getWorkSessionsTokenUsageMap(
+              sessions.map((s) => s.id),
+            );
             const body =
               sessions.length > 0
                 ? sessions
-                    .map(
-                      (s) =>
-                        `${this.activeWorkSession?.id === s.id ? '●' : s.archivedAt ? '📦' : '○'} ${(s.autoCreated ? `${s.code}*` : s.code).padEnd(7)} [${s.policy.style === 'sage' ? 'SG' : 'OR'}] ${s.status.padEnd(10)} ${formatWorkSessionPolicyCompact(s.policy).padEnd(20)} ${s.activePlanVersion ? `v${s.activePlanVersion}` : '-'.padEnd(2)}  ${s.title}${s.archivedAt ? `  (archived ${formatRelativeTime(s.archivedAt)})` : ''}`,
-                    )
+                    .map((s) => {
+                      const tok = sessionTokMap.get(s.id);
+                      const tokStr =
+                        tok && tok.totalTokens > 0
+                          ? `  [${formatTokenUsageCompact(tok, { ultraCompact: true })}]`
+                          : '';
+                      return `${this.activeWorkSession?.id === s.id ? '●' : s.archivedAt ? '📦' : '○'} ${(s.autoCreated ? `${s.code}*` : s.code).padEnd(7)} [${s.policy.style === 'sage' ? 'SG' : 'OR'}] ${s.status.padEnd(10)} ${formatWorkSessionPolicyCompact(s.policy).padEnd(20)} ${s.activePlanVersion ? `v${s.activePlanVersion}` : '-'.padEnd(2)}  ${s.title}${tokStr}${s.archivedAt ? `  (archived ${formatRelativeTime(s.archivedAt)})` : ''}`;
+                    })
                     .join('\n')
                 : archivedFilter === 'only'
                   ? '(no archived work sessions in this domain)'
@@ -14509,6 +15001,11 @@ export class OrcTuiController {
 
           if (sub === 'list' || sub === 'ls') {
             const snap = this.app.sessionTasks.getTree(scope.scopeType, scope.scopeId);
+            const wsTokByTaskId =
+              scope.scopeType === 'work_session'
+                ? this.resolveWorkSessionTokenUsage(scope.scopeId, undefined, true, snap.roots)
+                    .taskTokenUsageById
+                : undefined;
             const lines: string[] = [];
             const walk = (nodes: readonly SessionTaskTreeNode[]) => {
               for (const n of nodes) {
@@ -14519,7 +15016,12 @@ export class OrcTuiController {
                   n.binding || n.workerSessionId || n.roleId
                     ? ` (${formatBinding(n.binding)})`
                     : '';
-                lines.push(`${indent}${n.status.padEnd(11)} ${keyStr}${n.title}${depStr}${bindStr}`);
+                const tok = wsTokByTaskId?.get(n.id);
+                const tokStr =
+                  tok && tok.totalTokens > 0 ? ` · ${formatTokenUsageCompact(tok)}` : '';
+                lines.push(
+                  `${indent}${n.status.padEnd(11)} ${keyStr}${n.title}${depStr}${bindStr}${tokStr}`,
+                );
                 walk(n.children);
               }
             };

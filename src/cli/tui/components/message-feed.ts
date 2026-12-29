@@ -17,7 +17,12 @@ import {
   buildFallbackUserMessageSummary,
   shouldSummarizeMainUserMessage,
 } from '../../../app/user-message-summarizer.js';
-import type { StoredMessage } from '../../../domain/types.js';
+import {
+  formatTokenUsageCompact,
+  normalizeUsageRecord,
+  type StoredMessage,
+  type StoredUsage,
+} from '../../../domain/types.js';
 import {
   buildMarkdownTheme,
   fitWidth,
@@ -61,12 +66,15 @@ export interface AssistantFeedItem {
   livenessNote?: string | undefined;
   suspectedStuck?: boolean | undefined;
   tokens?: number;
+  usage?: StoredUsage;
   durationMs?: number;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
   errorMessage?: string;
   /** Optional live stream reference updated in-place by WorkSessionRunner / MainSessionRunner. */
   readonly liveSource?: WorkSessionLiveStream;
 }
+
+export type FeedAssistantItem = AssistantFeedItem;
 
 export interface FeedTaskRef {
   readonly code: string;
@@ -563,6 +571,7 @@ export class MessageFeedComponent implements Component {
       livenessNote: liveView.stream.livenessNote,
       suspectedStuck: liveView.stream.suspectedStuck,
       ...(liveView.stream.tokens !== undefined ? { tokens: liveView.stream.tokens } : {}),
+      ...(liveView.stream.usage !== undefined ? { usage: liveView.stream.usage } : {}),
       ...(liveView.stream.durationMs !== undefined ? { durationMs: liveView.stream.durationMs } : {}),
       ...(liveView.stream.errorMessage ? { errorMessage: liveView.stream.errorMessage } : {}),
       status: liveView.stream.status,
@@ -815,9 +824,12 @@ export class MessageFeedComponent implements Component {
       const tasks = resolveUserTasks?.(msg);
       this.addUserMessage(msg.content, mode, undefined, undefined, tasks);
     } else if (msg.role === 'assistant') {
+      const normalizedTok = msg.usage ? normalizeUsageRecord(msg.usage).totalTokens : 0;
       const totalTok =
-        msg.usage?.totalTokens ??
-        ((msg.usage?.inputTokens ?? 0) + (msg.usage?.outputTokens ?? 0) || undefined);
+        normalizedTok > 0
+          ? normalizedTok
+          : (msg.usage?.totalTokens ??
+              ((msg.usage?.inputTokens ?? 0) + (msg.usage?.outputTokens ?? 0) || undefined));
       const item: AssistantFeedItem = {
         kind: 'assistant',
         id: this.nextId('hist'),
@@ -828,6 +840,7 @@ export class MessageFeedComponent implements Component {
         planEntries: [],
         warnings: [],
         ...(totalTok ? { tokens: totalTok } : {}),
+        ...(msg.usage ? { usage: msg.usage } : {}),
         status: 'done',
       };
       this.items.push(item);
@@ -1264,6 +1277,7 @@ export class MessageFeedComponent implements Component {
           livenessNote: src.livenessNote,
           suspectedStuck: src.suspectedStuck,
           tokens: src.tokens,
+          usage: src.usage,
           durationMs: src.durationMs,
           status: src.status,
           errorMessage: src.errorMessage,
@@ -1487,7 +1501,21 @@ export class MessageFeedComponent implements Component {
     if (item.status === 'streaming') footerParts.push(palette.warn(t('tui.feed.streaming')));
     if (item.status === 'cancelled') footerParts.push(palette.warn(t('tui.feed.cancelled')));
     if (item.status === 'error') footerParts.push(palette.err(t('tui.feed.failed')));
-    if (item.tokens && item.tokens > 0) footerParts.push(palette.subtle(`${formatTokenCount(item.tokens)} tok`));
+    const normalizedUsage = item.usage ? normalizeUsageRecord(item.usage) : undefined;
+    if (normalizedUsage && normalizedUsage.totalTokens > 0) {
+      const detailedFooter = formatTokenUsageCompact(normalizedUsage, {
+        style: 'labels',
+        includeTotal: true,
+      });
+      const fallbackFooter = `${formatTokenCount(normalizedUsage.totalTokens)} tok`;
+      const chosenTokFooter =
+        detailedFooter && visibleWidth(detailedFooter) + 20 <= width
+          ? detailedFooter
+          : fallbackFooter;
+      footerParts.push(palette.subtle(chosenTokFooter));
+    } else if (item.tokens && item.tokens > 0) {
+      footerParts.push(palette.subtle(`${formatTokenCount(item.tokens)} tok`));
+    }
     if (item.durationMs !== undefined) footerParts.push(palette.subtle(formatDurationMs(item.durationMs)));
     if (footerParts.length > 0) {
       lines.push(

@@ -11,11 +11,13 @@ import {
 import { SKILL_INVOKE_PREFIX } from '../../../adapters/workspace/workspace-inspector.js';
 import { normalizeAutoRoutedSlashCommand } from '../../../domain/orc-command.js';
 import { ROLE_MENTION_NAMES } from '../../../domain/role-mentions.js';
-import type {
-  OutputMode,
-  PermissionMode,
-  ReasoningEffort,
-  SessionHandoffOutcome,
+import {
+  formatTokenUsageCompact,
+  type OutputMode,
+  type PermissionMode,
+  type ReasoningEffort,
+  type SessionHandoffOutcome,
+  type TokenUsageStats,
 } from '../../../domain/types.js';
 import {
   BUILT_IN_COMMAND_NAME_SET,
@@ -484,6 +486,7 @@ export interface ComposerStatus {
   readonly gitBadge?: string;
   readonly sessionTokens: number;
   readonly contextWindow?: number;
+  readonly sessionTokenUsage?: TokenUsageStats;
   readonly lastDurationMs?: number;
   readonly sessionTotalDurationMs?: number;
   readonly contextInjected: boolean;
@@ -928,7 +931,33 @@ export class ComposerDockComponent implements Component, Focusable {
         : '';
     const ctxTag = this.status.contextInjected ? palette.ok('ctx') : palette.subtle('ctx:off');
     const expTag = this.status.expandDetails ? palette.info('full') : palette.subtle('compact');
-    const rightBottom = `${tokPart}${durPart} ${palette.subtle('·')} ${ctxTag} ${palette.subtle('·')} ${expTag}`;
+    const buildRightBottom = (cumTokPart: string): string =>
+      `${tokPart}${cumTokPart}${durPart} ${palette.subtle('·')} ${ctxTag} ${palette.subtle('·')} ${expTag}`;
+    const minLeftReserve = Math.min(visibleWidth(leftBottom), 18);
+    const rightBottomBudget = Math.max(12, safeWidth - 8 - minLeftReserve);
+    let rightBottom = buildRightBottom('');
+    const cumUsage = this.status.sessionTokenUsage;
+    if (cumUsage && cumUsage.totalTokens > 0) {
+      const fullStr = formatTokenUsageCompact(cumUsage, { includeTotal: true });
+      const ultraStr = formatTokenUsageCompact(cumUsage, { ultraCompact: true });
+      const shortTotalStr = formatTokenUsageCompact(cumUsage, {
+        ultraCompact: true,
+        includeTotal: false,
+      });
+      const shortStr = shortTotalStr ? `Σ${shortTotalStr}` : '';
+      const candidates = [fullStr, ultraStr, shortStr].filter(
+        (val, idx, arr) => Boolean(val) && arr.indexOf(val) === idx,
+      );
+      for (const candidate of candidates) {
+        const composed = buildRightBottom(
+          ` ${palette.subtle('·')} ${palette.muted(candidate)}`,
+        );
+        if (visibleWidth(composed) <= rightBottomBudget) {
+          rightBottom = composed;
+          break;
+        }
+      }
+    }
 
     out.push(
       buildEmbeddedBorderLine({

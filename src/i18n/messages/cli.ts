@@ -44,6 +44,7 @@ export const CLI_EN = {
   'cli.col.status': 'Status',
   'cli.col.depends': 'Depends',
   'cli.col.agentModel': 'Agent + Model',
+  'cli.col.tokens': 'Tokens',
   'cli.col.title': 'Title',
 
   // Stream renderer
@@ -136,6 +137,7 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.col.status': '状态',
   'cli.col.depends': '依赖',
   'cli.col.agentModel': '代理 + 模型',
+  'cli.col.tokens': 'Token',
   'cli.col.title': '标题',
 
   // Stream renderer

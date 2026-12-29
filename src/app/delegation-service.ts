@@ -26,6 +26,7 @@ import {
 } from '../domain/output-mode.js';
 import {
   formatBinding,
+  sumHarnessUsages,
   type AgentBinding,
   type PermissionMode,
   type ReasoningEffort,
@@ -45,24 +46,6 @@ function summarizeText(text: string, maxLen = 400): string {
   if (!cleaned) return '';
   if (cleaned.length <= maxLen) return cleaned;
   return `${cleaned.slice(0, maxLen - 3)}...`;
-}
-
-function sumUsage(usages: readonly HarnessUsage[]): HarnessUsage {
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let totalTokens = 0;
-  let turns = 0;
-  let toolCalls = 0;
-  for (const u of usages) {
-    const inTok = u.inputTokens ?? 0;
-    const outTok = u.outputTokens ?? 0;
-    inputTokens += inTok;
-    outputTokens += outTok;
-    totalTokens += u.totalTokens ?? inTok + outTok;
-    turns += u.turns ?? 0;
-    toolCalls += u.toolCalls ?? 0;
-  }
-  return { inputTokens, outputTokens, totalTokens, turns, toolCalls };
 }
 
 function toExternalContextUsage(usage: HarnessUsage): StoredUsage {
@@ -924,7 +907,7 @@ export class DelegationService {
       }
 
       const durationMs = Date.now() - startedAt;
-      const totalUsage = sumUsage(allUsages);
+      const totalUsage = sumHarnessUsages(allUsages);
       const payload: CouncilRunPayload = {
         preset: plan.preset,
         masterLabel: plan.master.bindingLabel,

@@ -29,6 +29,7 @@ import {
   detectEmptyOrInterruptedTurn,
   extractSuggestedSessionTitle,
   isAbortError,
+  mergeLiveHarnessUsage,
   type AgentBinding,
   type OutputMode,
   type PermissionMode,
@@ -203,6 +204,7 @@ export interface WorkSessionLiveStream {
   tokens?: number;
   contextTokens?: number;
   contextWindow?: number;
+  usage?: HarnessUsage;
   durationMs?: number;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
   errorMessage?: string;
@@ -213,6 +215,10 @@ export function applyUsageToLiveStream(
   usage: HarnessUsage | undefined,
 ): void {
   if (!usage) return;
+  const mergedUsage = mergeLiveHarnessUsage(stream.usage, usage);
+  if (mergedUsage) {
+    stream.usage = mergedUsage;
+  }
   const inTok = usage.inputTokens ?? 0;
   const cacheRead = usage.cacheReadTokens ?? 0;
   const cacheWrite = usage.cacheWriteTokens ?? 0;
@@ -1242,6 +1248,7 @@ export class WorkSessionRunner {
             recoveries += 1;
             turnInput = buildPermissionDenialRecoveryPrompt(currentSession, res.deniedPermissions!);
             skipUserPersist = true;
+            delete run.view.stream.usage;
             const notes = run.view.stream.transitionNotes ?? [];
             notes.push({
               afterToolCount: run.view.stream.tools.length,
@@ -1325,6 +1332,7 @@ export class WorkSessionRunner {
         (run.view as { userInput: string }).userInput = nextItem.displayInput ?? nextItem.input;
         run.view.stream.text = '';
         run.view.stream.thinking = '';
+        delete run.view.stream.usage;
         this.emit({
           kind: 'updated',
           workSessionId: run.workSessionId,
