@@ -204,6 +204,27 @@ export {
   type DangerousActionCategory,
 } from './dangerous-actions.js';
 export {
+  buildRedactedPermissionRequestedPayload,
+  createPermissionPolicyHandler,
+  evaluateIpcPluginPermission,
+  MAX_PERMISSION_INPUT_KEYS,
+  MAX_PERMISSION_OPTION_KINDS,
+  MAX_PERMISSION_SUMMARY_CHARS,
+  MAX_SESSION_APPROVAL_ENTRIES,
+  redactPermissionSummary,
+  resolveEffectivePluginToolRequest,
+  SessionApprovalStore,
+  type ApprovalScope,
+  type EffectivePluginToolRequest,
+  type GreyZoneDangerAssessor,
+  type InteractivePermissionPrompt,
+  type IpcPluginPermissionInput,
+  type IpcPluginPermissionResult,
+  type MainReadonlyGuard,
+  type PermissionPolicyOptions,
+  type RedactedPermissionRequestedPayload,
+} from './permission-policy.js';
+export {
   buildSessionWorktreeNames,
   buildWorktreePolicyLines,
   formatWorktreeShortBadge,

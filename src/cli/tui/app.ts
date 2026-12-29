@@ -29,6 +29,7 @@ import {
 } from '../../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer, type IpcContextScope } from '../../adapters/ipc/orc-ipc-server.js';
 import {
+  createIpcGreyZoneDangerAssessor,
   isReadOnlyTaskRunInvocation,
   resolveScopedWorkSessionPermissionMode,
 } from '../../adapters/ipc/ipc-scope-policy.js';
@@ -3732,9 +3733,14 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
+  private clearPermissionApprovals(idOrWorkSessionId?: string): void {
+    this.app.permissionApprovals.clear(idOrWorkSessionId);
+    this.ipcServer?.clearSessionAllowedTiers(idOrWorkSessionId);
+  }
+
   private setPermissionMode(mode: PermissionMode): void {
     this.permissionMode = mode;
-    this.ipcServer?.clearSessionAllowedTiers();
+    this.clearPermissionApprovals();
     this.app.updateUiPreferences({ permissionMode: mode });
     if (this.bindingOverride) {
       this.bindingOverride = {
@@ -4711,7 +4717,7 @@ export class OrcTuiController {
     if (ev.kind === 'cancelled') {
       this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
       this.cancelPendingApprovalsForWorkSession(ev.workSessionId);
-      this.ipcServer?.clearSessionAllowedTiers(ev.workSessionId);
+      this.clearPermissionApprovals(ev.workSessionId);
       this.sessionsDirty = true;
       this.syncWorkingIndicators();
       this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
@@ -4771,8 +4777,8 @@ export class OrcTuiController {
     const finished = ev.event;
     this.notifiedStuckAlertKeyBySessionId.delete(finished.session.id);
     this.cancelPendingApprovalsForWorkSession(finished.session.id);
-    this.ipcServer?.clearSessionAllowedTiers(finished.session.id);
-    this.ipcServer?.clearSessionAllowedTiers(finished.session.transcriptSessionId);
+    this.clearPermissionApprovals(finished.session.id);
+    this.clearPermissionApprovals(finished.session.transcriptSessionId);
     if (this.activeWorkSession?.id === finished.session.id) {
       this.activeWorkSession = finished.session;
     }
@@ -6688,6 +6694,11 @@ export class OrcTuiController {
             return isReadOnlyTaskRunInvocation(this.app, targetId, toolName, args);
           },
           getDangerGuard: () => this.app.getUiPreferences().dangerGuard,
+          assessGreyZoneDanger: createIpcGreyZoneDangerAssessor(this.app, () => ({
+            domainId: this.domain.id,
+            cwd: this.currentCwd(),
+          })),
+          approvalStore: this.app.permissionApprovals,
         });
       }
       const server = this.ipcServer;
@@ -7845,8 +7856,8 @@ export class OrcTuiController {
         reason ? { reason } : undefined,
       );
       this.cancelPendingApprovalsForWorkSession(archived.id);
-      this.ipcServer?.clearSessionAllowedTiers(archived.id);
-      this.ipcServer?.clearSessionAllowedTiers(archived.transcriptSessionId);
+      this.clearPermissionApprovals(archived.id);
+      this.clearPermissionApprovals(archived.transcriptSessionId);
       const wasActive = this.activeWorkSession?.id === archived.id;
       if (wasActive && !this.busy) {
         this.returnToMainSession({ silent: true });
@@ -7895,8 +7906,8 @@ export class OrcTuiController {
     try {
       const res = this.app.workSessionRunner.abortSession(sessionRef);
       this.cancelPendingApprovalsForWorkSession(res.session.id);
-      this.ipcServer?.clearSessionAllowedTiers(res.session.id);
-      this.ipcServer?.clearSessionAllowedTiers(res.session.transcriptSessionId);
+      this.clearPermissionApprovals(res.session.id);
+      this.clearPermissionApprovals(res.session.transcriptSessionId);
       const wasActive = this.activeWorkSession?.id === res.session.id;
       this.feedCacheBySessionId.delete(res.session.transcriptSessionId);
       if (wasActive) {
@@ -7926,8 +7937,8 @@ export class OrcTuiController {
     try {
       const res = this.app.workSessionRunner.pauseOrCancelSession(sessionRef, 'cancel', reason);
       this.cancelPendingApprovalsForWorkSession(res.session.id);
-      this.ipcServer?.clearSessionAllowedTiers(res.session.id);
-      this.ipcServer?.clearSessionAllowedTiers(res.session.transcriptSessionId);
+      this.clearPermissionApprovals(res.session.id);
+      this.clearPermissionApprovals(res.session.transcriptSessionId);
       if (this.activeWorkSession?.id === res.session.id) {
         this.activeWorkSession = res.session;
       }

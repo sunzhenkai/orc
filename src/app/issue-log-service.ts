@@ -375,9 +375,52 @@ function readJsonLines<T>(filePath: string): T[] {
   return items;
 }
 
-function summarizeRunEventPayload(event: RunEventRecord): string {
+export function summarizeRunEventPayload(event: RunEventRecord): string {
   const payload = event.payload;
   if (!payload || typeof payload !== 'object') return '';
+
+  if (event.type === 'permission.requested') {
+    const reqId = typeof payload['requestId'] === 'string' ? payload['requestId'].trim() : '';
+    const toolName = typeof payload['toolName'] === 'string' ? payload['toolName'].trim() : '';
+    const toolKind = typeof payload['toolKind'] === 'string' ? payload['toolKind'].trim() : '';
+    const detail =
+      (typeof payload['commandSummary'] === 'string' && payload['commandSummary'].trim()) ||
+      (typeof payload['title'] === 'string' && payload['title'].trim()) ||
+      '';
+    const inputKeys = Array.isArray(payload['inputKeys'])
+      ? payload['inputKeys']
+          .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+          .slice(0, 6)
+      : [];
+    const parts: string[] = [];
+    if (reqId) parts.push(`[${reqId}]`);
+    if (toolName) parts.push(toolKind ? `${toolName}(${toolKind})` : toolName);
+    if (detail) parts.push(detail);
+    if (inputKeys.length > 0) parts.push(`keys=${inputKeys.join(',')}`);
+    if (parts.length > 0) {
+      return clipText(redactSensitiveText(parts.join(' ').replace(/\s+/gu, ' ')), 160);
+    }
+  }
+
+  if (event.type === 'permission.resolved') {
+    const reqId = typeof payload['requestId'] === 'string' ? payload['requestId'].trim() : '';
+    const decision =
+      payload['decision'] && typeof payload['decision'] === 'object'
+        ? (payload['decision'] as Record<string, unknown>)
+        : undefined;
+    const outcome =
+      typeof decision?.['outcome'] === 'string' ? decision['outcome'].trim() : '';
+    const reason =
+      typeof decision?.['reason'] === 'string' ? decision['reason'].trim() : '';
+    if (reqId || outcome || reason) {
+      const parts: string[] = [];
+      if (reqId) parts.push(`[${reqId}]`);
+      if (outcome) parts.push(outcome);
+      if (reason) parts.push(`(${reason})`);
+      return clipText(redactSensitiveText(parts.join(' ').replace(/\s+/gu, ' ')), 160);
+    }
+  }
+
   const msg = payload['message'] ?? payload['error'] ?? payload['toolName'] ?? payload['name'] ?? payload['text'];
   if (typeof msg === 'string' && msg.trim()) {
     return clipText(redactSensitiveText(msg.replace(/\s+/gu, ' ')), 160);

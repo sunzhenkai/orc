@@ -6,14 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type { HarnessToolResult, PermissionRequest } from 'harnix';
 import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
+import { isReadOnlyOrcSlashCommand } from '../../domain/orc-command.js';
 import {
-  MAIN_ALLOWED_CONTROL_PLUGINS,
-  isReadOnlyOrcPluginInvocation,
-  isReadOnlyOrcSlashCommand,
-} from '../../domain/orc-command.js';
-import {
-  assessDangerousAction,
-  formatDangerousInferredKind,
+  evaluateIpcPluginPermission,
+  SessionApprovalStore,
+  type DangerousActionAssessment,
 } from '../../domain/types.js';
 import type { AgentPluginRegistry } from '../../plugins/registry.js';
 import type { AgentPluginContext, RegisteredPluginTool } from '../../plugins/types.js';
@@ -32,6 +29,12 @@ export interface IpcContextScope {
   readonly taskKey?: string;
 }
 
+export type IpcGreyZoneDangerAssessor = (
+  request: PermissionRequest,
+  scope: IpcContextScope | undefined,
+  signal: AbortSignal,
+) => Promise<DangerousActionAssessment | undefined>;
+
 export interface OrcIpcServerOptions {
   readonly registry: AgentPluginRegistry;
   readonly getContext: (scope?: IpcContextScope) => AgentPluginContext;
@@ -43,6 +46,8 @@ export interface OrcIpcServerOptions {
     scope?: IpcContextScope,
   ) => boolean;
   readonly getDangerGuard?: () => boolean;
+  readonly assessGreyZoneDanger?: IpcGreyZoneDangerAssessor;
+  readonly approvalStore?: SessionApprovalStore;
 }
 
 function readHeader(req: http.IncomingMessage, name: string): string | undefined {
@@ -93,12 +98,6 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return parsed as Record<string, unknown>;
 }
 
-interface AllowedTierEntry {
-  readonly scopeKey: string;
-  readonly workSessionId?: string;
-  readonly sessionId?: string;
-}
-
 /**
  * Per-process loopback IPC control server (127.0.0.1 ephemeral port + random bearer token).
  * Exposes the live AgentPluginRegistry and OrcProcessControlPort to external ACP agents
@@ -112,10 +111,11 @@ export class OrcIpcServer {
   private closed = false;
   private closePromise: Promise<void> | undefined;
   private startPromise: Promise<string> | undefined;
-  private readonly sessionAllowedTiers = new Map<string, AllowedTierEntry>();
+  private readonly approvalStore: SessionApprovalStore;
 
   constructor(private readonly options: OrcIpcServerOptions) {
     this.token = crypto.randomBytes(24).toString('hex');
+    this.approvalStore = options.approvalStore ?? new SessionApprovalStore();
   }
 
   get url(): string | undefined {
@@ -127,24 +127,11 @@ export class OrcIpcServer {
   }
 
   /**
-   * Clears cached side-effect tier approvals matching either `workSessionId` OR `sessionId`
+   * Clears cached `ask`-mode approvals matching either `workSessionId` OR `sessionId`
    * (or clears all cached approvals when omitted).
    */
   clearSessionAllowedTiers(idOrWorkSessionId?: string): void {
-    if (!idOrWorkSessionId) {
-      this.sessionAllowedTiers.clear();
-      return;
-    }
-    const prefix = `${idOrWorkSessionId}:`;
-    for (const [key, entry] of this.sessionAllowedTiers.entries()) {
-      if (
-        key.startsWith(prefix) ||
-        entry.workSessionId === idOrWorkSessionId ||
-        entry.sessionId === idOrWorkSessionId
-      ) {
-        this.sessionAllowedTiers.delete(key);
-      }
-    }
+    this.approvalStore.clear(idOrWorkSessionId);
   }
 
   async start(): Promise<string> {
@@ -282,117 +269,50 @@ export class OrcIpcServer {
     args: Record<string, unknown>,
     ctx: AgentPluginContext,
     scope?: IpcContextScope,
+    signal?: AbortSignal,
   ): Promise<{ allowed: boolean; reason?: string }> {
-    const isReadonlyExec =
-      (tool.name === 'orc_exec_command' &&
-        typeof args['command'] === 'string' &&
-        (ctx.processControl?.isReadOnlyCommand?.(args['command']) ??
-          isReadOnlyOrcSlashCommand(args['command']))) ||
-      isReadOnlyOrcPluginInvocation(tool.name, args) ||
-      Boolean(this.options.isReadOnlyPluginInvocation?.(tool.name, args, scope));
-
-    if (tool.tier === 'readonly' || tool.tier === 'tracking' || isReadonlyExec) {
-      return { allowed: true };
-    }
-
-    const permReq: PermissionRequest = {
-      requestId: `ipc_${crypto.randomUUID().slice(0, 8)}`,
-      toolName: tool.name,
-      toolKind: 'execute',
-      title:
-        tool.name === 'orc_exec_command' && typeof args['command'] === 'string'
-          ? `orc ${args['command']}`
-          : tool.name,
-      input: args,
-    };
-
-    // Main pre-execution readonly guard: intercept mutating side_effect tools BEFORE execution
-    if (
-      ctx.mainReadonlyGuard &&
-      tool.tier === 'side_effect' &&
-      !MAIN_ALLOWED_CONTROL_PLUGINS.has(tool.name)
-    ) {
-      ctx.mainReadonlyGuard.onWriteAttempt(permReq, `plugin:${tool.name}`);
-      return {
-        allowed: false,
-        reason: 'main_session_offload_triggered',
-      };
-    }
-
-    if (ctx.permissionMode === 'readonly') {
-      return {
-        allowed: false,
-        reason: `Tool '${tool.name}' is blocked in readonly permission mode.`,
-      };
-    }
-
-    if (
-      tool.tier === 'side_effect' &&
-      !(ctx.mode === 'main' && MAIN_ALLOWED_CONTROL_PLUGINS.has(tool.name)) &&
-      this.options.isWorkspaceReadOnly?.(scope)
-    ) {
-      return {
-        allowed: false,
-        reason: `Tool '${tool.name}' is blocked by the work session read-only phase gate.`,
-      };
-    }
-
-    const dangerGuardEnabled = this.options.getDangerGuard ? this.options.getDangerGuard() : true;
-    if (dangerGuardEnabled && tool.tier === 'side_effect') {
-      const danger = assessDangerousAction(permReq);
-      if (danger) {
-        const ask = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
-        if (!ask) {
-          return {
-            allowed: false,
-            reason: 'dangerous_action_requires_confirmation',
-          };
-        }
-        const outcome = await ask(permReq, formatDangerousInferredKind(danger.category));
-        if (outcome === 'allow_once' || outcome === 'allow_kind') {
-          return { allowed: true };
-        }
-        return { allowed: false, reason: `User denied dangerous tool '${tool.name}'.` };
-      }
-    }
-
-    if (tool.tier === 'orchestrator_plan') {
-      return { allowed: true };
-    }
-
-    if (ctx.permissionMode === 'auto') {
-      return { allowed: true };
-    }
-
-    // tier === 'side_effect' && permissionMode === 'ask': isolated per workSessionId or sessionId
     const workSessionId = scope?.workSessionId ?? ctx.workSessionId;
     const sessionId = scope?.sessionId ?? ctx.sessionId;
-    const tierScopeKey = `${workSessionId ?? sessionId ?? 'global'}:${tool.tier}`;
-    if (this.sessionAllowedTiers.has(tierScopeKey)) {
-      return { allowed: true };
-    }
-
     const ask = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
-    if (!ask) {
-      return {
-        allowed: false,
-        reason: `Tool '${tool.name}' requires interactive approval in ask mode.`,
-      };
-    }
+    const dangerGuardEnabled = this.options.getDangerGuard ? this.options.getDangerGuard() : true;
 
-    const outcome = await ask(permReq, 'orc_control');
-    if (outcome === 'allow_kind') {
-      this.sessionAllowedTiers.set(tierScopeKey, {
-        scopeKey: tierScopeKey,
-        ...(workSessionId ? { workSessionId } : {}),
-        ...(sessionId ? { sessionId } : {}),
-      });
-      return { allowed: true };
-    }
-    if (outcome === 'allow_once') {
-      return { allowed: true };
-    }
-    return { allowed: false, reason: `User denied '${tool.name}'.` };
+    const decision = await evaluateIpcPluginPermission(
+      {
+        toolName: tool.name,
+        toolTier: tool.tier,
+        args,
+        permissionMode: ctx.permissionMode,
+        agentMode: ctx.mode,
+        ...(ctx.mainReadonlyGuard ? { mainReadonlyGuard: ctx.mainReadonlyGuard } : {}),
+        isWorkspaceReadOnly: Boolean(this.options.isWorkspaceReadOnly?.(scope)),
+        dangerGuard: dangerGuardEnabled,
+        ...(this.options.assessGreyZoneDanger
+          ? {
+              assessGreyZoneDanger: (permReq, permSignal) =>
+                this.options.assessGreyZoneDanger!(permReq, scope, permSignal),
+            }
+          : {}),
+        isReadOnlySlashCommand: (cmd) =>
+          ctx.processControl?.isReadOnlyCommand?.(cmd) ?? isReadOnlyOrcSlashCommand(cmd),
+        ...(this.options.isReadOnlyPluginInvocation
+          ? {
+              isReadOnlyPluginInvocation: (toolName, toolArgs) =>
+                Boolean(this.options.isReadOnlyPluginInvocation?.(toolName, toolArgs, scope)),
+            }
+          : {}),
+        approvalStore: this.approvalStore,
+        approvalScope: {
+          ...(workSessionId ? { workSessionId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+        },
+        ...(ask ? { onAsk: ask } : {}),
+      },
+      signal,
+    );
+
+    return decision.allowed
+      ? { allowed: true }
+      : { allowed: false, ...(decision.reason ? { reason: decision.reason } : {}) };
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -452,24 +372,26 @@ export class OrcIpcServer {
           return;
         }
 
-        const decision = await this.checkPermission(tool, toolArgs, ctx, scope);
-        if (!decision.allowed) {
-          this.sendJson(res, 200, {
-            ok: true,
-            result: {
-              content: decision.reason ?? `Tool '${toolName}' denied.`,
-              isError: true,
-            } satisfies HarnessToolResult,
-          });
-          return;
-        }
-
         const ac = new AbortController();
         const onClientClose = () => {
           if (!res.writableEnded) ac.abort();
         };
         res.once('close', onClientClose);
         try {
+          const decision = await this.checkPermission(tool, toolArgs, ctx, scope, ac.signal);
+          if (!decision.allowed) {
+            if (!res.writableEnded) {
+              this.sendJson(res, 200, {
+                ok: true,
+                result: {
+                  content: decision.reason ?? `Tool '${toolName}' denied.`,
+                  isError: true,
+                } satisfies HarnessToolResult,
+              });
+            }
+            return;
+          }
+
           const result = await tool.execute(toolArgs, {
             runId: `ipc_${crypto.randomUUID().slice(0, 8)}`,
             sessionId: ctx.sessionId,
@@ -498,17 +420,25 @@ export class OrcIpcServer {
           this.sendJson(res, 403, { ok: false, error: 'orc_exec_command not available in current mode' });
           return;
         }
-        const decision = await this.checkPermission(execTool, { command }, ctx, scope);
-        if (!decision.allowed) {
-          this.sendJson(res, 403, { ok: false, error: decision.reason ?? 'Permission denied' });
-          return;
-        }
         const ac = new AbortController();
         const onClientClose = () => {
           if (!res.writableEnded) ac.abort();
         };
         res.once('close', onClientClose);
         try {
+          const decision = await this.checkPermission(
+            execTool,
+            { command },
+            ctx,
+            scope,
+            ac.signal,
+          );
+          if (!decision.allowed) {
+            if (!res.writableEnded) {
+              this.sendJson(res, 403, { ok: false, error: decision.reason ?? 'Permission denied' });
+            }
+            return;
+          }
           const result = await execTool.execute(
             { command },
             { runId: `ctl_${crypto.randomUUID().slice(0, 8)}`, sessionId: ctx.sessionId, signal: ac.signal },

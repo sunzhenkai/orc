@@ -5,7 +5,6 @@ import type {
   InteractivePermissionPrompt,
   MainReadonlyGuard,
 } from '../adapters/harnix/bridge.js';
-import { extractShellCommandFromRequest } from '../domain/readonly-shell.js';
 import { isReadOnlyTaskRunForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
@@ -17,15 +16,18 @@ import {
 import {
   buildAcpShapeGuardrailUnlockedDirective,
   buildAcpTurnPhaseGateDirective,
+  buildRedactedPermissionRequestedPayload,
   DEFAULT_UI_PREFERENCES,
   isWorkSessionWorkspaceWriteGated,
   normalizePermissionMode,
+  redactPermissionSummary,
   resolveEffectivePhaseGate,
   type AgentBinding,
   type Domain,
   type PermissionMode,
   type ReasoningEffort,
   type Session,
+  type SessionApprovalStore,
   type StoredMessage,
   type UiPreferences,
   type WorkSessionPhaseGate,
@@ -39,7 +41,7 @@ import type { ActiveTurnHookRegistry, ActiveTurnHooks } from './active-turn-hook
 import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
-import { redactSensitiveText, type IssueLogService } from './issue-log-service.js';
+import type { IssueLogService } from './issue-log-service.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
 
@@ -77,14 +79,6 @@ export interface SendMessageOptions {
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
-}
-
-function permissionSummary(text: string): string {
-  const clean = redactSensitiveText(text)
-    .replace(/((?:token|secret|password|passwd|api[_-]?key)(?:\s*[:=]\s*|\s+))(?:"[^"]*"|'[^']*'|\S+)/giu, '$1[REDACTED]')
-    .replace(/\s+/gu, ' ')
-    .trim();
-  return clean.length > 160 ? clean.slice(0, 159) + '…' : clean;
 }
 
 export interface DeniedPermissionRecord {
@@ -152,6 +146,7 @@ export class ChatService {
     private readonly turnHookRegistry?: ActiveTurnHookRegistry,
     private readonly decisions?: DecisionService,
     private readonly issueLog?: IssueLogService,
+    private readonly approvalStore?: SessionApprovalStore,
   ) {}
 
   createMainSession(options?: {
@@ -520,6 +515,7 @@ export class ChatService {
         ...(options.taskKey ? { concurrencyLane: 'worker' as const } : {}),
         sessionId: session.id,
         ...(effectiveAcpSessionId ? { acpSessionId: effectiveAcpSessionId } : {}),
+        agentMode: effectiveAgentMode,
         cwd: effectiveCwd,
         input: effectiveModelInput,
         ...(systemPrompt ? { systemPrompt } : {}),
@@ -577,6 +573,11 @@ export class ChatService {
               },
             }
           : {}),
+        ...(this.approvalStore ? { approvalStore: this.approvalStore } : {}),
+        approvalScope: {
+          sessionId: session.id,
+          ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+        },
         ...(options.mcpServers && options.mcpServers.length > 0
           ? { mcpServers: options.mcpServers }
           : {}),
@@ -605,7 +606,7 @@ export class ChatService {
               toolMetaById.set(event.toolCallId, {
                 requestId: event.toolCallId,
                 toolName: event.toolName,
-                ...(event.title ? { toolTitle: permissionSummary(event.title) } : {}),
+                ...(event.title ? { toolTitle: redactPermissionSummary(event.title) } : {}),
               });
             }
             recentToolLabels.push(label);
@@ -615,13 +616,25 @@ export class ChatService {
             activeTools.delete(event.toolCallId);
           } else if (event.type === 'permission.requested') {
             const { request } = event;
-            const command = extractShellCommandFromRequest(request);
+            const redactedPayload = buildRedactedPermissionRequestedPayload(request, {
+              ...(event.runId ? { runId: event.runId } : {}),
+              ...(event.timestamp ? { timestamp: event.timestamp } : {}),
+            });
             toolMetaById.set(request.requestId, {
               requestId: request.requestId,
               toolName: request.toolName,
-              ...(request.title ? { toolTitle: permissionSummary(request.title) } : {}),
-              ...(command ? { commandSummary: permissionSummary(command) } : {}),
+              ...(redactedPayload.title ? { toolTitle: redactedPayload.title } : {}),
+              ...(redactedPayload.commandSummary
+                ? { commandSummary: redactedPayload.commandSummary }
+                : {}),
             });
+            if (this.store.getSession(session.id)) {
+              this.store.appendRunEvent(
+                run.id,
+                'permission.requested',
+                redactedPayload as unknown as Record<string, unknown>,
+              );
+            }
           } else if (event.type === 'permission.resolved' && event.decision.outcome === 'deny') {
             const meta = toolMetaById.get(event.requestId);
             deniedPermissions.push({

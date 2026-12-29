@@ -11,6 +11,7 @@ import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import { OrcIpcServer, type IpcContextScope } from '../adapters/ipc/orc-ipc-server.js';
 import {
+  createIpcGreyZoneDangerAssessor,
   isReadOnlyTaskRunInvocation,
   isWorkSessionWriteGated,
   resolveScopedWorkSessionPermissionMode,
@@ -312,6 +313,11 @@ async function withCliIpcServer<T>(
       return isReadOnlyTaskRunInvocation(app, targetId, toolName, args);
     },
     getDangerGuard: () => app.getUiPreferences().dangerGuard,
+    assessGreyZoneDanger: createIpcGreyZoneDangerAssessor(app, () => ({
+      domainId: fallbackDomain.id,
+      cwd: fallbackDomain.defaultCwd ?? process.cwd(),
+    })),
+    approvalStore: app.permissionApprovals,
   });
 
   const buildWorkSessionMcpBridge = (ws: WorkSession) => {

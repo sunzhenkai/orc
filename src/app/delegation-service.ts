@@ -29,6 +29,7 @@ import {
   type AgentBinding,
   type PermissionMode,
   type ReasoningEffort,
+  type SessionApprovalStore,
   type UiPreferences,
 } from '../domain/types.js';
 
@@ -168,6 +169,7 @@ interface ActiveBackgroundJob {
 export interface DelegationServiceOptions {
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
+  readonly approvalStore?: SessionApprovalStore;
 }
 
 export class DelegationService {
@@ -175,6 +177,7 @@ export class DelegationService {
   private readonly activeHeartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
+  private readonly approvalStore?: SessionApprovalStore;
 
   constructor(
     private readonly store: SqliteStore,
@@ -187,6 +190,9 @@ export class DelegationService {
     this.instanceToken =
       options.instanceToken ?? `dlginst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+    if (options.approvalStore) {
+      this.approvalStore = options.approvalStore;
+    }
     // Safely reclaim only dead-PID / expired / unowned delegations without disturbing live sibling processes
     this.store.recoverStaleRoleDelegations({
       selfOwnerToken: this.instanceToken,
@@ -406,6 +412,11 @@ export class DelegationService {
             : {}),
           reasoningEffort: resolved.effectiveReasoningEffort,
           dangerGuard: this.resolveDangerGuard(),
+          ...(this.approvalStore ? { approvalStore: this.approvalStore } : {}),
+          approvalScope: {
+            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+            sessionId: options.persistToSessionId ?? options.parentSessionId ?? ephemeralSessionId,
+          },
           ...(options.isWorkspaceReadOnly
             ? { isWorkspaceReadOnly: options.isWorkspaceReadOnly }
             : {}),

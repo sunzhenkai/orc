@@ -12,7 +12,7 @@ import {
   type SessionTask,
   type WorkSession,
 } from '../../domain/types.js';
-import type { IpcContextScope } from './orc-ipc-server.js';
+import type { IpcContextScope, IpcGreyZoneDangerAssessor } from './orc-ipc-server.js';
 
 export function isWorkSessionWriteGatedForStore(
   store: SqliteStore,
@@ -217,4 +217,48 @@ export function isReadOnlyTaskRunInvocation(
   args?: Record<string, unknown>,
 ): boolean {
   return isReadOnlyTaskRunForStore(app.store, workSessionId, toolName, args);
+}
+
+/**
+ * Wires `DecisionService.decideDangerGuard` as a tighten-only grey-zone safety auditor
+ * for `OrcIpcServer` calls, resolving scoped domain/workSession/session context cleanly.
+ */
+export function createIpcGreyZoneDangerAssessor(
+  app: OrcApp,
+  getFallbackContext: () => { readonly domainId: string; readonly cwd: string },
+): IpcGreyZoneDangerAssessor {
+  return async (permReq, scope, permSignal) => {
+    const scopedWs = scope?.workSessionId
+      ? app.store.getWorkSessionById(scope.workSessionId)
+      : scope?.sessionCode
+        ? app.store.getWorkSessionByRef(scope.sessionCode)
+        : undefined;
+    const scopedSession = scope?.sessionId
+      ? app.store.getSession(scope.sessionId)
+      : scopedWs
+        ? app.store.getSession(scopedWs.transcriptSessionId)
+        : undefined;
+    const fallback = getFallbackContext();
+    const domainId = scopedWs?.domainId ?? scopedSession?.domainId ?? fallback.domainId;
+    const cwd = scopedWs?.cwd ?? scopedSession?.cwd ?? fallback.cwd;
+    const outcome = await app.decisions.decideDangerGuard(
+      { request: permReq },
+      {
+        domainId,
+        ...(scopedWs ? { workSessionId: scopedWs.id } : {}),
+        ...(scopedSession ? { sessionId: scopedSession.id } : {}),
+        cwd,
+        ...(scopedSession?.binding ? { sessionBinding: scopedSession.binding } : {}),
+        signal: permSignal,
+      },
+    );
+    if (outcome.result.dangerous && outcome.result.category) {
+      return {
+        category: outcome.result.category,
+        reasonKey: 'danger.reason.decisionGreyZone',
+        matched: outcome.result.reason,
+      };
+    }
+    return undefined;
+  };
 }
