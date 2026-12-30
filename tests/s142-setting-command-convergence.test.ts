@@ -137,8 +137,8 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       subcommand: 'show',
     });
 
-    // All 10 converged commands
-    for (const cmd of SETTING_CONVERGED_COMMANDS) {
+    // All converged commands (8 hidden) + top-level role/preset still callable via $setting
+    for (const cmd of [...SETTING_CONVERGED_COMMANDS, 'role', 'preset'] as const) {
       const resolved = resolveSettingCommand(cmd);
       expect(resolved).toEqual({
         kind: 'delegate',
@@ -316,11 +316,27 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
   it('maintains catalog, parity table, aliases, and known-command sets consistently', () => {
     const slashNames = new Set(ORC_SLASH_COMMANDS.map((c) => c.name));
     expect(slashNames.has('setting')).toBe(true);
+    expect(slashNames.has('preset')).toBe(true);
+    expect(slashNames.has('role')).toBe(true);
     for (const cmd of SETTING_CONVERGED_COMMANDS) {
       expect(slashNames.has(cmd), `converged command should be omitted from top-level: ${cmd}`).toBe(
         false,
       );
     }
+
+    const presetEntry = COMMAND_PARITY_TABLE.find((c) => c.name === 'preset');
+    expect(presetEntry).toBeDefined();
+    expect(presetEntry?.surface).toBe('tui_and_repl');
+    expect(presetEntry?.aliases).toEqual(['presets']);
+    expect(COMMAND_ALIASES['presets']).toBe('preset');
+    expect(COMMAND_ALIASES['preset']).toBeUndefined();
+
+    const roleEntry = COMMAND_PARITY_TABLE.find((c) => c.name === 'role');
+    expect(roleEntry).toBeDefined();
+    expect(roleEntry?.surface).toBe('tui_and_repl');
+    expect(roleEntry?.aliases).toEqual(['roles']);
+    expect(COMMAND_ALIASES['roles']).toBe('role');
+    expect(COMMAND_ALIASES['role']).toBeUndefined();
 
     const settingEntry = COMMAND_PARITY_TABLE.find((c) => c.name === 'setting');
     expect(settingEntry).toBeDefined();
@@ -334,10 +350,12 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
     const expectedKnown = [
       'setting',
       'settings',
+      'role',
+      'roles',
+      'preset',
+      'presets',
       ...SETTING_CONVERGED_COMMANDS,
       'perm',
-      'roles',
-      'presets',
       'senv',
     ];
     for (const name of expectedKnown) {
@@ -362,16 +380,28 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       agentPresets: [{ id: 'fast', summary: 'native:openai@gpt-4o-mini', active: true }],
     };
 
-    // Main scope: includes setting, excludes all 10 converged commands
+    // Main scope: includes setting, preset, role; excludes all 8 converged commands
     const mainAc = new OrcAutocompleteProvider(baseSources);
     const mainSugg = await mainAc.getSuggestions(['$'], 0, 1, { signal });
     const mainNames = (mainSugg?.items ?? []).map((i) => i.value);
     expect(mainNames).toContain('setting');
+    expect(mainNames).toContain('preset');
+    expect(mainNames).toContain('role');
     for (const cmd of SETTING_CONVERGED_COMMANDS) {
       expect(mainNames).not.toContain(cmd);
     }
 
-    // Inbox scope: includes setting, excludes all 10 converged commands
+    // Direct top-level $role/$roles and $preset/$presets argument completions work
+    const directRoleSugg = await mainAc.getSuggestions(['$role '], 0, 6, { signal });
+    expect((directRoleSugg?.items ?? []).map((i) => i.value)).toContain('list');
+    const directRolesAliasSugg = await mainAc.getSuggestions(['$roles '], 0, 7, { signal });
+    expect((directRolesAliasSugg?.items ?? []).map((i) => i.value)).toContain('list');
+    const directPresetSugg = await mainAc.getSuggestions(['$preset '], 0, 8, { signal });
+    expect((directPresetSugg?.items ?? []).map((i) => i.value)).toContain('use fast');
+    const directPresetsAliasSugg = await mainAc.getSuggestions(['$presets '], 0, 9, { signal });
+    expect((directPresetsAliasSugg?.items ?? []).map((i) => i.value)).toContain('use fast');
+
+    // Inbox scope: includes setting, excludes all 8 converged commands
     const inboxAc = new OrcAutocompleteProvider({ ...baseSources, scope: 'inbox' });
     const inboxSugg = await inboxAc.getSuggestions(['$'], 0, 1, { signal });
     const inboxNames = (inboxSugg?.items ?? []).map((i) => i.value);
@@ -694,6 +724,26 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
         const unknown = await sendAndReadDelta('$setting unknown');
         expect(unknown).toContain("Unknown setting 'unknown'");
 
+        // Plain REPL $help lists top-level $preset and $role plus setting compat note
+        const helpOut = await sendAndReadDelta('$help');
+        expect(helpOut).toContain('$preset');
+        expect(helpOut).toContain('$role');
+        expect(helpOut).toContain('$setting');
+
+        // Both top-level ($role/$roles/$preset/$presets) and $setting role/preset work in Plain REPL
+        const topRoleList = await sendAndReadDelta('$role list');
+        expect(topRoleList).toMatch(/explorer|orchestrator/i);
+        const aliasRolesList = await sendAndReadDelta('$roles list');
+        expect(aliasRolesList).toMatch(/explorer|orchestrator/i);
+        const settingRoleList = await sendAndReadDelta('$setting role list');
+        expect(settingRoleList).toMatch(/explorer|orchestrator/i);
+        const topPresetList = await sendAndReadDelta('$preset list');
+        expect(topPresetList).toMatch(/preset/i);
+        const aliasPresetsList = await sendAndReadDelta('$presets list');
+        expect(aliasPresetsList).toMatch(/preset/i);
+        const settingPresetList = await sendAndReadDelta('$setting preset list');
+        expect(settingPresetList).toMatch(/preset/i);
+
         // Hidden legacy compatibility
         const legacyOut = await sendAndReadDelta('$output standard');
         expect(legacyOut).toMatch(/standard/i);
@@ -781,6 +831,8 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
           .split('\n')
           .filter((line) => /^\s+\$[a-z]+/u.test(line));
         expect(mainHelpLines.some((l) => /^\s+\$setting(\s|$)/u.test(l))).toBe(true);
+        expect(mainHelpLines.some((l) => /^\s+\$preset(\s|$)/u.test(l))).toBe(true);
+        expect(mainHelpLines.some((l) => /^\s+\$role(\s|$)/u.test(l))).toBe(true);
         for (const converged of SETTING_CONVERGED_COMMANDS) {
           expect(
             mainHelpLines.some((l) => new RegExp(`^\\s+\\$${converged}(?:\\s|$)`, 'u').test(l)),

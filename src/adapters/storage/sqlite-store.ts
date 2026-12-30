@@ -1670,6 +1670,8 @@ export interface SqliteStoreOptions {
 export class SqliteStore {
   readonly db: DatabaseSync;
   readonly dbPath: string;
+  private inWriteTransaction = false;
+  private savepointSeq = 0;
   private readonly runEventsRetentionDays: number;
   private readonly runEventsMaxRows: number;
   private readonly decisionLogsRetentionDays: number;
@@ -1705,8 +1707,8 @@ export class SqliteStore {
 
     this.db.exec('PRAGMA foreign_keys = ON;');
     if (this.dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
+      this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec('PRAGMA synchronous = NORMAL;');
       this.db.exec('PRAGMA temp_store = MEMORY;');
       this.db.exec('PRAGMA cache_size = -16384;');
@@ -3632,7 +3634,53 @@ export class SqliteStore {
     }
   }
 
-  deleteSessionTask(id: string): boolean {
+  isInWriteTransaction(): boolean {
+    return this.inWriteTransaction;
+  }
+
+  /**
+   * Executes `fn` inside a short SQLite `BEGIN IMMEDIATE` write transaction.
+   * When already inside an outer write transaction, uses a `SAVEPOINT` so inner
+   * helpers participate cleanly without hitting SQLite's nested-transaction error.
+   */
+  runInWriteTransaction<T>(fn: () => T): T {
+    if (this.inWriteTransaction) {
+      const sp = `sp_orc_${++this.savepointSeq}`;
+      this.db.exec(`SAVEPOINT ${sp};`);
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp};`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp};`);
+        } catch {
+          // Ignore secondary savepoint cleanup errors
+        }
+        throw err;
+      }
+    }
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    this.inWriteTransaction = true;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore secondary rollback errors
+      }
+      throw err;
+    } finally {
+      this.inWriteTransaction = false;
+    }
+  }
+
+  deleteSessionTaskInternal(id: string): boolean {
     const existing = this.getSessionTaskById(id);
     if (!existing) return false;
     // Collect any descendant worker sessions before cascading delete
@@ -3654,43 +3702,44 @@ export class SqliteStore {
         .map((t) => t.workerSessionId!),
     );
 
-    this.db.exec('BEGIN;');
-    try {
-      const res = this.db.prepare('DELETE FROM session_tasks WHERE id = ?').run(id);
-      for (const sid of workerSessionIds) {
-        this.deleteSessionIfUnreferenced(sid);
-      }
-      this.db.exec('COMMIT;');
-      return Number(res.changes) > 0;
-    } catch (err) {
-      this.db.exec('ROLLBACK;');
-      throw err;
+    const res = this.db.prepare('DELETE FROM session_tasks WHERE id = ?').run(id);
+    for (const sid of workerSessionIds) {
+      this.deleteSessionIfUnreferenced(sid);
     }
+    return Number(res.changes) > 0;
   }
 
-  deleteSessionTasksForScope(scopeType: SessionTaskScopeType, scopeId: string): void {
+  deleteSessionTask(id: string): boolean {
+    if (this.inWriteTransaction) {
+      return this.deleteSessionTaskInternal(id);
+    }
+    return this.runInWriteTransaction(() => this.deleteSessionTaskInternal(id));
+  }
+
+  deleteSessionTasksForScopeInternal(scopeType: SessionTaskScopeType, scopeId: string): void {
     const rows = this.db
       .prepare(
         'SELECT worker_session_id FROM session_tasks WHERE scope_type = ? AND scope_id = ? AND worker_session_id IS NOT NULL',
       )
       .all(scopeType, scopeId) as Array<{ worker_session_id: string }>;
     const workerSessionIds = new Set(rows.map((row) => row.worker_session_id));
-    this.db.exec('BEGIN;');
-    try {
-      this.db
-        .prepare('DELETE FROM session_tasks WHERE scope_type = ? AND scope_id = ?')
-        .run(scopeType, scopeId);
-      for (const sid of workerSessionIds) {
-        this.deleteSessionIfUnreferenced(sid);
-      }
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      this.db.exec('ROLLBACK;');
-      throw err;
+    this.db
+      .prepare('DELETE FROM session_tasks WHERE scope_type = ? AND scope_id = ?')
+      .run(scopeType, scopeId);
+    for (const sid of workerSessionIds) {
+      this.deleteSessionIfUnreferenced(sid);
     }
   }
 
-  replaceSessionTasksForScope(
+  deleteSessionTasksForScope(scopeType: SessionTaskScopeType, scopeId: string): void {
+    if (this.inWriteTransaction) {
+      this.deleteSessionTasksForScopeInternal(scopeType, scopeId);
+      return;
+    }
+    this.runInWriteTransaction(() => this.deleteSessionTasksForScopeInternal(scopeType, scopeId));
+  }
+
+  replaceSessionTasksForScopeInternal(
     scopeType: SessionTaskScopeType,
     scopeId: string,
     items: readonly {
@@ -3722,54 +3771,79 @@ export class SqliteStore {
       .all(scopeType, scopeId) as Array<{ worker_session_id: string }>;
     const oldWorkerIds = new Set(oldWorkers.map((row) => row.worker_session_id));
 
-    this.db.exec('BEGIN;');
-    try {
-      this.db
-        .prepare('DELETE FROM session_tasks WHERE scope_type = ? AND scope_id = ?')
-        .run(scopeType, scopeId);
-      for (const sid of oldWorkerIds) {
-        this.deleteSessionIfUnreferenced(sid);
-      }
-      const insert = this.db.prepare(`
-        INSERT INTO session_tasks (
-          id, scope_type, scope_id, key, parent_id, position,
-          step_id, origin, task_kind, priority, proposed_by_task_id,
-          title, objective, acceptance,
-          depends_on_json, role_id, binding_json, reuse_worker_from_task_key, status, note, artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
-      `);
-      for (const item of items) {
-        insert.run(
-          item.id,
-          scopeType,
-          scopeId,
-          item.key?.trim() || null,
-          item.parentId ?? null,
-          item.position,
-          item.stepId?.trim() || null,
-          item.origin ?? 'planned',
-          item.taskKind ?? 'task',
-          item.priority ?? 0,
-          item.proposedByTaskId?.trim() || null,
-          item.title,
-          item.objective ?? '',
-          item.acceptance ?? '',
-          JSON.stringify(item.dependsOn ?? []),
-          item.roleId ?? null,
-          item.binding ? JSON.stringify(item.binding) : null,
-          item.reuseWorkerFromTaskKey?.trim() || null,
-          item.status,
-          item.note ?? null,
-          now,
-          now,
-        );
-      }
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      this.db.exec('ROLLBACK;');
-      throw err;
+    this.db
+      .prepare('DELETE FROM session_tasks WHERE scope_type = ? AND scope_id = ?')
+      .run(scopeType, scopeId);
+    const insert = this.db.prepare(`
+      INSERT INTO session_tasks (
+        id, scope_type, scope_id, key, parent_id, position,
+        step_id, origin, task_kind, priority, proposed_by_task_id,
+        title, objective, acceptance,
+        depends_on_json, role_id, binding_json, reuse_worker_from_task_key, status, note, artifacts_json, attempts, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
+    `);
+    for (const item of items) {
+      insert.run(
+        item.id,
+        scopeType,
+        scopeId,
+        item.key?.trim() || null,
+        item.parentId ?? null,
+        item.position,
+        item.stepId?.trim() || null,
+        item.origin ?? 'planned',
+        item.taskKind ?? 'task',
+        item.priority ?? 0,
+        item.proposedByTaskId?.trim() || null,
+        item.title,
+        item.objective ?? '',
+        item.acceptance ?? '',
+        JSON.stringify(item.dependsOn ?? []),
+        item.roleId ?? null,
+        item.binding ? JSON.stringify(item.binding) : null,
+        item.reuseWorkerFromTaskKey?.trim() || null,
+        item.status,
+        item.note ?? null,
+        now,
+        now,
+      );
+    }
+    for (const sid of oldWorkerIds) {
+      this.deleteSessionIfUnreferenced(sid);
     }
     return this.listSessionTasks(scopeType, scopeId);
+  }
+
+  replaceSessionTasksForScope(
+    scopeType: SessionTaskScopeType,
+    scopeId: string,
+    items: readonly {
+      readonly id: string;
+      readonly key?: string;
+      readonly parentId?: string;
+      readonly position: number;
+      readonly stepId?: string;
+      readonly origin?: SessionTaskOrigin;
+      readonly taskKind?: SessionTaskKind;
+      readonly priority?: number;
+      readonly proposedByTaskId?: string;
+      readonly title: string;
+      readonly objective?: string;
+      readonly acceptance?: string;
+      readonly dependsOn?: readonly string[];
+      readonly roleId?: SpecialistRoleId;
+      readonly binding?: AgentBinding;
+      readonly reuseWorkerFromTaskKey?: string;
+      readonly status: SessionTaskStatus;
+      readonly note?: string;
+    }[],
+  ): SessionTask[] {
+    if (this.inWriteTransaction) {
+      return this.replaceSessionTasksForScopeInternal(scopeType, scopeId, items);
+    }
+    return this.runInWriteTransaction(() =>
+      this.replaceSessionTasksForScopeInternal(scopeType, scopeId, items),
+    );
   }
 
   rebindSessionTasksScope(
@@ -5838,7 +5912,21 @@ export class SqliteStore {
     readonly staleTtlMs?: number;
   }): WorkSession[] {
     const rows = this.db
-      .prepare("SELECT * FROM work_sessions WHERE status = 'active' AND (owner_token IS NOT NULL OR owner_pid IS NOT NULL)")
+      .prepare(
+        `SELECT ws.* FROM work_sessions ws
+         WHERE ws.status = 'active'
+           AND (
+             ws.owner_token IS NOT NULL
+             OR ws.owner_pid IS NOT NULL
+             OR EXISTS (
+               SELECT 1 FROM session_tasks st
+               WHERE st.scope_type = 'work_session'
+                 AND st.scope_id = ws.id
+                 AND st.status IN ('in_progress', 'waiting_approval')
+                 AND COALESCE(st.task_kind, '') != 'proposal'
+             )
+           )`,
+      )
       .all() as Array<Record<string, unknown>>;
     const stale: WorkSession[] = [];
     for (const row of rows) {

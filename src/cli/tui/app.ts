@@ -4242,14 +4242,10 @@ export class OrcTuiController {
     tone: NoticeFeedItem['tone'],
     title: string,
     body?: string,
-    options?: { readonly sessionWindowBody?: string },
+    options?: { readonly sessionWindowBody?: string; readonly suppressTransientToast?: boolean },
   ): void {
     const mainId = this.mainSessionId();
-    const targetIds = new Set<string>([
-      this.activeFeedSessionId,
-      mainId,
-      ws.transcriptSessionId,
-    ]);
+    const targetIds = new Set<string>([mainId, ws.transcriptSessionId]);
     for (const sid of targetIds) {
       if (!sid) continue;
       const isSessionWindow = sid === ws.transcriptSessionId;
@@ -4270,6 +4266,9 @@ export class OrcTuiController {
             },
       );
     }
+    if (!options?.suppressTransientToast && !targetIds.has(this.activeFeedSessionId)) {
+      this.showTransientStatusNotice(sanitizeInlineText(title));
+    }
   }
 
   private dismissHandoffsInUi(handoffs: readonly SessionHandoffView[]): void {
@@ -4279,16 +4278,45 @@ export class OrcTuiController {
       this.domain.slug,
       { kind: 'dismiss', label: '标记已读' },
     );
+    const mainId = this.mainSessionId();
+    const batchMode = handoffs.length > 1;
+    let dismissedOutsideActiveFeed = false;
     for (const h of handoffs) {
       const ws = this.app.store.getWorkSessionById(h.workSessionId);
       const title = `Marked ${h.sessionCode} handoff as read: ${h.sessionTitle}`;
       const body = t('tui.app.dismissedBody');
       if (ws) {
-        this.recordSessionDispositionNotice(ws, 'ok', title, body);
+        if (
+          this.activeFeedSessionId !== mainId &&
+          this.activeFeedSessionId !== ws.transcriptSessionId
+        ) {
+          dismissedOutsideActiveFeed = true;
+        }
+        this.recordSessionDispositionNotice(ws, 'ok', title, body, {
+          suppressTransientToast: batchMode,
+        });
       } else {
-        this.feed.addNotice('ok', title, body);
-        this.workspaceLayout.scrollToBottom();
+        this.appendToSessionFeed(
+          mainId,
+          (feed) => {
+            feed.addNotice('ok', title, body);
+          },
+          {
+            trackMode: this.defaultSessionStyle === 'sage' ? 'sage' : 'chat',
+            historyLabel: this.mainSession.title,
+          },
+        );
+        if (this.activeFeedSessionId !== mainId) {
+          dismissedOutsideActiveFeed = true;
+          if (!batchMode) {
+            this.showTransientStatusNotice(sanitizeInlineText(title));
+          }
+        }
       }
+    }
+    if (batchMode && dismissedOutsideActiveFeed) {
+      const codes = handoffs.map((h) => h.sessionCode).join(', ');
+      this.showTransientStatusNotice(`Marked ${handoffs.length} handoffs as read (${codes})`);
     }
     this.refreshUi();
   }
@@ -10074,10 +10102,19 @@ export class OrcTuiController {
         if (options?.restoreSidebarFocusOnCancel && this.showTaskSidebar && !this.tui.hasOverlay()) {
           this.setSidebarFocused(true);
         }
-        this.feed.addNotice('info', t('tui.app.archiveCancelled', { code: target.code }), undefined, {
-          dedupKey: `hint:archive-cancel:${target.code}`,
-          transient: true,
-        });
+        const cancelMsg = t('tui.app.archiveCancelled', { code: target.code });
+        const mainId = this.mainSessionId();
+        if (
+          this.activeFeedSessionId === mainId ||
+          this.activeFeedSessionId === target.transcriptSessionId
+        ) {
+          this.feed.addNotice('info', cancelMsg, undefined, {
+            dedupKey: `hint:archive-cancel:${target.code}`,
+            transient: true,
+          });
+        } else {
+          this.showTransientStatusNotice(sanitizeInlineText(cancelMsg));
+        }
         this.refreshUi();
       },
       onChange: () => {
@@ -10160,11 +10197,22 @@ export class OrcTuiController {
       const extras: string[] = [];
       if (res.hadRunningJob) extras.push('background run stopped');
       if (wasActive) extras.push('focus cleared');
-      this.feed.addNotice(
-        'ok',
-        `Deleted ${res.session.code}: ${res.session.title}`,
-        extras.length > 0 ? extras.join(' · ') : undefined,
+      const deleteTitle = `Deleted ${res.session.code}: ${res.session.title}`;
+      const deleteBody = extras.length > 0 ? extras.join(' · ') : undefined;
+      const mainId = this.mainSessionId();
+      this.appendToSessionFeed(
+        mainId,
+        (feed) => {
+          feed.addNotice('ok', deleteTitle, deleteBody);
+        },
+        {
+          trackMode: this.defaultSessionStyle === 'sage' ? 'sage' : 'chat',
+          historyLabel: this.mainSession.title,
+        },
       );
+      if (this.activeFeedSessionId !== mainId) {
+        this.showTransientStatusNotice(sanitizeInlineText(deleteTitle));
+      }
       this.syncWorkingIndicators();
       this.refreshUi();
       return res.session;
@@ -13024,24 +13072,26 @@ export class OrcTuiController {
       ];
 
       if (viewingOtherSession) {
-        const rawCmd = opts.commandText ? sanitizeInlineText(opts.commandText) : undefined;
-        const sessionWindowBodyParts = [
-          ...(opts.disposition
-            ? [`回复内容：${userInput}`]
-            : rawCmd
+        if (opts.disposition) {
+          this.showTransientStatusNotice(sanitizeInlineText(label));
+        } else {
+          const rawCmd = opts.commandText ? sanitizeInlineText(opts.commandText) : undefined;
+          const sessionWindowBodyParts = [
+            ...(rawCmd
               ? [`Command: ${rawCmd.length > 100 ? `${rawCmd.slice(0, 99).trimEnd()}…` : rawCmd}`]
               : []),
-          ...(handle.session.routeReason && !opts.disposition ? [handle.session.routeReason] : []),
-          ...(handle.queued
-            ? [`Queued follow-up for ${handle.session.code}.`]
-            : [
-                `Running in background — staying in ${this.activeWorkSession!.code}; press Ctrl+R to switch sessions.`,
-              ]),
-        ];
-        this.feed.addNotice(noticeTone, label, sessionWindowBodyParts.join('\n'), {
-          transient: true,
-        });
-        this.workspaceLayout.scrollToBottom();
+            ...(handle.session.routeReason ? [handle.session.routeReason] : []),
+            ...(handle.queued
+              ? [`Queued follow-up for ${handle.session.code}.`]
+              : [
+                  `Running in background — staying in ${this.activeWorkSession!.code}; press Ctrl+R to switch sessions.`,
+                ]),
+          ];
+          this.feed.addNotice(noticeTone, label, sessionWindowBodyParts.join('\n'), {
+            transient: true,
+          });
+          this.workspaceLayout.scrollToBottom();
+        }
 
         if (mainId !== this.activeFeedSessionId) {
           this.appendToSessionFeed(mainId, (feed, trackMode) => {

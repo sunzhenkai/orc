@@ -892,6 +892,340 @@ const HANDOFF_LEAD_DETAIL_HINT = '（完整详情见 Ctrl+N 或 session_get_resu
 const STRUCTURED_SECTION_HEADER_RE =
   /^\*\*(结论|交付产物|交付物|处置方案|Usage|关键产出|需关注与下一步|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?)\*\*\s*[：:]/iu;
 
+const DISPOSITION_RECOMMENDED_TAG_RE = /(?:推荐|recommended)/iu;
+const DISPOSITION_CHOICE_TAG_RE =
+  /(?:推荐|recommended|可选|optional|备选|建议|二选一|三选一|选一|优先)/iu;
+const DISPOSITION_TARGET_OPTION_NUM_RE =
+  /(?:\[(\d)\]|【(\d)】|(?:方案|选项|option)\s*(\d)(?!\d)|(?:方案|选项)\s*([一二三四五六七八九])|(?:^|\s)([①②③④⑤⑥⑦⑧⑨])(?:\s|$))/iu;
+const DISPOSITION_ACTION_OPTION_NUM_RE =
+  /^\s*(?:\[(\d)\]|【(\d)】|(?:方案|选项|option)\s*(\d)(?!\d)\s*[:：.)、-]?|(?:方案|选项)\s*([一二三四五六七八九])\s*[:：.)、-]?)/iu;
+const DISPOSITION_LEADING_PLAN_BOILERPLATE_RE =
+  /^(?:(?:方案|选项|option)\s*(?:\d+|[一二三四五六七八九十A-Za-z])?|处置方案|处理方案|建议方案|建议操作|建议动作|推荐方案|可选方案)\s*[:：—–-]\s*/iu;
+const DISPOSITION_GENERIC_TARGET_STEM_RE =
+  /^(?:修复方向|修复方案|处理方向|处理方案|处置方向|处置方案|方案|选项|建议|option|choice|approach|plan)$/iu;
+const DISPOSITION_SECTION_HEADER_RE =
+  /^\s*\*\*(?:处置方案|Dispositions?)\*\*\s*[：:]\s*(.*)$/iu;
+const DISPOSITION_EXTRA_SECTION_STOP_RE =
+  /^\*\*(?:产物|Artifacts?|使用方式|使用方法|使用说明|用法|Pending Confirmation)\*\*\s*[：:]/iu;
+const DISPOSITION_REASON_SPLIT_RE =
+  /^(.*?)\s*(?:—|--)\s*(?:依据|原因|Reason)\s*[:：]\s*(.+)$/iu;
+
+const DISPOSITION_CIRCLED_OR_ZH_NUM: Readonly<Record<string, number>> = {
+  '①': 1,
+  '②': 2,
+  '③': 3,
+  '④': 4,
+  '⑤': 5,
+  '⑥': 6,
+  '⑦': 7,
+  '⑧': 8,
+  '⑨': 9,
+  一: 1,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+function parseDispositionOptionNum(raw?: string, fromAction = false): number | undefined {
+  if (!raw) return undefined;
+  const re = fromAction ? DISPOSITION_ACTION_OPTION_NUM_RE : DISPOSITION_TARGET_OPTION_NUM_RE;
+  const m = re.exec(raw);
+  if (!m) return undefined;
+  const digit = m[1] ?? m[2] ?? m[3];
+  if (digit) {
+    const n = Number.parseInt(digit, 10);
+    return n >= 1 && n <= 9 ? n : undefined;
+  }
+  const sym = m[4] ?? m[5];
+  return sym ? DISPOSITION_CIRCLED_OR_ZH_NUM[sym] : undefined;
+}
+
+function normalizeDispositionTargetStem(rawTarget?: string): {
+  readonly stem: string;
+  readonly shortName: string;
+} {
+  if (!rawTarget?.trim()) return { stem: '', shortName: '' };
+  const plain = stripMarkdownNoise(rawTarget).trim();
+  const withoutMeta = plain.replace(/\s*[（(][^()（）]+[)）]\s*$/u, '').trim() || plain;
+  const stem = withoutMeta
+    .replace(/(?:\[\d\]|【\d】|[①②③④⑤⑥⑦⑧⑨])/gu, ' ')
+    .replace(/(?:方案|选项|option)\s*(?:\d+|[一二三四五六七八九])\s*[:：—–-]?/giu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return { stem, shortName: stem || withoutMeta };
+}
+
+function cleanDispositionActionText(rawAction: string): string {
+  return stripMarkdownNoise(rawAction)
+    .replace(RECOMMENDED_MARKER_RE, '')
+    .replace(DISPOSITION_ACTION_OPTION_NUM_RE, '')
+    .replace(DISPOSITION_LEADING_PLAN_BOILERPLATE_RE, '')
+    .trim();
+}
+
+/**
+ * Converts selectable structured dispositions into contextual `reply` quick actions.
+ * Requires either >=2 items with choice/recommendation signals (sequential option numbers
+ * or choice/recommendation tags) or a single item explicitly tagged as recommended.
+ */
+export function extractReplyQuickActionsFromDispositions(
+  dispositions: readonly HandoffDispositionItem[],
+): SessionQuickAction[] {
+  const validItems = dispositions.filter(
+    (d) => d.action.trim().length > 0 && !isPlaceholderSummaryText(d.action),
+  );
+  if (validItems.length === 0) return [];
+
+  const analyzed = validItems.map((item) => {
+    const cleanTag = item.tag?.replace(/^[\[【（(]+|[\]】）)]+$/gu, '').trim() ?? '';
+    const optionNum =
+      parseDispositionOptionNum(item.target, false) ??
+      parseDispositionOptionNum(item.action, true);
+    const hasExplicitRecTag = Boolean(cleanTag && DISPOSITION_RECOMMENDED_TAG_RE.test(cleanTag));
+    const hasChoiceTag = Boolean(cleanTag && DISPOSITION_CHOICE_TAG_RE.test(cleanTag));
+    const recommended = hasExplicitRecTag || RECOMMENDED_MARKER_RE.test(item.action);
+    const { stem, shortName } = normalizeDispositionTargetStem(item.target);
+    return {
+      item,
+      optionNum,
+      hasExplicitRecTag,
+      hasChoiceTag,
+      recommended,
+      targetStem: stem,
+      targetShort: shortName,
+    };
+  });
+
+  const numberedItems = analyzed.filter((entry) => entry.optionNum !== undefined);
+  const hasSequentialOptionNums =
+    numberedItems.length >= 2 &&
+    numberedItems.every((entry, idx) => entry.optionNum === idx + 1);
+  const choiceTaggedItems = analyzed.filter(
+    (entry) => entry.hasChoiceTag || entry.recommended,
+  );
+
+  let selected: typeof analyzed;
+  if (analyzed.length === 1) {
+    if (!analyzed[0]!.hasExplicitRecTag) return [];
+    selected = analyzed;
+  } else if (hasSequentialOptionNums) {
+    selected = analyzed.filter(
+      (entry) => entry.optionNum !== undefined || entry.hasChoiceTag || entry.recommended,
+    );
+  } else if (choiceTaggedItems.length >= 2) {
+    selected = choiceTaggedItems;
+  } else {
+    return [];
+  }
+
+  if (selected.length === 0) return [];
+
+  const explicitNums = selected.map((entry) => entry.optionNum);
+  const useExplicitNums =
+    explicitNums.every((n): n is number => n !== undefined) &&
+    new Set(explicitNums).size === explicitNums.length &&
+    explicitNums.every((n, idx) => n === idx + 1);
+
+  const stems = selected.map((entry) => entry.targetStem.toLowerCase());
+  const hasDistinctTargets =
+    selected.length === 1
+      ? Boolean(
+          selected[0]!.targetStem &&
+            !DISPOSITION_GENERIC_TARGET_STEM_RE.test(selected[0]!.targetStem),
+        )
+      : stems.every((s) => s.length > 0) && new Set(stems).size === stems.length;
+
+  const rawExtracted: SessionQuickAction[] = [];
+  for (let idx = 0; idx < selected.length; idx += 1) {
+    const entry = selected[idx]!;
+    const id = useExplicitNums ? String(entry.optionNum!) : String(idx + 1);
+    const actionClean =
+      cleanDispositionActionText(entry.item.action) ||
+      stripMarkdownNoise(entry.item.action).replace(RECOMMENDED_MARKER_RE, '').trim();
+    if (!actionClean) continue;
+
+    const targetAlreadyInAction =
+      hasDistinctTargets &&
+      entry.targetShort.length > 0 &&
+      actionClean.toLowerCase().includes(entry.targetShort.toLowerCase());
+    const textBody =
+      hasDistinctTargets && entry.targetShort && !targetAlreadyInAction
+        ? `${entry.targetShort}：${actionClean}`
+        : actionClean;
+    const label = cleanQuickActionLabelText(textBody);
+    if (!label) continue;
+
+    rawExtracted.push({
+      id,
+      label,
+      kind: 'reply',
+      prompt: `选 ${id}：${textBody}`,
+      description: clipText(textBody, 88),
+      ...(entry.recommended ? { recommended: true } : {}),
+    });
+  }
+
+  return sanitizeContextualReplyActions(rawExtracted, MAX_CONTEXTUAL_REPLY_ACTIONS);
+}
+
+function parseDispositionSectionBullet(rawBullet: string): HandoffDispositionItem | null {
+  const trimmed = rawBullet.trim();
+  if (!trimmed) return null;
+
+  let head = trimmed;
+  let reason: string | undefined;
+  const reasonMatch = DISPOSITION_REASON_SPLIT_RE.exec(trimmed);
+  if (reasonMatch?.[1] && reasonMatch[2]) {
+    head = reasonMatch[1].trim();
+    reason = reasonMatch[2].trim();
+  }
+
+  const boldTargetMatch =
+    /^\*\*([^*]+)\*\*\s*(?:\[([^\]\n]{1,20})\]|【([^】\n]{1,20})】)?\s*[:：]\s*(.+)$/u.exec(head);
+  if (boldTargetMatch?.[1] && boldTargetMatch[4]) {
+    let target = boldTargetMatch[1].trim();
+    let tag = (boldTargetMatch[2] ?? boldTargetMatch[3])?.trim();
+    if (!tag) {
+      const embeddedTag = /^(.*?)\s*(?:\[([^\]\n]{1,20})\]|【([^】\n]{1,20})】)$/u.exec(target);
+      const candidateTag = (embeddedTag?.[2] ?? embeddedTag?.[3])?.trim();
+      if (embeddedTag?.[1]?.trim() && candidateTag && DISPOSITION_CHOICE_TAG_RE.test(candidateTag)) {
+        target = embeddedTag[1].trim();
+        tag = candidateTag;
+      }
+    }
+    return {
+      target,
+      ...(tag ? { tag } : {}),
+      action: boldTargetMatch[4].trim(),
+      ...(reason ? { reason } : {}),
+    };
+  }
+
+  const leadingBracketMatch =
+    /^(?:\[([^\]\n]{1,20})\]|【([^】\n]{1,20})】)\s*[:：]?\s*(.+)$/u.exec(head);
+  if (leadingBracketMatch?.[3]) {
+    const bracket = (leadingBracketMatch[1] ?? leadingBracketMatch[2])?.trim() ?? '';
+    const rest = leadingBracketMatch[3].trim();
+    if (/^\d$/u.test(bracket)) {
+      return {
+        target: `[${bracket}]`,
+        action: rest,
+        ...(reason ? { reason } : {}),
+      };
+    }
+    return {
+      ...(bracket ? { tag: bracket } : {}),
+      action: rest,
+      ...(reason ? { reason } : {}),
+    };
+  }
+
+  const plainTargetTagMatch =
+    /^([^:：\n]{1,64}?)\s*(?:\[([^\]\n]{1,20})\]|【([^】\n]{1,20})】)\s*[:：]\s*(.+)$/u.exec(head);
+  if (plainTargetTagMatch?.[1] && plainTargetTagMatch[4]) {
+    const candidateTag = (plainTargetTagMatch[2] ?? plainTargetTagMatch[3])?.trim();
+    if (candidateTag && DISPOSITION_CHOICE_TAG_RE.test(candidateTag)) {
+      return {
+        target: plainTargetTagMatch[1].trim(),
+        tag: candidateTag,
+        action: plainTargetTagMatch[4].trim(),
+        ...(reason ? { reason } : {}),
+      };
+    }
+  }
+
+  return {
+    action: head,
+    ...(reason ? { reason } : {}),
+  };
+}
+
+/**
+ * Extracts selectable `reply` quick actions strictly from the `**处置方案**：` / `**Dispositions**：`
+ * section of a structured summary without scanning unrelated sections such as `**关键产出**：`.
+ */
+export function extractReplyQuickActionsFromDispositionSection(
+  summaryMarkdown?: string,
+): SessionQuickAction[] {
+  if (!summaryMarkdown || !summaryMarkdown.trim()) return [];
+  const lines = summaryMarkdown.replace(/\r\n/gu, '\n').split('\n');
+  const sectionLines: string[] = [];
+  let inSection = false;
+  let activeFenceChar: '`' | '~' | null = null;
+  let activeFenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const ch = marker[0] as '`' | '~';
+      if (!activeFenceChar) {
+        activeFenceChar = ch;
+        activeFenceLen = marker.length;
+      } else if (
+        activeFenceChar === ch &&
+        marker.length >= activeFenceLen &&
+        /^\s{0,3}(?:`{3,}|~{3,})\s*$/u.test(line)
+      ) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+    }
+
+    if (!activeFenceChar) {
+      const trimmed = line.trim();
+      if (!inSection) {
+        const startMatch = DISPOSITION_SECTION_HEADER_RE.exec(line);
+        if (startMatch) {
+          inSection = true;
+          if (startMatch[1]?.trim()) {
+            sectionLines.push(startMatch[1].trim());
+          }
+        }
+        continue;
+      }
+      if (
+        STRUCTURED_SECTION_HEADER_RE.test(trimmed) ||
+        DISPOSITION_EXTRA_SECTION_STOP_RE.test(trimmed) ||
+        /^#{1,4}\s+/u.test(trimmed)
+      ) {
+        break;
+      }
+    }
+
+    if (inSection) {
+      sectionLines.push(line);
+    }
+  }
+
+  if (sectionLines.length === 0) return [];
+
+  const rawBullets: string[] = [];
+  for (const line of sectionLines) {
+    const bulletMatch = /^\s*[-*•]\s+(.+)$/u.exec(line);
+    if (bulletMatch?.[1]) {
+      rawBullets.push(bulletMatch[1].trim());
+    } else if (rawBullets.length > 0 && /^\s+\S/u.test(line)) {
+      rawBullets[rawBullets.length - 1] = `${rawBullets[rawBullets.length - 1]!} ${line.trim()}`;
+    }
+  }
+
+  const parsedDispositions = rawBullets
+    .map(parseDispositionSectionBullet)
+    .filter((item): item is HandoffDispositionItem => item !== null);
+  const fromDispositions = extractReplyQuickActionsFromDispositions(parsedDispositions);
+  if (fromDispositions.length > 0) {
+    return fromDispositions;
+  }
+
+  return extractReplyQuickActionsFromText(sectionLines.join('\n'));
+}
+
 /**
  * Classifies a persisted SessionHandoff into Outbox interrupt tiers:
  * - `L0`: internal silent self-heal (never generates a handoff record)
@@ -1427,8 +1761,13 @@ export function resolveEffectiveQuickActions(
   const recoverFromSummary = (preferFollowUpOnly: boolean): SessionQuickAction[] => {
     if (handoff.followUpHint?.trim()) {
       const fromHint = extractReplyQuickActionsFromText(handoff.followUpHint);
-      if (fromHint.length > 0 || preferFollowUpOnly) return fromHint;
+      if (fromHint.length > 0) return fromHint;
     }
+    const fromDispositions = extractReplyQuickActionsFromDispositionSection(
+      handoff.summaryMarkdown,
+    );
+    if (fromDispositions.length > 0) return fromDispositions;
+    if (preferFollowUpOnly) return [];
     return extractReplyQuickActionsFromText(handoff.summaryMarkdown);
   };
 
@@ -1466,10 +1805,19 @@ export function resolveEffectiveQuickActions(
           a.id !== existingReplies[idx]?.id || a.label !== existingReplies[idx]?.label,
       );
     const isDone = handoff.outcome === 'done' || handoff.currentSessionStatus === 'done';
-    if (effectiveReplies.length === 0 && isDone) {
-      const recoveredReplies = recoverFromSummary(true);
-      if (recoveredReplies.length > 0) {
-        return buildLiveActions(recoveredReplies);
+    if (effectiveReplies.length === 0) {
+      if (isDone) {
+        const recoveredReplies = recoverFromSummary(true);
+        if (recoveredReplies.length > 0) {
+          return buildLiveActions(recoveredReplies);
+        }
+      } else if (!hasPendingDraftPlan && handoff.currentSessionStatus !== 'cancelled') {
+        const recoveredReplies = extractReplyQuickActionsFromDispositionSection(
+          handoff.summaryMarkdown,
+        );
+        if (recoveredReplies.length > 0) {
+          return buildLiveActions(recoveredReplies);
+        }
       }
     }
     const postActions = handoff.quickActions.filter(
@@ -3232,7 +3580,7 @@ export class SessionHandoffService {
       '   - usage：当状态为最终完成（done）且新增/修改了功能、命令、快捷键、配置、CLI 参数或接入方式，或原回复中已显式给出 Usage/使用方式/接入说明（包括 awaiting_action/waiting 交付 MR 后等待合入/确认的场景）时，如实提炼保留；纯排查/调研/无新用法时严禁强行编造，必须输出 []。',
       '   - outputs：仅保留有价值的补充细节；若 conclusion/deliverables 已覆盖或仅为无意义占位，输出 []。',
       '   - nextStep：仅写明确待用户确认/拍板的事项；若会话已 done 且无待确认项，必须输出 ""（严禁把“重启生效/如何使用”或“可标已读/归档”写进 nextStep）。',
-      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true；若明确推荐多项一并执行，可同时将多个对应选项标为 recommended: true。',
+      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。当 dispositions 包含待用户选择的方案（如 推荐/可选/备选/待二选一）时，即使会话为 done，quickActions 也必须同步输出对应的可执行选项并保留 recommended 标记。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true；若明确推荐多项一并执行，可同时将多个对应选项标为 recommended: true。',
       ...(confirmCtx.hasPendingDraftPlan
         ? [
             '   - 当前会话已有待审方案草案：若方案已定稿且无互斥分支需用户拍板，请输出 quickActions: []（系统会自动提供「批准方案并执行」按钮）；若用户仍需在多个具体选项/方案间抉择（如方案一/方案二），则仅输出这些具体选项，切勿再额外添加通用的「批准方案并执行」按钮。',
@@ -3387,9 +3735,10 @@ export class SessionHandoffService {
         ? llmReplies
         : (() => {
             const fromNextStep = extractReplyQuickActionsFromText(parsed.nextStep);
-            return fromNextStep.length > 0
-              ? fromNextStep
-              : extractReplyQuickActionsFromText(rawReply);
+            if (fromNextStep.length > 0) return fromNextStep;
+            const fromRawReply = extractReplyQuickActionsFromText(rawReply);
+            if (fromRawReply.length > 0) return fromRawReply;
+            return extractReplyQuickActionsFromDispositions(cleanDispositions);
           })();
     const contextualReplies = mergeGitDeliveryQuickActions(
       rawContextualReplies,

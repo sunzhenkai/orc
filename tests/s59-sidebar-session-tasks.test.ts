@@ -418,7 +418,13 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     app.sessionTasks.setTree('work_session', sDone.id, makeTenSteps(9, true));
 
     // Anchor prefers active leaf over active parent, and falls back to attached > active > blocked/failed > pending > last
-    const parentChildTree = app.sessionTasks.setTree('work_session', sOpen.id, [
+    const sParentChild = app.workSessions.createWorkSession({
+      domainSlug: 'default',
+      title: 'Parent-child anchor fixture',
+      goal: 'Anchor check',
+      cwd,
+    });
+    const parentChildTree = app.sessionTasks.setTree('work_session', sParentChild.id, [
       {
         key: 'P1',
         title: 'Parent phase',
@@ -439,8 +445,6 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     expect(resolveCurrentTaskAnchorIndex(flatParentChild)).toBe(2); // C2 leaf over P1 parent
     expect(resolveCurrentTaskAnchorIndex(flatParentChild, { attachedTaskKey: 'P2' })).toBe(3);
 
-    // Restore 10-step linear list for sidebar interaction tests
-    app.sessionTasks.setTree('work_session', sOpen.id, makeTenSteps(4)); // T5 active
     const buildState = () => {
       const openTree = app.sessionTasks.getTree('work_session', sOpen.id);
       const doneTree = app.sessionTasks.getTree('work_session', sDone.id);
@@ -544,7 +548,10 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     expect(sidebar.getSessionFoldMode(sOpen.id)).toBe('compact');
 
     // 4. Compact window slides automatically when current task advances to T9 (index 8)
-    app.sessionTasks.setTree('work_session', sOpen.id, makeTenSteps(8));
+    for (const k of ['T5', 'T6', 'T7', 'T8']) {
+      app.sessionTasks.upsertTask('work_session', sOpen.id, { key: k, status: 'done' });
+    }
+    app.sessionTasks.upsertTask('work_session', sOpen.id, { key: 'T9', status: 'in_progress' });
     sidebar.update(buildState());
     plain = sidebar.render(44, 24).map(stripAnsi).join('\n');
     expect(plain).toContain('… ↑6 earlier');

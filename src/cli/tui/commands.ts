@@ -549,6 +549,8 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Agent & Runtime
   { name: 'agent', group: 'Agent', argumentHint: '[<preset>|native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)' },
   { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent (Ctrl+L)' },
+  { name: 'preset', group: 'Agent', argumentHint: '[list|use <id>|save <id>|add <id> <spec> [--effort <level>]|remove <id>|move <id> <pos>|next]', description: 'Manage or cycle agent+model+effort presets (Shift+Tab)' },
+  { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 8 specialist roles & Council seats (presets or harness+model)' },
   { name: 'usage', group: 'Agent', argumentHint: '[all|agents|providers|local|<id>] [--all] [--used] [--refresh]', description: 'Inspect provider & ACP agent quota/usage and local token stats' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
@@ -1535,7 +1537,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'refresh', label: 'refresh', description: 'Re-probe models advertised by active ACP agent' },
       ]);
     }
-    if (cmdName === 'preset') {
+    if (cmdName === 'preset' || cmdName === 'presets') {
       const presets = sources.agentPresets ?? [];
       return filterItems(
         [
@@ -1562,7 +1564,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { searchDescription: true },
       );
     }
-    if (cmdName === 'role') {
+    if (cmdName === 'role' || cmdName === 'roles') {
       const presets = sources.agentPresets ?? [];
       const setRoleMatch = /^set\s+([a-z]+)\s+(.*)$/iu.exec(argPrefix);
       if (setRoleMatch?.[1]) {

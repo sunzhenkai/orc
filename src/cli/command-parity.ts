@@ -66,10 +66,6 @@ export const COMMAND_ALIASES: Readonly<Record<string, string>> = {
   quit: 'exit',
   settings: 'setting',
   main: 'setting',
-  role: 'setting',
-  roles: 'setting',
-  preset: 'setting',
-  presets: 'setting',
   provider: 'setting',
   senv: 'setting',
   decision: 'setting',
@@ -88,6 +84,8 @@ export const COMMAND_ALIASES: Readonly<Record<string, string>> = {
   agents: 'agent',
   discover: 'agent',
   probe: 'agent',
+  presets: 'preset',
+  roles: 'role',
   bug: 'issue',
 };
 

@@ -298,7 +298,7 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 |---|---|
 | *(plain text)* | In `Main`, immediately dispatch a non-blocking background `WorkSession` (zero routing delay); inside a focused `WorkSession` or attached `Task` worker, continue that session/worker |
 | `$orc [<prompt>\|init [--no-gitignore]\|config [section]\|status]` | Chat directly in `Main` (general chat & live `orc` MCP control, no auto-offload; `Ctrl+J` offloads to background), initialize workspace (`.tmp/` & `.worktrees/`), or inspect `orc` config |
-| `$setting [show\|main\|role\|preset\|provider\|decision\|kb\|permission\|output\|lang\|context\|worktree\|review\|wrap]` · `$settings` | Open the interactive Settings Hub or run converged configuration subcommands (legacy top-level `$main`, `$role`, `$preset`, `$provider`, `$decision`, `$kb`, `$permission`, `$output`, `$lang`, `$context` remain callable as hidden compatibility aliases) |
+| `$setting [show\|main\|role\|preset\|provider\|decision\|kb\|permission\|output\|lang\|context\|worktree\|review\|wrap]` · `$settings` | Open the interactive Settings Hub or run configuration subcommands (also supports `role` / `preset`; legacy top-level `$main`, `$provider`, `$decision`, `$kb`, `$permission`, `$output`, `$lang`, `$context` remain callable as hidden compatibility aliases) |
 | `$ship` · `$shape` · `$fix` · `$epic` · `$research` · `$quick` | Launch presets dispatching non-blocking background `WorkSession`s: fast delivery (`$ship`), read-only intent alignment first (`$shape`, `user_confirm` gate), root-cause fix + strict regression (`$fix`), formal 4-section plan approval + DAG (`$epic`, `plan_approval` gate), read-only research (`$research`, `readonly_only` gate), and single-layer quick chores via `@helper` (`$quick`, no worktree by default) |
 | `$switch [sage\|orchestrator]` | Switch default `WorkSession` style (`Ctrl+K`) |
 | `$board [sessions\|tasks\|archive]` | Open interactive 3-tab Mission Board (`Ctrl+B`) |
@@ -310,6 +310,8 @@ Start `orc` in any TTY to launch the interactive Mission Deck TUI (pass `--plain
 | `$inbox` / `$do [<code> <action\|prompt>]` / `$digest [code\|all] [:: <note>]` | Inspect pending `WorkSession` handoff reports (`Ctrl+N`), dispose directly from Main, or digest summaries into Main |
 | `$agent [<preset>\|native\|pi\|<acpId>\|list\|discover\|probe]` | Switch active agent or preset, list harnesses, discover local ACP, or probe health (`Ctrl+G`) |
 | `$model [all\|refresh\|<id>]` | Select model & reasoning effort for the active agent (`Ctrl+L`) |
+| `$preset [list\|use <id>\|save <id>\|add <id> <spec> [--effort <level>]\|remove <id>\|move <id> <pos>\|next]` · `$presets` | Manage and switch saved `agent + model + effort` presets (`Shift+Tab`; also accessible via `$setting preset`) |
+| `$role [list\|set <role> <preset\|spec\|inherit>\|reset <role\|all>\|council ...]` · `$roles` | Interactive Role Studio & CLI management for the 8 specialist roles and Council seats/master (also accessible via `$setting role`) |
 | `$think [off\|minimal\|low\|medium\|high\|xhigh\|max]` | Switch reasoning effort live across all 7 levels |
 | `$council <question>` / `@council <question>` | Query all configured Council seats in parallel and synthesize one consensus verdict |
 | `$review [uncommitted\|branch\|commit <sha>\|range <a..b>\|inspect\|probe\|prefs] [--engine builtin\|acp] [--agent <spec>] [--save [--save-dir <dir>]]` | Run read-only code review (builtin `way2cr`-style 7-dimension P0–P3 review or ACP native review; `--save` defaults to `~/.orc/reviews/<repo>/`) |
@@ -395,6 +397,53 @@ orc session unarchive S-1    # restore archived session to active list
 orc session rm S-1 --yes     # permanently delete an archived session by exact code (--yes required in non-TTY)
 orc session prune            # remove archived done & cancelled sessions (--all / --failed includes failed)
 ```
+
+## Dynamic DAG & Continuous Scheduling
+
+WorkSession task graphs use atomic SQLite transactions, optimistic concurrency (`graphVersion` / `expectedGraphVersion`), and execution protection (preserving `done`, `in_progress`, `waiting_approval`, claimed tasks, pending proposals, and their full ancestor chains during dynamic mutations).
+
+To let an active run automatically continue into downstream or newly-inserted nodes under the same `runId` (explicitly opt-in via `mode: "continuous"`):
+
+```json
+// 1. Read current snapshot graphVersion
+task_list({ "view": "summary" })
+
+// 2. Start an explicitly approved continuous run (concurrency 1-8, default 2; max 128 distinct tasks/runId)
+task_dispatch({
+  "mode": "continuous",
+  "taskKeys": ["A", "B"],
+  "expectedGraphVersion": "gv_...",
+  "concurrency": 2
+})
+
+// 3. While A is running, splice X between A and B and explicitly authorize X + rewired B
+task_insert({
+  "key": "X",
+  "title": "Check interface contract",
+  "afterTaskKeys": ["A"],
+  "beforeTaskKeys": ["B"],
+  "roleId": "explorer",
+  "expectedGraphVersion": "gv_...",
+  "authorizeForRunId": "run_...",
+  "approveKeys": ["X", "B"]
+})
+
+// 4. Or expand an active runId with newly-approved keys
+task_dispatch({
+  "mode": "continuous",
+  "runId": "run_...",
+  "taskKeys": ["X", "B"],
+  "expectedGraphVersion": "gv_..."
+})
+
+// 5. Wait for completion or progress (returns graphVersion, approvedKeys, awaitingAuthorizationKeys, stopReason, blockedReasons)
+task_wait({ "runId": "run_...", "waitFor": "all", "maxWaitMs": 120000 })
+```
+
+### Rollback / Kill-Switches
+
+- `ORC_EXP_CONTINUOUS_DAG=0`: disables `mode: "continuous"` (explicitly rejects continuous dispatches with `CONTINUOUS_DISABLED` instead of silently falling back to `all`), while keeping atomic dynamic DAG transactions and execution protections active.
+- `ORC_EXP_DYNAMIC_BACKFILL=0`: disables dynamic backfill and continuous scheduling, reverting legacy `batch`/`next_wave` runs to whole-chunk barrier execution.
 
 ## Security & Data Isolation
 

@@ -902,6 +902,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         fmt.bold(t('repl.help.secAgent')),
         '  $agent [list|discover|probe [kind]|<preset|kind:id[@model]>]  Switch/inspect harnesses (aliases: $agents, $discover, $probe)',
         '  $model [list|<modelId>]                       Inspect or switch active model',
+        '  $preset [list|use <id>|save <id>|add <id> <spec> [--effort <lvl>]|remove <id>|move <id> <pos>|next]  Manage presets (alias: $presets)',
+        '  $role [list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]  Configure 8 roles & Council (alias: $roles)',
         '  $usage [all|agents|providers|local|<id>] [--all] [--used] [--refresh]  Inspect provider/ACP quota & local token stats',
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  $review [uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]',
