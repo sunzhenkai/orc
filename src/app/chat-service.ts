@@ -57,6 +57,7 @@ import {
   type StoredMessage,
   type TurnDangerGrantStore,
   type UiPreferences,
+  type WorkSession,
   type WorkSessionPhaseGate,
 } from '../domain/types.js';
 import {
@@ -746,6 +747,30 @@ export class ChatService {
     return priorMessages;
   }
 
+  private resolveLayer2RoleBinding(
+    workSession: WorkSession | undefined,
+    roleId: 'orchestrator' | 'helper',
+    domain: Domain,
+  ): AgentBinding | undefined {
+    if (!this.roles) return undefined;
+    const failoverState = workSession?.roleFailoverState?.[roleId];
+    if (failoverState) {
+      const candidates = this.roles.getRoleCandidateBindings(roleId, domain);
+      const stickyId = this.roles.getCanonicalRoleBindingIdentity(
+        failoverState.activeBinding,
+        domain,
+      );
+      if (
+        candidates.some(
+          (c) => this.roles!.getCanonicalRoleBindingIdentity(c, domain) === stickyId,
+        )
+      ) {
+        return failoverState.activeBinding;
+      }
+    }
+    return this.roles.getRoleBinding(roleId);
+  }
+
   canAttemptSafeAcpSwitch(
     sessionId: string,
     overrideBinding?: AgentBinding,
@@ -764,7 +789,11 @@ export class ChatService {
     const isQuickWorkSession = workSession?.policy.preset === 'quick';
     const defaultRoleBinding =
       session.kind !== 'task_worker' && !overrideBinding && !session.binding
-        ? this.roles?.getRoleBinding(isQuickWorkSession ? 'helper' : 'orchestrator')
+        ? this.resolveLayer2RoleBinding(
+            workSession,
+            isQuickWorkSession ? 'helper' : 'orchestrator',
+            domain,
+          )
         : undefined;
     const resolved = this.agents.resolveBinding({
       domain,
@@ -840,7 +869,11 @@ export class ChatService {
 
     const defaultRoleBinding =
       effectiveAgentMode !== 'task_worker' && !options.overrideBinding && !session.binding
-        ? this.roles?.getRoleBinding(isQuickWorkSession ? 'helper' : 'orchestrator')
+        ? this.resolveLayer2RoleBinding(
+            workSession,
+            isQuickWorkSession ? 'helper' : 'orchestrator',
+            domain,
+          )
         : undefined;
 
     const inheritedPermissionMode =
@@ -1324,8 +1357,11 @@ export class ChatService {
     const sessionBindingEffort = session.binding?.reasoningEffort;
     const roleBindingEffort =
       effectiveAgentMode === 'work_session'
-        ? this.roles?.getRoleBinding(isQuickWorkSession ? 'helper' : 'orchestrator')
-            ?.reasoningEffort
+        ? this.resolveLayer2RoleBinding(
+            workSession,
+            isQuickWorkSession ? 'helper' : 'orchestrator',
+            domain,
+          )?.reasoningEffort
         : undefined;
     // Note: resolved.binding.reasoningEffort may come from fallbackPreset/domain default,
     // so only use it after explicit override, session/role bindings, and caller options.reasoningEffort.

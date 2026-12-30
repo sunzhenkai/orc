@@ -11695,29 +11695,43 @@ export class OrcTuiController {
     return items;
   }
 
+  private formatRoleCandidateChain(
+    view: ReturnType<OrcApp['roles']['getRoleView']>,
+  ): string {
+    if (view.configuredFallbacks.length === 0) {
+      return view.effectiveLabel;
+    }
+    return `${view.effectiveLabel} -> ${view.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`;
+  }
+
   private openRoleStudioPicker(options?: { readonly onReturn?: () => void }): void {
     const roles = this.app.roles.listRoles(this.domain);
     const items: PickerItem<RoleId>[] = roles.map((r) => ({
       id: r.id,
       group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
       label: `@${r.id} (${r.spec.name} · ${r.spec.titleZh})`,
-      description: `${r.effectiveLabel} — ${r.spec.summary}`,
-      badge: r.inherited ? 'inherit' : 'custom',
+      description: `${this.formatRoleCandidateChain(r)} — ${r.spec.summary}`,
+      badge:
+        r.configuredFallbacks.length > 0
+          ? `${r.inherited ? 'inherit' : 'custom'}+${r.configuredFallbacks.length}`
+          : r.inherited
+            ? 'inherit'
+            : 'custom',
       value: r.id,
     }));
 
     const modal = new FuzzyPickerModal(
-      'Specialist Roles & Council (harness+model)',
+      'Specialist Roles & Council (harness+model + fallbacks)',
       items,
       (picked) => {
         this.closeOverlay();
-        const childReturn = options?.onReturn
-          ? { onReturn: () => this.openRoleStudioPicker(options) }
-          : undefined;
+        const childReturn = {
+          onReturn: () => this.openRoleStudioPicker(options),
+        };
         if (picked.value === 'council') {
           this.openCouncilManagerPicker(childReturn);
         } else if (isSingleBindingRoleId(picked.value)) {
-          this.openRoleBindingPicker(picked.value, childReturn);
+          this.openRoleCandidateManagerPicker(picked.value, childReturn);
         }
       },
       () => {
@@ -11728,7 +11742,224 @@ export class OrcTuiController {
         }
       },
       () => this.tui.requestRender(),
-      'Select a role to bind harness+model or manage Council seats',
+      'Select a role to manage primary + fallback candidates or Council seats',
+    );
+    this.openOverlay(modal, '88%');
+  }
+
+  private openRoleCandidateManagerPicker(
+    roleId: SingleBindingRoleId,
+    options?: { readonly onReturn?: () => void },
+  ): void {
+    const view = this.app.roles.getRoleView(roleId, this.domain);
+    const spec = view.spec;
+    const fallbacks = view.configuredFallbacks;
+    type RoleManagerChoice =
+      | { readonly action: 'set_primary' }
+      | { readonly action: 'reset_inherit' }
+      | { readonly action: 'add_fallback' }
+      | { readonly action: 'move_up'; readonly index: number }
+      | { readonly action: 'move_down'; readonly index: number }
+      | { readonly action: 'remove_fallback'; readonly index: number }
+      | { readonly action: 'clear_fallbacks' }
+      | { readonly action: 'show' };
+
+    const items: PickerItem<RoleManagerChoice>[] = [
+      {
+        id: 'set_primary',
+        group: 'PRIMARY',
+        label: `Set Primary Binding (current: ${view.effectiveLabel})`,
+        description: 'Choose primary harness+model or saved preset (keeps existing fallbacks)',
+        value: { action: 'set_primary' },
+      },
+      ...(!view.inherited || fallbacks.length > 0
+        ? [
+            {
+              id: 'reset_inherit',
+              group: 'PRIMARY',
+              label: `Reset @${roleId} to inherit default`,
+              description: 'Clears primary binding and all configured fallbacks',
+              value: { action: 'reset_inherit' as const },
+            },
+          ]
+        : []),
+      {
+        id: 'add_fallback',
+        group: 'FALLBACKS',
+        label: `Add Ordered Fallback Candidate (${fallbacks.length} configured)`,
+        description: 'Append a backup harness+model used automatically on quota/error failover',
+        value: { action: 'add_fallback' },
+      },
+      ...fallbacks.flatMap((fb, idx): PickerItem<RoleManagerChoice>[] => {
+        const fbLabel = formatBinding(fb);
+        const rowItems: PickerItem<RoleManagerChoice>[] = [];
+        if (idx > 0) {
+          rowItems.push({
+            id: `up:${idx}`,
+            group: `FALLBACK #${idx + 1}`,
+            label: `↑ Move up: ${fbLabel}`,
+            description: `Promote fallback #${idx + 1} to #${idx}`,
+            value: { action: 'move_up', index: idx },
+          });
+        }
+        if (idx < fallbacks.length - 1) {
+          rowItems.push({
+            id: `down:${idx}`,
+            group: `FALLBACK #${idx + 1}`,
+            label: `↓ Move down: ${fbLabel}`,
+            description: `Demote fallback #${idx + 1} to #${idx + 2}`,
+            value: { action: 'move_down', index: idx },
+          });
+        }
+        rowItems.push({
+          id: `rm:${idx}`,
+          group: `FALLBACK #${idx + 1}`,
+          label: `× Remove fallback #${idx + 1}: ${fbLabel}`,
+          description: 'Remove this backup candidate from the role failover chain',
+          value: { action: 'remove_fallback', index: idx },
+        });
+        return rowItems;
+      }),
+      ...(fallbacks.length > 0
+        ? [
+            {
+              id: 'clear_fallbacks',
+              group: 'FALLBACKS',
+              label: `Clear all ${fallbacks.length} fallback(s)`,
+              description: 'Keep primary binding and remove all backup candidates',
+              value: { action: 'clear_fallbacks' as const },
+            },
+          ]
+        : []),
+      {
+        id: 'show',
+        group: 'INFO',
+        label: `Show @${roleId} candidate chain summary`,
+        description: this.formatRoleCandidateChain(view),
+        value: { action: 'show' },
+      },
+    ];
+
+    const modal = new FuzzyPickerModal(
+      `@${roleId} (${spec.name} · ${spec.titleZh}) — Primary & Fallbacks`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        const reopenSelf = (): void => {
+          this.openRoleCandidateManagerPicker(roleId, options);
+        };
+        if (picked.value.action === 'show') {
+          this.renderRoleOverviewNotice(roleId);
+          this.refreshUi();
+          return;
+        }
+        if (picked.value.action === 'set_primary') {
+          this.openRoleBindingPicker(roleId, { onReturn: reopenSelf });
+          return;
+        }
+        if (picked.value.action === 'reset_inherit') {
+          try {
+            const updated = this.app.roles.setRoleBinding(roleId, null, { domain: this.domain });
+            this.feed.addNotice('ok', `Reset @${roleId} → ${updated.effectiveLabel}`);
+          } catch (err) {
+            this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+          }
+          this.refreshUi();
+          reopenSelf();
+          return;
+        }
+        if (picked.value.action === 'add_fallback') {
+          const candidates = this.buildCandidateBindingItems({ includeInherit: false });
+          const subModal = new FuzzyPickerModal(
+            `Add Fallback Candidate for @${roleId}`,
+            candidates,
+            (choice) => {
+              this.closeOverlay();
+              if (choice.value.kind === 'binding') {
+                try {
+                  const updated = this.app.roles.addRoleFallback(roleId, choice.value.binding, {
+                    domain: this.domain,
+                  });
+                  this.feed.addNotice(
+                    'ok',
+                    `Added fallback to @${roleId} → ${this.formatRoleCandidateChain(updated)}`,
+                  );
+                } catch (err) {
+                  this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+                }
+                this.refreshUi();
+              }
+              reopenSelf();
+            },
+            reopenSelf,
+            () => this.tui.requestRender(),
+            'Pick a backup preset or harness+model candidate',
+          );
+          this.openOverlay(subModal, '86%');
+          return;
+        }
+        if (picked.value.action === 'move_up' || picked.value.action === 'move_down') {
+          const idx = picked.value.index;
+          const targetIdx = picked.value.action === 'move_up' ? idx - 1 : idx + 1;
+          if (idx >= 0 && targetIdx >= 0 && idx < fallbacks.length && targetIdx < fallbacks.length) {
+            const reordered = [...fallbacks];
+            const tmp = reordered[idx]!;
+            reordered[idx] = reordered[targetIdx]!;
+            reordered[targetIdx] = tmp;
+            try {
+              const updated = this.app.roles.setRoleFallbacks(roleId, reordered, {
+                domain: this.domain,
+              });
+              this.feed.addNotice(
+                'ok',
+                `Reordered @${roleId} fallbacks → ${this.formatRoleCandidateChain(updated)}`,
+              );
+            } catch (err) {
+              this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+            }
+          }
+          this.refreshUi();
+          reopenSelf();
+          return;
+        }
+        if (picked.value.action === 'remove_fallback') {
+          try {
+            const res = this.app.roles.removeRoleFallback(roleId, picked.value.index, {
+              domain: this.domain,
+            });
+            this.feed.addNotice(
+              res.removed ? 'ok' : 'warn',
+              res.removed
+                ? `Removed fallback from @${roleId} → ${this.formatRoleCandidateChain(res.view)}`
+                : `Fallback #${picked.value.index + 1} not found.`,
+            );
+          } catch (err) {
+            this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+          }
+          this.refreshUi();
+          reopenSelf();
+          return;
+        }
+        if (picked.value.action === 'clear_fallbacks') {
+          try {
+            const updated = this.app.roles.clearRoleFallbacks(roleId, { domain: this.domain });
+            this.feed.addNotice('ok', `Cleared fallbacks on @${roleId} → ${updated.effectiveLabel}`);
+          } catch (err) {
+            this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+          }
+          this.refreshUi();
+          reopenSelf();
+        }
+      },
+      () => {
+        if (options?.onReturn) {
+          options.onReturn();
+        } else {
+          this.closeOverlay();
+        }
+      },
+      () => this.tui.requestRender(),
+      'Configure primary binding, add/reorder/remove ordered fallbacks',
     );
     this.openOverlay(modal, '88%');
   }
@@ -11941,9 +12172,14 @@ export class OrcTuiController {
     for (const r of roles) {
       const perm = r.permissionPolicy === 'readonly' ? 'readonly' : 'workspace';
       lines.push(
-        `@${r.id.padEnd(12)} [${perm.padEnd(9)}]  ${r.effectiveLabel}`,
+        `@${r.id.padEnd(12)} [${perm.padEnd(9)}]  ${this.formatRoleCandidateChain(r)}`,
         `  ${r.spec.name} (${r.spec.titleZh}) — ${r.spec.summary}`,
       );
+      if (r.configuredFallbacks.length > 0) {
+        lines.push(
+          `  Fallbacks: ${r.configuredFallbacks.map((fb, idx) => `#${idx + 1} ${formatBinding(fb)}`).join(' -> ')}`,
+        );
+      }
       if (r.council) {
         lines.push(
           `  Preset: ${r.council.activePreset} (all: ${r.council.presetNames.join(', ')}) · Master: ${r.council.effectiveMasterLabel}`,
@@ -11998,24 +12234,139 @@ export class OrcTuiController {
       if (!roleArg || !specArg) {
         this.feed.addNotice(
           'warn',
-          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer> <preset|harness:id[@model]|inherit> [--effort <off|minimal|low|medium|high|xhigh|max>]',
+          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer|helper> <preset|harness:id[@model]|inherit> [--effort <level>] [--fallback <spec>...]',
         );
         this.refreshUi();
         return;
       }
-      const effortIdx = tokens.indexOf('--effort');
-      const effort =
-        effortIdx >= 0 && tokens[effortIdx + 1]
-          ? parseReasoningEffortStrict(tokens[effortIdx + 1]!)
-          : undefined;
+      let effort: ReasoningEffort | undefined;
+      const fallbackSpecs: string[] = [];
+      for (let i = 3; i < tokens.length; i += 1) {
+        const tok = tokens[i]!;
+        if (tok === '--effort' && tokens[i + 1]) {
+          effort = parseReasoningEffortStrict(tokens[i + 1]!);
+          i += 1;
+        } else if ((tok === '--fallback' || tok === '-f') && tokens[i + 1]) {
+          fallbackSpecs.push(tokens[i + 1]!);
+          i += 1;
+        }
+      }
       const binding =
         specArg.toLowerCase() === 'inherit'
           ? null
           : this.app.agents.resolveBindingOrPresetSpec(specArg, {
               ...(effort ? { reasoningEffort: effort } : {}),
             }).binding;
-      const updated = this.app.roles.setRoleBinding(roleArg, binding, { domain: this.domain });
-      this.feed.addNotice('ok', `Role @${updated.id} → ${updated.effectiveLabel}`);
+      const fallbacks =
+        fallbackSpecs.length > 0
+          ? fallbackSpecs.map((s) => this.app.agents.resolveBindingOrPresetSpec(s).binding)
+          : undefined;
+      const updated = this.app.roles.setRoleBinding(roleArg, binding, {
+        domain: this.domain,
+        ...(fallbacks !== undefined ? { fallbacks } : {}),
+      });
+      this.feed.addNotice('ok', `Role @${updated.id} → ${this.formatRoleCandidateChain(updated)}`);
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'fallback' || sub === 'fallbacks') {
+      const fbActions = new Set(['add', 'remove', 'rm', 'clear', 'set', 'list', 'show']);
+      const tok1 = tokens[1] ?? '';
+      const tok2 = tokens[2] ?? '';
+      const actionFirst = fbActions.has(tok1.toLowerCase());
+      const action = (actionFirst ? tok1 : tok2 || 'show').toLowerCase();
+      const roleArg = actionFirst ? tok2 : tok1;
+      const extraArgs = tokens.slice(3);
+
+      if (!roleArg) {
+        this.feed.addNotice(
+          'warn',
+          'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>',
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'add' && extraArgs[0]) {
+        const effortIdx = extraArgs.indexOf('--effort');
+        const effort =
+          effortIdx >= 0 && extraArgs[effortIdx + 1]
+            ? parseReasoningEffortStrict(extraArgs[effortIdx + 1]!)
+            : undefined;
+        const binding = this.app.agents.resolveBindingOrPresetSpec(extraArgs[0], {
+          ...(effort ? { reasoningEffort: effort } : {}),
+        }).binding;
+        const updated = this.app.roles.addRoleFallback(roleArg, binding, { domain: this.domain });
+        this.feed.addNotice(
+          'ok',
+          `Added fallback to @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if ((action === 'remove' || action === 'rm') && extraArgs[0]) {
+        const res = this.app.roles.removeRoleFallback(roleArg, extraArgs[0], {
+          domain: this.domain,
+        });
+        this.feed.addNotice(
+          res.removed ? 'ok' : 'warn',
+          res.removed
+            ? `Removed fallback from @${res.view.id} → ${this.formatRoleCandidateChain(res.view)}`
+            : `Fallback '${extraArgs[0]}' not found on @${res.view.id}.`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'clear') {
+        const updated = this.app.roles.clearRoleFallbacks(roleArg, { domain: this.domain });
+        this.feed.addNotice(
+          'ok',
+          `Cleared fallbacks on @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'set' && extraArgs.length > 0) {
+        let effort: ReasoningEffort | undefined;
+        const specs: string[] = [];
+        for (let i = 0; i < extraArgs.length; i += 1) {
+          if (extraArgs[i] === '--effort' && extraArgs[i + 1]) {
+            effort = parseReasoningEffortStrict(extraArgs[i + 1]!);
+            i += 1;
+          } else {
+            specs.push(extraArgs[i]!);
+          }
+        }
+        const bindings =
+          specs.length === 1 &&
+          (specs[0]!.toLowerCase() === 'none' || specs[0]!.toLowerCase() === 'clear')
+            ? []
+            : specs.map(
+                (s) =>
+                  this.app.agents.resolveBindingOrPresetSpec(s, {
+                    ...(effort ? { reasoningEffort: effort } : {}),
+                  }).binding,
+              );
+        const updated = this.app.roles.setRoleFallbacks(roleArg, bindings, {
+          domain: this.domain,
+        });
+        this.feed.addNotice(
+          'ok',
+          `Updated fallbacks for @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'list' || action === 'show') {
+        const roleId = this.app.roles.requireRoleId(roleArg);
+        this.renderRoleOverviewNotice(roleId);
+        this.refreshUi();
+        return;
+      }
+      this.feed.addNotice(
+        'warn',
+        'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>',
+      );
       this.refreshUi();
       return;
     }
@@ -14050,6 +14401,7 @@ export class OrcTuiController {
     const wtDomainOverride = this.domain.policy?.safety?.useWorktree;
     const roles = this.app.roles.listRoles(this.domain);
     const roleCustomCount = roles.filter((r) => !r.inherited).length;
+    const roleFallbackCount = roles.reduce((sum, r) => sum + r.configuredFallbacks.length, 0);
     const presetCount = this.app.agents.listAgentPresets().length;
     const activePreset = this.resolveActivePreset();
     const activeProvider = this.app.agents.getActiveProvider()?.id;
@@ -14082,6 +14434,7 @@ export class OrcTuiController {
       defaultSessionStyle: prefs.defaultSessionStyle,
       roleTotalCount: roles.length,
       roleCustomCount,
+      roleFallbackCount,
       presetCount,
       ...(activePreset ? { activePresetId: activePreset.id } : {}),
       providerCount,

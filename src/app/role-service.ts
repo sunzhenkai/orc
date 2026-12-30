@@ -6,6 +6,8 @@ import {
   COUNCIL_MASTER_SYSTEM_PROMPT,
   DEFAULT_COUNCIL_PRESET,
   DEFAULT_ROLE_PROFILES_CONFIG,
+  getRoleBindingIdentity,
+  getRoleProfileCandidates,
   isReadOnlyRole,
   isSingleBindingRoleId,
   normalizeRoleId,
@@ -23,6 +25,7 @@ import {
 } from '../domain/roles.js';
 import {
   formatBinding,
+  parseBindingSpec,
   type AgentBinding,
   type Domain,
   type PermissionMode,
@@ -38,6 +41,8 @@ export interface RoleStatusView {
   readonly spec: RoleSpec;
   readonly permissionPolicy: RolePermissionPolicy;
   readonly configuredBinding?: AgentBinding;
+  readonly configuredFallbacks: readonly AgentBinding[];
+  readonly candidateBindings: readonly AgentBinding[];
   readonly systemPromptOverride?: string;
   readonly effectiveLabel: string;
   readonly inherited: boolean;
@@ -130,6 +135,112 @@ export class RoleService {
     return this.getConfig().roles[roleId];
   }
 
+  getCanonicalRoleBindingIdentity(binding: AgentBinding, domain?: Domain): string {
+    if (binding.model?.trim()) {
+      return getRoleBindingIdentity(binding);
+    }
+    const targetDomain =
+      domain ?? this.store.getActiveDomain() ?? this.store.listDomains()[0];
+    if (targetDomain) {
+      try {
+        const resolved = this.agents.resolveBinding({
+          domain: targetDomain,
+          overrideBinding: binding,
+        });
+        return getRoleBindingIdentity(resolved.binding);
+      } catch {
+        // Fall through to metadata lookup when provider/ACP agent is disabled or unresolvable.
+      }
+    }
+    if (
+      (binding.harnessKind === 'native' || binding.harnessKind === 'pi') &&
+      binding.providerId?.trim()
+    ) {
+      const provider = this.store.getProvider(binding.providerId.trim());
+      if (provider) {
+        try {
+          const settings = this.agents.getHarnixSettings();
+          const kindSettings =
+            binding.harnessKind === 'native' ? settings.native : settings.pi;
+          const resolvedModel =
+            (provider.id === kindSettings.providerInstanceId
+              ? kindSettings.model
+              : undefined) ?? provider.defaultModel;
+          if (resolvedModel?.trim()) {
+            return `${binding.harnessKind}:${provider.id}:${resolvedModel.trim()}`;
+          }
+        } catch {
+          if (provider.defaultModel?.trim()) {
+            return `${binding.harnessKind}:${provider.id}:${provider.defaultModel.trim()}`;
+          }
+        }
+      }
+    }
+    return getRoleBindingIdentity(binding);
+  }
+
+  private deduplicateCandidateList(
+    candidates: readonly AgentBinding[],
+    domain?: Domain,
+  ): readonly AgentBinding[] {
+    const deduped: AgentBinding[] = [];
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      const key = this.getCanonicalRoleBindingIdentity(candidate, domain);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(candidate);
+    }
+    return deduped;
+  }
+
+  getRoleCandidateBindings(roleId: RoleId, domain?: Domain): readonly AgentBinding[] {
+    const config = this.getConfig();
+    if (roleId === 'council') {
+      const masterChoice = this.resolveMasterBindingWithSource(config);
+      if (masterChoice.binding) {
+        return [masterChoice.binding];
+      }
+      if (!domain) return [];
+      try {
+        const resolved = this.agents.resolveBinding({ domain });
+        const { permissionMode: _ignored, ...rest } = resolved.binding;
+        return [rest];
+      } catch {
+        return [];
+      }
+    }
+
+    const profile = config.roles[roleId];
+    if (profile?.binding) {
+      return this.deduplicateCandidateList(getRoleProfileCandidates(profile), domain);
+    }
+
+    const configuredFallbacks = profile?.fallbacks ?? [];
+    if (!domain) {
+      return this.deduplicateCandidateList(getRoleProfileCandidates(profile), domain);
+    }
+
+    let inheritedBinding: AgentBinding | undefined;
+    try {
+      const resolved = this.agents.resolveBinding({ domain });
+      const { permissionMode: _ignored, ...rest } = resolved.binding;
+      inheritedBinding = rest;
+    } catch {
+      inheritedBinding = undefined;
+    }
+    if (!inheritedBinding) {
+      return this.deduplicateCandidateList(configuredFallbacks, domain);
+    }
+    return this.deduplicateCandidateList(
+      getRoleProfileCandidates({
+        binding: inheritedBinding,
+        ...(configuredFallbacks.length > 0 ? { fallbacks: configuredFallbacks } : {}),
+      }),
+      domain,
+    );
+  }
+
   getCouncilConfig(): CouncilConfig {
     return this.getConfig().council;
   }
@@ -190,6 +301,8 @@ export class RoleService {
         id: 'council',
         spec,
         permissionPolicy: spec.permissionPolicy,
+        configuredFallbacks: [],
+        candidateBindings: this.getRoleCandidateBindings('council', domain),
         effectiveLabel,
         inherited: !config.council.master && enabledSeatCount === 0,
         council: {
@@ -206,6 +319,8 @@ export class RoleService {
 
     const profile = config.roles[roleId];
     const configuredBinding = profile?.binding;
+    const configuredFallbacks = profile?.fallbacks ?? [];
+    const candidateBindings = this.getRoleCandidateBindings(roleId, domain);
     const effectiveLabel = configuredBinding
       ? formatBinding(configuredBinding)
       : this.formatResolvedFallback(domain);
@@ -215,6 +330,8 @@ export class RoleService {
       spec,
       permissionPolicy: spec.permissionPolicy,
       ...(configuredBinding ? { configuredBinding } : {}),
+      configuredFallbacks,
+      candidateBindings,
       ...(profile?.systemPromptOverride ? { systemPromptOverride: profile.systemPromptOverride } : {}),
       effectiveLabel,
       inherited: !configuredBinding,
@@ -237,29 +354,99 @@ export class RoleService {
     }
   }
 
-  setRoleBinding(
-    roleIdRaw: string,
-    binding: AgentBinding | null,
-    options?: {
-      readonly domain?: Domain;
-      readonly systemPromptOverride?: string | null;
-      readonly skipValidation?: boolean;
-    },
-  ): RoleStatusView {
+  private requireSingleBindingRoleId(roleIdRaw: string): SingleBindingRoleId {
     const roleId = this.requireRoleId(roleIdRaw);
     if (!isSingleBindingRoleId(roleId)) {
       throw new Error(
         "Role 'council' uses multiple seats and a master binding. Use council seat/master commands instead.",
       );
     }
+    return roleId;
+  }
+
+  private deduplicateFallbacks(
+    primary: AgentBinding | undefined,
+    fallbacks: readonly AgentBinding[],
+    domain?: Domain,
+  ): AgentBinding[] {
+    const seen = new Set<string>();
+    if (primary) {
+      seen.add(this.getCanonicalRoleBindingIdentity(primary, domain));
+    }
+    const deduped: AgentBinding[] = [];
+    for (const fb of fallbacks) {
+      const key = this.getCanonicalRoleBindingIdentity(fb, domain);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(fb);
+    }
+    return deduped;
+  }
+
+  private saveSingleRoleProfile(
+    roleId: SingleBindingRoleId,
+    nextProfile: {
+      readonly binding?: AgentBinding;
+      readonly fallbacks?: readonly AgentBinding[];
+      readonly systemPromptOverride?: string;
+    },
+    domain?: Domain,
+  ): RoleStatusView {
+    const config = this.getConfig();
+    const dedupedFallbacks = this.deduplicateFallbacks(
+      nextProfile.binding,
+      nextProfile.fallbacks ?? [],
+      domain,
+    );
+    const nextRoles: Partial<Record<SingleBindingRoleId, RoleBindingProfile>> = {
+      ...config.roles,
+    };
+    if (nextProfile.binding || dedupedFallbacks.length > 0 || nextProfile.systemPromptOverride) {
+      nextRoles[roleId] = {
+        ...(nextProfile.binding ? { binding: nextProfile.binding } : {}),
+        ...(dedupedFallbacks.length > 0 ? { fallbacks: dedupedFallbacks } : {}),
+        ...(nextProfile.systemPromptOverride
+          ? { systemPromptOverride: nextProfile.systemPromptOverride }
+          : {}),
+      };
+    } else {
+      delete nextRoles[roleId];
+    }
+
+    this.saveConfig({ ...config, roles: nextRoles });
+    return this.getRoleView(roleId, domain);
+  }
+
+  setRoleBinding(
+    roleIdRaw: string,
+    binding: AgentBinding | null,
+    options?: {
+      readonly domain?: Domain;
+      readonly fallbacks?: readonly AgentBinding[] | null;
+      readonly systemPromptOverride?: string | null;
+      readonly skipValidation?: boolean;
+    },
+  ): RoleStatusView {
+    const roleId = this.requireSingleBindingRoleId(roleIdRaw);
 
     if (binding && !options?.skipValidation) {
       this.validateBindingIfPresent(binding, options?.domain);
+    }
+    if (options?.fallbacks && !options?.skipValidation) {
+      for (const fb of options.fallbacks) {
+        this.validateBindingIfPresent(fb, options?.domain);
+      }
     }
 
     const config = this.getConfig();
     const existing = config.roles[roleId] ?? {};
     const nextBinding = binding === null ? undefined : binding;
+    const nextFallbacks: readonly AgentBinding[] =
+      options?.fallbacks !== undefined
+        ? (options.fallbacks ?? [])
+        : binding === null
+          ? []
+          : (existing.fallbacks ?? []);
     const nextPrompt =
       options?.systemPromptOverride === null
         ? undefined
@@ -267,20 +454,217 @@ export class RoleService {
           ? options.systemPromptOverride.trim() || undefined
           : existing.systemPromptOverride;
 
-    const nextRoles: Partial<Record<SingleBindingRoleId, RoleBindingProfile>> = {
-      ...config.roles,
-    };
-    if (nextBinding || nextPrompt) {
-      nextRoles[roleId] = {
+    return this.saveSingleRoleProfile(
+      roleId,
+      {
         ...(nextBinding ? { binding: nextBinding } : {}),
+        fallbacks: nextFallbacks,
         ...(nextPrompt ? { systemPromptOverride: nextPrompt } : {}),
-      };
-    } else {
-      delete nextRoles[roleId];
+      },
+      options?.domain,
+    );
+  }
+
+  setRoleCandidates(
+    roleIdRaw: string,
+    candidates: readonly AgentBinding[],
+    options?: {
+      readonly domain?: Domain;
+      readonly systemPromptOverride?: string | null;
+      readonly skipValidation?: boolean;
+    },
+  ): RoleStatusView {
+    const roleId = this.requireSingleBindingRoleId(roleIdRaw);
+
+    if (!options?.skipValidation) {
+      for (const candidate of candidates) {
+        this.validateBindingIfPresent(candidate, options?.domain);
+      }
     }
 
-    this.saveConfig({ ...config, roles: nextRoles });
-    return this.getRoleView(roleId, options?.domain);
+    const deduped: AgentBinding[] = [];
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      const key = this.getCanonicalRoleBindingIdentity(candidate, options?.domain);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(candidate);
+    }
+
+    const [primary, ...fallbacks] = deduped;
+    return this.setRoleBinding(roleId, primary ?? null, {
+      ...(options?.domain ? { domain: options.domain } : {}),
+      fallbacks,
+      ...(options?.systemPromptOverride !== undefined
+        ? { systemPromptOverride: options.systemPromptOverride }
+        : {}),
+      skipValidation: true,
+    });
+  }
+
+  setRoleFallbacks(
+    roleIdRaw: string,
+    fallbacks: readonly AgentBinding[],
+    options?: {
+      readonly domain?: Domain;
+      readonly skipValidation?: boolean;
+    },
+  ): RoleStatusView {
+    const roleId = this.requireSingleBindingRoleId(roleIdRaw);
+    if (!options?.skipValidation) {
+      for (const fb of fallbacks) {
+        this.validateBindingIfPresent(fb, options?.domain);
+      }
+    }
+
+    const existing = this.getConfig().roles[roleId] ?? {};
+    return this.saveSingleRoleProfile(
+      roleId,
+      {
+        ...(existing.binding ? { binding: existing.binding } : {}),
+        fallbacks,
+        ...(existing.systemPromptOverride
+          ? { systemPromptOverride: existing.systemPromptOverride }
+          : {}),
+      },
+      options?.domain,
+    );
+  }
+
+  addRoleFallback(
+    roleIdRaw: string,
+    binding: AgentBinding,
+    options?: {
+      readonly domain?: Domain;
+      readonly skipValidation?: boolean;
+    },
+  ): RoleStatusView {
+    const roleId = this.requireSingleBindingRoleId(roleIdRaw);
+    if (!options?.skipValidation) {
+      this.validateBindingIfPresent(binding, options?.domain);
+    }
+
+    const existing = this.getConfig().roles[roleId] ?? {};
+    const targetIdentity = this.getCanonicalRoleBindingIdentity(binding, options?.domain);
+    if (
+      existing.binding &&
+      this.getCanonicalRoleBindingIdentity(existing.binding, options?.domain) === targetIdentity
+    ) {
+      return this.getRoleView(roleId, options?.domain);
+    }
+
+    const nextFallbacks = [...(existing.fallbacks ?? [])];
+    const existingIdx = nextFallbacks.findIndex(
+      (fb) => this.getCanonicalRoleBindingIdentity(fb, options?.domain) === targetIdentity,
+    );
+    if (existingIdx >= 0) {
+      nextFallbacks[existingIdx] = binding;
+    } else {
+      nextFallbacks.push(binding);
+    }
+
+    return this.saveSingleRoleProfile(
+      roleId,
+      {
+        ...(existing.binding ? { binding: existing.binding } : {}),
+        fallbacks: nextFallbacks,
+        ...(existing.systemPromptOverride
+          ? { systemPromptOverride: existing.systemPromptOverride }
+          : {}),
+      },
+      options?.domain,
+    );
+  }
+
+  /**
+   * Removes a configured fallback by 0-based index (`number` or numeric string like `'0'`,
+   * or `'#1'` for 1-based), by binding spec string (e.g. `'native:openai@gpt-5'`), or by `AgentBinding`.
+   */
+  removeRoleFallback(
+    roleIdRaw: string,
+    indexOrSpec: number | string | AgentBinding,
+    options?: {
+      readonly domain?: Domain;
+    },
+  ): { readonly removed: boolean; readonly view: RoleStatusView } {
+    const roleId = this.requireSingleBindingRoleId(roleIdRaw);
+    const existing = this.getConfig().roles[roleId] ?? {};
+    const existingFallbacks = existing.fallbacks ?? [];
+    if (existingFallbacks.length === 0) {
+      return { removed: false, view: this.getRoleView(roleId, options?.domain) };
+    }
+
+    let removeIdx = -1;
+    if (typeof indexOrSpec === 'number') {
+      if (Number.isInteger(indexOrSpec) && indexOrSpec >= 0 && indexOrSpec < existingFallbacks.length) {
+        removeIdx = indexOrSpec;
+      }
+    } else if (typeof indexOrSpec === 'string') {
+      const trimmed = indexOrSpec.trim();
+      const hashIdxMatch = /^#(\d+)$/u.exec(trimmed);
+      if (hashIdxMatch?.[1]) {
+        const oneBased = Number.parseInt(hashIdxMatch[1], 10);
+        const zeroBased = oneBased - 1;
+        if (zeroBased >= 0 && zeroBased < existingFallbacks.length) {
+          removeIdx = zeroBased;
+        }
+      } else if (/^\d+$/u.test(trimmed)) {
+        const zeroBased = Number.parseInt(trimmed, 10);
+        if (zeroBased >= 0 && zeroBased < existingFallbacks.length) {
+          removeIdx = zeroBased;
+        }
+      } else if (trimmed) {
+        try {
+          const parsed = parseBindingSpec(trimmed);
+          const identity = this.getCanonicalRoleBindingIdentity(parsed, options?.domain);
+          removeIdx = existingFallbacks.findIndex(
+            (fb) => this.getCanonicalRoleBindingIdentity(fb, options?.domain) === identity,
+          );
+        } catch {
+          const lower = trimmed.toLowerCase();
+          removeIdx = existingFallbacks.findIndex(
+            (fb) =>
+              formatBindingWithoutPerm(fb).toLowerCase() === lower ||
+              formatBinding(fb).toLowerCase() === lower,
+          );
+        }
+      }
+    } else {
+      const identity = this.getCanonicalRoleBindingIdentity(indexOrSpec, options?.domain);
+      removeIdx = existingFallbacks.findIndex(
+        (fb) => this.getCanonicalRoleBindingIdentity(fb, options?.domain) === identity,
+      );
+    }
+
+    if (removeIdx < 0) {
+      return { removed: false, view: this.getRoleView(roleId, options?.domain) };
+    }
+
+    const nextFallbacks = existingFallbacks.filter((_, idx) => idx !== removeIdx);
+    const view = this.saveSingleRoleProfile(
+      roleId,
+      {
+        ...(existing.binding ? { binding: existing.binding } : {}),
+        fallbacks: nextFallbacks,
+        ...(existing.systemPromptOverride
+          ? { systemPromptOverride: existing.systemPromptOverride }
+          : {}),
+      },
+      options?.domain,
+    );
+    return { removed: true, view };
+  }
+
+  clearRoleFallbacks(
+    roleIdRaw: string,
+    options?: {
+      readonly domain?: Domain;
+    },
+  ): RoleStatusView {
+    return this.setRoleFallbacks(roleIdRaw, [], {
+      ...(options?.domain ? { domain: options.domain } : {}),
+      skipValidation: true,
+    });
   }
 
   resetRole(roleIdRaw: string, domain?: Domain): RoleStatusView {
@@ -478,6 +862,7 @@ export class RoleService {
       readonly callerPermissionMode: PermissionMode;
       readonly callerReasoningEffort?: ReasoningEffort;
       readonly overrideBinding?: AgentBinding;
+      readonly preferredBinding?: AgentBinding;
       readonly sessionBinding?: AgentBinding;
     },
   ): ResolvedRoleExecution {
@@ -486,7 +871,11 @@ export class RoleService {
     const roleBinding = isSingleBindingRoleId(roleId)
       ? config.roles[roleId]?.binding
       : config.council.master;
-    const chosenBinding = options.overrideBinding ?? roleBinding ?? options.sessionBinding;
+    const chosenBinding =
+      options.overrideBinding ??
+      options.preferredBinding ??
+      roleBinding ??
+      options.sessionBinding;
 
     const effectivePermissionMode = resolveEffectiveRolePermission(
       roleId,
@@ -501,7 +890,9 @@ export class RoleService {
     });
 
     const explicitRoleEffort =
-      options.overrideBinding?.reasoningEffort ?? roleBinding?.reasoningEffort;
+      options.overrideBinding?.reasoningEffort ??
+      options.preferredBinding?.reasoningEffort ??
+      roleBinding?.reasoningEffort;
     const effectiveReasoningEffort: ReasoningEffort =
       roleId === 'helper'
         ? (explicitRoleEffort ?? spec.defaultReasoningEffort)
@@ -521,7 +912,7 @@ export class RoleService {
       effectivePermissionMode,
       effectiveReasoningEffort,
       roleSystemPrompt: this.buildRoleSystemPrompt(roleId),
-      inherited: !options.overrideBinding && !roleBinding,
+      inherited: !options.overrideBinding && !options.preferredBinding && !roleBinding,
     };
   }
 

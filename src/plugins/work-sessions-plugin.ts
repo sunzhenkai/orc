@@ -2678,7 +2678,8 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           pluginId: 'work-sessions',
           tier: 'readonly',
           name: 'orch_list_roles',
-          description: 'List configured specialist roles and council seats.',
+          description:
+            'List configured specialist roles (including primary binding, ordered configuredFallbacks, and candidateBindings) and council seats.',
           parameters: { type: 'object', properties: {} },
           execute() {
             const domain = app.domains.resolve(ctx.domainSlug);

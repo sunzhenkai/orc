@@ -84,7 +84,7 @@ const ORC_CONTROL_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>>
       reviewPreferences: '{ defaultEngine?, saveByDefault? }',
       domain: '{ action: use|create|update|delete, slug, ... }',
       preset: '{ action: use|save|remove, id, ... }',
-      role: '{ action: set|reset|reset_all, roleId?, spec?, reasoningEffort? }',
+      role: '{ action: set|reset|reset_all, roleId?, spec?, fallbacks?, reasoningEffort? }',
       decision: '{ enabled?, mode?, agentSpec?, reasoningEffort?, timeoutMs?, minConfidence?, scenarios? }',
       knowledge: '{ action: add|update|remove|default, id, ... }',
       knowledgeRetrieval: '{ enabled?, timeoutMs?, maxWrapupHits?, maxKbHits?, maxContextChars?, maxWorkerBriefChars? }',
@@ -231,6 +231,8 @@ export async function buildOrcConfigSnapshot(
         inherited: r.inherited,
         effectiveLabel: r.effectiveLabel,
         configuredBinding: r.configuredBinding ? formatBinding(r.configuredBinding) : null,
+        configuredFallbacks: r.configuredFallbacks.map((fb) => formatBinding(fb)),
+        candidateBindings: r.candidateBindings.map((cb) => formatBinding(cb)),
         reasoningEffort: r.configuredBinding?.reasoningEffort ?? null,
         systemPromptOverride: r.systemPromptOverride ?? null,
       })),
@@ -342,7 +344,7 @@ export async function formatOrcConfigSummary(
     `Harness: default=${settings.defaultKind}  activeProvider=${app.agents.getActiveProviderId() ?? '-'}  acpDefault=${settings.acp.defaultAgentId ?? '-'}  acpReadonlyOnly=${settings.acp.defaults.readonlyOnly ? 'yes' : 'no'}`,
     `Providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
     `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
-    `Roles: ${roles.map((r) => `${r.id}=${r.effectiveLabel}`).join(' | ')}`,
+    `Roles: ${roles.map((r) => `${r.id}=${r.configuredFallbacks.length > 0 ? `${r.effectiveLabel} -> ${r.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}` : r.effectiveLabel}`).join(' | ')}`,
     `Decision: ${decisionStatus.config.enabled ? 'on' : 'off'}  mode=${decisionStatus.config.mode}  effective=${decisionStatus.effectiveLabel}  think=${decisionStatus.config.reasoningEffort}  minConf=${decisionStatus.config.minConfidence}`,
     `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd}, policy: ${formatDomainPolicySummary(activeDomain.policy)})`,
     `Review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
@@ -573,7 +575,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               role: {
                 type: 'object',
                 description:
-                  'Manage specialist roles: { action: "set"|"reset"|"reset_all", roleId?, spec?: string|null, reasoningEffort?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null, systemPromptOverride?: string|null }',
+                  'Manage specialist roles: { action: "set"|"reset"|"reset_all", roleId?, spec?: string|null, fallbacks?: string[]|null, reasoningEffort?: "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null, systemPromptOverride?: string|null }',
               },
               decision: {
                 type: 'object',
@@ -1063,6 +1065,27 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     );
                   }
 
+                  let fallbacks: readonly AgentBinding[] | null | undefined;
+                  if (roleArg['fallbacks'] !== undefined) {
+                    const rawFallbacks = roleArg['fallbacks'];
+                    if (rawFallbacks === null) {
+                      fallbacks = null;
+                    } else if (Array.isArray(rawFallbacks)) {
+                      fallbacks = rawFallbacks.map((item) => {
+                        if (typeof item !== 'string' || !item.trim()) {
+                          throw new Error(
+                            'Invalid role.fallbacks entry. Expected non-empty binding/preset spec strings.',
+                          );
+                        }
+                        return app.agents.resolveBindingOrPresetSpec(item.trim()).binding;
+                      });
+                    } else {
+                      throw new Error(
+                        'Invalid role.fallbacks. Expected an array of binding/preset spec strings or null.',
+                      );
+                    }
+                  }
+
                   const promptOverride =
                     roleArg['systemPromptOverride'] === null
                       ? null
@@ -1071,6 +1094,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                         : undefined;
                   app.roles.setRoleBinding(roleId, binding, {
                     domain: activeDomain,
+                    ...(fallbacks !== undefined ? { fallbacks } : {}),
                     ...(promptOverride !== undefined
                       ? { systemPromptOverride: promptOverride }
                       : {}),

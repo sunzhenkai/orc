@@ -26,6 +26,7 @@ import {
   normalizeSessionTaskStatus,
   normalizeStoredDomainPolicy,
   normalizeStoredKnowledgeRetrievalSnapshot,
+  normalizeStoredRoleFailoverState,
   normalizeStoredWorkflowSteps,
   normalizeStoredWorkSessionPolicy,
   normalizeStoredWorktree,
@@ -59,8 +60,10 @@ import {
   type RoleDelegationRecord,
   type RoleDelegationStatus,
   type RoleId,
+  type RoleSessionFailoverState,
   type RunEventRecord,
   type RunRecord,
+  type SingleBindingRoleId,
   type Session,
   type SessionArchiveFilter,
   type SessionCheckpoint,
@@ -1633,6 +1636,13 @@ const MIGRATIONS: readonly {
         ON sync_conflicts (entity_type, entity_id, resolved_at);
     `,
   },
+  {
+    version: 22,
+    ensureColumns: [
+      { table: 'work_sessions', column: 'role_failover_json', definition: 'TEXT' },
+    ],
+    sql: '',
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
@@ -2718,6 +2728,9 @@ export class SqliteStore {
     const knowledgeRetrieval = normalizeStoredKnowledgeRetrievalSnapshot(
       parseJsonSafe(row['knowledge_retrieval_json']),
     );
+    const roleFailoverState = normalizeStoredRoleFailoverState(
+      parseJsonSafe(row['role_failover_json']),
+    );
 
     return {
       id: asString(row['id']),
@@ -2735,6 +2748,7 @@ export class SqliteStore {
       cwd: asString(row['cwd']),
       ...(worktree !== undefined ? { worktree } : {}),
       ...(knowledgeRetrieval !== undefined ? { knowledgeRetrieval } : {}),
+      ...(roleFailoverState !== undefined ? { roleFailoverState } : {}),
       ...(originSessionId !== undefined ? { originSessionId } : {}),
       transcriptSessionId: asString(row['transcript_session_id']),
       activePlanVersion,
@@ -2775,6 +2789,7 @@ export class SqliteStore {
     readonly permissionMode?: PermissionMode;
     readonly autoCreated?: boolean;
     readonly routeReason?: string;
+    readonly roleFailoverState?: Readonly<Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>>>;
     readonly originSessionId?: string;
     readonly binding?: AgentBinding;
   }): WorkSession {
@@ -2784,6 +2799,9 @@ export class SqliteStore {
     const policy = resolveWorkSessionPolicy(DEFAULT_WORK_SESSION_POLICY, input.policy);
     const permissionMode = input.permissionMode ?? null;
     const status: WorkSessionStatus = input.status ?? 'active';
+    const normalizedRoleFailover = input.roleFailoverState
+      ? normalizeStoredRoleFailoverState(input.roleFailoverState)
+      : undefined;
 
     const transcript = this.createSession({
       domainId: input.domainId,
@@ -2799,9 +2817,9 @@ export class SqliteStore {
         INSERT INTO work_sessions (
           id, domain_id, code, title, goal, status, policy_json, workflow_steps_json, permission_mode,
           auto_created, route_reason, verification_summary,
-          cwd, worktree_json, origin_session_id, transcript_session_id, active_plan_version,
+          cwd, worktree_json, role_failover_json, origin_session_id, transcript_session_id, active_plan_version,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?)
       `)
       .run(
         id,
@@ -2819,6 +2837,7 @@ export class SqliteStore {
         input.routeReason?.trim() || null,
         input.cwd,
         input.worktree ? JSON.stringify(input.worktree) : null,
+        normalizedRoleFailover ? JSON.stringify(normalizedRoleFailover) : null,
         input.originSessionId ?? null,
         transcript.id,
         now,
@@ -2917,6 +2936,7 @@ export class SqliteStore {
       readonly cwd?: string;
       readonly worktree?: WorktreeInfo | null;
       readonly knowledgeRetrieval?: WorkSessionKnowledgeRetrievalSnapshot | null;
+      readonly roleFailoverState?: Readonly<Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>>> | null;
       readonly activePlanVersion?: number | null;
       readonly archivedAt?: string | null;
     },
@@ -2977,13 +2997,24 @@ export class SqliteStore {
           : existing.knowledgeRetrieval
             ? JSON.stringify(existing.knowledgeRetrieval)
             : null;
+    const nextRoleFailoverJson =
+      patch.roleFailoverState === null
+        ? null
+        : patch.roleFailoverState !== undefined
+          ? (() => {
+              const normalized = normalizeStoredRoleFailoverState(patch.roleFailoverState);
+              return normalized ? JSON.stringify(normalized) : null;
+            })()
+          : existing.roleFailoverState && Object.keys(existing.roleFailoverState).length > 0
+            ? JSON.stringify(existing.roleFailoverState)
+            : null;
 
     this.db
       .prepare(`
         UPDATE work_sessions
         SET title = ?, goal = ?, status = ?, policy_json = ?, workflow_steps_json = ?, permission_mode = ?,
             route_reason = ?, verification_summary = ?, cwd = ?, worktree_json = ?,
-            knowledge_retrieval_json = ?, active_plan_version = ?, archived_at = ?, updated_at = ?
+            knowledge_retrieval_json = ?, role_failover_json = ?, active_plan_version = ?, archived_at = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
@@ -2998,6 +3029,7 @@ export class SqliteStore {
         patch.cwd ?? existing.cwd,
         nextWorktreeJson,
         nextKnowledgeRetrievalJson,
+        nextRoleFailoverJson,
         nextPlanVer,
         nextArchivedAt,
         now,

@@ -30,6 +30,7 @@ import {
   formatWorkSessionPolicyCompact,
   getActiveWorkflowStep,
   getAllowedNextWorkSessionStatuses,
+  getRoleBindingIdentity,
   getWorkSessionLaunchPreset,
   inferDefaultComplexityForPreset,
   isAbortError,
@@ -43,9 +44,13 @@ import {
   type AgentBinding,
   type PermissionMode,
   type ReasoningEffort,
+  type RoleFailoverReason,
+  type RoleFailoverTransition,
+  type RoleSessionFailoverState,
   type SessionArchiveFilter,
   type SessionPlan,
   type SessionStyle,
+  type SingleBindingRoleId,
   type TaskComplexity,
   type TokenUsageStats,
   type UiPreferences,
@@ -448,6 +453,144 @@ export class WorkSessionService {
     const ws = this.getWorkSession(sessionRef);
     if (ws.permissionMode === permissionMode) return ws;
     return this.store.updateWorkSession(ws.id, { permissionMode });
+  }
+
+  getRoleFailoverState(
+    sessionRef: string,
+    roleId: SingleBindingRoleId,
+  ): RoleSessionFailoverState | undefined {
+    const ws = this.getWorkSession(sessionRef);
+    return ws.roleFailoverState?.[roleId];
+  }
+
+  getRoleFailoverStates(
+    sessionRef: string,
+  ): Readonly<Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>>> {
+    const ws = this.getWorkSession(sessionRef);
+    return ws.roleFailoverState ?? {};
+  }
+
+  setRoleFailoverState(
+    sessionRef: string,
+    roleId: SingleBindingRoleId,
+    state: RoleSessionFailoverState | null,
+  ): WorkSession {
+    return this.store.runInTransaction(() => {
+      const ws = this.getWorkSession(sessionRef);
+      const next: Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>> = {
+        ...(ws.roleFailoverState ?? {}),
+      };
+      if (state === null) {
+        delete next[roleId];
+      } else {
+        next[roleId] = state;
+      }
+      return this.store.updateWorkSession(ws.id, {
+        roleFailoverState: Object.keys(next).length > 0 ? next : null,
+      });
+    });
+  }
+
+  clearRoleFailoverState(
+    sessionRef: string,
+    roleId?: SingleBindingRoleId,
+  ): WorkSession {
+    if (roleId) {
+      return this.setRoleFailoverState(sessionRef, roleId, null);
+    }
+    const ws = this.getWorkSession(sessionRef);
+    if (!ws.roleFailoverState || Object.keys(ws.roleFailoverState).length === 0) {
+      return ws;
+    }
+    return this.store.updateWorkSession(ws.id, { roleFailoverState: null });
+  }
+
+  advanceRoleFailoverState(
+    sessionRef: string,
+    roleId: SingleBindingRoleId,
+    currentIdx: number,
+    candidates: readonly AgentBinding[],
+    reason: RoleFailoverReason,
+    errorMessage: string,
+    options?: {
+      readonly taskKey?: string;
+      readonly attemptsConsumed?: number;
+      readonly getIdentity?: (binding: AgentBinding) => string;
+    },
+  ): {
+    readonly state: RoleSessionFailoverState;
+    readonly switchedNow: boolean;
+    readonly fromBinding: AgentBinding;
+    readonly toBinding: AgentBinding;
+  } {
+    const getIdentity = options?.getIdentity ?? getRoleBindingIdentity;
+    const stripPerm = (b: AgentBinding): AgentBinding => {
+      const { permissionMode: _ignored, ...rest } = b;
+      return rest;
+    };
+    return this.store.runInTransaction(() => {
+      const ws = this.getWorkSession(sessionRef);
+      const existing = ws.roleFailoverState?.[roleId];
+      if (existing) {
+        const existingIdentity = getIdentity(existing.activeBinding);
+        const existingIdx = candidates.findIndex((c) => getIdentity(c) === existingIdentity);
+        if (existingIdx > currentIdx && existingIdx < candidates.length) {
+          return {
+            state: existing,
+            switchedNow: false,
+            fromBinding: candidates[currentIdx]!,
+            toBinding: existing.activeBinding,
+          };
+        }
+      }
+
+      const nextIndex = currentIdx + 1;
+      const fromBinding = stripPerm(candidates[currentIdx]!);
+      const toBinding = stripPerm(candidates[nextIndex]!);
+      const now = new Date().toISOString();
+
+      const attempted: AgentBinding[] = [];
+      const seen = new Set<string>();
+      const pushUnique = (b: AgentBinding): void => {
+        const key = getIdentity(b);
+        if (seen.has(key)) return;
+        seen.add(key);
+        attempted.push(stripPerm(b));
+      };
+      for (const prev of existing?.attemptedBindings ?? []) {
+        pushUnique(prev);
+      }
+      pushUnique(fromBinding);
+      pushUnique(toBinding);
+
+      const transition: RoleFailoverTransition = {
+        fromIndex: currentIdx,
+        toIndex: nextIndex,
+        fromBinding,
+        toBinding,
+        reason,
+        error: errorMessage,
+        ...(options?.taskKey ? { taskKey: options.taskKey } : {}),
+        ...(options?.attemptsConsumed !== undefined
+          ? { attemptsConsumed: options.attemptsConsumed }
+          : {}),
+        switchedAt: now,
+      };
+      const nextState: RoleSessionFailoverState = {
+        activeCandidateIndex: nextIndex,
+        activeBinding: toBinding,
+        attemptedBindings: attempted,
+        transitions: [...(existing?.transitions ?? []), transition],
+        updatedAt: now,
+      };
+      this.setRoleFailoverState(ws.id, roleId, nextState);
+      return {
+        state: nextState,
+        switchedNow: true,
+        fromBinding,
+        toBinding,
+      };
+    });
   }
 
   createWorkSession(options: CreateWorkSessionOptions): WorkSession {

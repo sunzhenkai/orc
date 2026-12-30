@@ -3891,6 +3891,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
       const { renderTable } = await loadRender();
+      const { formatBinding } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const roles = app.roles.listRoles(domain);
@@ -3911,7 +3912,9 @@ export function buildCli(appFactory?: CliAppFactory): Command {
               `@${r.id}`,
               `${r.spec.name} (${r.spec.titleZh})`,
               r.permissionPolicy,
-              r.effectiveLabel,
+              r.configuredFallbacks.length > 0
+                ? `${r.effectiveLabel} -> ${r.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
+                : r.effectiveLabel,
               r.spec.summary.slice(0, 46),
             ]),
           )}\n`,
@@ -3934,9 +3937,18 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           printJson(view);
           return;
         }
+        const bindingChain =
+          view.configuredFallbacks.length > 0
+            ? `${view.effectiveLabel} -> ${view.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
+            : view.effectiveLabel;
         process.stdout.write(`${fmt.bold(`@${view.id}`)} — ${view.spec.name} (${view.spec.titleZh})\n`);
-        process.stdout.write(`  Policy:  ${view.permissionPolicy}\n`);
-        process.stdout.write(`  Binding: ${view.effectiveLabel}\n`);
+        process.stdout.write(`  Policy:    ${view.permissionPolicy}\n`);
+        process.stdout.write(`  Binding:   ${bindingChain}\n`);
+        if (view.configuredFallbacks.length > 0) {
+          process.stdout.write(
+            `  Fallbacks: ${view.configuredFallbacks.map((fb, idx) => `#${idx + 1} ${formatBinding(fb)}`).join(' -> ')}\n`,
+          );
+        }
         if (view.council) {
           process.stdout.write(`  Preset:  ${view.council.activePreset} (all: ${view.council.presetNames.join(', ')})\n`);
           process.stdout.write(`  Master:  ${view.council.effectiveMasterLabel}\n`);
@@ -3955,11 +3967,17 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     .option('-m, --model <model>', 'Model id override')
     .option('-p, --permission <mode>', 'Permission mode: readonly | ask | auto')
     .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
+    .option(
+      '-f, --fallback <spec>',
+      'Ordered fallback agent+model spec (repeatable)',
+      (value: string, previous: string[]) => [...previous, value],
+      [] as string[],
+    )
     .option('--prompt <text>', 'Optional custom role guidance')
     .option('-d, --domain <slug>', 'Domain context for validation')
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, spec: string, opts) => {
-      const { parseReasoningEffortStrict } = await loadDomainTypes();
+      const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
@@ -3971,15 +3989,135 @@ export function buildCli(appFactory?: CliAppFactory): Command {
                 ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
                 ...(effort ? { reasoningEffort: effort } : {}),
               }).binding;
+        const fallbackSpecs: string[] = Array.isArray(opts.fallback)
+          ? opts.fallback.map((v: unknown) => String(v).trim()).filter(Boolean)
+          : [];
+        const fallbacks =
+          fallbackSpecs.length > 0
+            ? fallbackSpecs.map((fbSpec) => app.agents.resolveBindingOrPresetSpec(fbSpec).binding)
+            : undefined;
         const updated = app.roles.setRoleBinding(roleArg, binding, {
           domain,
+          ...(fallbacks !== undefined ? { fallbacks } : {}),
           ...(opts.prompt !== undefined ? { systemPromptOverride: String(opts.prompt) } : {}),
         });
         if (opts.json) {
           printJson(updated);
           return;
         }
-        process.stdout.write(`${fmt.green(`Updated @${updated.id}`)} -> ${updated.effectiveLabel}\n`);
+        const label =
+          updated.configuredFallbacks.length > 0
+            ? `${updated.effectiveLabel} -> ${updated.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
+            : updated.effectiveLabel;
+        process.stdout.write(`${fmt.green(`Updated @${updated.id}`)} -> ${label}\n`);
+      });
+    });
+
+  const roleFallbackCmd = roleCmd
+    .command('fallback')
+    .description('Manage ordered fallback agent+model candidates for a specialist role');
+
+  roleFallbackCmd
+    .command('add <role> <spec>')
+    .description('Append an ordered fallback candidate to a specialist role')
+    .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
+    .option('-d, --domain <slug>', 'Domain context for validation')
+    .option('--json', 'Output JSON')
+    .action(async (roleArg: string, spec: string, opts) => {
+      const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
+        const binding = app.agents.resolveBindingOrPresetSpec(spec, {
+          ...(effort ? { reasoningEffort: effort } : {}),
+        }).binding;
+        const updated = app.roles.addRoleFallback(roleArg, binding, { domain });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        const chain =
+          updated.configuredFallbacks.length > 0
+            ? `${updated.effectiveLabel} -> ${updated.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
+            : updated.effectiveLabel;
+        process.stdout.write(`${fmt.green(`Added fallback to @${updated.id}`)} -> ${chain}\n`);
+      });
+    });
+
+  roleFallbackCmd
+    .command('remove <role> <indexOrSpec>')
+    .alias('rm')
+    .description('Remove a configured fallback by 0-based index (or #1-based) or binding spec')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (roleArg: string, indexOrSpec: string, opts) => {
+      const { formatBinding } = await loadDomainTypes();
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const res = app.roles.removeRoleFallback(roleArg, indexOrSpec, { domain });
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        const chain =
+          res.view.configuredFallbacks.length > 0
+            ? `${res.view.effectiveLabel} -> ${res.view.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
+            : res.view.effectiveLabel;
+        if (res.removed) {
+          process.stdout.write(`${fmt.green(`Removed fallback from @${res.view.id}`)} -> ${chain}\n`);
+        } else {
+          process.stdout.write(`${fmt.yellow(`Fallback '${indexOrSpec}' not found on @${res.view.id}`)}\n`);
+        }
+      });
+    });
+
+  roleFallbackCmd
+    .command('clear <role>')
+    .description('Clear all configured fallbacks for a specialist role (keeps primary binding)')
+    .option('-d, --domain <slug>', 'Domain context')
+    .option('--json', 'Output JSON')
+    .action(async (roleArg: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const updated = app.roles.clearRoleFallbacks(roleArg, { domain });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Cleared fallbacks on @${updated.id}`)} -> ${updated.effectiveLabel}\n`);
+      });
+    });
+
+  roleFallbackCmd
+    .command('set <role> <specs...>')
+    .description('Replace the ordered fallback list for a specialist role')
+    .option('--effort <level>', 'Reasoning effort applied to each fallback: off | minimal | low | medium | high | xhigh | max')
+    .option('-d, --domain <slug>', 'Domain context for validation')
+    .option('--json', 'Output JSON')
+    .action(async (roleArg: string, specs: string[], opts) => {
+      const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
+        const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
+        const bindings =
+          specs.length === 1 && (specs[0]!.toLowerCase() === 'none' || specs[0]!.toLowerCase() === 'clear')
+            ? []
+            : specs.map(
+                (spec) =>
+                  app.agents.resolveBindingOrPresetSpec(spec, {
+                    ...(effort ? { reasoningEffort: effort } : {}),
+                  }).binding,
+              );
+        const updated = app.roles.setRoleFallbacks(roleArg, bindings, { domain });
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        const chain =
+          updated.configuredFallbacks.length > 0
+            ? `${updated.effectiveLabel} -> ${updated.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
+            : updated.effectiveLabel;
+        process.stdout.write(`${fmt.green(`Updated fallbacks for @${updated.id}`)} -> ${chain}\n`);
       });
     });
 
