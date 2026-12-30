@@ -225,6 +225,17 @@ function buildMainCommandDeckPrompt(app: OrcApp, ctx: AgentPluginContext): strin
 function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   const activeId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
   const ws = activeId ? app.store.getWorkSessionById(activeId) : undefined;
+  const sessionDomainSlug = (
+    (ws ? app.store.getDomainById(ws.domainId)?.slug : undefined) ?? ctx.domainSlug
+  )
+    ?.trim()
+    .toLowerCase();
+  const trustedKnowledgeSnap = (() => {
+    const snap = ws?.knowledgeRetrieval;
+    if (!snap) return undefined;
+    const snapDomainSlug = snap.domainSlug?.trim().toLowerCase();
+    return !snapDomainSlug || snapDomainSlug === sessionDomainSlug ? snap : undefined;
+  })();
   const plan = ws ? app.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined) : undefined;
   const hasApprovedPlan = plan?.status === 'approved';
   const domain =
@@ -275,12 +286,12 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       lines.push('', presetDirective);
     }
     if (
-      ws.knowledgeRetrieval &&
-      (ws.knowledgeRetrieval.wrapupHits.length > 0 || ws.knowledgeRetrieval.kbHits.length > 0)
+      trustedKnowledgeSnap &&
+      (trustedKnowledgeSnap.wrapupHits.length > 0 || trustedKnowledgeSnap.kbHits.length > 0)
     ) {
       const quickBudget = Math.min(app.knowledgeRetrieval.getConfig().maxContextChars, 900);
       const retrievalBlock = formatKnowledgeRetrievalContextBlock(
-        ws.knowledgeRetrieval,
+        trustedKnowledgeSnap,
         quickBudget,
       );
       if (retrievalBlock) {
@@ -352,12 +363,12 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       );
       lines.push('', buildSageContextBrief(app, ctx));
     } else if (
-      ws.knowledgeRetrieval &&
-      (ws.knowledgeRetrieval.wrapupHits.length > 0 || ws.knowledgeRetrieval.kbHits.length > 0)
+      trustedKnowledgeSnap &&
+      (trustedKnowledgeSnap.wrapupHits.length > 0 || trustedKnowledgeSnap.kbHits.length > 0)
     ) {
       const maxContextChars = app.knowledgeRetrieval.getConfig().maxContextChars;
       const retrievalBlock = formatKnowledgeRetrievalContextBlock(
-        ws.knowledgeRetrieval,
+        trustedKnowledgeSnap,
         maxContextChars,
       );
       if (retrievalBlock) {
@@ -432,6 +443,10 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             properties: {
               archived: { type: 'string', enum: ['exclude', 'only', 'all'] },
               query: { type: 'string', description: 'Optional fuzzy filter (S-n, P-n, title)' },
+              compact: {
+                type: 'boolean',
+                description: 'When true, return compact JSON with core session fields only.',
+              },
             },
           },
           execute(args) {
@@ -443,6 +458,22 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                     .searchWorkSessions(query, { domainSlug: ctx.domainSlug, archived })
                     .map((m) => m.item)
                 : app.workSessions.listWorkSessions(ctx.domainSlug, false, { archived });
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify(
+                    items.map((s) => ({
+                      id: s.id,
+                      code: s.code,
+                      title: s.title,
+                      status: s.status,
+                      policy: formatWorkSessionPolicyCompact(s.policy),
+                      running: app.workSessionRunner.isRunning(s.id),
+                      ...(s.worktree?.branch ? { worktree: s.worktree.branch } : {}),
+                    })),
+                  ),
+                  isError: false,
+                };
+              }
               const tokenUsageMap = app.workSessions.getWorkSessionsTokenUsageMap(
                 items.map((s) => s.id),
               );
@@ -474,14 +505,56 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           pluginId: 'work-sessions',
           tier: 'readonly',
           name: 'session_get',
-          description: 'Get full overview of a WorkSession (status, policy, plan, tasks, runs, worktree).',
+          description: 'Get full overview of a WorkSession (status, policy, plan, tasks, runs, worktree). Pass compact=true for a compact status summary.',
           parameters: {
             type: 'object',
-            properties: { sessionRef: { type: 'string' } },
+            properties: {
+              sessionRef: { type: 'string' },
+              compact: {
+                type: 'boolean',
+                description: 'When true, return compact session status, gate, plan status, and task summary counts.',
+              },
+            },
           },
           execute(args) {
             try {
               const ws = resolveWorkSessionRef(app, ctx, args);
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                const plan = app.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined);
+                const tree = app.sessionTasks.getTree('work_session', ws.id);
+                const pendingProposalsCount = tree.flat.filter(
+                  (t) => t.taskKind === 'proposal' && t.status === 'waiting_approval',
+                ).length;
+                const phaseGate = resolveEffectivePhaseGate(ws, {
+                  hasApprovedPlan: plan?.status === 'approved',
+                });
+                const pauseReason =
+                  ws.status === 'paused' ? app.sessionTasks.getLatestPauseReason(ws.id) : undefined;
+                return {
+                  content: JSON.stringify({
+                    id: ws.id,
+                    code: ws.code,
+                    title: ws.title,
+                    status: ws.status,
+                    policy: formatWorkSessionPolicyCompact(ws.policy),
+                    phaseGate,
+                    ...(plan
+                      ? {
+                          activePlan: {
+                            version: plan.version,
+                            status: plan.status,
+                            pendingApproval: plan.status === 'draft',
+                          },
+                        }
+                      : {}),
+                    taskSummary: tree.summary,
+                    pendingProposalsCount,
+                    ...(ws.worktree?.branch ? { worktreeBranch: ws.worktree.branch } : {}),
+                    ...(pauseReason ? { pauseReason } : {}),
+                  }),
+                  isError: false,
+                };
+              }
               const overview = app.sessionTasks.getOverview(ws.id);
               return { content: JSON.stringify(overview, null, 2), isError: false };
             } catch (err) {
@@ -503,6 +576,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               complexity: { type: 'string', enum: ['simple', 'medium', 'complex'] },
               style: { type: 'string', enum: ['sage', 'orchestrator'] },
               useWorktree: { type: 'boolean' },
+              compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
             },
             required: ['goal'],
           },
@@ -542,6 +616,21 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               });
               ctx.onWorkSessionCreated?.(created);
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: created.id,
+                    code: created.code,
+                    status: created.status,
+                    policy: formatWorkSessionPolicyCompact(created.policy),
+                    changed: ['created'],
+                    validation: { valid: true },
+                    nextStep: `WorkSession ${created.code} created.`,
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(created, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -666,17 +755,33 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               },
               reason: { type: 'string' },
               verificationSummary: { type: 'string' },
+              compact: { type: 'boolean', description: 'Return compact transition confirmation.' },
             },
             required: ['toStatus'],
           },
           execute(args) {
             try {
               const ws = resolveWorkSessionRef(app, ctx, args);
+              const fromStatus = ws.status;
               const toStatus = parseWorkSessionStatusStrict(String(args['toStatus'] ?? ''));
               const reason = typeof args['reason'] === 'string' ? args['reason'] : undefined;
               if (toStatus === 'cancelled') {
                 const cancelled = app.workSessionRunner.cancelSession(ws.id, reason);
                 notifyState();
+                if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                  return {
+                    content: JSON.stringify({
+                      ok: true,
+                      id: cancelled.id,
+                      code: cancelled.code,
+                      fromStatus,
+                      status: cancelled.status,
+                      changed: ['status'],
+                      validation: { valid: true },
+                    }),
+                    isError: false,
+                  };
+                }
                 return { content: JSON.stringify(cancelled, null, 2), isError: false };
               }
               const res = app.workSessions.transitionWorkSession(ws.id, toStatus, {
@@ -687,6 +792,20 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 actor: 'agent',
               });
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: res.session.id,
+                    code: res.session.code,
+                    fromStatus,
+                    status: res.session.status,
+                    changed: ['status'],
+                    validation: { valid: true },
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(res.session, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -710,6 +829,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               verificationMode: { type: 'string', enum: ['quick', 'strict'] },
               noWorktree: { type: 'boolean' },
               reason: { type: 'string' },
+              compact: { type: 'boolean', description: 'Return compact policy update confirmation.' },
             },
           },
           execute(args) {
@@ -748,6 +868,19 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 actor: 'agent',
               });
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: updated.id,
+                    code: updated.code,
+                    policy: formatWorkSessionPolicyCompact(updated.policy),
+                    changed: Object.keys(patch),
+                    validation: { valid: true },
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(updated, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -778,6 +911,10 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 type: 'string',
                 description: 'Concrete verification/file/command evidence for this step',
               },
+              compact: {
+                type: 'boolean',
+                description: 'Return compact updatedStep, nextStep, and validation result without full workflowSteps.',
+              },
             },
           },
           execute(args) {
@@ -798,6 +935,28 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 actor: ctx.mode === 'main' ? 'user' : 'agent',
               });
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    sessionCode: res.session.code,
+                    changed: ['workflowSteps'],
+                    updatedStep: {
+                      id: res.updatedStep.id,
+                      status: res.updatedStep.status,
+                    },
+                    nextStep: res.nextStep
+                      ? {
+                          id: res.nextStep.id,
+                          title: res.nextStep.title,
+                          status: res.nextStep.status,
+                        }
+                      : null,
+                    validation: { valid: true },
+                  }),
+                  isError: false,
+                };
+              }
               return {
                 content: JSON.stringify(
                   {
@@ -830,6 +989,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               verificationSummary: { type: 'string' },
               reason: { type: 'string' },
               force: { type: 'boolean' },
+              compact: {
+                type: 'boolean',
+                description:
+                  'When true, return compact completion confirmation while ALWAYS preserving delivery/workflow/task gates and errors in full.',
+              },
             },
           },
           async execute(args) {
@@ -1083,6 +1247,20 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 ...(completed.verificationSummary ? { detail: completed.verificationSummary } : {}),
               });
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: completed.id,
+                    code: completed.code,
+                    status: completed.status,
+                    changed: ['status'],
+                    validation: { valid: true, gated: false },
+                    nextStep: `WorkSession ${completed.code} completed.`,
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify({ ok: true, ...completed }, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1384,6 +1562,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               blockers: { type: 'array', items: { type: 'string' } },
               nextAction: { type: 'string' },
               contextSummary: { type: 'string' },
+              compact: { type: 'boolean', description: 'Return compact checkpoint confirmation.' },
             },
             required: ['nextAction', 'contextSummary'],
           },
@@ -1410,6 +1589,21 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 contextSummary: String(args['contextSummary'] ?? ''),
               });
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: cp.id,
+                    sessionCode: ws.code,
+                    stage: cp.stage,
+                    blockers: cp.blockers,
+                    changed: ['checkpoint'],
+                    validation: { valid: true },
+                    nextStep: cp.nextAction,
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(cp, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1427,6 +1621,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             properties: {
               sessionRef: { type: 'string' },
               markdown: { type: 'string' },
+              compact: {
+                type: 'boolean',
+                description:
+                  'Return compact plan validation/approval status without echoing full markdown.',
+              },
             },
             required: ['markdown'],
           },
@@ -1453,6 +1652,22 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 actor: 'agent',
               });
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    sessionCode: ws.code,
+                    planVersion: plan.version,
+                    planStatus: plan.status,
+                    sessionStatus: 'waiting',
+                    pendingApproval: true,
+                    changed: ['plan', 'status'],
+                    validation: { valid: true },
+                    nextStep: 'Awaiting user plan approval via session_approve_plan.',
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(plan, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1469,6 +1684,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             properties: {
               sessionRef: { type: 'string' },
               version: { type: 'number' },
+              compact: { type: 'boolean', description: 'Return compact approval confirmation.' },
             },
           },
           execute(args) {
@@ -1479,6 +1695,22 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 typeof args['version'] === 'number' ? args['version'] : undefined,
               );
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    sessionCode: ws.code,
+                    planVersion: res.plan.version,
+                    planStatus: res.plan.status,
+                    sessionStatus: res.session.status,
+                    pendingApproval: false,
+                    changed: ['plan_approved'],
+                    validation: { valid: true },
+                    nextStep: 'Plan approved; workspace write gate unlocked.',
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(res, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1500,6 +1732,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 description:
                   'Array of { key?, title, objective?, acceptance?, dependsOn?, roleId? }',
               },
+              compact: { type: 'boolean', description: 'Return compact confirmation with task keys.' },
             },
             required: ['tasks'],
           },
@@ -1529,6 +1762,20 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               const tasks = app.sessionTasks.replaceExecutableTasks(ws.id, inputs);
               ctx.onTasksChanged?.('work_session', ws.id);
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    sessionCode: ws.code,
+                    taskCount: tasks.length,
+                    keys: tasks.map((t) => t.key ?? t.id),
+                    changed: ['tasks'],
+                    validation: { valid: true },
+                    nextStep: 'Dispatch ready tasks with task_dispatch({ mode: "next_wave" }).',
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(tasks, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1554,6 +1801,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               externalSyncNotes: { type: 'array', items: { type: 'string' } },
               resolveFromSessionRef: { type: 'string' },
               resolveFollowUpIds: { type: 'array', items: { type: 'string' } },
+              compact: { type: 'boolean', description: 'Return compact wrapup confirmation.' },
             },
           },
           execute(args) {
@@ -1605,6 +1853,18 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 );
               }
               notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    sessionCode: ws.code,
+                    followUpsCount: rec.followUps.length,
+                    changed: ['wrapup'],
+                    validation: { valid: true },
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(rec, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };

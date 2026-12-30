@@ -11,12 +11,19 @@ import {
   type UsageAdapterDeps,
 } from '../adapters/usage/usage-adapters.js';
 import { ConcurrencySemaphore } from '../domain/concurrency.js';
+import { resolveBudgetAnalyticsEnabled } from '../domain/efficiency-flags.js';
 import type { AgentBinding, ProviderConfig, UiPreferences } from '../domain/types.js';
 import {
+  DEFAULT_MODEL_PRICING_RATES,
+  formatCurrencyAmount,
   parseUsageCommandArgs,
+  PRICING_TABLE_VERSION,
+  resolveUsageTimeBound,
   type FixedWindowUsageOptions,
   type FixedWindowUsageReport,
   type LocalTokenUsageReport,
+  type ModelPricingRate,
+  type SessionBudgetWarning,
   type UsageCommandScope,
   type UsageReport,
   type UsageTargetReport,
@@ -34,6 +41,11 @@ export interface UsageServiceOptions {
   readonly cacheTtlMs?: number;
   readonly maxConcurrency?: number;
   readonly now?: () => number;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly budgetAnalyticsEnabled?: boolean;
+  readonly pricingVersion?: string;
+  readonly pricingRates?: readonly ModelPricingRate[];
+  readonly sessionBudgetUsd?: number;
 }
 
 export interface QueryUsageOptions {
@@ -44,7 +56,19 @@ export interface QueryUsageOptions {
   readonly forceRefresh?: boolean;
   readonly days?: number;
   readonly domainId?: string;
+  readonly sessionRef?: string;
+  readonly taskRef?: string;
+  readonly since?: string;
+  readonly until?: string;
+  readonly window?: string;
+  readonly budgetUsd?: number;
   readonly signal?: AbortSignal;
+}
+
+export interface EvaluateSessionBudgetResult {
+  readonly exceeded: boolean;
+  readonly alreadyWarned: boolean;
+  readonly warning?: SessionBudgetWarning;
 }
 
 interface CachedTargetEntry {
@@ -103,6 +127,13 @@ export class UsageService {
   private readonly cacheTtlMs: number;
   private readonly semaphore: ConcurrencySemaphore;
   private readonly nowFn: () => number;
+  private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
+  private readonly budgetAnalyticsEnabledOverride: boolean | undefined;
+  private readonly pricingVersion: string;
+  private readonly pricingRates: readonly ModelPricingRate[];
+  private readonly defaultSessionBudgetUsd: number | undefined;
+  private readonly sessionBudgetsUsd = new Map<string, number>();
+  private readonly budgetWarnedSessionIds = new Set<string>();
   private readonly cache = new Map<string, CachedTargetEntry>();
 
   constructor(
@@ -117,18 +148,261 @@ export class UsageService {
     this.cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.semaphore = new ConcurrencySemaphore(options?.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY);
     this.nowFn = options?.now ?? this.adapterDeps.now ?? (() => Date.now());
+    this.envOverride = options?.env;
+    this.budgetAnalyticsEnabledOverride = options?.budgetAnalyticsEnabled;
+    this.pricingVersion = options?.pricingVersion ?? PRICING_TABLE_VERSION;
+    this.pricingRates = options?.pricingRates ?? DEFAULT_MODEL_PRICING_RATES;
+    const rawEnvBudget = (options?.env ?? process.env)['ORC_SESSION_BUDGET_USD']?.trim();
+    const parsedEnvBudget =
+      rawEnvBudget && Number.isFinite(Number(rawEnvBudget)) && Number(rawEnvBudget) > 0
+        ? Number(rawEnvBudget)
+        : undefined;
+    this.defaultSessionBudgetUsd =
+      options?.sessionBudgetUsd !== undefined &&
+      Number.isFinite(options.sessionBudgetUsd) &&
+      options.sessionBudgetUsd > 0
+        ? options.sessionBudgetUsd
+        : parsedEnvBudget;
+  }
+
+  isBudgetAnalyticsEnabled(): boolean {
+    return resolveBudgetAnalyticsEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.budgetAnalyticsEnabledOverride !== undefined
+        ? { override: this.budgetAnalyticsEnabledOverride }
+        : {}),
+    });
+  }
+
+  /**
+   * Configures an optional advisory USD budget threshold for a WorkSession.
+   * Purely advisory: never switches models, lowers acceptance criteria, or auto-raises budget.
+   */
+  setSessionBudget(sessionRef: string, thresholdUsd: number | undefined): void {
+    const ws = this.store.getWorkSessionByRef(sessionRef);
+    const key = ws?.id ?? sessionRef.trim();
+    if (!key) return;
+    if (thresholdUsd === undefined) {
+      this.sessionBudgetsUsd.delete(key);
+      return;
+    }
+    if (!Number.isFinite(thresholdUsd) || thresholdUsd <= 0) {
+      throw new Error(`Invalid session budget '${thresholdUsd}': expected a positive USD number.`);
+    }
+    this.sessionBudgetsUsd.set(key, thresholdUsd);
+  }
+
+  getSessionBudget(sessionRef: string): number | undefined {
+    const ws = this.store.getWorkSessionByRef(sessionRef);
+    const key = ws?.id ?? sessionRef.trim();
+    return this.sessionBudgetsUsd.get(key) ?? this.defaultSessionBudgetUsd;
   }
 
   clearCache(): void {
     this.cache.clear();
   }
 
+  private resolveSessionAndTaskFilter(options?: {
+    readonly sessionRef?: string;
+    readonly taskRef?: string;
+    readonly workSessionId?: string;
+    readonly sessionTaskId?: string;
+  }): {
+    readonly workSessionId?: string;
+    readonly sessionCode?: string;
+    readonly sessionTaskId?: string;
+    readonly taskKey?: string;
+  } {
+    let workSessionId = options?.workSessionId?.trim() || undefined;
+    let sessionCode: string | undefined;
+    if (options?.sessionRef?.trim()) {
+      const ws = this.store.getWorkSessionByRef(options.sessionRef.trim());
+      if (!ws) {
+        throw new Error(`WorkSession '${options.sessionRef.trim()}' not found.`);
+      }
+      workSessionId = ws.id;
+      sessionCode = ws.code;
+    } else if (workSessionId) {
+      sessionCode = this.store.getWorkSessionById(workSessionId)?.code;
+    }
+
+    let sessionTaskId = options?.sessionTaskId?.trim() || undefined;
+    let taskKey: string | undefined;
+    if (options?.taskRef?.trim()) {
+      const ref = options.taskRef.trim();
+      const byId = this.store.getSessionTaskById(ref);
+      if (byId && (!workSessionId || byId.scopeId === workSessionId)) {
+        sessionTaskId = byId.id;
+        taskKey = byId.key ?? byId.id;
+        if (!workSessionId && byId.scopeType === 'work_session') {
+          workSessionId = byId.scopeId;
+          sessionCode = this.store.getWorkSessionById(workSessionId)?.code;
+        }
+      } else if (workSessionId) {
+        const byKey = this.store.getSessionTaskByKey('work_session', workSessionId, ref);
+        if (!byKey) {
+          throw new Error(
+            `Task '${ref}' not found in WorkSession '${sessionCode ?? workSessionId}'.`,
+          );
+        }
+        sessionTaskId = byKey.id;
+        taskKey = byKey.key ?? byKey.id;
+      } else {
+        throw new Error(
+          `Task '${ref}' not found. Pass --session <code|id> when filtering by task key.`,
+        );
+      }
+    } else if (sessionTaskId) {
+      const t = this.store.getSessionTaskById(sessionTaskId);
+      if (t) taskKey = t.key ?? t.id;
+    }
+
+    return {
+      ...(workSessionId ? { workSessionId } : {}),
+      ...(sessionCode ? { sessionCode } : {}),
+      ...(sessionTaskId ? { sessionTaskId } : {}),
+      ...(taskKey ? { taskKey } : {}),
+    };
+  }
+
+  /**
+   * Evaluates a session's verifiable spend against its configured (or supplied) USD budget threshold.
+   * Fires a warning AT MOST ONCE per session, listing top cost drivers; never switches models,
+   * lowers acceptance criteria, or auto-raises the budget threshold.
+   */
+  evaluateSessionBudget(
+    sessionRef: string,
+    options?: {
+      readonly thresholdUsd?: number;
+      readonly localUsage?: LocalTokenUsageReport;
+    },
+  ): EvaluateSessionBudgetResult {
+    if (!this.isBudgetAnalyticsEnabled()) {
+      return { exceeded: false, alreadyWarned: false };
+    }
+    const ws = this.store.getWorkSessionByRef(sessionRef);
+    const workSessionId = ws?.id ?? sessionRef.trim();
+    const sessionCode = ws?.code;
+    const thresholdUsd =
+      options?.thresholdUsd ??
+      this.sessionBudgetsUsd.get(workSessionId) ??
+      this.defaultSessionBudgetUsd;
+    if (thresholdUsd === undefined || !Number.isFinite(thresholdUsd) || thresholdUsd <= 0) {
+      return { exceeded: false, alreadyWarned: false };
+    }
+
+    const isFilteredLocalUsage = Boolean(
+      options?.localUsage &&
+        (options.localUsage.workSessionId !== workSessionId ||
+          options.localUsage.sessionTaskId !== undefined ||
+          options.localUsage.taskKey !== undefined ||
+          options.localUsage.sinceIso !== undefined ||
+          options.localUsage.untilIso !== undefined ||
+          options.localUsage.windowLabel !== undefined ||
+          options.localUsage.days !== undefined ||
+          options.localUsage.domainId !== undefined),
+    );
+    const usageReport =
+      options?.localUsage && !isFilteredLocalUsage
+        ? options.localUsage
+        : this.store.getGlobalTokenUsageBreakdown({
+            workSessionId,
+            ...(sessionCode ? { sessionCode } : {}),
+            includeAnalytics: true,
+            pricingVersion: this.pricingVersion,
+            pricingRates: this.pricingRates,
+          });
+
+    const cs = usageReport.costSummary;
+    if (!cs || cs.verifiableCostUsd === null || (cs.status !== 'verified' && cs.status !== 'partial')) {
+      return { exceeded: false, alreadyWarned: false };
+    }
+    if (cs.verifiableCostUsd < thresholdUsd) {
+      return { exceeded: false, alreadyWarned: false };
+    }
+    if (this.budgetWarnedSessionIds.has(workSessionId)) {
+      return { exceeded: true, alreadyWarned: true };
+    }
+
+    this.budgetWarnedSessionIds.add(workSessionId);
+    const topDrivers = (usageReport.topDrivers ?? []).slice(0, 3);
+    const driverText =
+      topDrivers.length > 0
+        ? ` Top drivers: ${topDrivers.map((d) => `${d.label} (${d.verifiableCostUsd !== null ? formatCurrencyAmount(d.verifiableCostUsd, 'USD') : 'unpriced'})`).join('; ')}.`
+        : '';
+    const sessionLabel = sessionCode ?? workSessionId;
+    const warning: SessionBudgetWarning = {
+      workSessionId,
+      ...(sessionCode ? { sessionCode } : {}),
+      thresholdUsd,
+      verifiableCostUsd: cs.verifiableCostUsd,
+      pricingVersion: cs.pricingVersion,
+      costStatus: cs.status,
+      triggeredAt: new Date(this.nowFn()).toISOString(),
+      topDrivers,
+      message: `Session ${sessionLabel} verifiable cost (${formatCurrencyAmount(cs.verifiableCostUsd, 'USD')}, ${cs.pricingVersion}) reached budget threshold ${formatCurrencyAmount(thresholdUsd, 'USD')} (advisory only; model/acceptance/budget unchanged).${driverText}`,
+    };
+    return { exceeded: true, alreadyWarned: false, warning };
+  }
+
   getLocalTokenUsage(options?: {
     readonly sinceIso?: string;
+    readonly untilIso?: string;
+    readonly windowLabel?: string;
     readonly domainId?: string;
+    readonly sessionRef?: string;
+    readonly workSessionId?: string;
+    readonly taskRef?: string;
+    readonly sessionTaskId?: string;
     readonly days?: number;
+    readonly budgetUsd?: number;
   }): LocalTokenUsageReport {
-    return this.store.getGlobalTokenUsageBreakdown(options);
+    const analyticsEnabled = this.isBudgetAnalyticsEnabled();
+    if (
+      analyticsEnabled &&
+      options?.budgetUsd !== undefined &&
+      !options.sessionRef?.trim() &&
+      !options.workSessionId?.trim()
+    ) {
+      throw new Error(
+        'Option --budget requires --session <code|id> to specify the target WorkSession.',
+      );
+    }
+    const resolved = analyticsEnabled
+      ? this.resolveSessionAndTaskFilter(options)
+      : {};
+    const report = this.store.getGlobalTokenUsageBreakdown({
+      ...(options?.sinceIso ? { sinceIso: options.sinceIso } : {}),
+      ...(analyticsEnabled && options?.untilIso ? { untilIso: options.untilIso } : {}),
+      ...(analyticsEnabled && options?.windowLabel ? { windowLabel: options.windowLabel } : {}),
+      ...(options?.domainId ? { domainId: options.domainId } : {}),
+      ...(options?.days !== undefined ? { days: options.days } : {}),
+      ...resolved,
+      includeAnalytics: analyticsEnabled,
+      pricingVersion: this.pricingVersion,
+      pricingRates: this.pricingRates,
+    });
+
+    const isFullSessionReport =
+      !resolved.sessionTaskId &&
+      !options?.sinceIso &&
+      !options?.untilIso &&
+      !options?.windowLabel &&
+      options?.days === undefined &&
+      !options?.domainId;
+    if (analyticsEnabled && resolved.workSessionId) {
+      const budgetRes = this.evaluateSessionBudget(resolved.workSessionId, {
+        ...(options?.budgetUsd !== undefined ? { thresholdUsd: options.budgetUsd } : {}),
+        ...(isFullSessionReport ? { localUsage: report } : {}),
+      });
+      if (budgetRes.warning) {
+        return { ...report, budgetWarning: budgetRes.warning };
+      }
+      if (budgetRes.alreadyWarned) {
+        return { ...report, budgetWarningAlreadyFired: true };
+      }
+    }
+    return report;
   }
 
   getFixedWindowUsageReport(options?: FixedWindowUsageOptions): FixedWindowUsageReport {
@@ -296,11 +570,61 @@ export class UsageService {
     const nowMs = this.nowFn();
     const fetchedAt = new Date(nowMs).toISOString();
 
+    if (
+      this.isBudgetAnalyticsEnabled() &&
+      options.budgetUsd !== undefined &&
+      !options.sessionRef?.trim()
+    ) {
+      throw new Error(
+        'Option --budget requires --session <code|id> to specify the target WorkSession.',
+      );
+    }
+
     // Local SQLite token usage scope does not perform remote/CLI probes
     if (scope === 'local') {
-      const localUsage = this.store.getGlobalTokenUsageBreakdown({
-        ...(includeAll && options.days === undefined ? {} : { days: options.days ?? 7 }),
+      const analyticsEnabled = this.isBudgetAnalyticsEnabled();
+      let sinceIso: string | undefined;
+      let untilIso: string | undefined;
+      let windowLabel: string | undefined;
+
+      if (analyticsEnabled) {
+        if (options.window) {
+          sinceIso = resolveUsageTimeBound(options.window, '--window', nowMs);
+          windowLabel = `last ${options.window}`;
+        }
+        if (options.since) {
+          sinceIso = resolveUsageTimeBound(options.since, '--since', nowMs);
+        }
+        if (options.until) {
+          untilIso = resolveUsageTimeBound(options.until, '--until', nowMs);
+        }
+        if (sinceIso && untilIso && Date.parse(sinceIso) > Date.parse(untilIso)) {
+          throw new Error(
+            `Invalid time window: --since ('${sinceIso}') must be <= --until ('${untilIso}').`,
+          );
+        }
+      }
+
+      const hasExplicitWindow = Boolean(sinceIso || untilIso);
+      const hasSessionOrTask = Boolean(options.sessionRef || options.taskRef);
+      const defaultDays =
+        options.days !== undefined
+          ? options.days
+          : includeAll || hasExplicitWindow || (analyticsEnabled && hasSessionOrTask)
+            ? undefined
+            : 7;
+
+      const localUsage = this.getLocalTokenUsage({
+        ...(sinceIso ? { sinceIso } : {}),
+        ...(untilIso ? { untilIso } : {}),
+        ...(windowLabel ? { windowLabel } : {}),
+        ...(defaultDays !== undefined ? { days: defaultDays } : {}),
         ...(options.domainId ? { domainId: options.domainId } : {}),
+        ...(analyticsEnabled && options.sessionRef ? { sessionRef: options.sessionRef } : {}),
+        ...(analyticsEnabled && options.taskRef ? { taskRef: options.taskRef } : {}),
+        ...(analyticsEnabled && options.budgetUsd !== undefined
+          ? { budgetUsd: options.budgetUsd }
+          : {}),
       });
       return {
         scope: 'local',

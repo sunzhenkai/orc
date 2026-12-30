@@ -122,3 +122,198 @@ export function resolveEfficiencyFlags(options?: {
     handoffSimpleWaitRule,
   });
 }
+
+/**
+ * Phase 3 A1 rollback/disable switch for async `task_retry({ async: true })`.
+ * Enabled by default (opt-in at call site via `async: true`); set `ORC_EXP_ASYNC_RETRY=0`
+ * (or `false`/`no`/`off`) to disable and roll back to synchronous retry behavior.
+ */
+export function resolveAsyncRetryEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_ASYNC_RETRY']) ?? true;
+}
+
+/**
+ * Phase 3 A2 rollback/disable switch for compact `task_list(view="summary"|"full", taskRef, cursor, limit)`
+ * and optional `compact: true` write/status tool responses.
+ * Enabled by default (opt-in at call site); set `ORC_EXP_COMPACT_TOOLS=0` (or `false`/`no`/`off`)
+ * to disable and roll back to legacy full responses.
+ */
+export function resolveCompactToolsEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_COMPACT_TOOLS']) ?? true;
+}
+
+/**
+ * Phase 3 A4 rollback/disable switch for immediate deterministic handoff delivery
+ * with version-gated asynchronous LLM summary enrichment.
+ * Enabled by default; set `ORC_EXP_IMMEDIATE_HANDOFF=0` (or `false`/`no`/`off`)
+ * to revert to legacy blocking distillation before finish.
+ */
+export function resolveImmediateHandoffEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_IMMEDIATE_HANDOFF']) ?? true;
+}
+
+/**
+ * Phase 3 B1 rollback/disable switch for read-only symbol tools (`code_outline`, `read_symbol`).
+ * Enabled by default; set `ORC_EXP_SYMBOL_READ=0` (or `false`/`no`/`off`) to disable registration
+ * and revert to legacy file-reading tools only.
+ */
+export function resolveSymbolReadEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_SYMBOL_READ']) ?? true;
+}
+
+/**
+ * Phase 3 B2 rollback/disable switch for structured upstream artifact/evidence handoff
+ * with disk `contentVersion` staleness checks in `buildWorkerBrief`.
+ * Enabled by default; set `ORC_EXP_ARTIFACT_HANDOFF=0` (or `false`/`no`/`off`) to disable
+ * and revert to legacy flat `## Upstream Results` formatting.
+ */
+export function resolveArtifactHandoffEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_ARTIFACT_HANDOFF']) ?? true;
+}
+
+/**
+ * Phase 3 B3 rollback/disable switch for direct controlled execution of whitelisted
+ * read-only standard checks without spawning an LLM model worker.
+ * Enabled by default; set `ORC_EXP_STANDARD_CHECK=0` (or `false`/`no`/`off`) to route
+ * all tasks back to normal model workers.
+ */
+export function resolveStandardCheckEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_STANDARD_CHECK']) ?? true;
+}
+
+/**
+ * Phase 3 B4 rollback/disable switch for incremental verification (in-flight check dedupe
+ * and session-scoped result reuse with complete input-proof fingerprinting).
+ * Enabled by default; set `ORC_EXP_INCREMENTAL_VERIFY=0` (or `false`/`no`/`off`) to always
+ * execute checks fresh without deduplication or session reuse.
+ */
+export function resolveIncrementalVerifyEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_INCREMENTAL_VERIFY']) ?? true;
+}
+
+/**
+ * Phase 3 B5 rollback/disable switch for structured failure evidence extraction and
+ * targeted partial rerun planning (failing cases -> related set -> mandatory final full check).
+ * Enabled by default; set `ORC_EXP_PARTIAL_RERUN=0` (or `false`/`no`/`off`) to disable
+ * partial reruns and always run the original full check directly.
+ */
+export function resolvePartialRerunEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_PARTIAL_RERUN']) ?? true;
+}
+
+/**
+ * Phase 3 B6 rollback/disable switch for dynamic backfill scheduling in `runTaskWave`
+ * and `TaskDispatchManager` (recompute ready independent read-only tasks within the same
+ * approved batch as individual slots free up, instead of waiting for whole-chunk barriers).
+ * Enabled by default; set `ORC_EXP_DYNAMIC_BACKFILL=0` (or `false`/`no`/`off`) to disable
+ * dynamic backfill and revert strictly to legacy whole-chunk barrier scheduling.
+ */
+export function resolveDynamicBackfillEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_DYNAMIC_BACKFILL']) ?? true;
+}
+
+/**
+ * Phase 3 C1 rollback/disable switch for smart worker context reuse selection
+ * (direct-dependency & file-overlap ranking combined with trusted `contextTokens` and remaining
+ * context window to select `continue` / `compact_handoff` / `fresh`).
+ * Enabled by default; set `ORC_EXP_SMART_CONTEXT_REUSE=0` (or `false`/`no`/`off`) to revert
+ * strictly to legacy MRU / Phase 2 threshold reuse selection.
+ */
+export function resolveSmartContextReuseEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_SMART_CONTEXT_REUSE']) ?? true;
+}
+
+/**
+ * Phase 3 C2 rollback/disable switch for session/task/time-window local usage analytics,
+ * verifiable model-priced cost estimation, and once-per-session budget threshold warnings.
+ * Enabled by default; set `ORC_EXP_BUDGET_ANALYTICS=0` (or `false`/`no`/`off`) to disable
+ * C2 analytics/budget warnings and revert to legacy local token usage breakdown.
+ */
+export function resolveBudgetAnalyticsEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_BUDGET_ANALYTICS']) ?? true;
+}
+
+/**
+ * Phase 3 C3 rollback/disable switch for repo/error-signature/freshness experience re-ranking,
+ * provenance/applicability enrichment, and stale/conflict live-verification flagging in
+ * `KnowledgeRetrievalService`.
+ * Enabled by default; set `ORC_EXP_EXPERIENCE_REUSE=0` (or `false`/`no`/`off`) to disable
+ * C3 re-ranking and revert to legacy retrieval ordering & formatting.
+ */
+export function resolveExperienceReuseEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_EXPERIENCE_REUSE']) ?? true;
+}
+
+/**
+ * Phase 3 C4 rollback/disable switch for CLI subcommand & heavy-runtime lazy loading.
+ * Enabled by default; set `ORC_EXP_CLI_LAZY_LOAD=0` (or `false`/`no`/`off`) to eagerly
+ * preload CLI runtime/command modules at startup (rollback to pre-C4 eager loading).
+ */
+export function resolveCliLazyLoadEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_CLI_LAZY_LOAD']) ?? true;
+}

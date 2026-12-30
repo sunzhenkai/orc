@@ -26,9 +26,10 @@ export class NotificationService {
     this.unsubscribeHandoffs = this.handoffs.subscribe((ev) => {
       if (ev.kind === 'created') {
         this.emit({ kind: 'updated', domainId: ev.handoff.domainId, handoff: ev.handoff });
-      } else {
+      } else if (ev.kind === 'updated') {
         this.emit({ kind: 'updated', domainId: ev.domainId });
       }
+      // Deliberately ignore `enriched` events so async summary enrichment never fires duplicate finish notifications.
     });
   }
 

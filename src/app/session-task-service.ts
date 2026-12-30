@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
 import type { AgentExecutionPort, InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
+import { isWorkSessionWriteGatedForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import {
   LEASE_HEARTBEAT_INTERVAL_MS,
   LEASE_STALE_TTL_MS,
@@ -27,9 +28,39 @@ import {
   type InteractivePermissionPromptMeta,
 } from '../domain/permission-policy.js';
 import {
+  captureTaskHandoffEvidence,
+  evaluateUpstreamHandoffs,
+  formatUpstreamHandoffLines,
+  isIndependentReviewTask,
+  type CapturedTaskHandoff,
+  type EvaluatedUpstreamHandoff,
+} from '../domain/artifact-handoff.js';
+import {
+  compareContextReuseStrategies,
+  extractContextFilePathsFromTask,
+  selectWorkerContextStrategy,
+  type ContextReuseCandidateInput,
+  type ContextReuseDecision,
+  type ContextReuseMode,
+  type ContextReuseStrategyComparison,
+  type RankedContextCandidate,
+} from '../domain/context-reuse-selector.js';
+import {
   DEFAULT_EFFICIENCY_FLAGS,
+  resolveArtifactHandoffEnabled,
+  resolveAsyncRetryEnabled,
+  resolveCompactToolsEnabled,
+  resolveDynamicBackfillEnabled,
+  resolveSmartContextReuseEnabled,
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
+import { isReadOnlyRole } from '../domain/roles.js';
+import {
+  detectExternalSideEffect,
+  extractStructuredFailureEvidence,
+  formatFailureEvidenceForBrief,
+  type StructuredFailureEvidence,
+} from '../domain/tool-error-summary.js';
 import {
   sanitizeArtifacts,
   splitTopLevelArtifactList,
@@ -53,6 +84,7 @@ import {
   getActiveWorkflowStep,
   inferDefaultSpecialistRole,
   isAbortError,
+  isClosedWorkSessionStatus,
   isSpecialistRoleId,
   normalizeSessionTaskStatus,
   normalizeSpecialistRoleId,
@@ -87,12 +119,25 @@ import type { KnowledgeRetrievalService } from './knowledge-retrieval-service.js
 import { runChatWithPermissionRecovery } from './permission-recovery.js';
 import type { RoleService } from './role-service.js';
 import {
+  parseStandardCheckFromTask,
+  PartialRerunSideEffectBlockedError,
+  StandardCheckExecutor,
+  type PartialRerunExecutionResult,
+  type PartialRerunPlan,
+  type StandardCheckExecutionResult,
+  type StandardCheckProcessRunner,
+  type StandardCheckSpec,
+} from './standard-check-executor.js';
+import {
   TaskDispatchManager,
   type CompactTaskCompletedDeltaItem,
   type CompactTaskWaitResult,
+  type DynamicDispatchControls,
   type PendingYieldWait,
   type RegisterYieldWaitResult,
+  type RetryIdempotencyRecord,
   type TaskDispatchResult,
+  type TaskRetryDispatchResult,
   type TaskWaitOptions,
   type TaskWaitResult,
   type YieldWaitAcceptedResult,
@@ -100,12 +145,33 @@ import {
 import type { WorkSessionService } from './work-session-service.js';
 import type { WorktreeService } from './worktree-service.js';
 
+export {
+  compareContextReuseStrategies,
+  PartialRerunSideEffectBlockedError,
+  selectWorkerContextStrategy,
+};
+
 export type {
+  CapturedTaskHandoff,
   CompactTaskCompletedDeltaItem,
   CompactTaskWaitResult,
+  ContextReuseCandidateInput,
+  ContextReuseDecision,
+  ContextReuseMode,
+  ContextReuseStrategyComparison,
+  EvaluatedUpstreamHandoff,
+  PartialRerunExecutionResult,
+  PartialRerunPlan,
   PendingYieldWait,
+  RankedContextCandidate,
   RegisterYieldWaitResult,
+  RetryIdempotencyRecord,
+  StandardCheckExecutionResult,
+  StandardCheckProcessRunner,
+  StandardCheckSpec,
+  StructuredFailureEvidence,
   TaskDispatchResult,
+  TaskRetryDispatchResult,
   TaskWaitOptions,
   TaskWaitResult,
   YieldWaitAcceptedResult,
@@ -172,6 +238,74 @@ export class TaskRetryExhaustedError extends Error {
     this.pauseReason = info.pauseReason;
     if (info.lastError) this.lastError = info.lastError;
   }
+}
+
+export class TaskRetryConflictError extends Error {
+  readonly code = 'TASK_RETRY_CONFLICT';
+  readonly sessionCode: string;
+  readonly taskKey?: string;
+  readonly requestId?: string;
+  readonly activeRunId?: string;
+
+  constructor(info: {
+    readonly sessionCode: string;
+    readonly taskKey?: string;
+    readonly requestId?: string;
+    readonly activeRunId?: string;
+    readonly message: string;
+  }) {
+    super(info.message);
+    this.name = 'TaskRetryConflictError';
+    this.sessionCode = info.sessionCode;
+    if (info.taskKey) this.taskKey = info.taskKey;
+    if (info.requestId) this.requestId = info.requestId;
+    if (info.activeRunId) this.activeRunId = info.activeRunId;
+  }
+}
+
+export interface DispatchRetryTaskOptions {
+  readonly requestId?: string;
+  readonly newBinding?: AgentBinding | null;
+  readonly roleId?: SpecialistRoleId | null;
+  readonly objective?: string;
+  readonly acceptance?: string;
+  readonly note?: string | null;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly enforceRetryLimit?: boolean;
+  readonly relatedFiles?: readonly string[];
+  readonly allowSideEffectReplay?: boolean;
+  readonly callbacks?: TaskRunCallbacks;
+}
+
+function buildRetryRequestFingerprint(options?: DispatchRetryTaskOptions): string {
+  const normalizedObjective =
+    options?.objective !== undefined && options.objective.trim()
+      ? options.objective.trim()
+      : undefined;
+  const normalizedAcceptance =
+    options?.acceptance !== undefined ? options.acceptance.trim() : undefined;
+  const normalizedNote =
+    options?.note === undefined
+      ? undefined
+      : options.note === null
+        ? null
+        : options.note.trim();
+  const normalizedBinding =
+    options?.newBinding === undefined
+      ? undefined
+      : options.newBinding === null
+        ? null
+        : bindingFingerprint(options.newBinding);
+  return JSON.stringify({
+    roleId: options?.roleId,
+    newBinding: normalizedBinding,
+    objective: normalizedObjective,
+    acceptance: normalizedAcceptance,
+    note: normalizedNote,
+    permissionMode: options?.permissionMode,
+    reasoningEffort: options?.reasoningEffort,
+  });
 }
 
 export interface TaskMcpBridgePayload {
@@ -431,6 +565,12 @@ export interface TaskWaveResult {
   readonly remainingCount: number;
   readonly allDone: boolean;
   readonly adaptationGuidance: string;
+  /** Phase 3 B6: indicates dynamic backfill scheduling was active for this wave. */
+  readonly dynamicBackfillUsed?: boolean;
+  /** Phase 3 B6: task keys started via dynamic slot backfill while peer task(s) were still running. */
+  readonly backfilledKeys?: readonly string[];
+  /** Phase 3 B6: reason dynamic backfill stopped early (task failure, session pause, or cancel). */
+  readonly backfillStoppedReason?: 'task_failed' | 'session_paused' | 'cancelled';
 }
 
 export type TaskWaveRunResult = TaskWaveResult;
@@ -494,6 +634,18 @@ export interface AutoReuseThresholdStats {
   readonly reusedAlternateCandidate: number;
 }
 
+export interface ContextReuseStats {
+  readonly totalDecisions: number;
+  readonly continueCount: number;
+  readonly compactHandoffCount: number;
+  readonly freshCount: number;
+  readonly explicitReuseCount: number;
+  readonly missingMetricsFallbackCount: number;
+  readonly reorderedOverMruCount: number;
+  readonly estimatedColdStartTokensTotal: number;
+  readonly estimatedWarmCacheReadTokensTotal: number;
+}
+
 export interface SessionTaskServiceOptions {
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
@@ -502,6 +654,133 @@ export interface SessionTaskServiceOptions {
   readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly knowledgeRetrieval?: KnowledgeRetrievalService;
   readonly efficiencyFlags?: EfficiencyFlags;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly asyncRetryEnabled?: boolean;
+  readonly compactToolsEnabled?: boolean;
+  readonly artifactHandoffEnabled?: boolean;
+  readonly standardCheckEnabled?: boolean;
+  readonly incrementalVerifyEnabled?: boolean;
+  readonly partialRerunEnabled?: boolean;
+  readonly dynamicBackfillEnabled?: boolean;
+  readonly smartContextReuseEnabled?: boolean;
+  readonly standardCheckProcessRunner?: StandardCheckProcessRunner;
+}
+
+export interface TaskConcurrencyProfile {
+  readonly isReadOnly: boolean;
+  readonly unclearScope: boolean;
+  readonly touchedPaths: readonly string[];
+  readonly writePaths: readonly string[];
+}
+
+const UNCLEAR_SCOPE_RE =
+  /\b(?:unknown\s+scope|unclear\s+scope|tbd|to\s+be\s+determined|whole\s+repo(?:sitory)?|entire\s+codebase)\b|范围不明|范围未定|待定|全仓改动/iu;
+
+const TASK_SCOPE_PATH_RE =
+  /(?:^|[\s"'`(\[,;:])(\.?\/?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._*-]*|[A-Za-z0-9._-]+\.(?:[cm]?[jt]sx?|json|ya?ml|md|go|py|rs|css|scss|html|sql|sh|toml))(?=$|[\s"'`)\],;:])/gu;
+
+function extractTaskScopePaths(
+  task: Pick<SessionTask, 'title' | 'objective' | 'acceptance' | 'note'>,
+): string[] {
+  const text = [task.objective, task.acceptance, task.note ?? '', task.title]
+    .filter(Boolean)
+    .join('\n');
+  // Strip URLs so host/path segments aren't misread as workspace paths
+  const withoutUrls = text.replace(/https?:\/\/[^\s"'`)\]]+/giu, ' ');
+  const found = new Set<string>();
+  TASK_SCOPE_PATH_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TASK_SCOPE_PATH_RE.exec(withoutUrls)) !== null) {
+    const raw = match[1]?.trim();
+    if (!raw) continue;
+    if (/^v?\d+(?:\.\d+)+$/iu.test(raw)) continue;
+    const normalized = raw
+      .replace(/\\/gu, '/')
+      .replace(/^\.\//u, '')
+      .replace(/\/+$/u, '');
+    if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+      continue;
+    }
+    found.add(normalized);
+  }
+  return Array.from(found).sort();
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Classifies a SessionTask's concurrency & dynamic-backfill safety profile (Phase 3 B6):
+ * - Identifies whether the task is strictly read-only.
+ * - Extracts referenced workspace paths for write-conflict detection.
+ * - Flags unclear scope (empty/TBD/unknown-scope objective or write-capable task with no target paths).
+ */
+export function classifyTaskForDynamicBackfill(
+  task: Pick<SessionTask, 'title' | 'objective' | 'acceptance' | 'note' | 'roleId' | 'binding' | 'taskKind' | 'stepId'>,
+): TaskConcurrencyProfile {
+  const effectiveRoleId: SpecialistRoleId | undefined =
+    task.roleId ??
+    (!task.binding
+      ? inferDefaultSpecialistRole({
+          title: task.title,
+          objective: task.objective,
+          ...(task.taskKind ? { taskKind: task.taskKind } : {}),
+          ...(task.stepId ? { stepId: task.stepId } : {}),
+        })
+      : undefined);
+
+  const isReadOnly = Boolean(
+    (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
+      task.binding?.permissionMode === 'readonly' ||
+      parseStandardCheckFromTask(task).kind === 'matched',
+  );
+
+  const touchedPaths = extractTaskScopePaths(task);
+  const scopeText = `${task.title ?? ''} ${task.objective ?? ''} ${task.note ?? ''}`;
+  const hasExplicitUnclearMarker = !task.objective.trim() || UNCLEAR_SCOPE_RE.test(scopeText);
+  const unclearScope = hasExplicitUnclearMarker || (!isReadOnly && touchedPaths.length === 0);
+
+  return {
+    isReadOnly,
+    unclearScope,
+    touchedPaths,
+    writePaths: isReadOnly ? [] : touchedPaths,
+  };
+}
+
+/**
+ * Returns true if starting `candidate` while `activeProfiles` are owned/in-flight would violate
+ * B6 concurrency safety invariants (shared write path or unclear scope serialization).
+ */
+export function hasConcurrencyConflictWithActive(
+  candidate: TaskConcurrencyProfile,
+  activeProfiles: readonly TaskConcurrencyProfile[],
+): boolean {
+  if (activeProfiles.length === 0) return false;
+  if (candidate.unclearScope) return true;
+  for (const active of activeProfiles) {
+    if (active.unclearScope) return true;
+    if (!candidate.isReadOnly) {
+      // Candidate writes: conflict if active touches overlapping path or active has unknown read/write scope
+      if (active.touchedPaths.length === 0) return true;
+      for (const wp of candidate.writePaths) {
+        if (active.touchedPaths.some((ap) => pathsOverlap(wp, ap))) {
+          return true;
+        }
+      }
+    } else if (!active.isReadOnly) {
+      // Active writes while candidate reads: conflict if candidate paths are unspecified or overlap active write paths
+      if (candidate.touchedPaths.length === 0) return true;
+      for (const ap of active.writePaths) {
+        if (candidate.touchedPaths.some((cp) => pathsOverlap(ap, cp))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 export function sessionTaskStatusIcon(
@@ -625,6 +904,12 @@ export class SessionTaskService {
   private readonly turnDangerGrants: TurnDangerGrantStore | undefined;
   private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
+  private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
+  private readonly asyncRetryEnabledOverride: boolean | undefined;
+  private readonly compactToolsEnabledOverride: boolean | undefined;
+  private readonly artifactHandoffEnabledOverride: boolean | undefined;
+  private readonly dynamicBackfillEnabledOverride: boolean | undefined;
+  private readonly smartContextReuseEnabledOverride: boolean | undefined;
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
   private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
@@ -646,12 +931,28 @@ export class SessionTaskService {
       readonly expiresAtMs?: number;
     }
   >();
+  private readonly workerSessionWorktreeById = new Map<string, string>();
+  private readonly lastContextReuseDecisionByTaskId = new Map<string, ContextReuseDecision>();
+  private readonly taskHandoffEvidenceByTaskId = new Map<string, CapturedTaskHandoff>();
+  private readonly taskFailureEvidenceByTaskId = new Map<string, StructuredFailureEvidence>();
+  private readonly standardCheckExecutor: StandardCheckExecutor;
   private readonly autoReuseStats = {
     checked: 0,
     skippedOverThreshold: 0,
     fallbackMissingContextTokens: 0,
     rotatedToNewWorker: 0,
     reusedAlternateCandidate: 0,
+  };
+  private readonly contextReuseStats = {
+    totalDecisions: 0,
+    continueCount: 0,
+    compactHandoffCount: 0,
+    freshCount: 0,
+    explicitReuseCount: 0,
+    missingMetricsFallbackCount: 0,
+    reorderedOverMruCount: 0,
+    estimatedColdStartTokensTotal: 0,
+    estimatedWarmCacheReadTokensTotal: 0,
   };
 
   constructor(
@@ -671,14 +972,244 @@ export class SessionTaskService {
     this.turnDangerGrants = options.turnDangerGrants;
     this.knowledgeRetrieval = options.knowledgeRetrieval;
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
+    this.envOverride = options.env;
+    this.asyncRetryEnabledOverride = options.asyncRetryEnabled;
+    this.compactToolsEnabledOverride = options.compactToolsEnabled;
+    this.artifactHandoffEnabledOverride = options.artifactHandoffEnabled;
+    this.dynamicBackfillEnabledOverride = options.dynamicBackfillEnabled;
+    this.smartContextReuseEnabledOverride = options.smartContextReuseEnabled;
+    this.standardCheckExecutor = new StandardCheckExecutor({
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.standardCheckEnabled !== undefined
+        ? { standardCheckEnabled: options.standardCheckEnabled }
+        : {}),
+      ...(options.incrementalVerifyEnabled !== undefined
+        ? { incrementalVerifyEnabled: options.incrementalVerifyEnabled }
+        : {}),
+      ...(options.partialRerunEnabled !== undefined
+        ? { partialRerunEnabled: options.partialRerunEnabled }
+        : {}),
+      ...(options.standardCheckProcessRunner
+        ? { processRunner: options.standardCheckProcessRunner }
+        : {}),
+    });
   }
 
   getEfficiencyFlags(): EfficiencyFlags {
     return this.efficiencyFlags;
   }
 
+  isAsyncRetryEnabled(): boolean {
+    return resolveAsyncRetryEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.asyncRetryEnabledOverride !== undefined
+        ? { override: this.asyncRetryEnabledOverride }
+        : {}),
+    });
+  }
+
+  isCompactToolsEnabled(): boolean {
+    return resolveCompactToolsEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.compactToolsEnabledOverride !== undefined
+        ? { override: this.compactToolsEnabledOverride }
+        : {}),
+    });
+  }
+
+  isArtifactHandoffEnabled(): boolean {
+    return resolveArtifactHandoffEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.artifactHandoffEnabledOverride !== undefined
+        ? { override: this.artifactHandoffEnabledOverride }
+        : {}),
+    });
+  }
+
+  isStandardCheckEnabled(): boolean {
+    return this.standardCheckExecutor.isStandardCheckEnabled();
+  }
+
+  isIncrementalVerifyEnabled(): boolean {
+    return this.standardCheckExecutor.isIncrementalVerifyEnabled();
+  }
+
+  isPartialRerunEnabled(): boolean {
+    return this.standardCheckExecutor.isPartialRerunEnabled();
+  }
+
+  isDynamicBackfillEnabled(): boolean {
+    return resolveDynamicBackfillEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.dynamicBackfillEnabledOverride !== undefined
+        ? { override: this.dynamicBackfillEnabledOverride }
+        : {}),
+    });
+  }
+
+  isSmartContextReuseEnabled(): boolean {
+    return resolveSmartContextReuseEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.smartContextReuseEnabledOverride !== undefined
+        ? { override: this.smartContextReuseEnabledOverride }
+        : {}),
+    });
+  }
+
+  getStandardCheckExecutor(): StandardCheckExecutor {
+    return this.standardCheckExecutor;
+  }
+
+  getTaskFailureEvidence(
+    sessionRef: string,
+    taskRef: string,
+  ): StructuredFailureEvidence | undefined {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const task = this.resolveScopedTask('work_session', session.id, taskRef);
+    if (!task) return undefined;
+    return this.taskFailureEvidenceByTaskId.get(task.id);
+  }
+
+  async executePartialRerun(
+    sessionRef: string,
+    options: {
+      readonly originalSpec: StandardCheckSpec;
+      readonly failureOutput?: string;
+      readonly failureEvidence?: StructuredFailureEvidence;
+      readonly originalCommand?: string;
+      readonly taskObjective?: string;
+      readonly relatedFiles?: readonly string[];
+      readonly diffFiles?: readonly string[];
+      readonly logRefId?: string;
+      readonly logPath?: string;
+      readonly partialRerunEnabled?: boolean;
+      readonly permissionMode?: PermissionMode;
+      readonly effectiveRoleId?: SpecialistRoleId;
+      readonly onAskPermission?: InteractivePermissionPrompt;
+      readonly signal?: AbortSignal;
+      readonly toolVersionOverride?: string;
+    },
+  ): Promise<PartialRerunExecutionResult> {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const effectiveWorkspaceRoot =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const effectivePermissionMode = this.workSessions.resolvePermissionMode(
+      session.id,
+      options.permissionMode,
+    );
+    return this.standardCheckExecutor.executePartialRerun(
+      {
+        originalSpec: options.originalSpec,
+        ...(options.failureOutput !== undefined ? { failureOutput: options.failureOutput } : {}),
+        ...(options.failureEvidence ? { failureEvidence: options.failureEvidence } : {}),
+        ...(options.originalCommand ? { originalCommand: options.originalCommand } : {}),
+        ...(options.taskObjective ? { taskObjective: options.taskObjective } : {}),
+        ...(options.relatedFiles ? { relatedFiles: options.relatedFiles } : {}),
+        ...(options.diffFiles ? { diffFiles: options.diffFiles } : {}),
+        ...(options.logRefId ? { logRefId: options.logRefId } : {}),
+        ...(options.logPath ? { logPath: options.logPath } : {}),
+        ...(options.partialRerunEnabled !== undefined
+          ? { partialRerunEnabled: options.partialRerunEnabled }
+          : {}),
+      },
+      {
+        workSessionId: session.id,
+        domainId: session.domainId,
+        workspaceRoot: effectiveWorkspaceRoot,
+        permissionMode: effectivePermissionMode,
+        ...(options.effectiveRoleId ? { effectiveRoleId: options.effectiveRoleId } : {}),
+        isWorkspaceReadOnly: isWorkSessionWriteGatedForStore(this.store, session.id),
+        ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
+        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.toolVersionOverride
+          ? { toolVersionOverride: options.toolVersionOverride }
+          : {}),
+      },
+    );
+  }
+
+  async executeStandardCheck(
+    sessionRef: string,
+    spec: StandardCheckSpec,
+    options: {
+      readonly permissionMode?: PermissionMode;
+      readonly effectiveRoleId?: SpecialistRoleId;
+      readonly onAskPermission?: InteractivePermissionPrompt;
+      readonly signal?: AbortSignal;
+      readonly toolVersionOverride?: string;
+    } = {},
+  ): Promise<StandardCheckExecutionResult> {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const effectiveWorkspaceRoot =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const effectivePermissionMode = this.workSessions.resolvePermissionMode(
+      session.id,
+      options.permissionMode,
+    );
+    return this.standardCheckExecutor.execute(spec, {
+      workSessionId: session.id,
+      domainId: session.domainId,
+      workspaceRoot: effectiveWorkspaceRoot,
+      permissionMode: effectivePermissionMode,
+      ...(options.effectiveRoleId ? { effectiveRoleId: options.effectiveRoleId } : {}),
+      isWorkspaceReadOnly: isWorkSessionWriteGatedForStore(this.store, session.id),
+      ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
+      ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.toolVersionOverride ? { toolVersionOverride: options.toolVersionOverride } : {}),
+    });
+  }
+
+  getCapturedTaskHandoff(
+    taskId: string,
+    expected?: { readonly workSessionId?: string; readonly domainId?: string },
+  ): CapturedTaskHandoff | undefined {
+    const rec = this.taskHandoffEvidenceByTaskId.get(taskId);
+    if (!rec) return undefined;
+    if (expected?.domainId && rec.domainId !== expected.domainId) return undefined;
+    if (expected?.workSessionId && rec.workSessionId !== expected.workSessionId) return undefined;
+    return rec;
+  }
+
   getAutoReuseThresholdStats(): AutoReuseThresholdStats {
     return { ...this.autoReuseStats };
+  }
+
+  getContextReuseStats(): ContextReuseStats {
+    return { ...this.contextReuseStats };
+  }
+
+  getLastContextReuseDecision(taskId: string): ContextReuseDecision | undefined {
+    return this.lastContextReuseDecisionByTaskId.get(taskId);
+  }
+
+  /**
+   * Returns the latest completed non-externalContext run's explicit `contextTokens` and
+   * `contextWindow` for a worker session. Never infers or falls back to cumulative `totalTokens`
+   * or `inputTokens + outputTokens`.
+   */
+  getLatestTrustedContextMetrics(workerSessionId: string): {
+    readonly contextTokens?: number;
+    readonly contextWindow?: number;
+  } {
+    const runs = this.store.listRunsBySession(workerSessionId, 20);
+    for (const run of runs) {
+      if (run.status !== 'completed') continue;
+      if (run.agentRef.startsWith('council:')) continue;
+      if (run.usage?.externalContext === true) continue;
+      const ctx = run.usage?.contextTokens;
+      const win = run.usage?.contextWindow;
+      const contextTokens =
+        typeof ctx === 'number' && Number.isFinite(ctx) && ctx > 0 ? Math.round(ctx) : undefined;
+      const contextWindow =
+        typeof win === 'number' && Number.isFinite(win) && win > 0 ? Math.round(win) : undefined;
+      return {
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+      };
+    }
+    return {};
   }
 
   /**
@@ -686,19 +1217,7 @@ export class SessionTaskService {
    * session. Never infers or falls back to cumulative `totalTokens` or `inputTokens + outputTokens`.
    */
   getLatestTrustedContextTokens(workerSessionId: string): number | undefined {
-    const runs = this.store.listRunsBySession(workerSessionId, 20);
-    for (const run of runs) {
-      if (run.status !== 'completed') continue;
-      if (run.agentRef.startsWith('council:')) continue;
-      if (run.usage?.externalContext === true) continue;
-      const ctx = run.usage?.contextTokens;
-      if (typeof ctx === 'number' && Number.isFinite(ctx) && ctx > 0) {
-        return Math.round(ctx);
-      }
-      // Latest completed non-externalContext run lacks trusted contextTokens -> do NOT fall back to older runs or totalTokens
-      return undefined;
-    }
-    return undefined;
+    return this.getLatestTrustedContextMetrics(workerSessionId).contextTokens;
   }
 
   private isWorkerOverAutoReuseThreshold(workerSessionId: string): boolean {
@@ -2274,7 +2793,16 @@ export class SessionTaskService {
       return false;
     }
     const sess = this.store.getSession(sid);
-    if (!sess || sess.cwd !== session.cwd) return false;
+    if (!sess) return false;
+    if (sess.domainId !== session.domainId) return false;
+    if (sess.workSessionId && sess.workSessionId !== session.id) return false;
+    if (sess.cwd !== session.cwd) return false;
+    const effectiveWorktreeRoot =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const recordedWorktree = this.workerSessionWorktreeById.get(sid);
+    if (recordedWorktree !== undefined && recordedWorktree !== effectiveWorktreeRoot) {
+      return false;
+    }
     if (candidate.roleId !== effectiveRoleId) return false;
     if (sess.binding && binding && bindingFingerprint(sess.binding) !== bindingFingerprint(binding)) {
       return false;
@@ -2282,6 +2810,102 @@ export class SessionTaskService {
     const executedCount = this.stickyWorkerTaskHistory.get(sid)?.length ?? 1;
     if (executedCount >= MAX_STICKY_WORKER_TASKS) return false;
     return true;
+  }
+
+  private recordContextReuseDecision(taskId: string, decision: ContextReuseDecision): void {
+    this.lastContextReuseDecisionByTaskId.set(taskId, decision);
+    this.contextReuseStats.totalDecisions += 1;
+    if (decision.mode === 'continue') {
+      this.contextReuseStats.continueCount += 1;
+    } else if (decision.mode === 'compact_handoff') {
+      this.contextReuseStats.compactHandoffCount += 1;
+    } else {
+      this.contextReuseStats.freshCount += 1;
+    }
+    if (decision.basis === 'explicit_reuse') {
+      this.contextReuseStats.explicitReuseCount += 1;
+    }
+    if (decision.metricsMissing) {
+      this.contextReuseStats.missingMetricsFallbackCount += 1;
+    }
+    if (decision.reorderedOverMru) {
+      this.contextReuseStats.reorderedOverMruCount += 1;
+    }
+    this.contextReuseStats.estimatedColdStartTokensTotal += decision.estimatedColdStartCostTokens;
+    this.contextReuseStats.estimatedWarmCacheReadTokensTotal +=
+      decision.estimatedWarmCacheReadTokens;
+  }
+
+  private buildContextReuseCandidates(
+    doneCandidates: readonly SessionTask[],
+    allTasks: readonly SessionTask[],
+  ): ContextReuseCandidateInput[] {
+    const bySid = new Map<
+      string,
+      {
+        readonly rep: SessionTask;
+        readonly tasks: SessionTask[];
+        lastFinishedAtMs: number;
+        lastPosition: number;
+      }
+    >();
+
+    for (const cand of doneCandidates) {
+      const sid = cand.workerSessionId;
+      if (!sid) continue;
+      const finishedMs = cand.finishedAt ? Date.parse(cand.finishedAt) || 0 : 0;
+      const existing = bySid.get(sid);
+      if (!existing) {
+        bySid.set(sid, {
+          rep: cand,
+          tasks: [cand],
+          lastFinishedAtMs: finishedMs,
+          lastPosition: cand.position,
+        });
+      } else {
+        existing.tasks.push(cand);
+        if (
+          finishedMs > existing.lastFinishedAtMs ||
+          (finishedMs === existing.lastFinishedAtMs && cand.position > existing.lastPosition)
+        ) {
+          existing.lastFinishedAtMs = finishedMs;
+          existing.lastPosition = cand.position;
+        }
+      }
+    }
+
+    const out: ContextReuseCandidateInput[] = [];
+    for (const [sid, group] of bySid.entries()) {
+      const historyKeys = new Set<string>(this.stickyWorkerTaskHistory.get(sid) ?? []);
+      const touchedFiles = new Set<string>();
+      for (const t of allTasks) {
+        if (t.workerSessionId !== sid || t.status !== 'done') continue;
+        historyKeys.add(t.key ?? t.id);
+        for (const p of extractContextFilePathsFromTask(t)) {
+          touchedFiles.add(p);
+        }
+        const handoff = this.taskHandoffEvidenceByTaskId.get(t.id);
+        if (handoff) {
+          for (const f of handoff.files) {
+            touchedFiles.add(f.relativePath);
+          }
+        }
+      }
+      const metrics = this.getLatestTrustedContextMetrics(sid);
+      out.push({
+        workerSessionId: sid,
+        representativeTask: group.rep,
+        historyTaskKeys: Array.from(historyKeys),
+        touchedFiles: Array.from(touchedFiles).sort(),
+        ...(metrics.contextTokens !== undefined
+          ? { trustedContextTokens: metrics.contextTokens }
+          : {}),
+        ...(metrics.contextWindow !== undefined ? { contextWindow: metrics.contextWindow } : {}),
+        lastFinishedAtMs: group.lastFinishedAtMs,
+        lastPosition: group.lastPosition,
+      });
+    }
+    return out;
   }
 
   private ensureWorkerSession(
@@ -2293,7 +2917,13 @@ export class SessionTaskService {
       readonly allTasks?: readonly SessionTask[];
       readonly stickyWorker?: boolean;
     },
-  ): { readonly task: SessionTask; readonly reusedFromKeys: readonly string[] } {
+  ): {
+    readonly task: SessionTask;
+    readonly reusedFromKeys: readonly string[];
+    readonly contextReuseDecision?: ContextReuseDecision;
+  } {
+    const effectiveWorktreeRoot =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
     const existingSessionValid =
       Boolean(task.workerSessionId) && Boolean(this.store.getSession(task.workerSessionId!));
 
@@ -2306,21 +2936,41 @@ export class SessionTaskService {
       task.attempts > 0 &&
       !this.activeWorkerSessionIds.has(task.workerSessionId!)
     ) {
-      // Same-task retry NEVER force-rotates on auto-reuse threshold
+      // Same-task retry NEVER force-rotates on auto-reuse threshold or C1 selector
       const history = this.stickyWorkerTaskHistory.get(task.workerSessionId!) ?? [];
       const selfKey = task.key ?? task.id;
-      return { task, reusedFromKeys: history.filter((k) => k !== selfKey) };
+      const reusedFromKeys = history.filter((k) => k !== selfKey);
+      const metrics = this.getLatestTrustedContextMetrics(task.workerSessionId!);
+      const decision: ContextReuseDecision = {
+        mode: 'continue',
+        basis: 'same_task_retry',
+        selectedWorkerSessionId: task.workerSessionId!,
+        reusedFromKeys,
+        useCompactHandoff: false,
+        rankedCandidates: [],
+        metricsMissing: metrics.contextTokens === undefined,
+        reorderedOverMru: false,
+        estimatedColdStartCostTokens: 0,
+        estimatedWarmCacheReadTokens: metrics.contextTokens ?? 0,
+        reason: 'Same-task retry retains its existing worker session.',
+      };
+      this.recordContextReuseDecision(task.id, decision);
+      return { task, reusedFromKeys, contextReuseDecision: decision };
     }
+
+    let c1Decision: ContextReuseDecision | undefined;
 
     if (stickyOpts) {
       const candidatesPool =
         stickyOpts.allTasks ?? this.store.listSessionTasks('work_session', session.id);
       let reusedCandidate: SessionTask | undefined;
+      let reusedSidOverride: string | undefined;
+      let reusedFromKeysOverride: readonly string[] | undefined;
 
       const explicitKey = task.reuseWorkerFromTaskKey?.trim();
       if (explicitKey) {
         const explicitKeyLower = explicitKey.toLowerCase();
-        // Explicit reuseWorkerFromTaskKey NEVER force-rotates on auto-reuse threshold
+        // Explicit reuseWorkerFromTaskKey ALWAYS wins and NEVER force-rotates on threshold/C1
         const explicit = candidatesPool.find(
           (t) =>
             t.id !== task.id &&
@@ -2338,6 +2988,26 @@ export class SessionTaskService {
           )
         ) {
           reusedCandidate = explicit;
+          const sid = explicit.workerSessionId!;
+          const history = this.stickyWorkerTaskHistory.get(sid);
+          const reusedFromKeys =
+            history && history.length > 0 ? [...history] : [explicit.key ?? explicit.id];
+          const metrics = this.getLatestTrustedContextMetrics(sid);
+          c1Decision = {
+            mode: 'continue',
+            basis: 'explicit_reuse',
+            selectedWorkerSessionId: sid,
+            selectedFromTaskKey: explicit.key ?? explicit.id,
+            reusedFromKeys,
+            useCompactHandoff: false,
+            rankedCandidates: [],
+            metricsMissing: metrics.contextTokens === undefined,
+            reorderedOverMru: false,
+            estimatedColdStartCostTokens: 0,
+            estimatedWarmCacheReadTokens: metrics.contextTokens ?? 0,
+            reason: `Explicit reuseWorkerFromTaskKey='${explicitKey}' selected worker session ${sid}.`,
+          };
+          this.recordContextReuseDecision(task.id, c1Decision);
         }
       }
 
@@ -2364,7 +3034,58 @@ export class SessionTaskService {
             return bTs !== aTs ? bTs - aTs : b.position - a.position;
           });
 
-        if (this.efficiencyFlags.contextAutoReuseThreshold) {
+        if (this.isSmartContextReuseEnabled()) {
+          const groupedCandidates = this.buildContextReuseCandidates(doneCandidates, candidatesPool);
+          const hasStructuredUpstreamHandoff =
+            this.isArtifactHandoffEnabled() &&
+            task.dependsOn.some((depKey) => {
+              const dep = candidatesPool.find((t) => t.key === depKey);
+              return Boolean(dep && this.taskHandoffEvidenceByTaskId.has(dep.id));
+            });
+
+          const decision = selectWorkerContextStrategy({
+            task,
+            candidates: groupedCandidates,
+            phase2ThresholdEnabled: this.efficiencyFlags.contextAutoReuseThreshold,
+            phase2ThresholdTokens: this.efficiencyFlags.contextAutoReuseThresholdTokens,
+            hasStructuredUpstreamHandoff,
+          });
+          c1Decision = decision;
+          this.recordContextReuseDecision(task.id, decision);
+
+          // Maintain Phase 2 autoReuseStats telemetry parity when contextAutoReuseThreshold is enabled
+          if (this.efficiencyFlags.contextAutoReuseThreshold && decision.rankedCandidates.length > 0) {
+            let skippedAnyOverThreshold = false;
+            for (const rc of decision.rankedCandidates) {
+              this.autoReuseStats.checked += 1;
+              if (rc.trustedContextTokens === undefined) {
+                this.autoReuseStats.fallbackMissingContextTokens += 1;
+                if (decision.selectedWorkerSessionId === rc.workerSessionId) break;
+                continue;
+              }
+              if (rc.windowPressure === 'over_threshold') {
+                this.autoReuseStats.skippedOverThreshold += 1;
+                skippedAnyOverThreshold = true;
+                continue;
+              }
+              if (decision.selectedWorkerSessionId === rc.workerSessionId) {
+                break;
+              }
+            }
+            if (skippedAnyOverThreshold) {
+              if (decision.mode === 'continue' && decision.selectedWorkerSessionId) {
+                this.autoReuseStats.reusedAlternateCandidate += 1;
+              } else {
+                this.autoReuseStats.rotatedToNewWorker += 1;
+              }
+            }
+          }
+
+          if (decision.mode === 'continue' && decision.selectedWorkerSessionId) {
+            reusedSidOverride = decision.selectedWorkerSessionId;
+            reusedFromKeysOverride = decision.reusedFromKeys;
+          }
+        } else if (this.efficiencyFlags.contextAutoReuseThreshold) {
           const threshold = this.efficiencyFlags.contextAutoReuseThresholdTokens;
           const seenSids = new Set<string>();
           let skippedAnyOverThreshold = false;
@@ -2400,22 +3121,31 @@ export class SessionTaskService {
         }
       }
 
-      if (reusedCandidate?.workerSessionId) {
-        const sid = reusedCandidate.workerSessionId;
-        const history = this.stickyWorkerTaskHistory.get(sid);
+      const targetSid = reusedSidOverride ?? reusedCandidate?.workerSessionId;
+      if (targetSid) {
+        const history = this.stickyWorkerTaskHistory.get(targetSid);
         const reusedFromKeys =
-          history && history.length > 0
+          reusedFromKeysOverride ??
+          (history && history.length > 0
             ? [...history]
-            : [reusedCandidate.key ?? reusedCandidate.id];
+            : [reusedCandidate?.key ?? reusedCandidate?.id ?? targetSid]);
         const updated =
-          task.workerSessionId === sid
+          task.workerSessionId === targetSid
             ? task
-            : this.store.updateSessionTask(task.id, { workerSessionId: sid });
-        return { task: updated, reusedFromKeys };
+            : this.store.updateSessionTask(task.id, { workerSessionId: targetSid });
+        return {
+          task: updated,
+          reusedFromKeys,
+          ...(c1Decision ? { contextReuseDecision: c1Decision } : {}),
+        };
       }
 
       if (existingSessionValid && !this.activeWorkerSessionIds.has(task.workerSessionId!)) {
-        return { task, reusedFromKeys: [] };
+        return {
+          task,
+          reusedFromKeys: [],
+          ...(c1Decision ? { contextReuseDecision: c1Decision } : {}),
+        };
       }
     }
 
@@ -2432,8 +3162,13 @@ export class SessionTaskService {
       ...(resolvedBinding ? { binding: resolvedBinding } : {}),
       cwd: session.cwd,
     });
+    this.workerSessionWorktreeById.set(workerSession.id, effectiveWorktreeRoot);
     const updated = this.store.updateSessionTask(task.id, { workerSessionId: workerSession.id });
-    return { task: updated, reusedFromKeys: [] };
+    return {
+      task: updated,
+      reusedFromKeys: [],
+      ...(c1Decision ? { contextReuseDecision: c1Decision } : {}),
+    };
   }
 
   private buildWorkerBrief(
@@ -2442,8 +3177,15 @@ export class SessionTaskService {
     task: SessionTask,
     allTasks: readonly SessionTask[],
     reusedFromKeys: readonly string[] = [],
+    effectiveRoleId?: SpecialistRoleId,
+    contextReuseMode?: ContextReuseMode,
   ): string {
     const byKey = new Map(allTasks.filter((t) => t.key).map((t) => [t.key!, t]));
+    const effectiveWorkspaceRoot =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const artifactHandoffEnabled = this.isArtifactHandoffEnabled();
+    const independentReview = isIndependentReviewTask(task, effectiveRoleId);
+    const isCompactHandoff = contextReuseMode === 'compact_handoff' && reusedFromKeys.length === 0;
     const lines: string[] = [
       `# Task Execution Brief: ${session.code}${task.key ? ` · ${task.key}` : ''} — ${task.title}`,
       `Working Directory: ${session.cwd}`,
@@ -2459,7 +3201,14 @@ export class SessionTaskService {
             `- Reusing warm worker context from prior task(s) in the same worktree: ${reusedFromKeys.join(', ')}.`,
             '- Skip redundant repository rediscovery unless files changed; focus directly on this task Objective and Acceptance Criteria below.',
           ]
-        : []),
+        : isCompactHandoff
+          ? [
+              '',
+              '## Compact Handoff Context',
+              '- Allocated a fresh worker context because upstream warm worker window was tight/over-threshold.',
+              '- Start directly from the structured `## Upstream Results` file/line pointers below instead of re-scanning the repository.',
+            ]
+          : []),
       '',
       '## Objective',
       task.objective || task.title,
@@ -2525,22 +3274,40 @@ export class SessionTaskService {
       }
 
       if (task.dependsOn.length > 0) {
-        const upstreamLines: string[] = [];
-        const seenDeps = new Set<string>();
-        for (const depKey of task.dependsOn) {
-          if (seenDeps.has(depKey)) continue;
-          seenDeps.add(depKey);
-          const up = byKey.get(depKey);
-          if (!up) continue;
-          const uniqueArtifacts = sanitizeArtifacts(up.artifacts);
-          const conciseSummary = up.summary?.trim() ? clipHeadTail(up.summary.trim(), 280) : '';
-          pushUnique(
-            upstreamLines,
-            `- [${up.key}] ${up.title} (${up.status})${conciseSummary ? `: ${conciseSummary}` : ''}${uniqueArtifacts.length > 0 ? ` | artifacts: ${uniqueArtifacts.join(', ')}` : ''}`,
-          );
-        }
-        if (upstreamLines.length > 0) {
-          supplementalSections.push(['## Upstream Results', ...upstreamLines].join('\n'));
+        if (artifactHandoffEnabled) {
+          const handoffs = evaluateUpstreamHandoffs({
+            workSessionId: session.id,
+            domainId: session.domainId,
+            workspaceRoot: effectiveWorkspaceRoot,
+            task,
+            allTasks,
+            capturedByTaskId: this.taskHandoffEvidenceByTaskId,
+          });
+          const formatted = formatUpstreamHandoffLines(handoffs, {
+            independentReview,
+            compact: true,
+          });
+          if (formatted.length > 0) {
+            supplementalSections.push(['## Upstream Results', ...formatted].join('\n'));
+          }
+        } else {
+          const upstreamLines: string[] = [];
+          const seenDeps = new Set<string>();
+          for (const depKey of task.dependsOn) {
+            if (seenDeps.has(depKey)) continue;
+            seenDeps.add(depKey);
+            const up = byKey.get(depKey);
+            if (!up) continue;
+            const uniqueArtifacts = sanitizeArtifacts(up.artifacts);
+            const conciseSummary = up.summary?.trim() ? clipHeadTail(up.summary.trim(), 280) : '';
+            pushUnique(
+              upstreamLines,
+              `- [${up.key}] ${up.title} (${up.status})${conciseSummary ? `: ${conciseSummary}` : ''}${uniqueArtifacts.length > 0 ? ` | artifacts: ${uniqueArtifacts.join(', ')}` : ''}`,
+            );
+          }
+          if (upstreamLines.length > 0) {
+            supplementalSections.push(['## Upstream Results', ...upstreamLines].join('\n'));
+          }
         }
       }
 
@@ -2584,34 +3351,58 @@ export class SessionTaskService {
         }
       }
       if (task.dependsOn.length > 0) {
-        const upstreamLines: string[] = [];
-        for (const depKey of task.dependsOn) {
-          const up = byKey.get(depKey);
-          if (!up) continue;
-          const cleanArtifacts = sanitizeArtifacts(up.artifacts);
-          upstreamLines.push(
-            `- [${up.key}] ${up.title} (${up.status})${up.summary ? `: ${up.summary}` : ''}${cleanArtifacts.length > 0 ? ` | artifacts: ${cleanArtifacts.join(', ')}` : ''}`,
-          );
-        }
-        if (upstreamLines.length > 0) {
-          lines.push('', '## Upstream Results', ...upstreamLines);
+        if (artifactHandoffEnabled) {
+          const handoffs = evaluateUpstreamHandoffs({
+            workSessionId: session.id,
+            domainId: session.domainId,
+            workspaceRoot: effectiveWorkspaceRoot,
+            task,
+            allTasks,
+            capturedByTaskId: this.taskHandoffEvidenceByTaskId,
+          });
+          const formatted = formatUpstreamHandoffLines(handoffs, {
+            independentReview,
+            compact: isCompactHandoff,
+          });
+          if (formatted.length > 0) {
+            lines.push('', '## Upstream Results', ...formatted);
+          }
+        } else {
+          const upstreamLines: string[] = [];
+          for (const depKey of task.dependsOn) {
+            const up = byKey.get(depKey);
+            if (!up) continue;
+            const cleanArtifacts = sanitizeArtifacts(up.artifacts);
+            upstreamLines.push(
+              `- [${up.key}] ${up.title} (${up.status})${up.summary ? `: ${up.summary}` : ''}${cleanArtifacts.length > 0 ? ` | artifacts: ${cleanArtifacts.join(', ')}` : ''}`,
+            );
+          }
+          if (upstreamLines.length > 0) {
+            lines.push('', '## Upstream Results', ...upstreamLines);
+          }
         }
       }
     }
     if (plan) {
       lines.push('', `## Session Plan (v${plan.version})`, plan.markdown.slice(0, 2000));
     }
+    const sessionDomainSlug = this.store
+      .getDomainById(session.domainId)
+      ?.slug?.trim()
+      .toLowerCase();
+    const snap = session.knowledgeRetrieval;
+    const snapDomainSlug = snap?.domainSlug?.trim().toLowerCase();
     if (
-      session.knowledgeRetrieval &&
-      (session.knowledgeRetrieval.wrapupHits.length > 0 ||
-        session.knowledgeRetrieval.kbHits.length > 0)
+      snap &&
+      (!snapDomainSlug || snapDomainSlug === sessionDomainSlug) &&
+      (snap.wrapupHits.length > 0 || snap.kbHits.length > 0)
     ) {
       const maxWorkerBriefChars =
         this.knowledgeRetrieval?.getConfig().maxWorkerBriefChars ??
         DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG.maxWorkerBriefChars;
       if (maxWorkerBriefChars > 0) {
         const knowledgeBlock = formatKnowledgeRetrievalWorkerBriefBlock(
-          session.knowledgeRetrieval,
+          snap,
           maxWorkerBriefChars,
         );
         if (knowledgeBlock) {
@@ -2630,6 +3421,16 @@ export class SessionTaskService {
         '- For known file paths, locate target symbols/lines first (`rg`/`grep`) and read bounded ranges (suggested initial read <= 8 KiB or 160 lines) rather than dumping entire large files by default.',
         '- Expand to wider or full-file reads whenever needed for full-file verification, independent review, unknown scope, or files you change.',
       );
+    }
+    if (this.isPartialRerunEnabled()) {
+      const priorFailure = this.taskFailureEvidenceByTaskId.get(task.id);
+      if (priorFailure) {
+        lines.push(
+          '',
+          '## Prior Failure Evidence (Targeted Rerun Context)',
+          formatFailureEvidenceForBrief(priorFailure),
+        );
+      }
     }
     lines.push(
       '',
@@ -2660,6 +3461,16 @@ export class SessionTaskService {
       readonly maxRetries?: number;
       /** Keep worker ACP connection open for caller-managed sticky reuse (default false: close in finally). */
       readonly retainWorkerSession?: boolean;
+      /** Phase 3 B3: optional explicit standard check spec for controlled direct execution. */
+      readonly standardCheck?: StandardCheckSpec;
+      /** Phase 3 B4: force full verification without skipping assertions or using session cache. */
+      readonly forceFullVerify?: boolean;
+      /** Phase 3 B5: optional related files/packages for targeted -> related -> full partial rerun. */
+      readonly relatedFiles?: readonly string[];
+      /** Phase 3 B5: optional explicit prior failure evidence to drive targeted partial rerun. */
+      readonly priorFailureEvidence?: StructuredFailureEvidence;
+      /** Phase 3 B5: explicit user opt-in to replay an operation flagged with external side effects. */
+      readonly allowSideEffectReplay?: boolean;
     } = {},
   ): Promise<{
     readonly task: SessionTask;
@@ -2670,6 +3481,10 @@ export class SessionTaskService {
     readonly effectiveRoleId?: SpecialistRoleId;
     readonly agentRef: string;
     readonly bindingLabel: string;
+    readonly standardCheckResult?: StandardCheckExecutionResult;
+    readonly partialRerunResult?: PartialRerunExecutionResult;
+    readonly failureEvidence?: StructuredFailureEvidence;
+    readonly contextReuseDecision?: ContextReuseDecision;
   }> {
     let session = this.workSessions.getWorkSession(sessionRef);
     if (this.worktrees && !session.worktree) {
@@ -2720,7 +3535,9 @@ export class SessionTaskService {
         permissionModeOverride: effectivePermissionMode,
       });
     const bindingLabel = formatBinding(resolved.binding);
-    const maxRetries = Math.max(0, options.maxRetries ?? MAX_TASK_RETRIES);
+    const maxRetries = options.enforceRetryLimit
+      ? Math.min(Math.max(0, options.maxRetries ?? MAX_TASK_RETRIES), MAX_TASK_RETRIES)
+      : Math.max(0, options.maxRetries ?? MAX_TASK_RETRIES);
     const maxAttempts = 1 + maxRetries;
 
     if (options.enforceRetryLimit) {
@@ -2764,7 +3581,331 @@ export class SessionTaskService {
       }
     }
 
-    const { task, reusedFromKeys } = this.ensureWorkerSession(session, found, {
+    // Phase 3 B3 + B4: Controlled direct execution for explicitly whitelisted read-only standard checks.
+    // Unknown tasks fall straight through to normal LLM model workers; denied/rejected stop immediately with zero side effects.
+    if (this.isStandardCheckEnabled()) {
+      const parsedCheck = options.standardCheck
+        ? ({ kind: 'matched', spec: options.standardCheck } as const)
+        : parseStandardCheckFromTask(found);
+
+      if (parsedCheck.kind === 'rejected') {
+        const failed = this.store.updateSessionTask(found.id, {
+          status: 'failed',
+          error: parsedCheck.reason,
+          finishedAt: new Date().toISOString(),
+        });
+        this.emit({
+          kind: 'task_failed',
+          workSessionId: session.id,
+          sessionCode: session.code,
+          task: failed,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          error: parsedCheck.reason,
+        });
+        this.emitTasksChanged('work_session', session.id);
+        options.callbacks?.onTaskError?.(failed, parsedCheck.reason);
+        throw new Error(parsedCheck.reason);
+      }
+
+      if (parsedCheck.kind === 'matched') {
+        const effectiveWorkspaceRoot =
+          session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+        const effectiveSpec: StandardCheckSpec = {
+          ...parsedCheck.spec,
+          ...(options.forceFullVerify ||
+          parsedCheck.spec.forceFullVerify ||
+          parsedCheck.spec.isFinalVerification ||
+          found.stepId === 'verify'
+            ? { forceFullVerify: true }
+            : {}),
+        };
+        const upstreamDiffFiles = Array.from(
+          new Set(
+            allTasks
+              .filter((t) => t.status === 'done' && t.artifacts.length > 0)
+              .flatMap((t) => t.artifacts)
+              .map((a) => a.trim())
+              .filter(Boolean),
+          ),
+        );
+        const priorEvidence =
+          options.priorFailureEvidence ?? this.taskFailureEvidenceByTaskId.get(found.id);
+        const shouldRunPartialRerun = Boolean(
+          priorEvidence && (found.attempts > 0 || options.priorFailureEvidence !== undefined),
+        );
+
+        // Phase 3 B5: Block automatic replay of operations with external side effects BEFORE mutating attempts.
+        // Gated on isPartialRerunEnabled() so ORC_EXP_PARTIAL_RERUN=0 rolls back cleanly.
+        if (
+          this.isPartialRerunEnabled() &&
+          shouldRunPartialRerun &&
+          priorEvidence &&
+          !options.allowSideEffectReplay
+        ) {
+          const isTaskReadOnly = Boolean(
+            (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
+              resolved.binding.permissionMode === 'readonly',
+          );
+          const seCheck = detectExternalSideEffect({
+            command: `${effectiveSpec.templateId} ${(effectiveSpec.args ?? []).join(' ')}`.trim(),
+            taskObjective: found.objective,
+            isReadOnly: isTaskReadOnly,
+          });
+          if (priorEvidence.hasExternalSideEffect || seCheck.hasSideEffect) {
+            throw new PartialRerunSideEffectBlockedError(
+              priorEvidence.sideEffectReason ??
+                seCheck.reason ??
+                'Operation has external side effects and cannot be automatically replayed.',
+            );
+          }
+        }
+
+        const checkStartedAtMs = Date.now();
+        const priorAttempts = found.attempts;
+        const startedCheck = this.store.updateSessionTask(found.id, {
+          status: 'in_progress',
+          attempts: priorAttempts + 1,
+          error: null,
+          startedAt: new Date(checkStartedAtMs).toISOString(),
+          finishedAt: null,
+          ...(!found.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+        });
+        this.taskHandoffEvidenceByTaskId.delete(startedCheck.id);
+        this.emit({
+          kind: 'task_started',
+          workSessionId: session.id,
+          sessionCode: session.code,
+          task: startedCheck,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          agentRef: 'standard-check',
+          startedAt: checkStartedAtMs,
+        });
+        this.emitTasksChanged('work_session', session.id);
+        options.callbacks?.onTaskStart?.(startedCheck, 'standard-check');
+
+        const execCtx = {
+          workSessionId: session.id,
+          domainId: session.domainId,
+          workspaceRoot: effectiveWorkspaceRoot,
+          permissionMode: resolved.binding.permissionMode ?? effectivePermissionMode,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          isWorkspaceReadOnly: isWorkSessionWriteGatedForStore(this.store, session.id),
+          ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
+          ...(options.callbacks?.onAskPermission
+            ? { onAskPermission: options.callbacks.onAskPermission }
+            : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        };
+
+        let checkRes: StandardCheckExecutionResult;
+        let partialRerunResult: PartialRerunExecutionResult | undefined;
+
+        if (shouldRunPartialRerun && priorEvidence) {
+          partialRerunResult = await this.standardCheckExecutor.executePartialRerun(
+            {
+              originalSpec: effectiveSpec,
+              failureEvidence: priorEvidence,
+              taskObjective: found.objective,
+              ...(options.relatedFiles ? { relatedFiles: options.relatedFiles } : {}),
+              ...(upstreamDiffFiles.length > 0 ? { diffFiles: upstreamDiffFiles } : {}),
+              logRefId: `${session.code}:${startedCheck.key ?? startedCheck.id}:attempt-${startedCheck.attempts}`,
+            },
+            execCtx,
+          );
+          if (partialRerunResult.status === 'blocked_side_effect') {
+            const blockReason =
+              partialRerunResult.reason ??
+              'External side effects detected; refusing automatic replay.';
+            const failedTask = this.store.updateSessionTask(startedCheck.id, {
+              status: 'failed',
+              error: blockReason,
+              finishedAt: new Date().toISOString(),
+            });
+            this.emit({
+              kind: 'task_failed',
+              workSessionId: session.id,
+              sessionCode: session.code,
+              task: failedTask,
+              ...(effectiveRoleId ? { effectiveRoleId } : {}),
+              error: blockReason,
+            });
+            this.emitTasksChanged('work_session', session.id);
+            options.callbacks?.onTaskError?.(failedTask, blockReason);
+            throw new PartialRerunSideEffectBlockedError(blockReason);
+          }
+          const lastStage = partialRerunResult.stages[partialRerunResult.stages.length - 1];
+          checkRes =
+            lastStage?.result ?? {
+              status: 'failed',
+              executed: false,
+              templateId: effectiveSpec.templateId,
+              exitCode: null,
+              timedOut: false,
+              durationMs: 0,
+              resourceBounds: {
+                timeoutMs: effectiveSpec.timeoutMs ?? 60_000,
+                maxOutputBytes: effectiveSpec.maxOutputBytes ?? 64 * 1024,
+              },
+              redactedLog: '',
+              reason: partialRerunResult.reason ?? 'Partial rerun produced no executed stages.',
+              cacheHit: false,
+              dedupedInFlight: false,
+              forcedFullVerify: false,
+            };
+        } else {
+          checkRes = await this.standardCheckExecutor.execute(effectiveSpec, execCtx);
+        }
+
+        if (checkRes.status === 'passed') {
+          const stageSeq = partialRerunResult
+            ? `partial-rerun:${partialRerunResult.plan.mode}(${partialRerunResult.stages.map((s) => s.kind).join('->')})`
+            : checkRes.forcedFullVerify
+              ? 'forced-full-verify'
+              : checkRes.cacheHit
+                ? 'session-cache-hit'
+                : checkRes.dedupedInFlight
+                  ? 'in-flight-deduped'
+                  : 'executed';
+          const summary = [
+            `[standard-check:${stageSeq}] \`${checkRes.command ?? effectiveSpec.templateId}\` exited 0 (${checkRes.durationMs}ms).`,
+            checkRes.redactedLog ? checkRes.redactedLog.slice(0, 320) : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+          const rawOutput = [
+            '## Summary',
+            summary,
+            '',
+            '## Evidence',
+            `- command: ${checkRes.command ?? effectiveSpec.templateId}`,
+            `- exitCode: 0 (${stageSeq}, timeoutMs=${checkRes.resourceBounds.timeoutMs}, maxOutputBytes=${checkRes.resourceBounds.maxOutputBytes})`,
+            ...(checkRes.fingerprint
+              ? [
+                  `- fingerprint: ${checkRes.fingerprint.fingerprint} (proofComplete=${checkRes.fingerprint.proofComplete})`,
+                ]
+              : []),
+            ...(checkRes.redactedLog ? ['', '## Log (Redacted)', checkRes.redactedLog] : []),
+          ].join('\n');
+
+          this.consecutiveFailuresBySession.set(session.id, 0);
+          this.taskFailureEvidenceByTaskId.delete(startedCheck.id);
+          const completed = this.store.updateSessionTask(startedCheck.id, {
+            status: 'done',
+            summary,
+            artifacts: [],
+            finishedAt: new Date().toISOString(),
+          });
+          if (this.isArtifactHandoffEnabled()) {
+            this.taskHandoffEvidenceByTaskId.set(
+              completed.id,
+              captureTaskHandoffEvidence({
+                workSessionId: session.id,
+                domainId: session.domainId,
+                workspaceRoot: effectiveWorkspaceRoot,
+                task: completed,
+                rawOutput,
+              }),
+            );
+          }
+          this.emit({
+            kind: 'task_finished',
+            workSessionId: session.id,
+            sessionCode: session.code,
+            task: completed,
+            ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          });
+          this.emitTasksChanged('work_session', session.id);
+          options.callbacks?.onTaskFinish?.(completed, []);
+          return {
+            task: completed,
+            warnings: [],
+            rawOutput,
+            ...(effectiveRoleId ? { effectiveRoleId } : {}),
+            agentRef: 'standard-check',
+            bindingLabel: 'standard-check',
+            standardCheckResult: checkRes,
+            ...(partialRerunResult ? { partialRerunResult } : {}),
+          };
+        }
+
+        // Denied or failed -> capture structured failure evidence, stop immediately, zero model fallback
+        const failureMsg =
+          partialRerunResult?.reason ??
+          checkRes.reason ??
+          (checkRes.status === 'denied'
+            ? 'Standard check denied by permission policy.'
+            : `Standard check failed with exit code ${checkRes.exitCode ?? 'null'}.`);
+        const detailError = checkRes.redactedLog
+          ? `${failureMsg}\n${checkRes.redactedLog.slice(0, 600)}`
+          : failureMsg;
+        if (checkRes.status !== 'denied') {
+          const isTaskReadOnly = Boolean(
+            (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
+              resolved.binding.permissionMode === 'readonly',
+          );
+          const capturedFailure =
+            partialRerunResult?.latestFailureEvidence ??
+            (checkRes.redactedLog
+              ? extractStructuredFailureEvidence(checkRes.redactedLog, {
+                  ...(checkRes.command ? { command: checkRes.command } : {}),
+                  taskObjective: found.objective,
+                  isReadOnly: isTaskReadOnly,
+                  workspaceRoot: effectiveWorkspaceRoot,
+                  ...(upstreamDiffFiles.length > 0 ? { diffFiles: upstreamDiffFiles } : {}),
+                  logRefId: `${session.code}:${startedCheck.key ?? startedCheck.id}:attempt-${startedCheck.attempts}`,
+                })
+              : checkRes.failureEvidence);
+          if (capturedFailure) {
+            this.taskFailureEvidenceByTaskId.set(startedCheck.id, capturedFailure);
+          }
+        }
+        const failedTask = this.store.updateSessionTask(startedCheck.id, {
+          status: 'failed',
+          error: detailError,
+          finishedAt: new Date().toISOString(),
+        });
+        this.emit({
+          kind: 'task_failed',
+          workSessionId: session.id,
+          sessionCode: session.code,
+          task: failedTask,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          error: detailError,
+        });
+        this.emitTasksChanged('work_session', session.id);
+        options.callbacks?.onTaskError?.(failedTask, detailError);
+
+        if (options.enforceRetryLimit && checkRes.status !== 'denied') {
+          const nextStreak = (this.consecutiveFailuresBySession.get(session.id) ?? 0) + 1;
+          this.consecutiveFailuresBySession.set(session.id, nextStreak);
+          if (failedTask.attempts >= maxAttempts || nextStreak >= maxAttempts) {
+            const paused = this.pauseSessionOnRetryExhausted(session, {
+              ...(failedTask.key ? { taskKey: failedTask.key } : {}),
+              taskTitle: failedTask.title,
+              ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+              bindingLabel: 'standard-check',
+              attempts: Math.max(failedTask.attempts, nextStreak),
+              maxAttempts,
+              error: detailError,
+            });
+            throw new TaskRetryExhaustedError({
+              sessionCode: session.code,
+              ...(failedTask.key ? { taskKey: failedTask.key } : {}),
+              ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+              bindingLabel: 'standard-check',
+              attempts: failedTask.attempts,
+              maxAttempts,
+              sessionPaused: true,
+              pauseReason: paused.pauseReason,
+              lastError: detailError,
+            });
+          }
+        }
+        throw new Error(detailError);
+      }
+    }
+
+    const { task, reusedFromKeys, contextReuseDecision } = this.ensureWorkerSession(session, found, {
       ...(effectiveRoleId ? { effectiveRoleId } : {}),
       binding: resolved.binding,
       allTasks,
@@ -2784,6 +3925,7 @@ export class SessionTaskService {
     const sid = started.workerSessionId!;
     this.activeWorkerSessionIds.add(sid);
     this.activeTaskByWorkerSession.set(sid, started.id);
+    this.taskHandoffEvidenceByTaskId.delete(started.id);
     let emittedCancel = false;
     const emitTaskCancelled = (reason?: string): void => {
       if (emittedCancel) return;
@@ -2816,7 +3958,15 @@ export class SessionTaskService {
       });
       this.emitTasksChanged('work_session', session.id);
       options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
-      const brief = this.buildWorkerBrief(session, plan, started, allTasks, reusedFromKeys);
+      const brief = this.buildWorkerBrief(
+        session,
+        plan,
+        started,
+        allTasks,
+        reusedFromKeys,
+        effectiveRoleId,
+        contextReuseDecision?.mode,
+      );
       const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, started);
       const effectiveOnAskPermission =
         this.defaultTaskAskPermissionProvider?.(session, started) ??
@@ -2940,6 +4090,21 @@ export class SessionTaskService {
 
       if (emptyOrInterrupted) {
         const reason = recovered.failureReason ?? emptyOrInterrupted.reason;
+        const effectiveWorkspaceRoot =
+          session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+        const isTaskReadOnly = Boolean(
+          (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
+            resolved.binding.permissionMode === 'readonly',
+        );
+        this.taskFailureEvidenceByTaskId.set(
+          started.id,
+          extractStructuredFailureEvidence(reason, {
+            taskObjective: started.objective,
+            isReadOnly: isTaskReadOnly,
+            workspaceRoot: effectiveWorkspaceRoot,
+            logRefId: `${session.code}:${started.key ?? started.id}:attempt-${started.attempts}`,
+          }),
+        );
         const failed = this.store.updateSessionTask(started.id, {
           status: 'failed',
           error: reason,
@@ -2959,6 +4124,7 @@ export class SessionTaskService {
       }
 
       this.consecutiveFailuresBySession.set(session.id, 0);
+      this.taskFailureEvidenceByTaskId.delete(started.id);
 
       let finalOutput = result.reply.content;
       let finalStopReason = result.stopReason;
@@ -3100,6 +4266,21 @@ export class SessionTaskService {
         artifacts,
         finishedAt: new Date().toISOString(),
       });
+      if (this.isArtifactHandoffEnabled()) {
+        const effectiveWorkspaceRoot =
+          session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+        this.taskHandoffEvidenceByTaskId.set(
+          completed.id,
+          captureTaskHandoffEvidence({
+            workSessionId: session.id,
+            domainId: session.domainId,
+            workspaceRoot: effectiveWorkspaceRoot,
+            task: completed,
+            rawOutput: finalOutput,
+            preflightWarnings,
+          }),
+        );
+      }
       const completedKey = started.key ?? started.id;
       const baseHistory = this.stickyWorkerTaskHistory.get(sid) ?? [...reusedFromKeys];
       if (!baseHistory.includes(completedKey)) {
@@ -3125,6 +4306,7 @@ export class SessionTaskService {
         ...(effectiveRoleId ? { effectiveRoleId } : {}),
         agentRef: resolved.agentRef,
         bindingLabel,
+        ...(contextReuseDecision ? { contextReuseDecision } : {}),
       };
     } catch (err) {
       if (isAbortError(err, options.signal)) {
@@ -3142,6 +4324,21 @@ export class SessionTaskService {
         throw err;
       }
       const message = err instanceof Error ? err.message : String(err);
+      const effectiveWorkspaceRoot =
+        session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+      const isTaskReadOnly = Boolean(
+        (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
+          resolved.binding.permissionMode === 'readonly',
+      );
+      this.taskFailureEvidenceByTaskId.set(
+        started.id,
+        extractStructuredFailureEvidence(message, {
+          taskObjective: started.objective,
+          isReadOnly: isTaskReadOnly,
+          workspaceRoot: effectiveWorkspaceRoot,
+          logRefId: `${session.code}:${started.key ?? started.id}:attempt-${started.attempts}`,
+        }),
+      );
       let failedTask = this.store.getSessionTaskById(started.id) ?? started;
       if (failedTask.status !== 'failed') {
         failedTask = this.store.updateSessionTask(started.id, {
@@ -3401,6 +4598,10 @@ export class SessionTaskService {
       readonly stickyWorker?: boolean;
       readonly signal?: AbortSignal;
       readonly callbacks?: TaskRunCallbacks;
+      /** Phase 3 B6: enable/disable dynamic backfill scheduling within this approved batch. */
+      readonly dynamicBackfill?: boolean;
+      /** Internal hook from TaskDispatchManager to synchronize backfill claims & approval yield. */
+      readonly dispatchControls?: DynamicDispatchControls;
     },
   ): Promise<TaskWaveResult> {
     const session = this.workSessions.getWorkSession(sessionRef);
@@ -3458,6 +4659,10 @@ export class SessionTaskService {
 
     let targets: SessionTask[] = [];
     const concurrency = Math.max(1, options.concurrency ?? 2);
+    const dynamicBackfillActive =
+      this.isDynamicBackfillEnabled() &&
+      options.dynamicBackfill !== false &&
+      (options.mode === 'batch' || options.dynamicBackfill === true);
 
     if (options.mode === 'single') {
       if (!options.taskRef) throw new Error('mode="single" requires taskRef.');
@@ -3484,108 +4689,339 @@ export class SessionTaskService {
       const runnable = getRunnableSessionTasks(nonProposalKeyed).filter(
         (t) => !isSessionTaskBlockedByFailure(t, nonProposalKeyed),
       );
-      targets = runnable.slice(0, concurrency);
+      // In next_wave, keep legacy slice(0, concurrency) unless caller explicitly opts into dynamicBackfill=true.
+      targets =
+        options.dynamicBackfill === true && dynamicBackfillActive
+          ? runnable
+          : runnable.slice(0, concurrency);
     }
 
     const executed: TaskWaveTaskReport[] = [];
     const failedKeys: string[] = [];
     const retryBudgetExhaustedKeys: string[] = [];
+    const backfilledKeys: string[] = [];
     let sessionPaused = false;
     let pauseReason: string | undefined;
+    let dynamicBackfillUsed = false;
+    let backfillStoppedReason: 'task_failed' | 'session_paused' | 'cancelled' | undefined;
+
+    const recordSettledTask = (
+      orig: SessionTask,
+      res: PromiseSettledResult<Awaited<ReturnType<SessionTaskService['runTask']>>>,
+      startedAtMs: number,
+    ): void => {
+      const fresh = this.store.getSessionTaskById(orig.id) ?? orig;
+      const durationMs =
+        fresh.startedAt && fresh.finishedAt
+          ? Math.max(0, Date.parse(fresh.finishedAt) - Date.parse(fresh.startedAt))
+          : Math.max(0, Date.now() - startedAtMs);
+      let rawOutput: string | undefined;
+      let preflightWarnings: readonly string[] | undefined;
+      let prematureProgressWarning: string | undefined;
+      let effectiveRoleId: SpecialistRoleId | undefined = fresh.roleId;
+      let agentRef: string | undefined;
+      let bindingLabel: string | undefined;
+      let exhausted = false;
+      if (res.status === 'fulfilled') {
+        rawOutput = res.value.rawOutput?.trim();
+        preflightWarnings =
+          res.value.preflightWarnings && res.value.preflightWarnings.length > 0
+            ? res.value.preflightWarnings
+            : undefined;
+        prematureProgressWarning = res.value.prematureProgressWarning;
+        effectiveRoleId = res.value.effectiveRoleId ?? fresh.roleId;
+        agentRef = res.value.agentRef;
+        bindingLabel = res.value.bindingLabel;
+      } else if (!isAbortError(res.reason, options.signal)) {
+        const keyOrId = fresh.key ?? fresh.id;
+        failedKeys.push(keyOrId);
+        if (res.reason instanceof TaskRetryExhaustedError) {
+          exhausted = true;
+          bindingLabel = res.reason.bindingLabel;
+          retryBudgetExhaustedKeys.push(keyOrId);
+          if (res.reason.sessionPaused) {
+            sessionPaused = true;
+            pauseReason = pauseReason ?? res.reason.pauseReason;
+          }
+        } else if (fresh.attempts >= MAX_TASK_ATTEMPTS) {
+          exhausted = true;
+          retryBudgetExhaustedKeys.push(keyOrId);
+        }
+      }
+      const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts);
+      const outputExcerpt =
+        rawOutput && rawOutput.length > 0
+          ? rawOutput.length <= 2400
+            ? rawOutput
+            : `${rawOutput.slice(0, 2397).trimEnd()}...`
+          : undefined;
+      const taskTokenUsage = this.store.getSessionTaskTokenUsage(fresh.id);
+      executed.push({
+        id: fresh.id,
+        ...(fresh.key ? { key: fresh.key } : {}),
+        title: fresh.title,
+        status: fresh.status,
+        ...(fresh.stepId ? { stepId: fresh.stepId } : {}),
+        ...(fresh.origin ? { origin: fresh.origin } : {}),
+        ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
+        ...(effectiveRoleId ? { effectiveRoleId } : {}),
+        ...(agentRef ? { agentRef } : {}),
+        ...(bindingLabel ? { bindingLabel } : {}),
+        attempts: fresh.attempts,
+        maxAttempts: MAX_TASK_ATTEMPTS,
+        remainingRetries,
+        ...(exhausted ? { retryBudgetExhausted: true } : {}),
+        ...(fresh.summary ? { summary: fresh.summary } : {}),
+        ...(outputExcerpt ? { outputExcerpt } : {}),
+        artifacts: sanitizeArtifacts(fresh.artifacts),
+        ...(preflightWarnings ? { preflightWarnings } : {}),
+        ...(prematureProgressWarning ? { prematureProgressWarning } : {}),
+        ...(fresh.error ? { error: fresh.error } : {}),
+        durationMs,
+        ...(taskTokenUsage.totalTokens > 0 ? { tokenUsage: taskTokenUsage } : {}),
+      });
+    };
 
     if (targets.length > 0) {
-      // Execute in chunks of `concurrency`
       const effectiveStickyWorker = options.stickyWorker ?? true;
-      for (let i = 0; i < targets.length; i += concurrency) {
-        if (sessionPaused) break;
-        const chunk = targets.slice(i, i + concurrency);
-        const chunkStartedAt = Date.now();
-        const settled = await Promise.allSettled(
-          chunk.map((t) =>
-            this.runTask(session.id, t.key ?? t.id, {
-              permissionMode: effectivePermissionMode,
-              enforceRetryLimit: true,
-              maxRetries: MAX_TASK_RETRIES,
-              ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-              stickyWorker: effectiveStickyWorker,
-              ...(options.signal ? { signal: options.signal } : {}),
-              ...(options.callbacks ? { callbacks: options.callbacks } : {}),
-            }),
-          ),
-        );
-        settled.forEach((res, idx) => {
-          const orig = chunk[idx]!;
-          const fresh = this.store.getSessionTaskById(orig.id) ?? orig;
-          const durationMs =
-            fresh.startedAt && fresh.finishedAt
-              ? Math.max(0, Date.parse(fresh.finishedAt) - Date.parse(fresh.startedAt))
-              : Date.now() - chunkStartedAt;
-          let rawOutput: string | undefined;
-          let preflightWarnings: readonly string[] | undefined;
-          let prematureProgressWarning: string | undefined;
-          let effectiveRoleId: SpecialistRoleId | undefined = fresh.roleId;
-          let agentRef: string | undefined;
-          let bindingLabel: string | undefined;
-          let exhausted = false;
-          if (res.status === 'fulfilled') {
-            rawOutput = res.value.rawOutput?.trim();
-            preflightWarnings =
-              res.value.preflightWarnings && res.value.preflightWarnings.length > 0
-                ? res.value.preflightWarnings
-                : undefined;
-            prematureProgressWarning = res.value.prematureProgressWarning;
-            effectiveRoleId = res.value.effectiveRoleId ?? fresh.roleId;
-            agentRef = res.value.agentRef;
-            bindingLabel = res.value.bindingLabel;
-          } else if (!isAbortError(res.reason, options.signal)) {
-            const keyOrId = fresh.key ?? fresh.id;
-            failedKeys.push(keyOrId);
-            if (res.reason instanceof TaskRetryExhaustedError) {
-              exhausted = true;
-              bindingLabel = res.reason.bindingLabel;
-              retryBudgetExhaustedKeys.push(keyOrId);
-              if (res.reason.sessionPaused) {
-                sessionPaused = true;
-                pauseReason = pauseReason ?? res.reason.pauseReason;
-              }
-            } else if (fresh.attempts >= MAX_TASK_ATTEMPTS) {
-              exhausted = true;
-              retryBudgetExhaustedKeys.push(keyOrId);
-            }
+
+      if (!dynamicBackfillActive || targets.length <= 1) {
+        // Legacy whole-chunk barrier execution (also rollback path when ORC_EXP_DYNAMIC_BACKFILL=0)
+        for (let i = 0; i < targets.length; i += concurrency) {
+          if (sessionPaused || options.signal?.aborted) break;
+          if (this.store.getWorkSessionById(session.id)?.status === 'paused') {
+            sessionPaused = true;
+            break;
           }
-          const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts);
-          const outputExcerpt =
-            rawOutput && rawOutput.length > 0
-              ? rawOutput.length <= 2400
-                ? rawOutput
-                : `${rawOutput.slice(0, 2397).trimEnd()}...`
-              : undefined;
-          const taskTokenUsage = this.store.getSessionTaskTokenUsage(fresh.id);
-          executed.push({
-            id: fresh.id,
-            ...(fresh.key ? { key: fresh.key } : {}),
-            title: fresh.title,
-            status: fresh.status,
-            ...(fresh.stepId ? { stepId: fresh.stepId } : {}),
-            ...(fresh.origin ? { origin: fresh.origin } : {}),
-            ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
-            ...(effectiveRoleId ? { effectiveRoleId } : {}),
-            ...(agentRef ? { agentRef } : {}),
-            ...(bindingLabel ? { bindingLabel } : {}),
-            attempts: fresh.attempts,
-            maxAttempts: MAX_TASK_ATTEMPTS,
-            remainingRetries,
-            ...(exhausted ? { retryBudgetExhausted: true } : {}),
-            ...(fresh.summary ? { summary: fresh.summary } : {}),
-            ...(outputExcerpt ? { outputExcerpt } : {}),
-            artifacts: sanitizeArtifacts(fresh.artifacts),
-            ...(preflightWarnings ? { preflightWarnings } : {}),
-            ...(prematureProgressWarning ? { prematureProgressWarning } : {}),
-            ...(fresh.error ? { error: fresh.error } : {}),
-            durationMs,
-            ...(taskTokenUsage.totalTokens > 0 ? { tokenUsage: taskTokenUsage } : {}),
+          const chunk = targets.slice(i, i + concurrency);
+          const chunkStartedAt = Date.now();
+          const settled = await Promise.allSettled(
+            chunk.map((t) =>
+              this.runTask(session.id, t.key ?? t.id, {
+                permissionMode: effectivePermissionMode,
+                enforceRetryLimit: true,
+                maxRetries: MAX_TASK_RETRIES,
+                ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+                stickyWorker: effectiveStickyWorker,
+                ...(options.signal ? { signal: options.signal } : {}),
+                ...(options.callbacks ? { callbacks: options.callbacks } : {}),
+              }),
+            ),
+          );
+          settled.forEach((res, idx) => {
+            recordSettledTask(chunk[idx]!, res, chunkStartedAt);
           });
-        });
+        }
+      } else {
+        // Phase 3 B6: Dynamic backfill scheduler strictly bounded to this approved batch (`targets`).
+        // Recomputes ready tasks on every individual completion or approval yield while enforcing:
+        // - Active compute slots strictly <= `concurrency`
+        // - Only independent read-only tasks backfill alongside active peers
+        // - Shared write paths, unclear scope, or unsatisfied dependencies are strictly serialized
+        // - Approval yield preserves task execution identity and re-acquires a compute slot on resume
+        // - Stops backfilling immediately on any task failure, session pause, or cancel
+        dynamicBackfillUsed = true;
+        const startedIds = new Set<string>();
+        const activeOwned = new Map<
+          string,
+          { readonly task: SessionTask; readonly profile: TaskConcurrencyProfile }
+        >();
+        const approvalYieldedIds = new Set<string>();
+        let activeComputeCount = 0;
+        let hasInitialWaveLaunched = false;
+        const inFlightPromises = new Set<Promise<void>>();
+        const resumePermitWaiters: Array<(granted: boolean) => void> = [];
+
+        const shouldStopBackfill = (): boolean => {
+          if (backfillStoppedReason) return true;
+          if (options.signal?.aborted) {
+            backfillStoppedReason = 'cancelled';
+            return true;
+          }
+          if (sessionPaused || this.store.getWorkSessionById(session.id)?.status === 'paused') {
+            sessionPaused = true;
+            backfillStoppedReason = 'session_paused';
+            return true;
+          }
+          if (failedKeys.length > 0) {
+            backfillStoppedReason = 'task_failed';
+            return true;
+          }
+          return false;
+        };
+
+        const flushResumeWaitersOnAbort = (): void => {
+          backfillStoppedReason = backfillStoppedReason ?? 'cancelled';
+          while (resumePermitWaiters.length > 0) {
+            const resolve = resumePermitWaiters.shift()!;
+            resolve(false);
+          }
+        };
+        if (options.signal) {
+          options.signal.addEventListener('abort', flushResumeWaitersOnAbort, { once: true });
+        }
+
+        const acquireResumePermit = (): Promise<boolean> => {
+          if (options.signal?.aborted) return Promise.resolve(false);
+          if (activeComputeCount < concurrency) {
+            activeComputeCount += 1;
+            return Promise.resolve(true);
+          }
+          return new Promise<boolean>((resolve) => {
+            resumePermitWaiters.push(resolve);
+          });
+        };
+
+        const launchTask = (
+          taskToRun: SessionTask,
+          profile: TaskConcurrencyProfile,
+          isBackfill: boolean,
+        ): void => {
+          const taskKey = taskToRun.key ?? taskToRun.id;
+          if (
+            options.dispatchControls &&
+            !options.dispatchControls.claimTask(taskToRun.id, taskKey, { isBackfill })
+          ) {
+            startedIds.add(taskToRun.id);
+            return;
+          }
+          startedIds.add(taskToRun.id);
+          activeOwned.set(taskToRun.id, { task: taskToRun, profile });
+          activeComputeCount += 1;
+          if (isBackfill) {
+            backfilledKeys.push(taskKey);
+          }
+
+          let holdingComputePermit = true;
+          const startedAtMs = Date.now();
+
+          const baseCallbacks = options.callbacks;
+          const wrappedCallbacks: TaskRunCallbacks | undefined = baseCallbacks?.onAskPermission
+            ? {
+                ...baseCallbacks,
+                onAskPermission: async (req, kind) => {
+                  if (holdingComputePermit) {
+                    holdingComputePermit = false;
+                    activeComputeCount = Math.max(0, activeComputeCount - 1);
+                    approvalYieldedIds.add(taskToRun.id);
+                    options.dispatchControls?.setApprovalYield(taskToRun.id, taskKey, true);
+                    // Allow eligible independent read-only backfill while this task awaits human approval
+                    queueMicrotask(() => grantPermitsOrSchedule());
+                  }
+                  try {
+                    return await baseCallbacks.onAskPermission!(req, kind);
+                  } finally {
+                    const granted = await acquireResumePermit();
+                    approvalYieldedIds.delete(taskToRun.id);
+                    options.dispatchControls?.setApprovalYield(taskToRun.id, taskKey, false);
+                    if (granted) {
+                      holdingComputePermit = true;
+                    }
+                  }
+                },
+              }
+            : baseCallbacks;
+
+          let p!: Promise<void>;
+          p = (async () => {
+            try {
+              const value = await this.runTask(session.id, taskKey, {
+                permissionMode: effectivePermissionMode,
+                enforceRetryLimit: true,
+                maxRetries: MAX_TASK_RETRIES,
+                ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+                stickyWorker: effectiveStickyWorker,
+                ...(options.signal ? { signal: options.signal } : {}),
+                ...(wrappedCallbacks ? { callbacks: wrappedCallbacks } : {}),
+              });
+              recordSettledTask(taskToRun, { status: 'fulfilled', value }, startedAtMs);
+            } catch (reason) {
+              recordSettledTask(taskToRun, { status: 'rejected', reason }, startedAtMs);
+              if (isAbortError(reason, options.signal)) {
+                backfillStoppedReason = backfillStoppedReason ?? 'cancelled';
+              } else {
+                backfillStoppedReason =
+                  backfillStoppedReason ?? (sessionPaused ? 'session_paused' : 'task_failed');
+              }
+            } finally {
+              activeOwned.delete(taskToRun.id);
+              approvalYieldedIds.delete(taskToRun.id);
+              options.dispatchControls?.setApprovalYield(taskToRun.id, taskKey, false);
+              if (holdingComputePermit) {
+                holdingComputePermit = false;
+                activeComputeCount = Math.max(0, activeComputeCount - 1);
+              }
+              inFlightPromises.delete(p);
+              grantPermitsOrSchedule();
+            }
+          })();
+
+          inFlightPromises.add(p);
+        };
+
+        const grantPermitsOrSchedule = (): void => {
+          // 1. Always prioritize approval-resuming tasks so execution identity resumes without exceeding concurrency
+          while (activeComputeCount < concurrency && resumePermitWaiters.length > 0) {
+            const resolveResume = resumePermitWaiters.shift()!;
+            activeComputeCount += 1;
+            resolveResume(true);
+          }
+
+          if (shouldStopBackfill()) return;
+          if (activeComputeCount >= concurrency) return;
+
+          // 2. Recompute ready tasks strictly within the approved batch `targets`
+          const freshAll = this.store.listSessionTasks('work_session', session.id);
+          const freshKeyed = freshAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+          const freshById = new Map(freshAll.map((t) => [t.id, t]));
+          const doneOrSkippedKeys = new Set(
+            freshKeyed
+              .filter((t) => t.status === 'done' || t.status === 'skipped')
+              .map((t) => t.key!),
+          );
+
+          while (activeComputeCount < concurrency && !shouldStopBackfill()) {
+            const activeProfiles = Array.from(activeOwned.values()).map((x) => x.profile);
+            let picked: { readonly task: SessionTask; readonly profile: TaskConcurrencyProfile } | undefined;
+
+            for (const orig of targets) {
+              if (startedIds.has(orig.id)) continue;
+              const cur = freshById.get(orig.id);
+              if (!cur || cur.status !== 'pending' || isPendingWorkerProposal(cur)) continue;
+              // Unsatisfied or failed dependencies cannot run
+              if (cur.dependsOn.some((dep) => !doneOrSkippedKeys.has(dep))) continue;
+              if (isSessionTaskBlockedByFailure(cur, freshKeyed)) continue;
+
+              const profile = classifyTaskForDynamicBackfill(cur);
+              // Serialize tasks with shared write paths or unclear scope
+              if (hasConcurrencyConflictWithActive(profile, activeProfiles)) continue;
+              // Dynamic backfill alongside active peer(s) is strictly limited to independent read-only tasks
+              if (hasInitialWaveLaunched && activeOwned.size > 0 && !profile.isReadOnly) {
+                continue;
+              }
+              picked = { task: cur, profile };
+              break;
+            }
+
+            if (!picked) break;
+            const isBackfill = hasInitialWaveLaunched && activeOwned.size > 0;
+            launchTask(picked.task, picked.profile, isBackfill);
+          }
+
+          hasInitialWaveLaunched = true;
+        };
+
+        try {
+          grantPermitsOrSchedule();
+          while (inFlightPromises.size > 0) {
+            await Promise.race(inFlightPromises);
+            grantPermitsOrSchedule();
+          }
+        } finally {
+          if (options.signal) {
+            options.signal.removeEventListener('abort', flushResumeWaitersOnAbort);
+          }
+        }
       }
     }
 
@@ -3689,6 +5125,9 @@ export class SessionTaskService {
       remainingCount,
       allDone,
       adaptationGuidance: guidanceParts.join(' '),
+      ...(dynamicBackfillUsed ? { dynamicBackfillUsed: true } : {}),
+      ...(backfilledKeys.length > 0 ? { backfilledKeys } : {}),
+      ...(backfillStoppedReason ? { backfillStoppedReason } : {}),
     };
   }
 
@@ -3702,6 +5141,7 @@ export class SessionTaskService {
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
       readonly stickyWorker?: boolean;
+      readonly dynamicBackfill?: boolean;
       readonly callbacks?: TaskRunCallbacks;
     },
   ): Promise<TaskDispatchResult> {
@@ -3745,6 +5185,10 @@ export class SessionTaskService {
     }
 
     const concurrency = Math.max(1, options.concurrency ?? 2);
+    const effectiveDynamicBackfill =
+      this.isDynamicBackfillEnabled() &&
+      options.dynamicBackfill !== false &&
+      (options.mode === 'batch' || options.mode === 'all' || options.dynamicBackfill === true);
     const candidates: SessionTask[] = [];
 
     if (options.mode === 'single') {
@@ -3778,7 +5222,12 @@ export class SessionTaskService {
           !isSessionTaskBlockedByFailure(t, nonProposalKeyed) &&
           !this.dispatchManager.isTaskRunning(t.id),
       );
-      if (options.mode === 'all') {
+      if (
+        options.mode === 'all' ||
+        (options.mode === 'next_wave' &&
+          options.dynamicBackfill === true &&
+          effectiveDynamicBackfill)
+      ) {
         candidates.push(...runnable);
       } else {
         candidates.push(...runnable.slice(0, concurrency));
@@ -3791,6 +5240,12 @@ export class SessionTaskService {
       if (seenTargetIds.has(task.id)) continue;
       if (this.dispatchManager.isTaskRunning(task.id)) {
         alreadyRunningKeySet.add(task.key ?? task.id);
+        continue;
+      }
+      if (
+        options.mode === 'batch' &&
+        (task.status === 'done' || task.status === 'skipped' || task.status === 'cancelled')
+      ) {
         continue;
       }
       seenTargetIds.add(task.id);
@@ -3817,7 +5272,8 @@ export class SessionTaskService {
       alreadyRunningKeys: Array.from(alreadyRunningKeySet),
       remainingCount,
       nextRunnableKeys,
-      execute: async (sessionSignal, onTaskSettled) => {
+      dynamicBackfill: effectiveDynamicBackfill && targets.length > 1,
+      execute: async (sessionSignal, onTaskSettled, controls) => {
         const wrappedCallbacks: TaskRunCallbacks = {
           ...(options.callbacks ?? {}),
           onTaskFinish: (task, warnings) => {
@@ -3840,6 +5296,8 @@ export class SessionTaskService {
             ? { reasoningEffort: options.reasoningEffort }
             : {}),
           stickyWorker: options.stickyWorker ?? true,
+          dynamicBackfill: effectiveDynamicBackfill,
+          dispatchControls: controls,
           signal: sessionSignal,
           callbacks: wrappedCallbacks,
         });
@@ -4021,6 +5479,9 @@ export class SessionTaskService {
     },
   ): RegisterYieldWaitResult {
     const session = this.workSessions.getWorkSession(sessionRef);
+    if (session.status !== 'active') {
+      return { accepted: false, reason: 'session_not_active' };
+    }
     return this.dispatchManager.registerYieldWait({
       workSessionId: session.id,
       sessionCode: session.code,
@@ -4036,8 +5497,12 @@ export class SessionTaskService {
     return this.dispatchManager.getPendingYieldWait(workSessionId, turnSeq);
   }
 
-  consumeYieldWait(workSessionId: string, turnSeq?: number): PendingYieldWait | undefined {
-    return this.dispatchManager.consumeYieldWait(workSessionId, turnSeq);
+  consumeYieldWait(
+    workSessionId: string,
+    turnSeq?: number,
+    runId?: string,
+  ): PendingYieldWait | undefined {
+    return this.dispatchManager.consumeYieldWait(workSessionId, turnSeq, runId);
   }
 
   clearYieldWait(workSessionId: string): void {
@@ -4111,8 +5576,11 @@ export class SessionTaskService {
           .filter((t) => t.status === 'blocked' || t.blockedByFailure)
           .map((t) => t.key);
 
-    const pendingProposals = (result.waveResult?.pendingProposals ?? [])
-      .slice(0, 5)
+    const rawProposals =
+      result.waveResult?.pendingProposals ??
+      allTasks.filter((t) => isPendingWorkerProposal(t));
+    const pendingProposals = rawProposals
+      .slice(0, 10)
       .map((p) => ({ id: p.id, title: p.title }));
 
     const sessionPaused =
@@ -4161,6 +5629,89 @@ export class SessionTaskService {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Re-queries authoritative state from SQLite store and dispatch manager when a dispatch snapshot
+   * is unavailable (e.g. pruned/reset/closed), NEVER synthesizing a fake `completed` success.
+   * Always preserves model-actionable failures, blockers, pending proposals, and paused state.
+   */
+  async getAuthoritativeYieldResumeSnapshot(
+    sessionRef: string,
+    runId: string,
+  ): Promise<CompactTaskWaitResult> {
+    const direct = await this.getCompactDispatchSnapshot(sessionRef, runId);
+    if (direct) return direct;
+
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const allTasks = this.store.listSessionTasks('work_session', session.id);
+    const keyedTasks = allTasks.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+    const activeManagerIds = new Set(this.dispatchManager.getRunningTaskIds(session.id));
+
+    const runningKeys: string[] = [];
+    const failedKeys: string[] = [];
+    const blockedKeys: string[] = [];
+    const completedItems: CompactTaskCompletedDeltaItem[] = [];
+
+    for (const task of keyedTasks) {
+      const key = task.key!;
+      if (activeManagerIds.has(task.id) || isTaskActivelyExecuting(task)) {
+        runningKeys.push(key);
+      } else if (task.status === 'failed') {
+        failedKeys.push(key);
+        const error = task.error?.trim() ? clipHeadTail(task.error.trim(), 240) : undefined;
+        completedItems.push({
+          key,
+          status: 'failed',
+          ...(error ? { error } : {}),
+          attempts: task.attempts,
+          remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - task.attempts),
+        });
+      } else if (
+        task.status === 'blocked' ||
+        (task.status === 'pending' && isSessionTaskBlockedByFailure(task, keyedTasks))
+      ) {
+        blockedKeys.push(key);
+      }
+    }
+
+    const pendingProposals = allTasks
+      .filter((t) => isPendingWorkerProposal(t))
+      .slice(0, 10)
+      .map((p) => ({ id: p.id, title: p.title }));
+
+    const sessionPaused = session.status === 'paused' || undefined;
+    const pauseReason = sessionPaused ? this.getLatestPauseReason(session.id) : undefined;
+    const remainingTasks = keyedTasks.filter(
+      (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
+    );
+    const nextRunnableKeys = sessionPaused
+      ? []
+      : getRunnableSessionTasks(keyedTasks)
+          .filter(
+            (t) =>
+              !isSessionTaskBlockedByFailure(t, keyedTasks) &&
+              !activeManagerIds.has(t.id),
+          )
+          .map((t) => t.key!);
+
+    return {
+      runId,
+      status: runningKeys.length > 0 ? 'running' : 'unknown',
+      timedOut: false,
+      snapshotMissing: true,
+      authoritativeFallback: true,
+      ...(runningKeys.length > 0 ? { runningKeys } : {}),
+      failedKeys,
+      blockedKeys,
+      completed: completedItems,
+      ...(nextRunnableKeys.length > 0 ? { nextRunnableKeys } : {}),
+      ...(remainingTasks.length > 0 ? { remainingCount: remainingTasks.length } : {}),
+      ...(sessionPaused ? { sessionPaused: true } : {}),
+      ...(pauseReason ? { pauseReason } : {}),
+      ...(pendingProposals.length > 0 ? { pendingProposals } : {}),
+      hint: 'Dispatch snapshot was unavailable; authoritative state was re-queried from store/manager (never synthesized as completed). Verify task_list({ view: "summary" }) before assuming success.',
+    };
   }
 
   close(): void {
@@ -4284,7 +5835,33 @@ export class SessionTaskService {
           } catch (err) {
             if (isAbortError(err, options.signal)) throw err;
             const latestTask = this.store.getSessionTaskById(initialTask.id) ?? initialTask;
-            const hasMoreRetries = retryIdx < maxTaskRetries && latestTask.attempts < maxTaskAttempts;
+            const latestEffectiveRoleId: SpecialistRoleId | undefined =
+              latestTask.roleId ??
+              (!latestTask.binding
+                ? inferDefaultSpecialistRole({
+                    title: latestTask.title,
+                    objective: latestTask.objective,
+                    ...(latestTask.taskKind ? { taskKind: latestTask.taskKind } : {}),
+                    ...(latestTask.stepId ? { stepId: latestTask.stepId } : {}),
+                  })
+                : undefined);
+            const isLatestReadOnly = Boolean(
+              (latestEffectiveRoleId && isReadOnlyRole(latestEffectiveRoleId)) ||
+                latestTask.binding?.permissionMode === 'readonly',
+            );
+            const sideEffectBlocked =
+              this.isPartialRerunEnabled() &&
+              (err instanceof PartialRerunSideEffectBlockedError ||
+                Boolean(this.taskFailureEvidenceByTaskId.get(initialTask.id)?.hasExternalSideEffect) ||
+                detectExternalSideEffect({
+                  taskObjective: latestTask.objective,
+                  isReadOnly: isLatestReadOnly,
+                  rawOutput: latestTask.error ?? (err instanceof Error ? err.message : String(err)),
+                }).hasSideEffect);
+            const hasMoreRetries =
+              !sideEffectBlocked &&
+              retryIdx < maxTaskRetries &&
+              latestTask.attempts < maxTaskAttempts;
             if (!hasMoreRetries) {
               if (!firstExhaustedDetail) {
                 const domain = this.store.getDomainById(currentSession.domainId);
@@ -4462,6 +6039,619 @@ export class SessionTaskService {
     }
   }
 
+  private reconcileSessionAfterRetrySuccess(sessionId: string, completedTask: SessionTask): void {
+    const freshSession = this.store.getWorkSessionById(sessionId);
+    if (
+      !freshSession ||
+      (freshSession.status !== 'failed' && freshSession.status !== 'paused') ||
+      completedTask.status !== 'done'
+    ) {
+      return;
+    }
+    const all = this.store.listSessionTasks('work_session', sessionId);
+    const executable = all.filter((t) =>
+      Boolean(t.key || t.objective.trim() || t.roleId || t.binding),
+    );
+    const hasFailed = executable.some((t) => t.status === 'failed');
+    if (hasFailed) return;
+
+    const allDone =
+      executable.length > 0 &&
+      executable.every((t) => t.status === 'done' || t.status === 'skipped');
+    if (allDone) {
+      const summary = executable
+        .map((t) => `${t.key ?? t.id}: ${t.summary || 'done'}`)
+        .join('; ')
+        .slice(0, 500);
+      if (freshSession.status === 'failed' || freshSession.status === 'paused') {
+        this.workSessions.transitionWorkSession(sessionId, 'active', {
+          reason: `Task ${completedTask.key ?? completedTask.id} retry succeeded`,
+          actor: 'system',
+        });
+      }
+      const latestWs = this.store.getWorkSessionById(sessionId) ?? freshSession;
+      if (latestWs.policy.verificationMode === 'strict') {
+        this.workSessions.transitionWorkSession(sessionId, 'waiting', {
+          verificationSummary: summary,
+          reason: `Task ${completedTask.key ?? completedTask.id} retry succeeded; awaiting strict verification`,
+          actor: 'system',
+        });
+      } else {
+        this.workSessions.completeWorkSession(sessionId, {
+          verificationSummary: summary,
+          reason: `All tasks done after retrying ${completedTask.key ?? completedTask.id}`,
+          actor: 'system',
+        });
+      }
+    } else {
+      this.workSessions.transitionWorkSession(sessionId, 'active', {
+        reason: `Task ${completedTask.key ?? completedTask.id} retry succeeded`,
+        actor: 'system',
+      });
+    }
+  }
+
+  private buildSingleRetryWaveResult(
+    session: WorkSession,
+    taskId: string,
+    startedAtMs: number,
+    outcome:
+      | {
+          readonly kind: 'done';
+          readonly result: Awaited<ReturnType<SessionTaskService['runTask']>>;
+        }
+      | {
+          readonly kind: 'exhausted';
+          readonly error: TaskRetryExhaustedError;
+        }
+      | {
+          readonly kind: 'failed';
+          readonly errorMessage: string;
+        }
+      | {
+          readonly kind: 'aborted';
+        },
+  ): TaskWaveResult {
+    const fresh = this.store.getSessionTaskById(taskId);
+    const executed: TaskWaveTaskReport[] = [];
+    const failedKeys: string[] = [];
+    const retryBudgetExhaustedKeys: string[] = [];
+    let sessionPaused = false;
+    let pauseReason: string | undefined;
+
+    if (fresh) {
+      const keyOrId = fresh.key ?? fresh.id;
+      const durationMs =
+        fresh.startedAt && fresh.finishedAt
+          ? Math.max(0, Date.parse(fresh.finishedAt) - Date.parse(fresh.startedAt))
+          : Math.max(0, Date.now() - startedAtMs);
+      let rawOutput: string | undefined;
+      let preflightWarnings: readonly string[] | undefined;
+      let effectiveRoleId: SpecialistRoleId | undefined = fresh.roleId;
+      let agentRef: string | undefined;
+      let bindingLabel: string | undefined;
+      let exhausted = false;
+
+      if (outcome.kind === 'done') {
+        rawOutput = outcome.result.rawOutput?.trim();
+        preflightWarnings =
+          outcome.result.preflightWarnings && outcome.result.preflightWarnings.length > 0
+            ? outcome.result.preflightWarnings
+            : undefined;
+        effectiveRoleId = outcome.result.effectiveRoleId ?? fresh.roleId;
+        agentRef = outcome.result.agentRef;
+        bindingLabel = outcome.result.bindingLabel;
+      } else if (outcome.kind === 'exhausted') {
+        failedKeys.push(keyOrId);
+        exhausted = true;
+        bindingLabel = outcome.error.bindingLabel;
+        effectiveRoleId = outcome.error.roleId ?? fresh.roleId;
+        retryBudgetExhaustedKeys.push(keyOrId);
+        if (outcome.error.sessionPaused) {
+          sessionPaused = true;
+          pauseReason = outcome.error.pauseReason;
+        }
+      } else if (outcome.kind === 'failed') {
+        failedKeys.push(keyOrId);
+        if (fresh.attempts >= MAX_TASK_ATTEMPTS) {
+          exhausted = true;
+          retryBudgetExhaustedKeys.push(keyOrId);
+        }
+      }
+
+      const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts);
+      const outputExcerpt =
+        rawOutput && rawOutput.length > 0
+          ? rawOutput.length <= 2400
+            ? rawOutput
+            : `${rawOutput.slice(0, 2397).trimEnd()}...`
+          : undefined;
+      const taskTokenUsage = this.store.getSessionTaskTokenUsage(fresh.id);
+      const errorText =
+        outcome.kind === 'exhausted'
+          ? (outcome.error.lastError ?? fresh.error ?? outcome.error.message)
+          : outcome.kind === 'failed'
+            ? (fresh.error ?? outcome.errorMessage)
+            : fresh.error;
+
+      executed.push({
+        id: fresh.id,
+        ...(fresh.key ? { key: fresh.key } : {}),
+        title: fresh.title,
+        status: fresh.status,
+        ...(fresh.stepId ? { stepId: fresh.stepId } : {}),
+        ...(fresh.origin ? { origin: fresh.origin } : {}),
+        ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
+        ...(effectiveRoleId ? { effectiveRoleId } : {}),
+        ...(agentRef ? { agentRef } : {}),
+        ...(bindingLabel ? { bindingLabel } : {}),
+        attempts: fresh.attempts,
+        maxAttempts: MAX_TASK_ATTEMPTS,
+        remainingRetries,
+        ...(exhausted ? { retryBudgetExhausted: true } : {}),
+        ...(fresh.summary ? { summary: fresh.summary } : {}),
+        ...(outputExcerpt ? { outputExcerpt } : {}),
+        artifacts: fresh.artifacts,
+        ...(preflightWarnings ? { preflightWarnings } : {}),
+        ...(errorText ? { error: errorText } : {}),
+        durationMs,
+        ...(taskTokenUsage.totalTokens > 0 ? { tokenUsage: taskTokenUsage } : {}),
+      });
+    }
+
+    const latestWs = this.store.getWorkSessionById(session.id);
+    if (latestWs?.status === 'paused') {
+      sessionPaused = true;
+      pauseReason = pauseReason ?? this.getLatestPauseReason(session.id);
+    }
+
+    const latestAll = this.store.listSessionTasks('work_session', session.id);
+    const latestKeyed = latestAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+    const nextRunnableKeys = sessionPaused
+      ? []
+      : getRunnableSessionTasks(latestKeyed)
+          .filter(
+            (t) =>
+              !isSessionTaskBlockedByFailure(t, latestKeyed) &&
+              !this.dispatchManager.isTaskRunning(t.id),
+          )
+          .map((t) => t.key!);
+    const blockedKeys = latestKeyed
+      .filter((t) => t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed))
+      .map((t) => t.key!);
+    const remainingTasks: TaskWaveRemainingTaskSummary[] = latestKeyed
+      .filter((t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled')
+      .map((t) => ({
+        id: t.id,
+        key: t.key!,
+        title: t.title,
+        status: t.status,
+        ...(t.roleId ? { roleId: t.roleId } : {}),
+        dependsOn: t.dependsOn,
+        blockedByFailure: t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
+      }));
+    const pendingProposals: TaskWaveProposalSummary[] = latestAll
+      .filter((t) => isPendingWorkerProposal(t))
+      .map((p) => ({
+        id: p.id,
+        title: p.title,
+        objective: p.objective,
+        ...(p.stepId ? { stepId: p.stepId } : {}),
+        ...(p.proposedByTaskId ? { proposedByTaskId: p.proposedByTaskId } : {}),
+        ...(p.note ? { note: p.note } : {}),
+      }));
+    const remainingCount = remainingTasks.length;
+    const allDone =
+      latestKeyed.length > 0 && remainingCount === 0 && pendingProposals.length === 0;
+
+    const guidanceParts: string[] = [];
+    if (sessionPaused) {
+      guidanceParts.push(
+        `Retry limit exhausted (${MAX_TASK_RETRIES} retries max) and WorkSession ${session.code} has been AUTOMATICALLY PAUSED${pauseReason ? `: ${pauseReason}` : '.'} STOP retrying, do NOT probe or switch to unconfigured providers/models, and report the failure reason to the user so they can resume ($resume).`,
+      );
+    } else if (failedKeys.length > 0) {
+      const budgetSummary = executed
+        .filter((e) => e.status === 'failed')
+        .map((e) => `${e.key ?? e.id} (${e.remainingRetries}/${MAX_TASK_RETRIES} retries left)`)
+        .join(', ');
+      guidanceParts.push(
+        `Failed task(s): ${failedKeys.join(', ')}${budgetSummary ? ` [${budgetSummary}]` : ''}.${blockedKeys.length > 0 ? ` Blocked downstream: ${blockedKeys.join(', ')}.` : ''} Strictly keep each role's configured model and retry within the ${MAX_TASK_RETRIES}-retry limit or adapt the DAG.`,
+      );
+    } else if (outcome.kind === 'aborted') {
+      guidanceParts.push('Retry execution was cancelled by session/user abort.');
+    } else if (allDone) {
+      guidanceParts.push(
+        'All scheduled tasks are complete. Verify acceptance criteria and proceed to wrap-up.',
+      );
+    } else if (nextRunnableKeys.length > 0) {
+      guidanceParts.push(`Next runnable: ${nextRunnableKeys.join(', ')}.`);
+    }
+
+    return {
+      mode: 'single',
+      executed,
+      failedKeys,
+      blockedKeys,
+      ...(retryBudgetExhaustedKeys.length > 0 ? { retryBudgetExhaustedKeys } : {}),
+      ...(sessionPaused ? { sessionPaused: true } : {}),
+      ...(pauseReason ? { pauseReason } : {}),
+      pendingProposals,
+      nextRunnableKeys,
+      remainingTasks,
+      remainingCount,
+      allDone,
+      adaptationGuidance: guidanceParts.join(' '),
+    };
+  }
+
+  dispatchRetryTask(
+    sessionRef: string,
+    taskRef: string,
+    options?: DispatchRetryTaskOptions,
+  ): TaskRetryDispatchResult {
+    if (!this.isAsyncRetryEnabled()) {
+      throw new Error('Async retry is disabled (ORC_EXP_ASYNC_RETRY=0).');
+    }
+
+    let requestId: string | undefined;
+    if (options?.requestId !== undefined) {
+      const trimmed = typeof options.requestId === 'string' ? options.requestId.trim() : '';
+      if (!trimmed) {
+        throw new Error('Invalid requestId: must be a non-empty string.');
+      }
+      requestId = trimmed;
+    }
+
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const domain = this.store.getDomainById(session.domainId);
+    if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
+
+    const task = this.resolveScopedTask('work_session', session.id, taskRef);
+    if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
+    if (isPendingWorkerProposal(task)) {
+      throw new Error(
+        `Task '${taskRef}' is an unapproved proposal. Call task_adopt_proposal first.`,
+      );
+    }
+
+    if (
+      options?.roleId !== undefined &&
+      options.roleId !== null &&
+      !isSpecialistRoleId(options.roleId)
+    ) {
+      throw new Error(`Invalid specialist role '${String(options.roleId)}'.`);
+    }
+
+    const taskKey = task.key ?? task.id;
+    const fingerprint = buildRetryRequestFingerprint(options);
+
+    const computeSessionMeta = (excludeTaskId?: string) => {
+      const allTasks = this.store.listSessionTasks('work_session', session.id);
+      const nonProposalKeyed = allTasks.filter(
+        (t) => Boolean(t.key) && t.taskKind !== 'proposal',
+      );
+      const remainingCount = nonProposalKeyed.filter(
+        (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
+      ).length;
+      const alreadyRunningKeys: string[] = [];
+      for (const t of nonProposalKeyed) {
+        if (this.dispatchManager.isTaskRunning(t.id)) {
+          alreadyRunningKeys.push(t.key ?? t.id);
+        }
+      }
+      const nextRunnableKeys =
+        session.status === 'paused'
+          ? []
+          : getRunnableSessionTasks(nonProposalKeyed)
+              .filter(
+                (t) =>
+                  t.id !== excludeTaskId &&
+                  !isSessionTaskBlockedByFailure(t, nonProposalKeyed) &&
+                  !this.dispatchManager.isTaskRunning(t.id),
+              )
+              .map((t) => t.key!);
+      return { alreadyRunningKeys, remainingCount, nextRunnableKeys };
+    };
+
+    // 1. Idempotency check for (sessionId, taskId, requestId) BEFORE retry-budget mutation or slot claim.
+    if (requestId) {
+      const existing = this.dispatchManager.lookupRetryIdempotency(
+        session.id,
+        task.id,
+        requestId,
+      );
+      if (existing) {
+        if (existing.record.fingerprint !== fingerprint) {
+          throw new TaskRetryConflictError({
+            sessionCode: session.code,
+            taskKey,
+            requestId,
+            activeRunId: existing.record.runId,
+            message: `Retry requestId '${requestId}' for task '${taskKey}' was already used with conflicting parameters.`,
+          });
+        }
+        const meta = computeSessionMeta();
+        const isStillRunning =
+          existing.dispatchStatus === 'running' || this.dispatchManager.isTaskRunning(task.id);
+        return {
+          runId: existing.record.runId,
+          sessionCode: session.code,
+          mode: 'single',
+          status: existing.dispatchStatus ?? (isStillRunning ? 'running' : 'completed'),
+          dispatchedKeys: [...existing.record.dispatchedKeys],
+          alreadyRunningKeys: isStillRunning ? [...existing.record.dispatchedKeys] : [],
+          inProgressKeys: meta.alreadyRunningKeys,
+          remainingCount: meta.remainingCount,
+          nextRunnableKeys: meta.nextRunnableKeys,
+          requestId,
+          replayed: true,
+        };
+      }
+    }
+
+    // 2. Session lifecycle, role, binding, and permission pre-validation.
+    if (isClosedWorkSessionStatus(session.status)) {
+      throw new Error(
+        `WorkSession '${session.code}' is ${session.status} and cannot retry tasks.`,
+      );
+    }
+
+    const effectivePermissionMode = this.workSessions.resolvePermissionMode(
+      session.id,
+      options?.permissionMode,
+    );
+    const nextRoleId =
+      options?.roleId !== undefined ? (options.roleId ?? undefined) : task.roleId;
+    const nextBinding =
+      options?.newBinding !== undefined ? (options.newBinding ?? undefined) : task.binding;
+    const effectiveRoleId: SpecialistRoleId | undefined =
+      nextRoleId ??
+      (!nextBinding
+        ? inferDefaultSpecialistRole({
+            title: task.title,
+            objective: options?.objective?.trim() || task.objective,
+            ...(task.taskKind ? { taskKind: task.taskKind } : {}),
+            ...(task.stepId ? { stepId: task.stepId } : {}),
+          })
+        : undefined);
+
+    const roleResolution =
+      effectiveRoleId && this.roles
+        ? this.roles.resolveRoleExecution(effectiveRoleId, {
+            domain,
+            callerPermissionMode: effectivePermissionMode,
+            ...(options?.reasoningEffort
+              ? { callerReasoningEffort: options.reasoningEffort }
+              : {}),
+            ...(nextBinding ? { overrideBinding: nextBinding } : {}),
+          })
+        : undefined;
+    const resolved =
+      roleResolution ??
+      this.agents.resolveBinding({
+        domain,
+        ...(nextBinding ? { subtaskBinding: nextBinding } : {}),
+        permissionModeOverride: effectivePermissionMode,
+      });
+    const bindingLabel = formatBinding(resolved.binding);
+
+    const isTargetReadOnly = effectiveRoleId
+      ? isReadOnlyRole(effectiveRoleId)
+      : nextBinding?.permissionMode === 'readonly';
+    if (isWorkSessionWriteGatedForStore(this.store, session.id) && !isTargetReadOnly) {
+      throw new Error(
+        `Permission denied: cannot retry write-capable task '${taskKey}'${effectiveRoleId ? ` (@${effectiveRoleId})` : ''} while WorkSession '${session.code}' is under a workspace write gate.`,
+      );
+    }
+
+    // 3. Paused state, external side-effect replay guard, and retry budget pre-validation (attempts strictly <= MAX_TASK_ATTEMPTS = 3).
+    if (this.isPartialRerunEnabled() && options?.enforceRetryLimit && !options?.allowSideEffectReplay) {
+      const priorFailure = this.taskFailureEvidenceByTaskId.get(task.id);
+      const sideEffect = detectExternalSideEffect({
+        taskObjective: options?.objective?.trim() || task.objective,
+        isReadOnly: isTargetReadOnly,
+        ...(task.error ? { rawOutput: task.error } : {}),
+      });
+      if (priorFailure?.hasExternalSideEffect || sideEffect.hasSideEffect) {
+        throw new PartialRerunSideEffectBlockedError(
+          priorFailure?.sideEffectReason ??
+            sideEffect.reason ??
+            'Operation has external side effects and cannot be automatically replayed.',
+        );
+      }
+    }
+    if (options?.enforceRetryLimit) {
+      if (session.status === 'paused') {
+        const pauseReason =
+          this.getLatestPauseReason(session.id) ||
+          `会话 ${session.code} 已暂停，等待用户处理问题并执行 $resume 后继续。`;
+        throw new TaskRetryExhaustedError({
+          sessionCode: session.code,
+          ...(task.key ? { taskKey: task.key } : {}),
+          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          bindingLabel,
+          attempts: task.attempts,
+          maxAttempts: MAX_TASK_ATTEMPTS,
+          sessionPaused: true,
+          pauseReason,
+          ...(task.error ? { lastError: task.error } : {}),
+        });
+      }
+      if (task.attempts >= MAX_TASK_ATTEMPTS) {
+        const paused = this.pauseSessionOnRetryExhausted(session, {
+          ...(task.key ? { taskKey: task.key } : {}),
+          taskTitle: task.title,
+          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          bindingLabel,
+          attempts: task.attempts,
+          maxAttempts: MAX_TASK_ATTEMPTS,
+          error: task.error || '已达最大重试次数',
+        });
+        throw new TaskRetryExhaustedError({
+          sessionCode: session.code,
+          ...(task.key ? { taskKey: task.key } : {}),
+          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          bindingLabel,
+          attempts: task.attempts,
+          maxAttempts: MAX_TASK_ATTEMPTS,
+          sessionPaused: true,
+          pauseReason: paused.pauseReason,
+          ...(task.error ? { lastError: task.error } : {}),
+        });
+      }
+    }
+
+    // 4. Unique active execution slot & post-restart unknown attempt-state guard.
+    const activeRunId = this.dispatchManager.getActiveRunIdForTask(session.id, task.id);
+    if (this.dispatchManager.isTaskRunning(task.id) || activeRunId) {
+      throw new TaskRetryConflictError({
+        sessionCode: session.code,
+        taskKey,
+        ...(requestId ? { requestId } : {}),
+        ...(activeRunId ? { activeRunId } : {}),
+        message: `Task '${taskKey}' already has an active execution in progress${activeRunId ? ` (runId=${activeRunId})` : ''}. Wait for it with task_wait instead of launching a concurrent retry.`,
+      });
+    }
+    if (isTaskActivelyExecuting(task)) {
+      throw new Error(
+        `Task '${taskKey}' has persisted status '${task.status}' with no active in-process dispatch (possible unfinished attempt before restart); refusing automatic async re-dispatch until reconciled.`,
+      );
+    }
+    if (task.workerSessionId) {
+      const recentRuns = this.store.listRunsBySession(task.workerSessionId, 5);
+      if (recentRuns.some((r) => r.status === 'running')) {
+        throw new Error(
+          `Task '${taskKey}' has an unfinished worker run record from a previous process; refusing automatic async re-dispatch until reconciled.`,
+        );
+      }
+    }
+
+    // 5. Prepare task fields and claim unique execution slot atomically (no awaits before startDispatch).
+    if (
+      !options?.enforceRetryLimit &&
+      (task.attempts >= MAX_TASK_ATTEMPTS ||
+        session.status === 'paused' ||
+        session.status === 'failed')
+    ) {
+      this.resetSessionFailureStreak(session.id);
+    }
+
+    const shouldResetUserAttempts =
+      !options?.enforceRetryLimit && task.attempts >= MAX_TASK_ATTEMPTS;
+
+    this.store.updateSessionTask(task.id, {
+      status: 'pending',
+      error: null,
+      finishedAt: null,
+      ...(shouldResetUserAttempts ? { attempts: 0 } : {}),
+      ...(options?.newBinding !== undefined ? { binding: options.newBinding } : {}),
+      ...(options?.roleId !== undefined ? { roleId: options.roleId } : {}),
+      ...(options?.objective !== undefined && options.objective.trim()
+        ? { objective: options.objective.trim() }
+        : {}),
+      ...(options?.acceptance !== undefined ? { acceptance: options.acceptance.trim() } : {}),
+      ...(options?.note !== undefined
+        ? { note: options.note === null ? null : options.note.trim() }
+        : {}),
+    });
+    this.emitTasksChanged('work_session', session.id);
+
+    const meta = computeSessionMeta(task.id);
+    const dispatched = this.dispatchManager.startDispatch({
+      workSessionId: session.id,
+      sessionCode: session.code,
+      mode: 'single',
+      targetTaskIds: [task.id],
+      targetKeys: [taskKey],
+      alreadyRunningKeys: meta.alreadyRunningKeys,
+      remainingCount: meta.remainingCount,
+      nextRunnableKeys: meta.nextRunnableKeys,
+      execute: async (sessionSignal, onTaskSettled) => {
+        const startedAtMs = Date.now();
+        if (sessionSignal.aborted) {
+          return this.buildSingleRetryWaveResult(session, task.id, startedAtMs, {
+            kind: 'aborted',
+          });
+        }
+        let settledNotified = false;
+        const wrappedCallbacks: TaskRunCallbacks = {
+          ...(options?.callbacks ?? {}),
+          onTaskFinish: (t, warnings) => {
+            options?.callbacks?.onTaskFinish?.(t, warnings);
+            settledNotified = true;
+            onTaskSettled(t.id, t.key ?? t.id, 'done');
+          },
+          onTaskError: (t, error) => {
+            options?.callbacks?.onTaskError?.(t, error);
+            settledNotified = true;
+            onTaskSettled(t.id, t.key ?? t.id, 'failed');
+          },
+        };
+        try {
+          const res = await this.runTask(session.id, task.id, {
+            ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+            ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+            ...(options?.enforceRetryLimit
+              ? { enforceRetryLimit: true, maxRetries: MAX_TASK_RETRIES }
+              : {}),
+            ...(options?.relatedFiles ? { relatedFiles: options.relatedFiles } : {}),
+            ...(options?.allowSideEffectReplay !== undefined
+              ? { allowSideEffectReplay: options.allowSideEffectReplay }
+              : {}),
+            signal: sessionSignal,
+            callbacks: wrappedCallbacks,
+          });
+          this.reconcileSessionAfterRetrySuccess(session.id, res.task);
+          return this.buildSingleRetryWaveResult(session, task.id, startedAtMs, {
+            kind: 'done',
+            result: res,
+          });
+        } catch (err) {
+          // Check TaskRetryExhaustedError BEFORE isAbortError because pauseSessionOnRetryExhausted
+          // calls cancelActiveDispatches(session.id), which aborts sessionSignal.
+          if (err instanceof TaskRetryExhaustedError) {
+            if (!settledNotified) {
+              onTaskSettled(task.id, taskKey, 'failed');
+            }
+            return this.buildSingleRetryWaveResult(session, task.id, startedAtMs, {
+              kind: 'exhausted',
+              error: err,
+            });
+          }
+          if (isAbortError(err, sessionSignal)) {
+            return this.buildSingleRetryWaveResult(session, task.id, startedAtMs, {
+              kind: 'aborted',
+            });
+          }
+          if (!settledNotified) {
+            onTaskSettled(task.id, taskKey, 'failed');
+          }
+          return this.buildSingleRetryWaveResult(session, task.id, startedAtMs, {
+            kind: 'failed',
+            errorMessage: err instanceof Error ? err.message : String(err),
+          });
+        }
+      },
+    });
+
+    if (requestId) {
+      this.dispatchManager.recordRetryIdempotency({
+        workSessionId: session.id,
+        taskId: task.id,
+        requestId,
+        fingerprint,
+        runId: dispatched.runId,
+        dispatchedKeys: dispatched.dispatchedKeys,
+        createdAt: Date.now(),
+      });
+    }
+
+    return {
+      ...dispatched,
+      ...(requestId ? { requestId } : {}),
+    };
+  }
+
   async retryTask(
     sessionRef: string,
     taskRef: string,
@@ -4474,13 +6664,69 @@ export class SessionTaskService {
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
       readonly enforceRetryLimit?: boolean;
+      readonly relatedFiles?: readonly string[];
+      readonly allowSideEffectReplay?: boolean;
       readonly signal?: AbortSignal;
       readonly callbacks?: TaskRunCallbacks;
     },
-  ): Promise<{ readonly task: SessionTask; readonly warnings: readonly string[] }> {
+  ): Promise<{
+    readonly task: SessionTask;
+    readonly warnings: readonly string[];
+    readonly standardCheckResult?: StandardCheckExecutionResult;
+    readonly partialRerunResult?: PartialRerunExecutionResult;
+  }> {
     const session = this.workSessions.getWorkSession(sessionRef);
     const task = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
+
+    const activeRunId = this.dispatchManager.getActiveRunIdForTask(session.id, task.id);
+    if (this.dispatchManager.isTaskRunning(task.id) || activeRunId) {
+      throw new TaskRetryConflictError({
+        sessionCode: session.code,
+        ...(task.key ? { taskKey: task.key } : {}),
+        ...(activeRunId ? { activeRunId } : {}),
+        message: `Task '${task.key ?? task.id}' already has an active execution in progress${activeRunId ? ` (runId=${activeRunId})` : ''}. Wait for it with task_wait instead of launching a concurrent retry.`,
+      });
+    }
+
+    const nextRoleId =
+      options?.roleId !== undefined ? (options.roleId ?? undefined) : task.roleId;
+    const nextBinding =
+      options?.newBinding !== undefined ? (options.newBinding ?? undefined) : task.binding;
+    const effectiveRoleId: SpecialistRoleId | undefined =
+      nextRoleId ??
+      (!nextBinding
+        ? inferDefaultSpecialistRole({
+            title: task.title,
+            objective: options?.objective?.trim() || task.objective,
+            ...(task.taskKind ? { taskKind: task.taskKind } : {}),
+            ...(task.stepId ? { stepId: task.stepId } : {}),
+          })
+        : undefined);
+    const isTargetReadOnly = effectiveRoleId
+      ? isReadOnlyRole(effectiveRoleId)
+      : nextBinding?.permissionMode === 'readonly';
+    if (session.policy.phaseGate === 'readonly_only' && !isTargetReadOnly) {
+      throw new Error(
+        `Permission denied: cannot retry write-capable task '${task.key ?? task.id}'${effectiveRoleId ? ` (@${effectiveRoleId})` : ''} while WorkSession '${session.code}' is under a workspace write gate.`,
+      );
+    }
+
+    if (this.isPartialRerunEnabled() && options?.enforceRetryLimit && !options?.allowSideEffectReplay) {
+      const priorFailure = this.taskFailureEvidenceByTaskId.get(task.id);
+      const sideEffect = detectExternalSideEffect({
+        taskObjective: options?.objective?.trim() || task.objective,
+        isReadOnly: isTargetReadOnly,
+        ...(task.error ? { rawOutput: task.error } : {}),
+      });
+      if (priorFailure?.hasExternalSideEffect || sideEffect.hasSideEffect) {
+        throw new PartialRerunSideEffectBlockedError(
+          priorFailure?.sideEffectReason ??
+            sideEffect.reason ??
+            'Operation has external side effects and cannot be automatically replayed.',
+        );
+      }
+    }
 
     if (options?.enforceRetryLimit) {
       if (session.status === 'paused') {
@@ -4549,54 +6795,14 @@ export class SessionTaskService {
       ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
       ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(options?.enforceRetryLimit ? { enforceRetryLimit: true, maxRetries: MAX_TASK_RETRIES } : {}),
+      ...(options?.relatedFiles ? { relatedFiles: options.relatedFiles } : {}),
+      ...(options?.allowSideEffectReplay !== undefined
+        ? { allowSideEffectReplay: options.allowSideEffectReplay }
+        : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.callbacks ? { callbacks: options.callbacks } : {}),
     });
-    const freshSession = this.store.getWorkSessionById(session.id);
-    if (
-      freshSession &&
-      (freshSession.status === 'failed' || freshSession.status === 'paused') &&
-      res.task.status === 'done'
-    ) {
-      const all = this.store.listSessionTasks('work_session', session.id);
-      const executable = all.filter((t) => Boolean(t.key || t.objective.trim() || t.roleId || t.binding));
-      const hasFailed = executable.some((t) => t.status === 'failed');
-      if (!hasFailed) {
-        const allDone =
-          executable.length > 0 && executable.every((t) => t.status === 'done' || t.status === 'skipped');
-        if (allDone) {
-          const summary = executable
-            .map((t) => `${t.key ?? t.id}: ${t.summary || 'done'}`)
-            .join('; ')
-            .slice(0, 500);
-          if (freshSession.status === 'failed' || freshSession.status === 'paused') {
-            this.workSessions.transitionWorkSession(session.id, 'active', {
-              reason: `Task ${res.task.key ?? res.task.id} retry succeeded`,
-              actor: 'system',
-            });
-          }
-          const latestWs = this.store.getWorkSessionById(session.id) ?? freshSession;
-          if (latestWs.policy.verificationMode === 'strict') {
-            this.workSessions.transitionWorkSession(session.id, 'waiting', {
-              verificationSummary: summary,
-              reason: `Task ${res.task.key ?? res.task.id} retry succeeded; awaiting strict verification`,
-              actor: 'system',
-            });
-          } else {
-            this.workSessions.completeWorkSession(session.id, {
-              verificationSummary: summary,
-              reason: `All tasks done after retrying ${res.task.key ?? res.task.id}`,
-              actor: 'system',
-            });
-          }
-        } else {
-          this.workSessions.transitionWorkSession(session.id, 'active', {
-            reason: `Task ${res.task.key ?? res.task.id} retry succeeded`,
-            actor: 'system',
-          });
-        }
-      }
-    }
+    this.reconcileSessionAfterRetrySuccess(session.id, res.task);
     return res;
   }
 
@@ -4690,6 +6896,7 @@ export class SessionTaskService {
       reason: reason?.trim() || 'Paused by user',
       actor: 'user',
     }).session;
+    this.clearYieldWait(session.id);
     if (this.checkpoints) {
       const latest = this.store.getLatestSessionCheckpoint(session.id);
       this.checkpoints.saveCheckpoint(session.id, {

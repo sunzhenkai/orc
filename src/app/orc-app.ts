@@ -74,7 +74,10 @@ import { createCapabilityPlugin } from '../plugins/capability-plugin.js';
 import { createExternalMcpPlugin } from '../plugins/external-mcp-plugin.js';
 import { createKnowledgePlugin } from '../plugins/knowledge-plugin.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
-import { AgentPluginRegistry } from '../plugins/registry.js';
+import {
+  AgentPluginRegistry,
+  registerBuiltInReadOnlySymbolTools,
+} from '../plugins/registry.js';
 import { createSessionTasksPlugin } from '../plugins/session-tasks-plugin.js';
 import { createWorkSessionsPlugin } from '../plugins/work-sessions-plugin.js';
 import { ActiveTurnHookRegistry } from './active-turn-hooks.js';
@@ -96,7 +99,7 @@ import { PostCompletionService } from './post-completion-service.js';
 import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
 import { SessionHandoffService } from './session-handoff-service.js';
-import { SessionTaskService } from './session-task-service.js';
+import { SessionTaskService, type StandardCheckProcessRunner } from './session-task-service.js';
 import { SyncService } from './sync-service.js';
 import { TaskHealthObserver } from './task-health-observer.js';
 import { UsageService } from './usage-service.js';
@@ -121,6 +124,7 @@ export interface CreateOrcAppOptions {
   readonly syncTransport?: SyncTransport;
   readonly usageAdapterDeps?: UsageAdapterDeps;
   readonly handoffDistillTimeoutMs?: number;
+  readonly immediateHandoffGraceMs?: number;
   readonly userMessageSummaryTimeoutMs?: number;
   readonly healthInspectTimeoutMs?: number;
   readonly healthInspectCooldownMs?: number;
@@ -129,6 +133,7 @@ export interface CreateOrcAppOptions {
   readonly staleLeaseTtlMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly efficiencyFlags?: EfficiencyFlagsOverride;
+  readonly standardCheckProcessRunner?: StandardCheckProcessRunner;
 }
 
 export class OrcApp {
@@ -261,6 +266,7 @@ export class OrcApp {
       {
         getKnowledgeBindingSummary: (domainSlug) =>
           this.capabilities.getKnowledgeBinding(domainSlug),
+        ...(options.env ? { env: options.env } : {}),
       },
     );
     this.issueLog = new IssueLogService(
@@ -337,6 +343,10 @@ export class OrcApp {
         turnDangerGrants: this.turnDangerGrants,
         knowledgeRetrieval: this.knowledgeRetrieval,
         efficiencyFlags: this.efficiencyFlags,
+        ...(options.env ? { env: options.env } : {}),
+        ...(options.standardCheckProcessRunner
+          ? { standardCheckProcessRunner: options.standardCheckProcessRunner }
+          : {}),
       },
     );
     this.checkpoints = new CheckpointService(this.store, this.workSessions, this.sessionTasks);
@@ -354,6 +364,10 @@ export class OrcApp {
         ...(options.handoffDistillTimeoutMs !== undefined
           ? { distillTimeoutMs: options.handoffDistillTimeoutMs }
           : {}),
+        ...(options.immediateHandoffGraceMs !== undefined
+          ? { immediateHandoffGraceMs: options.immediateHandoffGraceMs }
+          : {}),
+        ...(options.env ? { env: options.env } : {}),
       },
     );
     this.userMessageSummarizer = new UserMessageSummarizer(
@@ -404,6 +418,7 @@ export class OrcApp {
         efficiencyFlags: this.efficiencyFlags,
       },
     );
+    this.handoffs.setIsSessionRunningProvider((wsId) => this.workSessionRunner.isRunning(wsId));
     this.mainRunner = new MainSessionRunner(
       this.store,
       this.domains,
@@ -450,7 +465,10 @@ export class OrcApp {
       this.roles,
       this.decisions,
       this.secrets,
-      mergedUsageAdapterDeps ? { adapterDeps: mergedUsageAdapterDeps } : undefined,
+      {
+        ...(mergedUsageAdapterDeps ? { adapterDeps: mergedUsageAdapterDeps } : {}),
+        ...(options.env ? { env: options.env } : {}),
+      },
     );
     this.sync = new SyncService(this.store, this.secrets, {
       ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
@@ -464,6 +482,9 @@ export class OrcApp {
     this.plugins.register(createExternalMcpPlugin(this));
     this.plugins.register(createSessionTasksPlugin(this.sessionTasks, this.workSessions));
     this.plugins.register(createWorkSessionsPlugin(this));
+    registerBuiltInReadOnlySymbolTools(this.plugins, {
+      ...(options.env ? { env: options.env } : {}),
+    });
     this.handoffLifecycleUnsubscribe = this.handoffs.subscribe((ev) => {
       if (this.closed || ev.kind !== 'created') return;
       const domain = this.store.getDomainById(ev.handoff.domainId);
@@ -969,6 +990,7 @@ export class OrcApp {
     this.handoffLifecycleUnsubscribe?.();
     this.handoffLifecycleUnsubscribe = undefined;
     this.userMessageSummarizer.close();
+    this.handoffs.close();
     this.workSessions.close();
     this.notifications.close();
     this.turnHooks.clearAll();

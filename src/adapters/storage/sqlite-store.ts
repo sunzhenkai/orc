@@ -115,17 +115,25 @@ import {
   type TokenUsageStats,
   type WorkSessionTokenUsageSummary,
 } from '../../domain/token-usage.js';
-import type {
-  FixedWindowActivityCounts,
-  FixedWindowContextWarmth,
-  FixedWindowHandoffCounts,
-  FixedWindowRunCategory,
-  FixedWindowTokenMetrics,
-  FixedWindowUsageGroup,
-  FixedWindowUsageOptions,
-  FixedWindowUsageReport,
-  LocalTokenUsageReport,
-  LocalTokenUsageRow,
+import {
+  computeVerifiableModelCostUsd,
+  DEFAULT_MODEL_PRICING_RATES,
+  PRICING_TABLE_VERSION,
+  type CostVerificationStatus,
+  type FixedWindowActivityCounts,
+  type FixedWindowContextWarmth,
+  type FixedWindowHandoffCounts,
+  type FixedWindowRunCategory,
+  type FixedWindowTokenMetrics,
+  type FixedWindowUsageGroup,
+  type FixedWindowUsageOptions,
+  type FixedWindowUsageReport,
+  type LocalTokenUsageReport,
+  type LocalTokenUsageRow,
+  type LocalUsageCostSummary,
+  type LocalUsageRunBreakdown,
+  type LocalUsageTopDriver,
+  type ModelPricingRate,
 } from '../../domain/usage-command.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
 import type {
@@ -4245,35 +4253,63 @@ export class SqliteStore {
 
   getGlobalTokenUsageBreakdown(options?: {
     readonly sinceIso?: string;
+    readonly untilIso?: string;
+    readonly windowLabel?: string;
     readonly domainId?: string;
+    readonly workSessionId?: string;
+    readonly sessionCode?: string;
+    readonly sessionTaskId?: string;
+    readonly taskKey?: string;
     readonly days?: number;
+    readonly includeAnalytics?: boolean;
+    readonly pricingVersion?: string;
+    readonly pricingRates?: readonly ModelPricingRate[];
   }): LocalTokenUsageReport {
     const effectiveSinceIso =
       options?.sinceIso ??
       (options?.days !== undefined && Number.isFinite(options.days) && options.days > 0
         ? new Date(Date.now() - options.days * 86_400_000).toISOString()
         : undefined);
+    const effectiveUntilIso = options?.untilIso;
+    const includeAnalytics = options?.includeAnalytics ?? false;
 
-    const conditions: string[] = ['r.usage_json IS NOT NULL'];
+    const conditions: string[] = [];
     const params: Array<string> = [];
 
+    if (!includeAnalytics) {
+      conditions.push('r.usage_json IS NOT NULL');
+    }
     if (options?.domainId) {
       conditions.push('s.domain_id = ?');
       params.push(options.domainId);
+    }
+    if (options?.workSessionId) {
+      conditions.push('r.work_session_id = ?');
+      params.push(options.workSessionId);
+    }
+    if (options?.sessionTaskId) {
+      conditions.push('r.session_task_id = ?');
+      params.push(options.sessionTaskId);
     }
     if (effectiveSinceIso) {
       conditions.push('r.started_at >= ?');
       params.push(effectiveSinceIso);
     }
+    if (effectiveUntilIso) {
+      conditions.push('r.started_at <= ?');
+      params.push(effectiveUntilIso);
+    }
 
-    const sql = options?.domainId
-      ? `SELECT r.harness_kind, r.agent_ref, r.model, r.usage_json, r.started_at
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const needSessionJoin = Boolean(options?.domainId);
+    const sql = needSessionJoin
+      ? `SELECT r.id, r.status, r.work_session_id, r.session_task_id, r.harness_kind, r.agent_ref, r.model, r.usage_json, r.started_at
          FROM runs r
          JOIN sessions s ON s.id = r.session_id
-         WHERE ${conditions.join(' AND ')}`
-      : `SELECT r.harness_kind, r.agent_ref, r.model, r.usage_json, r.started_at
+         ${whereClause}`
+      : `SELECT r.id, r.status, r.work_session_id, r.session_task_id, r.harness_kind, r.agent_ref, r.model, r.usage_json, r.started_at
          FROM runs r
-         WHERE ${conditions.join(' AND ')}`;
+         ${whereClause}`;
 
     const rawRows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
 
@@ -4285,14 +4321,72 @@ export class SqliteStore {
       lastUsedAt?: string;
     }
 
+    interface DriverBucket {
+      readonly kind: 'task' | 'agent_model';
+      readonly label: string;
+      readonly taskKey?: string;
+      readonly sessionTaskId?: string;
+      readonly agentRef: string;
+      readonly model?: string;
+      readonly usages: TokenUsageStats[];
+      runCount: number;
+      failedRuns: number;
+    }
+
     const groups = new Map<string, GroupBucket>();
+    const drivers = new Map<string, DriverBucket>();
     const allUsages: TokenUsageStats[] = [];
+    const runIds: string[] = [];
+    const runsPerTaskId = new Map<string, number>();
+
+    let completedRuns = 0;
+    let failedRuns = 0;
+    let cancelledRuns = 0;
+    let runningRuns = 0;
+    let missingUsageRuns = 0;
+
+    // Resolve task keys for human-readable top cost drivers (read-only)
+    const taskMetaById = new Map<string, { readonly key?: string; readonly title: string }>();
+    if (includeAnalytics) {
+      const taskIds = Array.from(
+        new Set(
+          rawRows
+            .map((r) => asOptString(r['session_task_id']))
+            .filter((v): v is string => Boolean(v)),
+        ),
+      );
+      const chunkSize = 400;
+      for (let i = 0; i < taskIds.length; i += chunkSize) {
+        const chunk = taskIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const tRows = this.db
+          .prepare(`SELECT id, key, title FROM session_tasks WHERE id IN (${placeholders})`)
+          .all(...chunk) as Array<Record<string, unknown>>;
+        for (const tr of tRows) {
+          const tid = asString(tr['id']);
+          const tkey = asOptString(tr['key']);
+          taskMetaById.set(tid, {
+            ...(tkey ? { key: tkey } : {}),
+            title: asString(tr['title']),
+          });
+        }
+      }
+    }
 
     for (const row of rawRows) {
-      const usage = parseStoredUsage(row['usage_json']);
-      if (!usage) continue;
-      const normalized = normalizeUsageRecord(usage);
-      if (normalized.runCount === 0) continue;
+      const runId = asString(row['id']);
+      const status = asString(row['status']);
+      const taskId = asOptString(row['session_task_id']);
+      runIds.push(runId);
+
+      if (status === 'completed') completedRuns += 1;
+      else if (status === 'failed') failedRuns += 1;
+      else if (status === 'cancelled') cancelledRuns += 1;
+      else runningRuns += 1;
+
+      if (taskId) {
+        runsPerTaskId.set(taskId, (runsPerTaskId.get(taskId) ?? 0) + 1);
+      }
 
       const rawHarness = asString(row['harness_kind']);
       const harnessKind: HarnessKind =
@@ -4302,6 +4396,48 @@ export class SqliteStore {
       const agentRef = asString(row['agent_ref']) || `${harnessKind}:unknown`;
       const model = asOptString(row['model']);
       const startedAt = asOptString(row['started_at']);
+
+      const usage = parseStoredUsage(row['usage_json']);
+      const normalized = usage ? normalizeUsageRecord(usage) : undefined;
+      const hasKnown = Boolean(normalized && normalized.runCount > 0 && hasKnownTokenUsage(normalized));
+
+      if (!hasKnown) {
+        missingUsageRuns += 1;
+      }
+
+      if (includeAnalytics) {
+        const meta = taskId ? taskMetaById.get(taskId) : undefined;
+        const driverKey = taskId
+          ? `task:${taskId}\0${agentRef}\0${model ?? ''}`
+          : `agent:${agentRef}\0${model ?? ''}`;
+        let dBucket = drivers.get(driverKey);
+        if (!dBucket) {
+          const label = taskId
+            ? `${meta?.key ?? taskId}${meta?.title ? ` (${meta.title})` : ''} · ${agentRef}${model ? `@${model}` : ''}`
+            : `${agentRef}${model ? `@${model}` : ''}`;
+          dBucket = {
+            kind: taskId ? 'task' : 'agent_model',
+            label,
+            ...(meta?.key ? { taskKey: meta.key } : {}),
+            ...(taskId ? { sessionTaskId: taskId } : {}),
+            agentRef,
+            ...(model ? { model } : {}),
+            usages: [],
+            runCount: 0,
+            failedRuns: 0,
+          };
+          drivers.set(driverKey, dBucket);
+        }
+        dBucket.runCount += 1;
+        if (status === 'failed') dBucket.failedRuns += 1;
+        if (hasKnown && normalized) {
+          dBucket.usages.push(normalized);
+        }
+      }
+
+      if (!normalized || normalized.runCount === 0 || (includeAnalytics && !hasKnown)) {
+        continue;
+      }
 
       allUsages.push(normalized);
 
@@ -4323,15 +4459,44 @@ export class SqliteStore {
       }
     }
 
+    const pricingVersion = options?.pricingVersion ?? PRICING_TABLE_VERSION;
+    const pricingRates = options?.pricingRates ?? DEFAULT_MODEL_PRICING_RATES;
+
     const rows: LocalTokenUsageRow[] = [];
+    let pricedRowCount = 0;
+    let unpricedRowCount = 0;
+    let verifiableCostTotal = 0;
+    const unpricedModelsSet = new Set<string>();
+
     for (const bucket of groups.values()) {
-      rows.push({
-        harnessKind: bucket.harnessKind,
-        agentRef: bucket.agentRef,
-        ...(bucket.model ? { model: bucket.model } : {}),
-        stats: aggregateTokenUsage(bucket.usages),
-        ...(bucket.lastUsedAt ? { lastUsedAt: bucket.lastUsedAt } : {}),
-      });
+      const stats = aggregateTokenUsage(bucket.usages);
+      if (includeAnalytics) {
+        const priced = computeVerifiableModelCostUsd(bucket.model, stats, pricingRates);
+        if (priced.status === 'verified' && priced.costUsd !== null) {
+          pricedRowCount += 1;
+          verifiableCostTotal += priced.costUsd;
+        } else {
+          unpricedRowCount += 1;
+          unpricedModelsSet.add(bucket.model ?? `${bucket.agentRef} (unknown model)`);
+        }
+        rows.push({
+          harnessKind: bucket.harnessKind,
+          agentRef: bucket.agentRef,
+          ...(bucket.model ? { model: bucket.model } : {}),
+          stats,
+          ...(bucket.lastUsedAt ? { lastUsedAt: bucket.lastUsedAt } : {}),
+          costStatus: priced.status,
+          verifiableCostUsd: priced.costUsd,
+        });
+      } else {
+        rows.push({
+          harnessKind: bucket.harnessKind,
+          agentRef: bucket.agentRef,
+          ...(bucket.model ? { model: bucket.model } : {}),
+          stats,
+          ...(bucket.lastUsedAt ? { lastUsedAt: bucket.lastUsedAt } : {}),
+        });
+      }
     }
 
     rows.sort((a, b) => {
@@ -4346,12 +4511,119 @@ export class SqliteStore {
 
     const total = allUsages.length > 0 ? aggregateTokenUsage(allUsages) : EMPTY_TOKEN_USAGE_STATS;
 
+    let runBreakdown: LocalUsageRunBreakdown | undefined;
+    let costSummary: LocalUsageCostSummary | undefined;
+    let topDrivers: LocalUsageTopDriver[] | undefined;
+
+    if (includeAnalytics) {
+      let waitCalls = 0;
+      const chunkSize = 400;
+      for (let i = 0; i < runIds.length; i += chunkSize) {
+        const chunk = runIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const evRows = this.db
+          .prepare(
+            `SELECT payload_json FROM run_events WHERE run_id IN (${placeholders}) AND type = 'tool.started'`,
+          )
+          .all(...chunk) as Array<Record<string, unknown>>;
+        for (const ev of evRows) {
+          const payload = parseJsonSafe<Record<string, unknown>>(ev['payload_json']);
+          if (isTaskWaitToolEvent(payload)) {
+            waitCalls += 1;
+          }
+        }
+      }
+
+      let retryRuns = 0;
+      for (const count of runsPerTaskId.values()) {
+        if (count > 1) {
+          retryRuns += count - 1;
+        }
+      }
+
+      runBreakdown = {
+        totalRuns: rawRows.length,
+        completedRuns,
+        failedRuns,
+        cancelledRuns,
+        runningRuns,
+        retryRuns,
+        waitCalls,
+        missingUsageRuns,
+      };
+
+      const hasUnverifiedRuns = unpricedRowCount > 0 || missingUsageRuns > 0;
+      const costStatus: CostVerificationStatus =
+        pricedRowCount === 0 && !hasUnverifiedRuns
+          ? 'empty'
+          : pricedRowCount > 0 && !hasUnverifiedRuns
+            ? 'verified'
+            : pricedRowCount > 0
+              ? 'partial'
+              : 'unpriced';
+
+      costSummary = {
+        pricingVersion,
+        currency: 'USD',
+        status: costStatus,
+        verifiableCostUsd:
+          pricedRowCount > 0 ? Math.round(verifiableCostTotal * 1_000_000) / 1_000_000 : null,
+        pricedRowCount,
+        unpricedRowCount,
+        unpricedModels: Array.from(unpricedModelsSet).sort(),
+      };
+
+      const computedDrivers: LocalUsageTopDriver[] = [];
+      for (const d of drivers.values()) {
+        const hasKnownDriverUsage = d.usages.length > 0;
+        const agg = hasKnownDriverUsage ? aggregateTokenUsage(d.usages) : EMPTY_TOKEN_USAGE_STATS;
+        const priced = hasKnownDriverUsage
+          ? computeVerifiableModelCostUsd(d.model, agg, pricingRates)
+          : { status: 'unpriced' as const, costUsd: null };
+        const taskRetries =
+          d.sessionTaskId && (runsPerTaskId.get(d.sessionTaskId) ?? 0) > 1
+            ? (runsPerTaskId.get(d.sessionTaskId) ?? 1) - 1
+            : 0;
+        computedDrivers.push({
+          kind: d.kind,
+          label: d.label,
+          ...(d.taskKey ? { taskKey: d.taskKey } : {}),
+          ...(d.sessionTaskId ? { sessionTaskId: d.sessionTaskId } : {}),
+          agentRef: d.agentRef,
+          ...(d.model ? { model: d.model } : {}),
+          totalTokens: agg.totalTokens,
+          runCount: d.runCount,
+          failedRuns: d.failedRuns,
+          retryRuns: taskRetries,
+          costStatus: priced.status,
+          verifiableCostUsd: priced.costUsd,
+        });
+      }
+      computedDrivers.sort((a, b) => {
+        const aCost = a.verifiableCostUsd ?? -1;
+        const bCost = b.verifiableCostUsd ?? -1;
+        if (bCost !== aCost) return bCost - aCost;
+        if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens;
+        return b.runCount - a.runCount;
+      });
+      topDrivers = computedDrivers.slice(0, 5);
+    }
+
     return {
       ...(effectiveSinceIso ? { sinceIso: effectiveSinceIso } : {}),
+      ...(effectiveUntilIso ? { untilIso: effectiveUntilIso } : {}),
+      ...(options?.windowLabel ? { windowLabel: options.windowLabel } : {}),
       ...(options?.days !== undefined ? { days: options.days } : {}),
       ...(options?.domainId ? { domainId: options.domainId } : {}),
+      ...(options?.workSessionId ? { workSessionId: options.workSessionId } : {}),
+      ...(options?.sessionCode ? { sessionCode: options.sessionCode } : {}),
+      ...(options?.sessionTaskId ? { sessionTaskId: options.sessionTaskId } : {}),
+      ...(options?.taskKey ? { taskKey: options.taskKey } : {}),
       total,
       rows,
+      ...(runBreakdown ? { runBreakdown } : {}),
+      ...(costSummary ? { costSummary } : {}),
+      ...(topDrivers ? { topDrivers } : {}),
       generatedAt: nowIso(),
     };
   }
@@ -6027,6 +6299,43 @@ export class SqliteStore {
       throw err;
     }
     return updated;
+  }
+
+  /**
+   * Atomically updates ONLY summary presentation fields on a still-pending handoff row.
+   * Never mutates `work_session_status`, `outcome`, `delivery_state`, `artifacts_json`,
+   * or authoritative `quick_actions_json`.
+   */
+  updateSessionHandoffSummaryEnrichment(
+    id: string,
+    patch: {
+      readonly headline: string;
+      readonly summaryMarkdown: string;
+      readonly followUpHint?: string;
+      readonly summarySource: SessionHandoffSummarySource;
+    },
+  ): SessionHandoffView | undefined {
+    const now = nowIso();
+    const res = this.db
+      .prepare(`
+        UPDATE session_handoffs
+        SET headline = ?,
+            summary_markdown = ?,
+            follow_up_hint = COALESCE(?, follow_up_hint),
+            summary_source = ?,
+            updated_at = ?
+        WHERE id = ? AND delivery_state = 'pending'
+      `)
+      .run(
+        patch.headline,
+        patch.summaryMarkdown,
+        patch.followUpHint ?? null,
+        patch.summarySource,
+        now,
+        id,
+      );
+    if (Number(res.changes) === 0) return undefined;
+    return this.getSessionHandoffById(id);
   }
 
   markSessionHandoffsSummarized(

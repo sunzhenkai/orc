@@ -1,4 +1,10 @@
+import path from 'node:path';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { resolveExperienceReuseEnabled } from '../domain/efficiency-flags.js';
+import {
+  sanitizeRetrievedExperienceText,
+  type ExperienceTrustStatus,
+} from '../domain/knowledge-retrieval.js';
 import {
   extractHeuristicRetrievalQueries,
   normalizeKnowledgeRetrievalConfig,
@@ -17,6 +23,7 @@ import type { DecisionService } from './decision-service.js';
 import type { KnowledgeService } from './knowledge-service.js';
 
 export const KNOWLEDGE_RETRIEVAL_CONFIG_KEY = 'knowledge_retrieval_config';
+export const DEFAULT_EXPERIENCE_STALE_DAYS = 60;
 
 const WRAPUP_SCAN_LIMIT = 60;
 const KB_SNIPPET_MAX_CHARS = 260;
@@ -24,6 +31,10 @@ const KB_SNIPPET_MAX_CHARS = 260;
 export interface KnowledgeRetrievalServiceOptions {
   readonly getConfig?: () => Partial<KnowledgeRetrievalConfig> | undefined;
   readonly getKnowledgeBindingSummary?: (domainSlug: string) => KnowledgeBindingSummary | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly experienceReuseEnabled?: boolean;
+  readonly now?: () => number;
+  readonly staleThresholdDays?: number;
 }
 
 export interface RetrieveForWorkSessionOptions {
@@ -32,6 +43,293 @@ export interface RetrieveForWorkSessionOptions {
   readonly input?: string;
   readonly signal?: AbortSignal;
   readonly force?: boolean;
+  /** Optional explicit repository name hint for C3 repo-match re-ranking (defaults to basename of cwd/repoRoot). */
+  readonly repoName?: string;
+}
+
+const ERROR_SIGNATURE_PATTERNS: readonly RegExp[] = [
+  /\bTS\d{4}\b/gu,
+  /\b(?:ECONNREFUSED|ECONNRESET|ENOENT|EACCES|EPERM|ETIMEDOUT|EADDRINUSE|ENOTFOUND|EISDIR|EMFILE)\b/gu,
+  /\bSQLITE_[A-Z0-9_]+\b/gu,
+  /\bERR_[A-Z0-9_]{3,}\b/gu,
+  /\bORA-\d{4,5}\b/gu,
+  /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|AssertionError|AbortError|TimeoutError|ForeignKeyError|OOMKilled)\b/gu,
+  /\b(?:foreign key constraint failed|cannot find module|permission denied|heap out of memory|deadlock detected|segmentation fault|exit code \d+)\b/giu,
+];
+
+const VERSION_TOKEN_RE = /\b(?:v\d+(?:\.\d+){0,2}|migration\s+v\d+|node\s*v?\d+)\b/iu;
+const EXPLICIT_STALE_RE = /\b(?:deprecated|obsolete|retired|superseded|expired)\b|已废弃|已过期|已下线|旧版/iu;
+const POSITIVE_POLARITY_RE =
+  /\b(?:must\s+(?:enable|set\s+true|use|keep)|always\s+(?:enable|use))\b|必须开启|必须启用|始终使用/iu;
+const NEGATIVE_POLARITY_RE =
+  /\b(?:must\s+(?:disable|set\s+false|not\s+use)|never\s+(?:enable|use)|do\s+not\s+use|forbid(?:den)?)\b|必须关闭|必须禁用|禁止使用|不要使用/iu;
+
+export function extractErrorSignatures(text: string): string[] {
+  const found = new Set<string>();
+  for (const re of ERROR_SIGNATURE_PATTERNS) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const sig = m[0]?.trim().toLowerCase();
+      if (sig) found.add(sig);
+    }
+  }
+  return Array.from(found).sort();
+}
+
+export function deriveRepoNameFromPath(rawPath: string | undefined): string | undefined {
+  if (!rawPath?.trim()) return undefined;
+  const cleaned = path.resolve(rawPath.trim());
+  const base = path.basename(cleaned).trim();
+  if (!base || base === '/' || base === '.') return undefined;
+  return base.toLowerCase();
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function textMentionsRepo(text: string, repoName: string): boolean {
+  if (!repoName || repoName.length < 2) return false;
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegExp(repoName)}(?=$|[^A-Za-z0-9_-])`, 'iu');
+  return re.test(text);
+}
+
+function extractTopicTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const matches = text.toLowerCase().match(/[a-z][a-z0-9_-]{2,}|[\u4e00-\u9fff]{2,4}/gu) ?? [];
+  for (const t of matches) {
+    tokens.add(t);
+  }
+  return tokens;
+}
+
+function hasHighTopicOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  let shared = 0;
+  for (const tok of a) {
+    if (b.has(tok)) shared += 1;
+    if (shared >= 2) return true;
+  }
+  return false;
+}
+
+export interface RerankExperienceHitsOptions {
+  readonly hits: readonly KnowledgeRetrievalHit[];
+  readonly queryText: string;
+  readonly repoName?: string;
+  /** Optional map from hit `refId` (or `sessionCode`) to its originating repository name. */
+  readonly hitRepoHintByRefId?: ReadonlyMap<string, string>;
+  readonly maxHits: number;
+  readonly nowMs?: number;
+  readonly staleThresholdDays?: number;
+}
+
+/**
+ * Re-ranks authorized in-domain wrapup or KB hits by repository match, error-signature similarity,
+ * and version/freshness; attaches compact provenance & applicability metadata, neutralizes
+ * instruction-like framing, and flags stale, conflicting, or unverified items for live verification.
+ */
+export function rerankExperienceHits(
+  options: RerankExperienceHitsOptions,
+): readonly KnowledgeRetrievalHit[] {
+  if (options.maxHits <= 0 || options.hits.length === 0) return [];
+
+  const nowMs = options.nowMs ?? Date.now();
+  const staleThresholdDays = Math.max(1, options.staleThresholdDays ?? DEFAULT_EXPERIENCE_STALE_DAYS);
+  const currentRepo = options.repoName?.trim().toLowerCase() || undefined;
+  const queryErrorSigs = extractErrorSignatures(options.queryText);
+
+  interface EnrichedCandidate {
+    hit: KnowledgeRetrievalHit;
+    score: number;
+    trustStatus: ExperienceTrustStatus;
+    verificationNote?: string;
+    version: string;
+    repoHint?: string;
+    repoMatched: boolean;
+    errorSignatureMatched: boolean;
+    matchedErrors: string[];
+    topicTokens: Set<string>;
+    polarity: 'positive' | 'negative' | 'neutral';
+    updatedAtMs: number;
+  }
+
+  const enriched: EnrichedCandidate[] = options.hits.map((rawHit) => {
+    const safeSnippet = sanitizeRetrievedExperienceText(rawHit.snippet);
+    const combinedText = `${rawHit.title} ${safeSnippet} ${rawHit.path ?? ''} ${rawHit.space ?? ''}`;
+    const hitErrorSigs = extractErrorSignatures(combinedText);
+    const matchedErrors = queryErrorSigs.filter((sig) => hitErrorSigs.includes(sig));
+    const errorSignatureMatched = matchedErrors.length > 0;
+
+    const explicitRepoHint =
+      options.hitRepoHintByRefId?.get(rawHit.refId)?.trim().toLowerCase() ??
+      (rawHit.sessionCode
+        ? options.hitRepoHintByRefId?.get(rawHit.sessionCode)?.trim().toLowerCase()
+        : undefined) ??
+      rawHit.repoHint?.trim().toLowerCase();
+
+    let repoMatched = false;
+    let repoMismatch = false;
+    if (currentRepo) {
+      if (explicitRepoHint) {
+        if (explicitRepoHint === currentRepo) {
+          repoMatched = true;
+        } else if (textMentionsRepo(combinedText, currentRepo)) {
+          repoMatched = true;
+        } else {
+          repoMismatch = true;
+        }
+      } else if (textMentionsRepo(combinedText, currentRepo)) {
+        repoMatched = true;
+      }
+    }
+
+    const versionMatch = VERSION_TOKEN_RE.exec(combinedText);
+    const dateStamp = rawHit.updatedAt?.slice(0, 10);
+    const version =
+      rawHit.version ??
+      (versionMatch?.[0]
+        ? versionMatch[0].replace(/\s+/gu, '-')
+        : dateStamp
+          ? `date:${dateStamp}`
+          : rawHit.sessionCode
+            ? `session:${rawHit.sessionCode}`
+            : 'unversioned');
+
+    const updatedAtMs = rawHit.updatedAt ? Date.parse(rawHit.updatedAt) : Number.NaN;
+    const ageDays = Number.isFinite(updatedAtMs)
+      ? Math.max(0, (nowMs - updatedAtMs) / 86_400_000)
+      : undefined;
+
+    let trustStatus: ExperienceTrustStatus = 'fresh';
+    let verificationNote: string | undefined;
+    let freshnessMultiplier = 1.0;
+
+    if (EXPLICIT_STALE_RE.test(combinedText) || (ageDays !== undefined && ageDays > staleThresholdDays)) {
+      trustStatus = 'stale';
+      freshnessMultiplier = 0.55;
+      verificationNote =
+        ageDays !== undefined && ageDays > staleThresholdDays
+          ? `Expired/stale (${Math.floor(ageDays)}d old > ${staleThresholdDays}d) — verify live before use.`
+          : 'Marked deprecated/obsolete — verify live against current code/docs.';
+    } else if (ageDays === undefined && !versionMatch?.[0] && !rawHit.version && rawHit.kind === 'kb') {
+      trustStatus = 'unverified';
+      freshnessMultiplier = 0.85;
+      verificationNote = 'Missing version/timestamp metadata — verify live against current source.';
+    } else if (ageDays !== undefined && ageDays <= 14) {
+      freshnessMultiplier = 1.15;
+    } else if (ageDays !== undefined && ageDays <= staleThresholdDays) {
+      freshnessMultiplier = 1.03;
+    }
+
+    const repoBoost = repoMatched ? 0.35 : repoMismatch ? -0.2 : 0;
+    const errorBoost = errorSignatureMatched
+      ? Math.min(0.7, 0.45 + (matchedErrors.length - 1) * 0.15)
+      : 0;
+    const newScore = roundScore(Math.max(0.01, (rawHit.score + repoBoost + errorBoost) * freshnessMultiplier));
+
+    const hasPos = POSITIVE_POLARITY_RE.test(combinedText);
+    const hasNeg = NEGATIVE_POLARITY_RE.test(combinedText);
+    const polarity: 'positive' | 'negative' | 'neutral' =
+      hasPos && !hasNeg ? 'positive' : hasNeg && !hasPos ? 'negative' : 'neutral';
+
+    return {
+      hit: {
+        ...rawHit,
+        snippet: safeSnippet,
+      },
+      score: newScore,
+      trustStatus,
+      ...(verificationNote ? { verificationNote } : {}),
+      version,
+      ...(explicitRepoHint ? { repoHint: explicitRepoHint } : repoMatched && currentRepo ? { repoHint: currentRepo } : {}),
+      repoMatched,
+      errorSignatureMatched,
+      matchedErrors,
+      topicTokens: extractTopicTokens(`${rawHit.title} ${safeSnippet}`),
+      polarity,
+      updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
+    };
+  });
+
+  // Detect conflicts across retrieved candidates (correction superseding older entry, or opposing polarity on same topic)
+  for (let i = 0; i < enriched.length; i += 1) {
+    for (let j = i + 1; j < enriched.length; j += 1) {
+      const a = enriched[i]!;
+      const b = enriched[j]!;
+      if (!hasHighTopicOverlap(a.topicTokens, b.topicTokens)) continue;
+
+      const opposingPolarity =
+        (a.polarity === 'positive' && b.polarity === 'negative') ||
+        (a.polarity === 'negative' && b.polarity === 'positive');
+      const correctionSupersedes =
+        (a.hit.category === 'correction' && b.hit.category !== 'correction') ||
+        (b.hit.category === 'correction' && a.hit.category !== 'correction');
+
+      if (opposingPolarity || correctionSupersedes) {
+        if (correctionSupersedes) {
+          const older = a.hit.category === 'correction' ? b : a;
+          const newer = a.hit.category === 'correction' ? a : b;
+          if (older.trustStatus !== 'stale') {
+            older.trustStatus = 'conflicting';
+            older.verificationNote = `Conflicting with correction '${newer.hit.refId}' — verify live against source.`;
+            older.score = roundScore(older.score * 0.7);
+          } else {
+            older.verificationNote = `${older.verificationNote ?? 'Stale entry.'} Also superseded by correction '${newer.hit.refId}'.`;
+          }
+          if (opposingPolarity && newer.trustStatus === 'fresh') {
+            newer.trustStatus = 'conflicting';
+            newer.verificationNote = `Conflicting guidance with '${older.hit.refId}' — verify live against source.`;
+          }
+        } else {
+          if (a.trustStatus !== 'stale') {
+            a.trustStatus = 'conflicting';
+            a.verificationNote = `Conflicting guidance with '${b.hit.refId}' — verify live against source.`;
+          }
+          if (b.trustStatus !== 'stale') {
+            b.trustStatus = 'conflicting';
+            b.verificationNote = `Conflicting guidance with '${a.hit.refId}' — verify live against source.`;
+          }
+        }
+      }
+    }
+  }
+
+  enriched.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.updatedAtMs - a.updatedAtMs;
+  });
+
+  return enriched.slice(0, options.maxHits).map((item) => {
+    const appliesParts: string[] = [];
+    if (item.repoMatched && currentRepo) {
+      appliesParts.push(`repo=${currentRepo}`);
+    } else if (item.repoHint && currentRepo && item.repoHint !== currentRepo) {
+      appliesParts.push(`repo=${item.repoHint} (differs from ${currentRepo})`);
+    } else if (item.repoHint) {
+      appliesParts.push(`repo=${item.repoHint}`);
+    }
+    if (item.matchedErrors.length > 0) {
+      appliesParts.push(`error=${item.matchedErrors.slice(0, 2).join(',')}`);
+    }
+    if (item.trustStatus !== 'fresh') {
+      appliesParts.push('verify live');
+    }
+    const applicability =
+      appliesParts.length > 0 ? clipInline(appliesParts.join('; '), 90) : 'in-domain reference';
+
+    return {
+      ...item.hit,
+      score: item.score,
+      version: item.version,
+      ...(item.repoHint ? { repoHint: item.repoHint } : {}),
+      applicability,
+      trustStatus: item.trustStatus,
+      ...(item.verificationNote ? { verificationNote: item.verificationNote } : {}),
+      repoMatched: item.repoMatched,
+      errorSignatureMatched: item.errorSignatureMatched,
+    };
+  });
 }
 
 function clipInline(text: string, maxLen: number): string {
@@ -102,6 +400,9 @@ function mergeAndRankKbHits(
       category: 'doc',
       ...(entry.hit.path?.trim() ? { path: entry.hit.path.trim() } : {}),
       ...(entry.hit.space?.trim() ? { space: entry.hit.space.trim() } : {}),
+      ...(typeof entry.hit.version === 'number' && Number.isFinite(entry.hit.version)
+        ? { version: `v${entry.hit.version}` }
+        : {}),
     });
   }
 
@@ -120,12 +421,25 @@ function mergeAndRankKbHits(
  * and guaranteed never to throw or block Turn 1.
  */
 export class KnowledgeRetrievalService {
+  private readonly nowFn: () => number;
+
   constructor(
     private readonly store: SqliteStore,
     private readonly knowledge: KnowledgeService,
     private readonly decisions?: DecisionService,
     private readonly options: KnowledgeRetrievalServiceOptions = {},
-  ) {}
+  ) {
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  isExperienceReuseEnabled(): boolean {
+    return resolveExperienceReuseEnabled({
+      ...(this.options.env ? { env: this.options.env } : {}),
+      ...(this.options.experienceReuseEnabled !== undefined
+        ? { override: this.options.experienceReuseEnabled }
+        : {}),
+    });
+  }
 
   getConfig(): KnowledgeRetrievalConfig {
     const stored = this.store.getSetting<unknown>(KNOWLEDGE_RETRIEVAL_CONFIG_KEY);
@@ -428,8 +742,23 @@ export class KnowledgeRetrievalService {
       }
     }
 
+    const rawRanked = mergeAndRankKbHits(collected, Math.max(options.maxKbHits * 2, options.maxKbHits));
+    const allowedSpacesLower = options.bindingSummary
+      ? new Set(options.bindingSummary.binding.readSpaces.map((s) => s.trim().toLowerCase()))
+      : undefined;
+    const authorizedHits = rawRanked.filter((hit) => {
+      if (!enabledIds.has(hit.sourceId)) {
+        warnings.push(`已拦截越权知识源 '${hit.sourceId}' 的返回结果`);
+        return false;
+      }
+      if (allowedSpacesLower && hit.space && !allowedSpacesLower.has(hit.space.trim().toLowerCase())) {
+        warnings.push(`已拦截越域空间 '${hit.space}' 的知识返回结果`);
+        return false;
+      }
+      return true;
+    });
     return {
-      hits: mergeAndRankKbHits(collected, options.maxKbHits),
+      hits: authorizedHits.slice(0, options.maxKbHits),
       warnings,
       sourcesQueried,
       observations,
@@ -467,14 +796,49 @@ export class KnowledgeRetrievalService {
     session: WorkSession,
     options: RetrieveForWorkSessionOptions,
   ): Promise<WorkSessionKnowledgeRetrievalSnapshot | undefined> {
+    let isSameDomain = false;
     try {
       const sessionDomainSlug = this.store.getDomainById(session.domainId)?.slug;
-      const effectiveDomainSlug = (options.domainSlug?.trim() || sessionDomainSlug)?.toLowerCase();
+      const requestedDomainSlug = options.domainSlug?.trim().toLowerCase();
+      const normalizedSessionDomainSlug = sessionDomainSlug?.trim().toLowerCase();
+      const requestedDomain = requestedDomainSlug
+        ? this.store.getDomainBySlug(requestedDomainSlug)
+        : undefined;
+
+      // Strictly block retrieval for unknown/unregistered foreign domain slugs.
+      if (requestedDomainSlug && !requestedDomain) {
+        return {
+          version: 1,
+          retrievedAt: new Date(this.nowFn()).toISOString(),
+          domainSlug: requestedDomainSlug,
+          queries: [],
+          querySource: 'skipped',
+          skipReason: 'cross_domain_blocked',
+          durationMs: 0,
+          wrapupHits: [],
+          kbHits: [],
+          warnings: [
+            `Cross-domain retrieval blocked (unknown domain '${requestedDomainSlug}'); verify live in an authorized domain.`,
+          ],
+          sourcesQueried: [],
+        };
+      }
+
+      const effectiveDomainSlug = (requestedDomainSlug || normalizedSessionDomainSlug)?.toLowerCase();
+      const targetDomainId = requestedDomain?.id ?? session.domainId;
+      isSameDomain = targetDomainId === session.domainId;
       const bindingSummary =
         effectiveDomainSlug && this.options.getKnowledgeBindingSummary
           ? this.options.getKnowledgeBindingSummary(effectiveDomainSlug)
           : undefined;
       const currentBindingVersion = bindingSummary?.bindingVersion;
+      const experienceReuseEnabled = this.isExperienceReuseEnabled();
+      const currentRepoName =
+        options.repoName?.trim().toLowerCase() ??
+        deriveRepoNameFromPath(session.worktree?.repoRoot ?? options.cwd);
+      const queryContextText = [session.title, session.goal, options.input ?? '']
+        .filter(Boolean)
+        .join('\n');
 
       // 1. Idempotency with strict cross-domain & binding-version cache isolation
       if (!options.force) {
@@ -597,22 +961,58 @@ export class KnowledgeRetrievalService {
         if (options.signal?.aborted) {
           return undefined;
         }
-        this.persistSnapshotSafely(session.id, snapshot);
+        if (isSameDomain) {
+          this.persistSnapshotSafely(session.id, snapshot);
+        }
         return snapshot;
       }
 
-      // 3. Local SQLite wrap-up relevance scoring (0ms synchronous)
+      // 3. Local SQLite wrap-up relevance scoring (0ms synchronous, strictly scoped to targetDomainId)
       let wrapupHits: readonly KnowledgeRetrievalHit[] = [];
       if (config.maxWrapupHits > 0) {
         try {
-          const wrapups = this.store.listDomainSessionWrapups(session.domainId, {
+          const rawWrapups = this.store.listDomainSessionWrapups(targetDomainId, {
             limit: WRAPUP_SCAN_LIMIT,
           });
+          // Defense-in-depth strict domain filter
+          const wrapups = rawWrapups.filter((w) => w.domainId === targetDomainId);
           sourcesQueried.push('session_wrapups');
-          wrapupHits = scoreWrapupRelevance(wrapups, queries, {
-            maxHits: config.maxWrapupHits,
+          const initialMax = experienceReuseEnabled
+            ? Math.min(12, Math.max(config.maxWrapupHits * 2, config.maxWrapupHits))
+            : config.maxWrapupHits;
+          const initialHits = scoreWrapupRelevance(wrapups, queries, {
+            maxHits: initialMax,
             excludeWorkSessionId: session.id,
+            nowMs: this.nowFn(),
           });
+          if (experienceReuseEnabled && initialHits.length > 0) {
+            const hitRepoHintByRefId = new Map<string, string>();
+            for (const w of wrapups) {
+              const wsRecord = this.store.getWorkSessionById(w.workSessionId);
+              const wsRepo = deriveRepoNameFromPath(wsRecord?.worktree?.repoRoot ?? wsRecord?.cwd);
+              if (wsRepo) {
+                if (w.sessionCode) hitRepoHintByRefId.set(w.sessionCode, wsRepo);
+                for (const h of initialHits) {
+                  if (h.refId.startsWith(`${w.workSessionId}:`)) {
+                    hitRepoHintByRefId.set(h.refId, wsRepo);
+                  }
+                }
+              }
+            }
+            wrapupHits = rerankExperienceHits({
+              hits: initialHits,
+              queryText: `${queryContextText}\n${queries.join(' ')}`,
+              ...(currentRepoName ? { repoName: currentRepoName } : {}),
+              hitRepoHintByRefId,
+              maxHits: config.maxWrapupHits,
+              nowMs: this.nowFn(),
+              ...(this.options.staleThresholdDays !== undefined
+                ? { staleThresholdDays: this.options.staleThresholdDays }
+                : {}),
+            });
+          } else {
+            wrapupHits = initialHits.slice(0, config.maxWrapupHits);
+          }
           sourceObservations.push({
             sourceId: 'session_wrapups',
             status: wrapupHits.length > 0 ? 'queried' : 'empty',
@@ -649,11 +1049,25 @@ export class KnowledgeRetrievalService {
           ...(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : {}),
           ...(bindingSummary ? { bindingSummary } : {}),
           cwd: options.cwd,
-          maxKbHits: config.maxKbHits,
+          maxKbHits: experienceReuseEnabled
+            ? Math.min(12, Math.max(config.maxKbHits * 2, config.maxKbHits))
+            : config.maxKbHits,
           timeoutMs: remainingTimeoutMs,
           ...(options.signal ? { signal: options.signal } : {}),
         });
-        kbHits = kbResult.hits;
+        kbHits =
+          experienceReuseEnabled && kbResult.hits.length > 0
+            ? rerankExperienceHits({
+                hits: kbResult.hits,
+                queryText: `${queryContextText}\n${queries.join(' ')}`,
+                ...(currentRepoName ? { repoName: currentRepoName } : {}),
+                maxHits: config.maxKbHits,
+                nowMs: this.nowFn(),
+                ...(this.options.staleThresholdDays !== undefined
+                  ? { staleThresholdDays: this.options.staleThresholdDays }
+                  : {}),
+              })
+            : kbResult.hits.slice(0, config.maxKbHits);
         warnings.push(...kbResult.warnings);
         sourcesQueried.push(...kbResult.sourcesQueried);
         sourceObservations.push(...kbResult.observations);
@@ -687,7 +1101,9 @@ export class KnowledgeRetrievalService {
       if (options.signal?.aborted) {
         return undefined;
       }
-      this.persistSnapshotSafely(session.id, snapshot);
+      if (isSameDomain) {
+        this.persistSnapshotSafely(session.id, snapshot);
+      }
       return snapshot;
     } catch (err) {
       if (options.signal?.aborted) {
@@ -710,7 +1126,9 @@ export class KnowledgeRetrievalService {
       if (options.signal?.aborted) {
         return undefined;
       }
-      this.persistSnapshotSafely(session.id, fallbackSnapshot);
+      if (isSameDomain) {
+        this.persistSnapshotSafely(session.id, fallbackSnapshot);
+      }
       return fallbackSnapshot;
     }
   }

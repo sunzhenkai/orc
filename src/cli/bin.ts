@@ -1,92 +1,18 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline/promises';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import type { HarnessKind } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
-import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
-import { OrcIpcServer, type IpcContextScope } from '../adapters/ipc/orc-ipc-server.js';
-import { resolveScopedActiveMcpProfiles } from '../app/active-turn-hooks.js';
-import {
-  createIpcGreyZoneDangerAssessor,
-  isReadOnlyTaskRunInvocation,
-  isWorkSessionWriteGated,
-  resolveScopedWorkSessionPermissionMode,
-} from '../adapters/ipc/ipc-scope-policy.js';
-import {
-  formatDecisionLogsReport,
-  formatDecisionStatusReport,
-} from '../app/decision-service.js';
-import {
-  formatDomainDetailLines,
-} from '../app/domain-service.js';
-import {
-  formatEvolutionHistory,
-  type DiagnosticsReport,
-  type DoctorEvolutionMode,
-} from '../app/diagnostics-service.js';
-import {
-  formatIssueList,
-  formatIssuePathsReport,
-  formatRuntimeErrorList,
-  parseIssueCategoryStrict,
-  parseIssueSeverityStrict,
-} from '../app/issue-log-service.js';
-import {
-  formatUpdateResult,
-  runOrcUpdate,
-} from '../app/update-service.js';
-import {
-  formatSessionWorktreeLine,
-} from '../app/worktree-service.js';
-import {
-  formatWorkSessionRunningSummary,
-  inspectWorkSessionRunningState,
-} from '../app/archive-guard.js';
-import {
-  LOCAL_SQLITE_LEDGER_PROVIDER_ID,
-} from '../app/capability-service.js';
-import {
-  LEDGER_V1_CONTRACT,
-  TRACKER_V1_CONTRACT,
-} from '../domain/capability-contracts.js';
-import {
-  LEDGER_DEFAULT_HISTORY_LIMIT,
-  LEDGER_V1_OPERATIONS,
-} from '../domain/capability-ledger.js';
-import { TRACKER_V1_OPERATIONS } from '../domain/capability-tracker.js';
-import {
-  isSensitiveExternalReadTool,
-  mapExternalMcpToolPolicy,
-  resolveExposedExternalMcpTools,
-  type ExternalMcpTransportKind,
-} from '../domain/external-mcp.js';
-import {
-  parseLifecycleHookEventStrict,
-  type LifecycleHookTransportKind,
-} from '../domain/lifecycle-hooks.js';
-import {
-  parseSkillLoadModeStrict,
-} from '../domain/skill-policy.js';
-import {
-  normalizeSyncDomainScopeList,
-  parseSyncConflictStrategyStrict,
-  type SyncConflictResolution,
-} from '../domain/sync.js';
-import {
-  createOrcSyncServer,
-  DEFAULT_SYNC_SERVER_HOST,
-  DEFAULT_SYNC_SERVER_PORT,
-} from '../server/sync-server.js';
-import { createOrcApp, type OrcApp } from '../app/orc-app.js';
-import {
-  ReviewDisambiguationError,
-  ReviewEmptyScopeError,
-} from '../app/review-service.js';
+import type { IpcContextScope, OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
+import type { DiagnosticsReport, DoctorEvolutionMode } from '../app/diagnostics-service.js';
+import type { OrcApp } from '../app/orc-app.js';
+import { resolveCliLazyLoadEnabled } from '../domain/efficiency-flags.js';
+import type { ExternalMcpTransportKind } from '../domain/external-mcp.js';
+import type { SyncConflictResolution } from '../domain/sync.js';
 import {
   normalizeLanguagePreference,
   requireLanguagePreference,
@@ -94,81 +20,167 @@ import {
   setActiveLocale,
   type LanguagePreference,
 } from '../domain/i18n.js';
-import {
-  formatWorkspaceInitGitignorePrompt,
-  formatWorkspaceInitReport,
-} from '../domain/orc-command.js';
-import {
-  executeKbSlashCommand,
-  formatPostCompletionConfigSummary,
-} from './kb-wrap-commands.js';
-import { requireOutputMode } from '../domain/output-mode.js';
-import { formatLanguageStatus, formatLocaleName, t } from '../i18n/index.js';
-import {
-  parseReviewEngineStrict,
-  parseReviewScopeModeStrict,
-  renderReviewFullMarkdown,
-  renderReviewSummaryMarkdown,
-  type ReviewEngine,
-  type ReviewScopeMode,
-} from '../domain/review.js';
-import {
-  isSpecialistRoleId,
-  parseRoleAssignReference,
-  type CouncilSeat,
-  type SpecialistRoleId,
-} from '../domain/roles.js';
-import {
-  EMPTY_TOKEN_USAGE_STATS,
-  formatAgentPresetSpec,
-  formatBinding,
-  formatDomainPolicySummary,
-  formatTokenUsageCompact,
-  formatTokenUsageDetailed,
-  formatWorkSessionPolicyCompact,
-  formatWorkSessionUsageBreakdown,
-  isExternalSecretRef,
-  isWorkSessionWorkspaceWriteGated,
-  mergeDomainPolicy,
-  parseBindingSpec,
-  parseDecisionConfidenceStrict,
-  parseDecisionScenarioStrict,
-  parseDomainDangerGuardModeStrict,
-  parseDomainDeliveryModeStrict,
-  parseDomainMergeStrategyStrict,
-  parseMainReasoningEffortStrict,
-  parsePermissionModeStrict,
-  parseReasoningEffortStrict,
-  parseSessionStyleStrict,
-  parseTaskComplexityStrict,
-  parseWorkSessionPhaseGateStrict,
-  parseWorkSessionPresetStrict,
-  parseWorkSessionStatusStrict,
-  parseWorkSessionVerificationModeStrict,
-  stripBindingPermission,
-  validateDomainPolicy,
-  type AgentBinding,
-  type DomainDeliveryPolicyPatch,
-  type DomainPolicy,
-  type DomainPolicyPatch,
-  type DomainReviewPolicyPatch,
-  type DomainSafetyPolicyPatch,
-  type OutputMode,
-  type PermissionMode,
-  type ProviderKind,
-  type ReasoningEffort,
-  type SessionArchiveFilter,
-  type WorkSession,
-  type WorkSessionPolicyPatch,
+import type { LifecycleHookTransportKind } from '../domain/lifecycle-hooks.js';
+import type { ReviewEngine, ReviewScopeMode } from '../domain/review.js';
+import type { CouncilSeat, SpecialistRoleId } from '../domain/roles.js';
+import type {
+  AgentBinding,
+  DomainDeliveryPolicyPatch,
+  DomainPolicy,
+  DomainPolicyPatch,
+  DomainReviewPolicyPatch,
+  DomainSafetyPolicyPatch,
+  OutputMode,
+  PermissionMode,
+  ProviderKind,
+  ReasoningEffort,
+  SessionArchiveFilter,
+  WorkSession,
+  WorkSessionPolicyPatch,
 } from '../domain/types.js';
-import {
-  formatUsageReport,
-  parseUsageCommandArgs,
-} from '../domain/usage-command.js';
+import { formatLanguageStatus, formatLocaleName, t } from '../i18n/index.js';
 import type { AgentMode, AgentPluginContext } from '../plugins/types.js';
-import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
-import { createTerminalPermissionPrompt, startChatRepl, type ReplOptions } from './repl.js';
-import { resolveOrcBinPath, startMissionDeckTui } from './tui/app.js';
+import { fmt, printJson } from './cli-format.js';
+import type { ReplOptions } from './repl.js';
+
+const DEFAULT_LEDGER_CONTRACT = 'ledger/v1';
+const DEFAULT_LEDGER_HISTORY_LIMIT = 50;
+
+export type CliAppFactory = () => OrcApp | Promise<OrcApp>;
+
+let orcAppModulePromise: Promise<typeof import('../app/orc-app.js')> | undefined;
+const loadOrcApp = () => (orcAppModulePromise ??= import('../app/orc-app.js'));
+
+let tuiModulePromise: Promise<typeof import('./tui/app.js')> | undefined;
+const loadTui = () => (tuiModulePromise ??= import('./tui/app.js'));
+
+let replModulePromise: Promise<typeof import('./repl.js')> | undefined;
+const loadRepl = () => (replModulePromise ??= import('./repl.js'));
+
+let renderModulePromise: Promise<typeof import('./render.js')> | undefined;
+const loadRender = () => (renderModulePromise ??= import('./render.js'));
+
+let mcpBridgeModulePromise: Promise<typeof import('../adapters/ipc/mcp-bridge.js')> | undefined;
+const loadMcpBridge = () => (mcpBridgeModulePromise ??= import('../adapters/ipc/mcp-bridge.js'));
+
+let domainTypesModulePromise: Promise<typeof import('../domain/types.js')> | undefined;
+const loadDomainTypes = () => (domainTypesModulePromise ??= import('../domain/types.js'));
+
+let decisionServiceModulePromise: Promise<typeof import('../app/decision-service.js')> | undefined;
+const loadDecisionService = () => (decisionServiceModulePromise ??= import('../app/decision-service.js'));
+
+let diagnosticsServiceModulePromise: Promise<typeof import('../app/diagnostics-service.js')> | undefined;
+const loadDiagnosticsService = () =>
+  (diagnosticsServiceModulePromise ??= import('../app/diagnostics-service.js'));
+
+let issueLogServiceModulePromise: Promise<typeof import('../app/issue-log-service.js')> | undefined;
+const loadIssueLogService = () => (issueLogServiceModulePromise ??= import('../app/issue-log-service.js'));
+
+let updateServiceModulePromise: Promise<typeof import('../app/update-service.js')> | undefined;
+const loadUpdateService = () => (updateServiceModulePromise ??= import('../app/update-service.js'));
+
+let worktreeServiceModulePromise: Promise<typeof import('../app/worktree-service.js')> | undefined;
+const loadWorktreeService = () => (worktreeServiceModulePromise ??= import('../app/worktree-service.js'));
+
+let archiveGuardModulePromise: Promise<typeof import('../app/archive-guard.js')> | undefined;
+const loadArchiveGuard = () => (archiveGuardModulePromise ??= import('../app/archive-guard.js'));
+
+let capabilityServiceModulePromise: Promise<typeof import('../app/capability-service.js')> | undefined;
+const loadCapabilityService = () =>
+  (capabilityServiceModulePromise ??= import('../app/capability-service.js'));
+
+let capabilityContractsModulePromise:
+  | Promise<typeof import('../domain/capability-contracts.js')>
+  | undefined;
+const loadCapabilityContracts = () =>
+  (capabilityContractsModulePromise ??= import('../domain/capability-contracts.js'));
+
+let capabilityLedgerModulePromise: Promise<typeof import('../domain/capability-ledger.js')> | undefined;
+const loadCapabilityLedger = () =>
+  (capabilityLedgerModulePromise ??= import('../domain/capability-ledger.js'));
+
+let capabilityTrackerModulePromise:
+  | Promise<typeof import('../domain/capability-tracker.js')>
+  | undefined;
+const loadCapabilityTracker = () =>
+  (capabilityTrackerModulePromise ??= import('../domain/capability-tracker.js'));
+
+let externalMcpModulePromise: Promise<typeof import('../domain/external-mcp.js')> | undefined;
+const loadExternalMcp = () => (externalMcpModulePromise ??= import('../domain/external-mcp.js'));
+
+let lifecycleHooksModulePromise: Promise<typeof import('../domain/lifecycle-hooks.js')> | undefined;
+const loadLifecycleHooks = () => (lifecycleHooksModulePromise ??= import('../domain/lifecycle-hooks.js'));
+
+let skillPolicyModulePromise: Promise<typeof import('../domain/skill-policy.js')> | undefined;
+const loadSkillPolicy = () => (skillPolicyModulePromise ??= import('../domain/skill-policy.js'));
+
+let reviewServiceModulePromise: Promise<typeof import('../app/review-service.js')> | undefined;
+const loadReviewService = () => (reviewServiceModulePromise ??= import('../app/review-service.js'));
+
+let reviewDomainModulePromise: Promise<typeof import('../domain/review.js')> | undefined;
+const loadReviewDomain = () => (reviewDomainModulePromise ??= import('../domain/review.js'));
+
+let orcCommandModulePromise: Promise<typeof import('../domain/orc-command.js')> | undefined;
+const loadOrcCommand = () => (orcCommandModulePromise ??= import('../domain/orc-command.js'));
+
+let kbWrapCommandsModulePromise: Promise<typeof import('./kb-wrap-commands.js')> | undefined;
+const loadKbWrapCommands = () => (kbWrapCommandsModulePromise ??= import('./kb-wrap-commands.js'));
+
+let outputModeModulePromise: Promise<typeof import('../domain/output-mode.js')> | undefined;
+const loadOutputMode = () => (outputModeModulePromise ??= import('../domain/output-mode.js'));
+
+let rolesModulePromise: Promise<typeof import('../domain/roles.js')> | undefined;
+const loadRoles = () => (rolesModulePromise ??= import('../domain/roles.js'));
+
+let usageCommandModulePromise: Promise<typeof import('../domain/usage-command.js')> | undefined;
+const loadUsageCommand = () => (usageCommandModulePromise ??= import('../domain/usage-command.js'));
+
+/**
+ * Eagerly preloads lazy-loaded CLI command and runtime modules.
+ * Used when `ORC_EXP_CLI_LAZY_LOAD=0` rollback switch is active.
+ */
+export async function preloadCliModules(): Promise<void> {
+  await Promise.all([
+    loadOrcApp(),
+    loadTui(),
+    loadRepl(),
+    loadRender(),
+    loadMcpBridge(),
+    loadDomainTypes(),
+    loadDecisionService(),
+    loadDiagnosticsService(),
+    loadIssueLogService(),
+    loadUpdateService(),
+    loadWorktreeService(),
+    loadArchiveGuard(),
+    loadCapabilityService(),
+    loadCapabilityContracts(),
+    loadCapabilityLedger(),
+    loadCapabilityTracker(),
+    loadExternalMcp(),
+    loadLifecycleHooks(),
+    loadSkillPolicy(),
+    loadReviewService(),
+    loadReviewDomain(),
+    loadOrcCommand(),
+    loadKbWrapCommands(),
+    loadOutputMode(),
+    loadRoles(),
+    loadUsageCommand(),
+  ]);
+}
+
+function resolveLocalOrcBinPath(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, 'bin.js'),
+    path.resolve(here, '../../dist/cli/bin.js'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0]!;
+}
 
 function resolveCliBinding(
   app: OrcApp,
@@ -215,6 +227,10 @@ async function withCliPermissionPrompt<T>(
     }
     return fn(undefined, warn);
   }
+  const [readline, { createTerminalPermissionPrompt }] = await Promise.all([
+    import('node:readline/promises'),
+    loadRepl(),
+  ]);
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -242,13 +258,28 @@ async function withCliIpcServer<T>(
   options: CliIpcServerOptions,
   fn: (ipc: OrcIpcServer) => Promise<T>,
 ): Promise<T> {
+  const [
+    { OrcIpcServer: OrcIpcServerCtor },
+    {
+      createIpcGreyZoneDangerAssessor,
+      isReadOnlyTaskRunInvocation,
+      isWorkSessionWriteGated,
+      resolveScopedWorkSessionPermissionMode,
+    },
+    { resolveScopedActiveMcpProfiles },
+  ] = await Promise.all([
+    import('../adapters/ipc/orc-ipc-server.js'),
+    import('../adapters/ipc/ipc-scope-policy.js'),
+    import('../app/active-turn-hooks.js'),
+  ]);
+
   const fallbackDomain = app.domains.resolve(options.domainSlug);
   const defaultPermissionMode = options.permissionMode ?? app.getUiPreferences().permissionMode;
 
   const isWorkSessionWriteGatedById = (workSessionId: string | undefined): boolean =>
     isWorkSessionWriteGated(app, workSessionId);
 
-  const ipc = new OrcIpcServer({
+  const ipc = new OrcIpcServerCtor({
     registry: app.plugins,
     getContext: (scope?: IpcContextScope): AgentPluginContext => {
       const wsId = scope?.workSessionId ?? options.workSessionId;
@@ -414,7 +445,7 @@ async function withCliIpcServer<T>(
       sessionCode: ws.code,
     };
     return {
-      mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+      mcpServers: [ipc.buildMcpServerConfig(resolveLocalOrcBinPath(), scope)],
       extraEnvOverrides: ipc.buildEnvOverrides(scope),
     };
   };
@@ -434,7 +465,7 @@ async function withCliIpcServer<T>(
         taskKey: task.key ?? task.id,
       };
       return {
-        mcpServers: [ipc.buildMcpServerConfig(resolveOrcBinPath(), scope)],
+        mcpServers: [ipc.buildMcpServerConfig(resolveLocalOrcBinPath(), scope)],
         extraEnvOverrides: ipc.buildEnvOverrides(scope),
       };
     });
@@ -458,9 +489,11 @@ async function startInteractiveConsole(
     process.env['ORC_PLAIN_REPL'] !== '1' &&
     Boolean(process.stdin.isTTY && process.stdout.isTTY);
   if (useTui) {
+    const { startMissionDeckTui } = await loadTui();
     await startMissionDeckTui(app, options);
     return;
   }
+  const { startChatRepl } = await loadRepl();
   await startChatRepl(app, options);
 }
 
@@ -483,6 +516,9 @@ function peekPersistedLanguagePreference(env: NodeJS.ProcessEnv = process.env): 
     const orcHome = env['ORC_HOME'] || path.join(os.homedir(), '.orc');
     const dbPath = path.join(orcHome, 'orc.db');
     if (!fs.existsSync(dbPath)) return undefined;
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
       const row = db
@@ -512,7 +548,7 @@ export function initCliLocale(argv: readonly string[] = process.argv.slice(2)): 
   setActiveLocale(info.locale);
 }
 
-export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Command {
+export function buildCli(appFactory?: CliAppFactory): Command {
   const program = new Command();
   program
     .name('orc')
@@ -524,7 +560,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     fn: (app: OrcApp) => Promise<T>,
     options: { readonly handleSignals?: boolean } = {},
   ): Promise<T> {
-    const app = appFactory();
+    const app = appFactory ? await appFactory() : (await loadOrcApp()).createOrcApp();
     const handleSignals = options.handleSignals !== false;
     let shuttingDown = false;
     const onSignal = (sig: NodeJS.Signals) => {
@@ -575,6 +611,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--thinking', t('cli.opt.thinking'))
     .option('--plain', t('cli.opt.plain'))
     .action(async (opts) => {
+      const { parsePermissionModeStrict } = await loadDomainTypes();
+      const { requireOutputMode } = await loadOutputMode();
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -613,6 +651,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--plain', t('cli.opt.plain'))
     .option('--json', t('cli.opt.json'))
     .action(async (message: string | undefined, opts) => {
+      const { parsePermissionModeStrict } = await loadDomainTypes();
+      const { requireOutputMode } = await loadOutputMode();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const explicitPermission = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -716,6 +757,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List all domains')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
+      const { formatBinding, formatDomainPolicySummary } = await loadDomainTypes();
       await withApp(async (app) => {
         const domains = app.domains.list();
         if (opts.json) {
@@ -752,6 +795,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Inspect domain configuration, linked counts, and effective policy')
     .option('--json', t('cli.opt.json'))
     .action(async (slug: string, opts) => {
+      const { formatDomainDetailLines } = await import('../app/domain-service.js');
       await withApp(async (app) => {
         const domain = app.domains.resolve(slug);
         const linkedCounts = app.domains.getLinkedCounts(domain.slug);
@@ -779,6 +823,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--policy-json <json>', 'Initial DomainPolicy as JSON object')
     .option('--json', 'Output JSON')
     .action(async (slug: string, opts) => {
+      const { parseBindingSpec, validateDomainPolicy } = await loadDomainTypes();
       await withApp(async (app) => {
         let initialPolicy: DomainPolicy | undefined;
         if (opts.policyJson !== undefined) {
@@ -820,6 +865,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Set the active domain')
     .option('--json', 'Output JSON')
     .action(async (slug: string, opts) => {
+      const { formatDomainDetailLines } = await import('../app/domain-service.js');
       await withApp(async (app) => {
         const active = app.domains.use(slug);
         if (opts.json) {
@@ -837,6 +883,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--force', 'Cascade delete linked sessions without reassigning')
     .option('--json', t('cli.opt.json'))
     .action(async (slug: string, opts) => {
+      const { formatDomainDetailLines } = await import('../app/domain-service.js');
       await withApp(async (app) => {
         const result = app.domains.delete(slug, {
           ...(opts.reassignTo ? { reassignTo: String(opts.reassignTo) } : {}),
@@ -892,6 +939,15 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--guidelines <text>', 'Domain-specific behavioral guidelines (empty to clear)')
     .option('--json', 'Output JSON')
     .action(async (slug: string, opts) => {
+      const {
+        mergeDomainPolicy,
+        parseBindingSpec,
+        parseDomainDangerGuardModeStrict,
+        parseDomainDeliveryModeStrict,
+        parseDomainMergeStrategyStrict,
+        parsePermissionModeStrict,
+        validateDomainPolicy,
+      } = await loadDomainTypes();
       await withApp(async (app) => {
         const existing = app.domains.resolve(slug);
 
@@ -1038,6 +1094,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Filter/annotate for domain slug')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { executeKbSlashCommand } = await loadKbWrapCommands();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const res = await executeKbSlashCommand(app, {
@@ -1080,6 +1137,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--readonly', 'Mark knowledge source read-only')
     .option('--json', 'Output JSON')
     .action(async (id: string, opts) => {
+      const { executeKbSlashCommand } = await loadKbWrapCommands();
       await withApp(async (app) => {
         const parts: string[] = ['add', id, '--kind', String(opts.kind)];
         if (opts.name) parts.push('--name', String(opts.name));
@@ -1143,6 +1201,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--json', 'Output JSON')
     .action(async (id: string | undefined, opts) => {
+      const { executeKbSlashCommand } = await loadKbWrapCommands();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const res = await executeKbSlashCommand(app, {
@@ -1166,6 +1225,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--writable', 'Only list writable spaces')
     .option('--json', 'Output JSON')
     .action(async (id: string | undefined, opts) => {
+      const { executeKbSlashCommand } = await loadKbWrapCommands();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const rest = ['spaces', ...(id ? [id] : []), ...(opts.writable ? ['--writable'] : [])].join(' ');
@@ -1192,6 +1252,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--limit <n>', 'Max hits', '10')
     .option('--json', 'Output JSON')
     .action(async (query: string, opts) => {
+      const { executeKbSlashCommand } = await loadKbWrapCommands();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const parts = ['search', JSON.stringify(query)];
@@ -1221,6 +1282,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Show post-completion workflow configuration')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { formatPostCompletionConfigSummary } = await loadKbWrapCommands();
       await withApp(async (app) => {
         const cfg = app.postCompletion.getConfig();
         if (opts.json) {
@@ -1239,6 +1301,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List configured LLM providers')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
+      const { isExternalSecretRef } = await loadDomainTypes();
       await withApp(async (app) => {
         const providers = app.agents.listProviders();
         const activeProviderId = app.agents.getActiveProviderId();
@@ -1343,6 +1407,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--refresh', 'Force refresh from models.dev first')
     .option('--json', 'Output JSON')
     .action(async (query: string | undefined, opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         if (opts.refresh) {
           await app.agents.refreshCatalog();
@@ -1384,6 +1449,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Show models & metadata for a provider in the models.dev catalog')
     .option('--json', 'Output JSON')
     .action(async (catalogId: string, opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         await app.agents.ensureCatalogLoaded(true);
         const entry = app.agents.getCatalogProvider(catalogId);
@@ -1498,6 +1564,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--no-prefix', 'Store provider ids as <alias> instead of senv-<alias>')
     .option('--json', 'Output JSON')
     .action(async (aliases: string[], opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const kind = opts.kind as ProviderKind | undefined;
         if (kind && kind !== 'openai-compatible' && kind !== 'anthropic') {
@@ -1564,6 +1631,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List harness descriptors and configured agents')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const descriptors = app.agents.listDescriptors();
         const settings = app.agents.getHarnixSettings();
@@ -1612,6 +1680,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--sync', 'Save discovered usable agents into orc settings')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const res = await app.agents.discoverLocalAgents({ sync: Boolean(opts.sync) });
         if (opts.json) {
@@ -1737,6 +1806,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--acp-agent <id>', 'Specific ACP agent id')
     .option('--json', 'Output JSON')
     .action(async (kind: string | undefined, opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         if (kind !== undefined && kind !== 'native' && kind !== 'pi' && kind !== 'acp') {
           throw new Error(`Invalid harness kind '${kind}'. Expected native, pi, or acp.`);
@@ -1776,6 +1846,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--live', 'Force spawning a live ACP probe process and merge with local models')
     .option('--json', 'Output JSON')
     .action(async (acpAgentId: string, opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const state = await app.agents.listAcpModels(acpAgentId, undefined, {
           forceLiveProbe: Boolean(opts.live),
@@ -1810,6 +1881,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List saved agent+model+effort presets in Shift+Tab cycle order')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
+      const { formatAgentPresetSpec } = await loadDomainTypes();
       await withApp(async (app) => {
         const config = app.agents.getAgentPresetsConfig();
         if (opts.json) {
@@ -1848,6 +1921,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--activate', 'Immediately activate this preset')
     .option('--json', 'Output JSON')
     .action(async (id: string, spec: string, opts) => {
+      const { formatAgentPresetSpec, parseBindingSpec, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const effort = parseReasoningEffortStrict(String(opts.effort));
@@ -1885,6 +1959,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Domain context')
     .option('--json', 'Output JSON')
     .action(async (id: string, opts) => {
+      const { formatAgentPresetSpec } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const activated = app.agents.activateAgentPreset(id, { domain });
@@ -1949,6 +2024,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { formatBinding } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const mainSession = app.chat.getOrCreateMainSession(domain);
@@ -1981,6 +2057,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Set Main session reasoning effort (off | minimal | low | medium | high | xhigh | max | inherit)')
     .option('--json', 'Output JSON')
     .action(async (level: string, opts) => {
+      const { parseMainReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const mainReasoningEffort = parseMainReasoningEffortStrict(level);
         const updated = app.updateUiPreferences({ mainReasoningEffort });
@@ -1999,6 +2076,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Set default WorkSession style created from Main (sage | orchestrator)')
     .option('--json', 'Output JSON')
     .action(async (styleRaw: string, opts) => {
+      const { parseSessionStyleStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const defaultSessionStyle = parseSessionStyleStrict(styleRaw);
         const updated = app.updateUiPreferences({ defaultSessionStyle });
@@ -2017,6 +2095,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Set dedicated Main session agent binding (<preset|kind:id[@model]> or "inherit")')
     .option('--json', 'Output JSON')
     .action(async (spec: string, opts) => {
+      const { formatBinding, stripBindingPermission } = await loadDomainTypes();
       await withApp(async (app) => {
         const lower = spec.trim().toLowerCase();
         if (lower === 'inherit' || lower === 'clear') {
@@ -2051,6 +2130,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { formatDecisionStatusReport } = await loadDecisionService();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const status = app.decisions.getEffectiveStatus(domain.slug);
@@ -2116,6 +2196,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Set Decision reasoning effort (off | minimal | low | medium | high | xhigh | max)')
     .option('--json', 'Output JSON')
     .action(async (level: string, opts) => {
+      const { parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const reasoningEffort = parseReasoningEffortStrict(level);
         const config = app.decisions.updateConfig({ reasoningEffort });
@@ -2151,6 +2232,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Set minimum Decision confidence threshold (low | medium | high)')
     .option('--json', 'Output JSON')
     .action(async (level: string, opts) => {
+      const { parseDecisionConfidenceStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const minConfidence = parseDecisionConfidenceStrict(level);
         const config = app.decisions.updateConfig({ minConfidence });
@@ -2169,6 +2251,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     )
     .option('--json', 'Output JSON')
     .action(async (nameRaw: string, stateRaw: string, opts) => {
+      const { parseDecisionScenarioStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const scenario = parseDecisionScenarioStrict(nameRaw);
         const cleaned = stateRaw.trim().toLowerCase();
@@ -2194,6 +2277,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-s, --scenario <name>', 'Filter by scenario')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { parseDecisionScenarioStrict } = await loadDomainTypes();
+      const { formatDecisionStatusReport } = await loadDecisionService();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const scenario = opts.scenario ? parseDecisionScenarioStrict(opts.scenario) : undefined;
@@ -2218,6 +2303,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-n, --limit <count>', 'Max records to show', '20')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { parseDecisionScenarioStrict } = await loadDomainTypes();
+      const { formatDecisionLogsReport } = await loadDecisionService();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const scenario = opts.scenario ? parseDecisionScenarioStrict(opts.scenario) : undefined;
@@ -2241,6 +2328,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--json', 'Output JSON')
     .action(async (scenarioRaw: string, inputParts: string[], opts) => {
+      const { parseDecisionScenarioStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const scenario = parseDecisionScenarioStrict(scenarioRaw);
@@ -2313,6 +2401,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--include-archived', 'Include both active and archived sessions')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { EMPTY_TOKEN_USAGE_STATS, formatTokenUsageCompact, formatWorkSessionPolicyCompact } = await loadDomainTypes();
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const archived: SessionArchiveFilter = opts.archived
           ? 'only'
@@ -2387,6 +2477,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-m, --model <model>', 'Model override')
     .option('--json', 'Output JSON')
     .action(async (title: string, opts, cmd) => {
+      const { formatWorkSessionPolicyCompact, parseBindingSpec, parsePermissionModeStrict, parseSessionStyleStrict, parseTaskComplexityStrict, parseWorkSessionPhaseGateStrict, parseWorkSessionPresetStrict, parseWorkSessionVerificationModeStrict } = await loadDomainTypes();
+      const { formatSessionWorktreeLine } = await loadWorktreeService();
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -2458,6 +2550,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--no-worktree', 'Disable Git worktree isolation for the promoted session')
     .option('--json', 'Output JSON')
     .action(async (mainSessionId: string, opts, cmd) => {
+      const { formatSessionWorktreeLine } = await loadWorktreeService();
       await withApp(async (app) => {
         const wtSource = cmd.getOptionValueSource?.('worktree');
         const useWorktree: boolean | undefined =
@@ -2493,6 +2586,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Target domain slug for fuzzy matching')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
+      const { formatSessionWorktreeLine } = await loadWorktreeService();
+      const { formatBinding, formatTokenUsageCompact, formatTokenUsageDetailed, formatWorkSessionPolicyCompact, formatWorkSessionUsageBreakdown } = await loadDomainTypes();
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
@@ -2583,6 +2679,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-r, --reason <text>', 'Reason for adjusting policy')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
+      const { formatWorkSessionPolicyCompact, parseSessionStyleStrict, parseTaskComplexityStrict, parseWorkSessionPhaseGateStrict, parseWorkSessionPresetStrict, parseWorkSessionVerificationModeStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const patch: WorkSessionPolicyPatch = {
           ...(opts.preset ? { preset: parseWorkSessionPresetStrict(String(opts.preset)) } : {}),
@@ -2623,6 +2720,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--verification <summary>', 'Verification summary when completing')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, toStatusRaw: string, opts) => {
+      const { parseWorkSessionStatusStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const toStatus = parseWorkSessionStatusStrict(toStatusRaw);
         const res = app.workSessions.transitionWorkSession(sessionRef, toStatus, {
@@ -2726,6 +2824,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--permission <mode>', 'Permission mode: readonly | ask | auto')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, prompt: string, opts) => {
+      const { parsePermissionModeStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
@@ -2770,6 +2869,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-y, --yes', 'Confirm archiving without interactive prompt')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
+      const { formatWorkSessionRunningSummary, inspectWorkSessionRunningState } = await loadArchiveGuard();
       await withApp(async (app) => {
         const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
@@ -2781,6 +2881,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           const summary = running.isRunning ? formatWorkSessionRunningSummary(running) : '';
           const detail = summary ? ` (${summary})` : '';
           if (process.stdin.isTTY && process.stdout.isTTY && !opts.json) {
+            const readline = await import('node:readline/promises');
             const rl = readline.createInterface({
               input: process.stdin,
               output: process.stdout,
@@ -2876,6 +2977,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               `Permanent deletion of archived session '${exact.code}' requires '--yes' in non-interactive or JSON mode.`,
             );
           }
+          const readline = await import('node:readline/promises');
           const rl = readline.createInterface({
             input: process.stdin,
             output: process.stdout,
@@ -2991,6 +3093,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--thinking', 'Show thinking stream')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
+      const { parseBindingSpec } = await loadDomainTypes();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const permissionMode = opts.permission as PermissionMode;
         const overrideBinding = opts.agent
@@ -3025,6 +3129,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-m, --model <model>', 'Model override')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, feedback: string, opts) => {
+      const { parseBindingSpec } = await loadDomainTypes();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const overrideBinding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
@@ -3071,6 +3177,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-m, --model <model>', 'Model override')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
+      const { formatBinding, parseBindingSpec } = await loadDomainTypes();
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const overrideBinding = opts.agent
           ? parseBindingSpec(opts.agent, { ...(opts.model ? { model: opts.model } : {}) })
@@ -3116,6 +3224,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--thinking', 'Render thinking stream')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
+      const { parsePermissionModeStrict } = await loadDomainTypes();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const concurrency = Math.max(1, Number.parseInt(String(opts.concurrency), 10) || 1);
         const permissionMode = opts.permission
@@ -3229,6 +3339,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
+      const { parsePermissionModeStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const resolved = app.workSessions.resolveWorkSessionOrThrow(sessionRef, {
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
@@ -3288,6 +3399,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Inspect run history for a work session or specific task')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, taskKey: string | undefined, opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const logs = app.sessionTasks.getLogs(sessionRef, taskKey);
         if (opts.json) {
@@ -3320,6 +3432,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List tasks inside a work session')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
+      const { EMPTY_TOKEN_USAGE_STATS, formatBinding, formatTokenUsageCompact } = await loadDomainTypes();
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const ws = app.workSessions.getWorkSession(sessionRef);
         const tasks = app.sessionTasks.listTasks(ws.id);
@@ -3382,6 +3496,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--run', 'Immediately run the newly created subtask')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, title: string, opts) => {
+      const { parsePermissionModeStrict } = await loadDomainTypes();
+      const { isSpecialistRoleId } = await loadRoles();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const ws = app.workSessions.getWorkSession(sessionRef);
         if (opts.checklist && opts.run) {
@@ -3535,6 +3652,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, taskKey: string, agentSpec: string, opts) => {
+      const { parseRoleAssignReference } = await loadRoles();
+      const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const parsedRole = parseRoleAssignReference(agentSpec);
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
@@ -3569,6 +3688,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, taskKey: string, opts) => {
+      const { parsePermissionModeStrict } = await loadDomainTypes();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -3615,6 +3736,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-p, --permission <mode>', 'Permission mode override: readonly | ask | auto')
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, taskKey: string, opts) => {
+      const { parseBindingSpec, parsePermissionModeStrict } = await loadDomainTypes();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -3668,6 +3791,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--plain', 'Use plain readline REPL instead of interactive TUI')
     .option('--json', 'Output JSON (one-shot mode)')
     .action(async (sessionRef: string, taskKey: string, message: string | undefined, opts) => {
+      const { parsePermissionModeStrict } = await loadDomainTypes();
+      const { requireOutputMode } = await loadOutputMode();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const permissionMode = opts.permission
           ? parsePermissionModeStrict(String(opts.permission))
@@ -3761,6 +3887,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const roles = app.roles.listRoles(domain);
@@ -3795,6 +3922,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, opts) => {
+      const { formatBinding } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const roleId = app.roles.requireRoleId(roleArg);
@@ -3828,6 +3956,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Domain context for validation')
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, spec: string, opts) => {
+      const { parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
@@ -3888,6 +4017,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--thinking', 'Stream thinking tokens')
     .option('--json', 'Output structured JSON')
     .action(async (roleArg: string, promptParts: string[], opts) => {
+      const { parsePermissionModeStrict, parseReasoningEffortStrict } = await loadDomainTypes();
+      const { requireOutputMode } = await loadOutputMode();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const roleId = app.roles.requireRoleId(roleArg);
         const prompt = promptParts.join(' ').trim();
@@ -3948,6 +4080,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Domain context')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { formatBinding } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const view = app.roles.getRoleView('council', domain);
@@ -3976,6 +4109,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Domain context')
     .option('--json', 'Output JSON')
     .action(async (spec: string, opts) => {
+      const { parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
@@ -4007,6 +4141,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Domain context')
     .option('--json', 'Output JSON')
     .action(async (name: string, spec: string, opts) => {
+      const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
@@ -4109,6 +4244,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--thinking', 'Stream master thinking tokens')
     .option('--json', 'Output structured JSON including per-seat responses and master synthesis')
     .action(async (promptParts: string[], opts) => {
+      const { parseBindingSpec, parseReasoningEffortStrict } = await loadDomainTypes();
+      const { requireOutputMode } = await loadOutputMode();
+      const { createStreamRenderer } = await loadRender();
       await withApp(async (app) => {
         const prompt = promptParts.join(' ').trim();
         const reasoningEffort = opts.effort
@@ -4199,6 +4337,10 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--thinking', 'Stream reviewer thinking tokens')
     .option('--json', 'Output structured JSON report')
     .action(async (scopeArg: string | undefined, opts) => {
+      const { parseReviewEngineStrict, parseReviewScopeModeStrict, renderReviewFullMarkdown, renderReviewSummaryMarkdown } = await loadReviewDomain();
+      const { parseReasoningEffortStrict } = await loadDomainTypes();
+      const { createStreamRenderer } = await loadRender();
+      const { ReviewDisambiguationError, ReviewEmptyScopeError } = await loadReviewService();
       await withApp(async (app) => {
         let mode: ReviewScopeMode | undefined;
         let fromRef: string | undefined = opts.from ? String(opts.from) : undefined;
@@ -4372,6 +4514,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--no-cache', 'Bypass cached ACP command results')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const rawAgent = opts.agent ? String(opts.agent).trim() : undefined;
         const acpAgentId = rawAgent?.startsWith('acp:') ? rawAgent.slice(4) : rawAgent;
@@ -4432,6 +4575,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--save <bool>', 'Save reports by default: on | off | true | false')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { parseReviewEngineStrict } = await loadReviewDomain();
       await withApp(async (app) => {
         let defaultEngine: ReviewEngine | null | undefined;
         if (opts.engine !== undefined) {
@@ -4676,6 +4820,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-n, --limit <count>', 'Maximum entries to list', '20')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
+      const { formatEvolutionHistory } = await loadDiagnosticsService();
       await withApp(async (app) => {
         const limit = Number.parseInt(String(opts.limit ?? '20'), 10);
         const entries = app.diagnostics.listEvolutionReports(Number.isFinite(limit) ? limit : 20);
@@ -4722,6 +4867,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-t, --tag <tag...>', 'Tag(s) for grouping')
     .option('--json', t('cli.opt.json'))
     .action(async (descParts: string[], opts) => {
+      const { formatIssueList, formatIssuePathsReport, parseIssueCategoryStrict, parseIssueSeverityStrict } = await loadIssueLogService();
       await withApp(async (app) => {
         const description = descParts.join(' ').trim();
         if (!description) {
@@ -4778,6 +4924,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-q, --query <text>', 'Filter by keyword')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
+      const { formatIssueList, parseIssueCategoryStrict, parseIssueSeverityStrict } = await loadIssueLogService();
       await withApp(async (app) => {
         const limit = Number.parseInt(String(opts.limit ?? '20'), 10);
         const issues = app.issueLog.listIssues({
@@ -4822,6 +4969,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Filter by domain slug')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
+      const { formatRuntimeErrorList } = await loadIssueLogService();
       await withApp(async (app) => {
         const limit = Number.parseInt(String(opts.limit ?? '30'), 10);
         const errors = app.issueLog.listRuntimeErrors({
@@ -4841,6 +4989,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Print issue & runtime error log file paths')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
+      const { formatIssuePathsReport } = await loadIssueLogService();
       await withApp(async (app) => {
         const paths = app.issueLog.getLogPaths();
         const stats = app.issueLog.summarizeLogStats();
@@ -4865,6 +5014,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--cwd <dir>', 'Repository directory (default: domain/current cwd)')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const overview = await app.worktrees.listDomainWorktrees({
           ...(opts.domain ? { domainSlug: opts.domain } : {}),
@@ -5070,6 +5220,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--dry-run', 'Preview planned changes without creating directories or editing .gitignore')
     .option('--json', 'Output structured JSON result')
     .action(async (opts, cmd) => {
+      const { formatWorkspaceInitGitignorePrompt, formatWorkspaceInitReport } = await loadOrcCommand();
       await withApp(async (app) => {
         const targetCwd = opts.cwd ? String(opts.cwd) : process.cwd();
         const dryRun = Boolean(opts.dryRun);
@@ -5086,6 +5237,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         ) {
           const inspection = await app.workspace.inspectWorkspaceInit(targetCwd);
           if (inspection.isGitRepo && inspection.missingGitignoreEntries.length > 0) {
+            const readline = await import('node:readline/promises');
             const rl = readline.createInterface({
               input: process.stdin,
               output: process.stdout,
@@ -5128,6 +5280,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-f, --force', 'Force reinstall and rebuild even if already up to date')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
+      const { formatUpdateResult, runOrcUpdate } = await loadUpdateService();
       const isJson = Boolean(opts.json);
       const result = await runOrcUpdate({
         ...(opts.check ? { check: true } : {}),
@@ -5181,6 +5334,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List registered external credential helpers')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const helpers = app.listCredentialHelpers();
         const senvOverridden = helpers.some((h) => h.scheme === 'senv');
@@ -5375,6 +5529,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-d, --domain <slug>', 'Filter by domain slug')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const items = app.capabilities.listDomainBindings(
           opts.domain ? String(opts.domain) : undefined,
@@ -5465,7 +5620,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       collectCsvOrRepeated,
       [] as string[],
     )
-    .option('--contract <id>', 'Capability contract identifier', LEDGER_V1_CONTRACT)
+    .option('--contract <id>', 'Capability contract identifier', DEFAULT_LEDGER_CONTRACT)
     .option(
       '--op <operation>',
       'Allowed ledger operation (repeatable or comma-separated; defaults to ledger.get,ledger.history,ledger.append or mapped tools)',
@@ -5475,6 +5630,9 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--disabled', 'Save binding in disabled state')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { LOCAL_SQLITE_LEDGER_PROVIDER_ID } = await loadCapabilityService();
+      const { LEDGER_V1_OPERATIONS } = await loadCapabilityLedger();
+      const { LEDGER_V1_CONTRACT } = await loadCapabilityContracts();
       await withApp(async (app) => {
         const domainSlug = opts.domain
           ? String(opts.domain).trim()
@@ -5590,6 +5748,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--disabled', 'Save binding in disabled state')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { TRACKER_V1_OPERATIONS } = await loadCapabilityTracker();
+      const { TRACKER_V1_CONTRACT } = await loadCapabilityContracts();
       await withApp(async (app) => {
         const domainSlug = opts.domain
           ? String(opts.domain).trim()
@@ -5710,6 +5870,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--scoped-ref <ref>', 'Filter by scoped tracker reference (trk1_...)')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const links = app.capabilities.listTrackerLinks({
           ...(opts.domain ? { domain: String(opts.domain) } : {}),
@@ -5783,6 +5944,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--status <status>', 'Filter by status (prepared|approved|dispatched|pending|applied|conflict|unresolved|rejected|cancelled)')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const items = app.capabilities.listWriteIntents({
           ...(opts.domain ? { domain: String(opts.domain) } : {}),
@@ -5823,6 +5985,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--intent <intentId>', 'Reconcile a specific write intent ID')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const res = await app.capabilities.reconcilePendingIntents({
           ...(opts.domain ? { domain: String(opts.domain) } : {}),
@@ -5901,9 +6064,11 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('Page through append-only events for a bound ledger entity')
     .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
     .option('--cursor <cursor>', 'Opaque pagination cursor from a previous history call')
-    .option('--limit <n>', 'Maximum events to return (1..200)', String(LEDGER_DEFAULT_HISTORY_LIMIT))
+    .option('--limit <n>', 'Maximum events to return (1..200)', String(DEFAULT_LEDGER_HISTORY_LIMIT))
     .option('--json', 'Output JSON')
     .action(async (entity: string, opts) => {
+      const { LEDGER_DEFAULT_HISTORY_LIMIT } = await loadCapabilityLedger();
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const domainSlug = opts.domain
           ? String(opts.domain).trim()
@@ -6025,6 +6190,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List configured external MCP servers and profiles')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const cfg = app.getExternalMcpConfig();
         if (opts.json) {
@@ -6218,6 +6384,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--profile <id>', 'Activate profile(s) for preview', collectCsvOrRepeated, [] as string[])
     .option('--json', 'Output JSON')
     .action(async (id: string | undefined, opts) => {
+      const { isSensitiveExternalReadTool, mapExternalMcpToolPolicy, resolveExposedExternalMcpTools } = await loadExternalMcp();
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const cfg = app.getExternalMcpConfig();
         const targets = id
@@ -6291,6 +6459,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List external MCP profiles')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const profiles = app.listExternalMcpProfiles();
         if (opts.json) {
@@ -6397,6 +6566,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List configured lifecycle hooks')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const hooks = app.lifecycleHooks.listHooks();
         if (opts.json) {
@@ -6558,6 +6728,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('-e, --event <event>', 'Event to simulate (defaults to hook first configured event)')
     .option('--json', 'Output JSON')
     .action(async (id: string, opts) => {
+      const { parseLifecycleHookEventStrict } = await loadLifecycleHooks();
       await withApp(async (app) => {
         const ev = opts.event ? parseLifecycleHookEventStrict(String(opts.event)) : undefined;
         const result = await app.lifecycleHooks.testHook(id, ev);
@@ -6592,6 +6763,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description('List configured global skill activation policies')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const policies = app.listSkillPolicies();
         if (opts.json) {
@@ -6635,6 +6807,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--disabled', 'Save policy in disabled state')
     .option('--json', 'Output JSON')
     .action(async (skillName: string, opts) => {
+      const { parseSkillLoadModeStrict } = await loadSkillPolicy();
       await withApp(async (app) => {
         const loadMode = parseSkillLoadModeStrict(String(opts.loadMode ?? 'on-demand'));
         const rawProfile = opts.mcpProfile !== undefined ? String(opts.mcpProfile).trim() : undefined;
@@ -6690,6 +6863,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--all', 'Include unsupported and disabled targets (or all-time for local)')
     .option('--used', 'Show only ACP agents and providers currently in use')
     .option('--days <days>', 'Number of days for local token usage or opencode stats')
+    .option('-s, --session <ref>', 'Filter local usage by WorkSession code or ID')
+    .option('-t, --task <ref>', 'Filter local usage by task key or ID')
+    .option('--since <isoOrDuration>', 'Filter local usage from start ISO timestamp or relative duration (e.g. 24h, 7d)')
+    .option('--until <iso>', 'Filter local usage up to end ISO timestamp')
+    .option('-w, --window <duration>', 'Relative time window for local usage (e.g. 1h, 24h, 7d)')
+    .option('--budget <usd>', 'Optional advisory USD budget threshold for once-only session warning')
     .option('--refresh', 'Bypass cache and fetch live quota/usage')
     .option('--json', t('cli.opt.json'))
     .action(
@@ -6699,16 +6878,41 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           readonly all?: boolean;
           readonly used?: boolean;
           readonly days?: string;
+          readonly session?: string;
+          readonly task?: string;
+          readonly since?: string;
+          readonly until?: string;
+          readonly window?: string;
+          readonly budget?: string;
           readonly refresh?: boolean;
           readonly json?: boolean;
         },
       ) => {
+        const { formatUsageReport, parseUsageCommandArgs } = await loadUsageCommand();
         const flagParts: string[] = [];
         if (opts.all) flagParts.push('--all');
         if (opts.used) flagParts.push('--used');
         if (opts.refresh) flagParts.push('--refresh');
         if (opts.days !== undefined) {
           flagParts.push('--days', String(opts.days));
+        }
+        if (opts.session !== undefined) {
+          flagParts.push('--session', JSON.stringify(String(opts.session)));
+        }
+        if (opts.task !== undefined) {
+          flagParts.push('--task', JSON.stringify(String(opts.task)));
+        }
+        if (opts.since !== undefined) {
+          flagParts.push('--since', JSON.stringify(String(opts.since)));
+        }
+        if (opts.until !== undefined) {
+          flagParts.push('--until', JSON.stringify(String(opts.until)));
+        }
+        if (opts.window !== undefined) {
+          flagParts.push('--window', JSON.stringify(String(opts.window)));
+        }
+        if (opts.budget !== undefined) {
+          flagParts.push('--budget', String(opts.budget));
         }
         const parsedFlags = parseUsageCommandArgs(flagParts.join(' '));
         const trimmedTarget = target?.trim();
@@ -6739,6 +6943,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             onlyUsed: parsedFlags.onlyUsed,
             forceRefresh: parsedFlags.forceRefresh,
             ...(parsedFlags.days !== undefined ? { days: parsedFlags.days } : {}),
+            ...(parsedFlags.sessionRef !== undefined ? { sessionRef: parsedFlags.sessionRef } : {}),
+            ...(parsedFlags.taskRef !== undefined ? { taskRef: parsedFlags.taskRef } : {}),
+            ...(parsedFlags.since !== undefined ? { since: parsedFlags.since } : {}),
+            ...(parsedFlags.until !== undefined ? { until: parsedFlags.until } : {}),
+            ...(parsedFlags.window !== undefined ? { window: parsedFlags.window } : {}),
+            ...(parsedFlags.budgetUsd !== undefined ? { budgetUsd: parsedFlags.budgetUsd } : {}),
           });
           if (opts.json) {
             printJson(report);
@@ -6753,8 +6963,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   program
     .command('serve')
     .description(t('cli.cmd.serve'))
-    .option('--host <host>', 'Bind host', DEFAULT_SYNC_SERVER_HOST)
-    .option('--port <port>', 'Bind port', String(DEFAULT_SYNC_SERVER_PORT))
+    .option('--host <host>', 'Bind host', '127.0.0.1')
+    .option('--port <port>', 'Bind port', '8787')
     .option('--data-dir <dir>', 'Data directory for orc-sync.db (default: ~/.orc-server)')
     .option('--bootstrap-token <token>', 'Operator bootstrap token for device registration')
     .option(
@@ -6772,6 +6982,11 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         readonly bootstrapTokenEnv?: string;
         readonly json?: boolean;
       }) => {
+        const {
+          createOrcSyncServer,
+          DEFAULT_SYNC_SERVER_HOST,
+          DEFAULT_SYNC_SERVER_PORT,
+        } = await import('../server/sync-server.js');
         const host = opts.host?.trim() || DEFAULT_SYNC_SERVER_HOST;
         const port = Number.parseInt(String(opts.port ?? DEFAULT_SYNC_SERVER_PORT), 10);
         if (!Number.isInteger(port) || port < 0 || port > 65535) {
@@ -6871,6 +7086,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             `Bootstrap token is required. Pass --token <bootstrap-token> or set '${envVar}'.`,
           );
         }
+        const { normalizeSyncDomainScopeList, parseSyncConflictStrategyStrict } =
+          await import('../domain/sync.js');
         const conflictStrategy = opts.conflictStrategy
           ? parseSyncConflictStrategyStrict(opts.conflictStrategy)
           : 'lww';
@@ -7027,6 +7244,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--all', 'Include resolved conflicts')
     .option('--json', t('cli.opt.json'))
     .action(async (opts: { readonly all?: boolean; readonly json?: boolean }) => {
+      const { renderTable } = await loadRender();
       await withApp(async (app) => {
         const items = app.sync.listConflicts({ includeResolved: Boolean(opts.all) });
         if (opts.json) {
@@ -7090,6 +7308,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .command('mcp-bridge', { hidden: true })
     .description('Internal stdio MCP bridge forwarding ACP tool calls to the parent live orc process')
     .action(async () => {
+      const { runOrcMcpBridge } = await loadMcpBridge();
       await runOrcMcpBridge();
     });
 
@@ -7098,6 +7317,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .description(t('cli.cmd.ctl'))
     .option('--json', t('cli.opt.json'))
     .action(async (parts: string[], opts) => {
+      const { callLiveOrcCommand } = await loadMcpBridge();
       const cmd = parts.join(' ').trim();
       const res = await callLiveOrcCommand(cmd);
       if (!res.ok) process.exitCode = 1;
@@ -7122,8 +7342,12 @@ export function isDirectCliEntrypoint(argv1: string | undefined): boolean {
 
 export async function runCliEntrypoint(
   argv: readonly string[] = process.argv,
-  appFactory: () => OrcApp = () => createOrcApp(),
+  appFactory?: CliAppFactory,
+  options?: { readonly env?: Readonly<Record<string, string | undefined>> },
 ): Promise<void> {
+  if (!resolveCliLazyLoadEnabled({ ...(options?.env ? { env: options.env } : {}) })) {
+    await preloadCliModules();
+  }
   initCliLocale(argv.slice(2));
   const cli = buildCli(appFactory);
   try {

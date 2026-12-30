@@ -18,6 +18,22 @@ export interface TaskDispatchResult {
   readonly inProgressKeys: readonly string[];
   readonly remainingCount: number;
   readonly nextRunnableKeys: readonly string[];
+  readonly dynamicBackfill?: boolean;
+}
+
+export interface RetryIdempotencyRecord {
+  readonly workSessionId: string;
+  readonly taskId: string;
+  readonly requestId: string;
+  readonly fingerprint: string;
+  readonly runId: string;
+  readonly dispatchedKeys: readonly string[];
+  readonly createdAt: number;
+}
+
+export interface TaskRetryDispatchResult extends TaskDispatchResult {
+  readonly requestId?: string;
+  readonly replayed?: boolean;
 }
 
 export interface TaskWaitOptions {
@@ -39,9 +55,11 @@ export interface CompactTaskCompletedDeltaItem {
 
 export interface CompactTaskWaitResult {
   readonly runId: string;
-  readonly status: 'running' | 'completed';
+  readonly status: 'running' | 'completed' | 'unknown';
   readonly timedOut: boolean;
   readonly cancelledWait?: boolean;
+  readonly snapshotMissing?: boolean;
+  readonly authoritativeFallback?: boolean;
   readonly runningKeys?: readonly string[];
   readonly waitingApprovalTasks?: readonly {
     readonly key: string;
@@ -92,7 +110,9 @@ export type RegisterYieldWaitResult =
         | 'no_active_runner_turn'
         | 'multiple_active_batches'
         | 'already_completed'
-        | 'yield_already_registered';
+        | 'yield_already_registered'
+        | 'yield_already_consumed'
+        | 'session_not_active';
     };
 
 export interface TaskWaitResult {
@@ -116,6 +136,20 @@ export type TaskSettledCallback = (
   outcome: 'done' | 'failed',
 ) => void;
 
+export interface DynamicDispatchControls {
+  /**
+   * Atomically claims a task within the active dispatch run before launching it.
+   * Returns `false` if already claimed/started in this run or currently running in another dispatch,
+   * guaranteeing zero duplicate execution during dynamic backfill.
+   */
+  claimTask(taskId: string, taskKey: string, options?: { readonly isBackfill?: boolean }): boolean;
+  /**
+   * Marks a task as yielding for interactive approval while preserving its execution identity
+   * (`taskId`, `runId`, and `runningTaskIds` reservation).
+   */
+  setApprovalYield(taskId: string, taskKey: string, yielding: boolean): void;
+}
+
 export interface StartDispatchInput {
   readonly workSessionId: string;
   readonly sessionCode: string;
@@ -125,9 +159,11 @@ export interface StartDispatchInput {
   readonly alreadyRunningKeys: readonly string[];
   readonly remainingCount: number;
   readonly nextRunnableKeys: readonly string[];
+  readonly dynamicBackfill?: boolean;
   readonly execute: (
     signal: AbortSignal,
     onTaskSettled: TaskSettledCallback,
+    controls: DynamicDispatchControls,
   ) => Promise<TaskWaveRunResult>;
 }
 
@@ -163,8 +199,12 @@ interface ManagedDispatch {
   readonly workSessionId: string;
   readonly sessionCode: string;
   readonly mode: TaskDispatchMode;
-  readonly targetTaskIds: readonly string[];
-  readonly targetKeys: readonly string[];
+  readonly targetTaskIds: string[];
+  readonly targetKeys: string[];
+  readonly startedTaskIds: Set<string>;
+  readonly backfilledKeys: Set<string>;
+  readonly approvalYieldedTaskIds: Set<string>;
+  readonly dynamicBackfill: boolean;
   readonly controller: AbortController;
   status: 'running' | 'completed';
   waveResult?: TaskWaveRunResult;
@@ -196,8 +236,18 @@ const DEFAULT_WAIT_MS = 120_000;
 const MIN_WAIT_MS = 50;
 const MAX_WAIT_MS = 150_000;
 const MAX_COMPLETED_HISTORY = 64;
+const MAX_RETRY_IDEMPOTENCY_RECORDS = 256;
+const MAX_CONSUMED_YIELD_WAKEUP_KEYS = 512;
 const STILL_RUNNING_HINT =
   'Workers are still running in background; call task_wait again to continue waiting.';
+
+function retryIdempotencyKey(workSessionId: string, taskId: string, requestId: string): string {
+  return `${workSessionId}\0${taskId}\0${requestId}`;
+}
+
+function yieldWakeupKey(workSessionId: string, runId: string, turnSeq: number): string {
+  return `${workSessionId}\0${runId}\0${turnSeq}`;
+}
 
 function createRunId(): string {
   return `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -215,6 +265,8 @@ export class TaskDispatchManager {
   private readonly latestRunBySession = new Map<string, string>();
   private readonly activeRunnerTurnBySession = new Map<string, number>();
   private readonly yieldWaitBySession = new Map<string, InternalYieldWaitEntry>();
+  private readonly consumedYieldWakeupKeys = new Set<string>();
+  private readonly retryIdempotency = new Map<string, RetryIdempotencyRecord>();
 
   startDispatch(input: StartDispatchInput): TaskDispatchResult {
     if (input.targetTaskIds.length === 0) {
@@ -257,6 +309,10 @@ export class TaskDispatchManager {
       mode: input.mode,
       targetTaskIds: [...input.targetTaskIds],
       targetKeys: [...input.targetKeys],
+      startedTaskIds: new Set<string>(),
+      backfilledKeys: new Set<string>(),
+      approvalYieldedTaskIds: new Set<string>(),
+      dynamicBackfill: Boolean(input.dynamicBackfill),
       controller,
       status: 'running',
       settledCompletedKeys: new Set<string>(),
@@ -272,8 +328,42 @@ export class TaskDispatchManager {
     this.dispatches.set(runId, entry);
     this.latestRunBySession.set(input.workSessionId, runId);
 
+    const controls: DynamicDispatchControls = {
+      claimTask: (taskId, taskKey, claimOpts) => {
+        if (entry.status !== 'running' || entry.controller.signal.aborted) {
+          return false;
+        }
+        if (entry.startedTaskIds.has(taskId)) {
+          return false;
+        }
+        const alreadyOwnedByThisRun = entry.targetTaskIds.includes(taskId);
+        if (!alreadyOwnedByThisRun) {
+          if (this.runningTaskIds.has(taskId)) {
+            return false;
+          }
+          entry.targetTaskIds.push(taskId);
+          entry.targetKeys.push(taskKey);
+          this.runningTaskIds.add(taskId);
+        }
+        entry.startedTaskIds.add(taskId);
+        if (claimOpts?.isBackfill) {
+          entry.backfilledKeys.add(taskKey);
+        }
+        return true;
+      },
+      setApprovalYield: (taskId, _taskKey, yielding) => {
+        if (entry.status !== 'running') return;
+        if (yielding) {
+          entry.approvalYieldedTaskIds.add(taskId);
+        } else {
+          entry.approvalYieldedTaskIds.delete(taskId);
+        }
+      },
+    };
+
     const onTaskSettled: TaskSettledCallback = (taskId, taskKey, outcome) => {
       this.runningTaskIds.delete(taskId);
+      entry.approvalYieldedTaskIds.delete(taskId);
       if (outcome === 'done') {
         entry.settledCompletedKeys.add(taskKey);
       } else {
@@ -283,7 +373,7 @@ export class TaskDispatchManager {
     };
 
     void Promise.resolve()
-      .then(() => input.execute(controller.signal, onTaskSettled))
+      .then(() => input.execute(controller.signal, onTaskSettled, controls))
       .then(
         (waveResult) => {
           entry.waveResult = waveResult;
@@ -304,6 +394,7 @@ export class TaskDispatchManager {
         for (const taskId of entry.targetTaskIds) {
           this.runningTaskIds.delete(taskId);
         }
+        entry.approvalYieldedTaskIds.clear();
         entry.status = 'completed';
         entry.finishedAt = Date.now();
         this.cleanupSessionControllerIfIdle(entry.workSessionId);
@@ -326,6 +417,7 @@ export class TaskDispatchManager {
       inProgressKeys,
       remainingCount: input.remainingCount,
       nextRunnableKeys: [...input.nextRunnableKeys],
+      ...(input.dynamicBackfill ? { dynamicBackfill: true } : {}),
     };
   }
 
@@ -497,6 +589,58 @@ export class TaskDispatchManager {
     this.runningTaskIds.clear();
     this.dispatches.clear();
     this.latestRunBySession.clear();
+    this.retryIdempotency.clear();
+    this.consumedYieldWakeupKeys.clear();
+  }
+
+  getActiveRunIdForTask(workSessionId: string, taskId: string): string | undefined {
+    for (const entry of this.dispatches.values()) {
+      if (
+        entry.workSessionId === workSessionId &&
+        entry.status === 'running' &&
+        entry.targetTaskIds.includes(taskId)
+      ) {
+        return entry.runId;
+      }
+    }
+    return undefined;
+  }
+
+  getDispatchStatus(runId: string): 'running' | 'completed' | undefined {
+    return this.dispatches.get(runId)?.status;
+  }
+
+  lookupRetryIdempotency(
+    workSessionId: string,
+    taskId: string,
+    requestId: string,
+  ):
+    | {
+        readonly record: RetryIdempotencyRecord;
+        readonly dispatchStatus: 'running' | 'completed' | undefined;
+      }
+    | undefined {
+    const key = retryIdempotencyKey(workSessionId, taskId, requestId);
+    const record = this.retryIdempotency.get(key);
+    if (!record) return undefined;
+    return {
+      record,
+      dispatchStatus: this.dispatches.get(record.runId)?.status,
+    };
+  }
+
+  recordRetryIdempotency(record: RetryIdempotencyRecord): void {
+    const key = retryIdempotencyKey(record.workSessionId, record.taskId, record.requestId);
+    this.retryIdempotency.set(key, record);
+    if (this.retryIdempotency.size > MAX_RETRY_IDEMPOTENCY_RECORDS) {
+      for (const [k, existing] of this.retryIdempotency) {
+        if (this.retryIdempotency.size <= MAX_RETRY_IDEMPOTENCY_RECORDS) break;
+        const status = this.dispatches.get(existing.runId)?.status;
+        if (status !== 'running') {
+          this.retryIdempotency.delete(k);
+        }
+      }
+    }
   }
 
   setActiveRunnerTurn(workSessionId: string, turnSeq: number): void {
@@ -591,6 +735,11 @@ export class TaskDispatchManager {
       return { accepted: false, reason: 'multiple_active_batches' };
     }
 
+    const wakeupKey = yieldWakeupKey(input.workSessionId, runId, turnSeq);
+    if (input.rejectIfAlreadyCompleted !== false && this.consumedYieldWakeupKeys.has(wakeupKey)) {
+      return { accepted: false, reason: 'yield_already_consumed' };
+    }
+
     const existing = this.yieldWaitBySession.get(input.workSessionId);
     if (existing && !existing.consumed) {
       if (existing.runId === runId && existing.turnSeq === turnSeq) {
@@ -655,12 +804,32 @@ export class TaskDispatchManager {
   }
 
   /**
-   * Atomically consumes a pending yield wait registration (at most once) and detaches its listener.
+   * Atomically consumes a pending yield wait registration (at most once per `(workSessionId, runId, turnSeq)`)
+   * and detaches its listener.
    */
-  consumeYieldWait(workSessionId: string, turnSeq?: number): PendingYieldWait | undefined {
+  consumeYieldWait(
+    workSessionId: string,
+    turnSeq?: number,
+    runId?: string,
+  ): PendingYieldWait | undefined {
     const reg = this.yieldWaitBySession.get(workSessionId);
     if (!reg || reg.consumed) return undefined;
     if (turnSeq !== undefined && reg.turnSeq !== turnSeq) return undefined;
+    if (runId !== undefined && reg.runId !== runId) return undefined;
+    const wakeupKey = yieldWakeupKey(reg.workSessionId, reg.runId, reg.turnSeq);
+    if (this.consumedYieldWakeupKeys.has(wakeupKey)) {
+      reg.consumed = true;
+      this.yieldWaitBySession.delete(workSessionId);
+      reg.unsubscribe();
+      return undefined;
+    }
+    this.consumedYieldWakeupKeys.add(wakeupKey);
+    if (this.consumedYieldWakeupKeys.size > MAX_CONSUMED_YIELD_WAKEUP_KEYS) {
+      const oldest = this.consumedYieldWakeupKeys.values().next().value;
+      if (oldest !== undefined) {
+        this.consumedYieldWakeupKeys.delete(oldest);
+      }
+    }
     reg.consumed = true;
     this.yieldWaitBySession.delete(workSessionId);
     reg.unsubscribe();
@@ -673,6 +842,8 @@ export class TaskDispatchManager {
     reg.consumed = true;
     this.yieldWaitBySession.delete(workSessionId);
     reg.unsubscribe();
+    // Unblock any runner awaiting settledPromise so pause/cancel never hangs waiting on a cleared yield.
+    reg.resolveSettled();
   }
 
   getActiveCompletionListenerCount(runId: string): number {
@@ -681,6 +852,16 @@ export class TaskDispatchManager {
 
   getReportedCompletedKeys(runId: string): Set<string> | undefined {
     return this.dispatches.get(runId)?.reportedCompletedKeys;
+  }
+
+  getBackfilledKeys(runId: string): string[] {
+    const entry = this.dispatches.get(runId);
+    return entry ? Array.from(entry.backfilledKeys) : [];
+  }
+
+  getApprovalYieldedTaskIds(runId: string): string[] {
+    const entry = this.dispatches.get(runId);
+    return entry ? Array.from(entry.approvalYieldedTaskIds) : [];
   }
 
   private toPublicYieldWait(reg: InternalYieldWaitEntry): PendingYieldWait {
@@ -761,10 +942,13 @@ export class TaskDispatchManager {
 
   private pruneCompletedHistory(): void {
     if (this.dispatches.size <= MAX_COMPLETED_HISTORY) return;
-    const latestRunIds = new Set(this.latestRunBySession.values());
+    const pinnedRunIds = new Set<string>(this.latestRunBySession.values());
+    for (const record of this.retryIdempotency.values()) {
+      pinnedRunIds.add(record.runId);
+    }
     for (const [runId, entry] of this.dispatches) {
       if (this.dispatches.size <= MAX_COMPLETED_HISTORY) break;
-      if (entry.status === 'completed' && !latestRunIds.has(runId)) {
+      if (entry.status === 'completed' && !pinnedRunIds.has(runId)) {
         this.dispatches.delete(runId);
       }
     }

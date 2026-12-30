@@ -1,22 +1,9 @@
 import { visibleWidth } from '@mariozechner/pi-tui';
 import type { HarnessEvent } from 'harnix';
 import { t } from '../i18n/index.js';
+import { fmt, printJson } from './cli-format.js';
 
-const USE_COLOR = Boolean(process.stdout.isTTY && !process.env['NO_COLOR']);
-
-function ansi(code: string, text: string): string {
-  return USE_COLOR ? `\x1b[${code}m${text}\x1b[0m` : text;
-}
-
-export const fmt = {
-  bold: (s: string) => ansi('1', s),
-  dim: (s: string) => ansi('2', s),
-  cyan: (s: string) => ansi('36', s),
-  green: (s: string) => ansi('32', s),
-  yellow: (s: string) => ansi('33', s),
-  red: (s: string) => ansi('31', s),
-  magenta: (s: string) => ansi('35', s),
-};
+export { fmt, printJson };
 
 export function renderTable(headers: readonly string[], rows: readonly (readonly string[])[]): string {
   const widths = headers.map((h, idx) => {
@@ -125,8 +112,4 @@ export function createStreamRenderer(options?: {
       return wroteAnyText;
     },
   };
-}
-
-export function printJson(value: unknown): void {
-  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
