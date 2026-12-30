@@ -4182,8 +4182,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
             case 'role':
             case 'roles': {
-              const tokens = rest ? rest.split(/\s+/u) : [];
+              const tokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
               const sub = (tokens[0] ?? 'list').toLowerCase();
+              const formatRoleChain = (r: ReturnType<typeof app.roles.getRoleView>): string =>
+                r.configuredFallbacks.length > 0
+                  ? `${r.effectiveLabel} -> ${r.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
+                  : r.effectiveLabel;
               if (sub === 'list' || sub === 'ls') {
                 const roles = app.roles.listRoles(domain);
                 process.stdout.write(
@@ -4192,27 +4196,128 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     roles.map((r) => [
                       `@${r.id}`,
                       r.permissionPolicy,
-                      r.effectiveLabel,
+                      formatRoleChain(r),
                       r.spec.titleZh,
                     ]),
                   )}\n\n`,
                 );
+              } else if (sub === 'show') {
+                const target = tokens[1];
+                const views = target
+                  ? [app.roles.getRoleView(app.roles.requireRoleId(target), domain)]
+                  : app.roles.listRoles(domain);
+                for (const v of views) {
+                  process.stdout.write(
+                    `${fmt.bold(`@${v.id}`)} [${v.permissionPolicy}] ${formatRoleChain(v)}\n`,
+                  );
+                  if (v.configuredFallbacks.length > 0) {
+                    process.stdout.write(
+                      `  Fallbacks: ${v.configuredFallbacks.map((fb, idx) => `#${idx + 1} ${formatBinding(fb)}`).join(' -> ')}\n`,
+                    );
+                  }
+                }
+                process.stdout.write('\n');
               } else if (sub === 'set' && tokens[1] && tokens[2]) {
-                const effortIdx = tokens.indexOf('--effort');
-                const effort =
-                  effortIdx >= 0 && tokens[effortIdx + 1]
-                    ? parseReasoningEffortStrict(tokens[effortIdx + 1]!)
-                    : undefined;
+                let effort: ReasoningEffort | undefined;
+                const fallbackSpecs: string[] = [];
+                for (let i = 3; i < tokens.length; i += 1) {
+                  const tok = tokens[i]!;
+                  if (tok === '--effort' && tokens[i + 1]) {
+                    effort = parseReasoningEffortStrict(tokens[i + 1]!);
+                    i += 1;
+                  } else if ((tok === '--fallback' || tok === '-f') && tokens[i + 1]) {
+                    fallbackSpecs.push(tokens[i + 1]!);
+                    i += 1;
+                  }
+                }
                 const binding =
                   tokens[2].toLowerCase() === 'inherit'
                     ? null
                     : app.agents.resolveBindingOrPresetSpec(tokens[2], {
                         ...(effort ? { reasoningEffort: effort } : {}),
                       }).binding;
-                const updated = app.roles.setRoleBinding(tokens[1], binding, { domain });
+                const fallbacks =
+                  fallbackSpecs.length > 0
+                    ? fallbackSpecs.map((s) => app.agents.resolveBindingOrPresetSpec(s).binding)
+                    : undefined;
+                const updated = app.roles.setRoleBinding(tokens[1], binding, {
+                  domain,
+                  ...(fallbacks !== undefined ? { fallbacks } : {}),
+                });
                 process.stdout.write(
-                  `${fmt.green(`Role @${updated.id} -> ${updated.effectiveLabel}`)}\n\n`,
+                  `${fmt.green(`Role @${updated.id} -> ${formatRoleChain(updated)}`)}\n\n`,
                 );
+              } else if (sub === 'fallback' || sub === 'fallbacks') {
+                const fbActions = new Set(['add', 'remove', 'rm', 'clear', 'set', 'list', 'show']);
+                const tok1 = tokens[1] ?? '';
+                const tok2 = tokens[2] ?? '';
+                const actionFirst = fbActions.has(tok1.toLowerCase());
+                const action = (actionFirst ? tok1 : tok2 || 'show').toLowerCase();
+                const roleArg = actionFirst ? tok2 : tok1;
+                const extraArgs = tokens.slice(3);
+
+                if (!roleArg) {
+                  process.stdout.write(
+                    `${fmt.yellow('Usage: $role fallback <role> <add <spec> | remove <index|spec> | clear | set <specs...>>')}\n\n`,
+                  );
+                } else if (action === 'add' && extraArgs[0]) {
+                  const effortIdx = extraArgs.indexOf('--effort');
+                  const effort =
+                    effortIdx >= 0 && extraArgs[effortIdx + 1]
+                      ? parseReasoningEffortStrict(extraArgs[effortIdx + 1]!)
+                      : undefined;
+                  const binding = app.agents.resolveBindingOrPresetSpec(extraArgs[0], {
+                    ...(effort ? { reasoningEffort: effort } : {}),
+                  }).binding;
+                  const updated = app.roles.addRoleFallback(roleArg, binding, { domain });
+                  process.stdout.write(
+                    `${fmt.green(`Added fallback to @${updated.id} -> ${formatRoleChain(updated)}`)}\n\n`,
+                  );
+                } else if ((action === 'remove' || action === 'rm') && extraArgs[0]) {
+                  const res = app.roles.removeRoleFallback(roleArg, extraArgs[0], { domain });
+                  process.stdout.write(
+                    `${res.removed ? fmt.green(`Removed fallback from @${res.view.id} -> ${formatRoleChain(res.view)}`) : fmt.yellow(`Fallback '${extraArgs[0]}' not found on @${res.view.id}`)}\n\n`,
+                  );
+                } else if (action === 'clear') {
+                  const updated = app.roles.clearRoleFallbacks(roleArg, { domain });
+                  process.stdout.write(
+                    `${fmt.green(`Cleared fallbacks on @${updated.id} -> ${formatRoleChain(updated)}`)}\n\n`,
+                  );
+                } else if (action === 'set' && extraArgs.length > 0) {
+                  let effort: ReasoningEffort | undefined;
+                  const specs: string[] = [];
+                  for (let i = 0; i < extraArgs.length; i += 1) {
+                    if (extraArgs[i] === '--effort' && extraArgs[i + 1]) {
+                      effort = parseReasoningEffortStrict(extraArgs[i + 1]!);
+                      i += 1;
+                    } else {
+                      specs.push(extraArgs[i]!);
+                    }
+                  }
+                  const bindings =
+                    specs.length === 1 &&
+                    (specs[0]!.toLowerCase() === 'none' || specs[0]!.toLowerCase() === 'clear')
+                      ? []
+                      : specs.map(
+                          (s) =>
+                            app.agents.resolveBindingOrPresetSpec(s, {
+                              ...(effort ? { reasoningEffort: effort } : {}),
+                            }).binding,
+                        );
+                  const updated = app.roles.setRoleFallbacks(roleArg, bindings, { domain });
+                  process.stdout.write(
+                    `${fmt.green(`Updated fallbacks for @${updated.id} -> ${formatRoleChain(updated)}`)}\n\n`,
+                  );
+                } else if (action === 'list' || action === 'show') {
+                  const view = app.roles.getRoleView(app.roles.requireRoleId(roleArg), domain);
+                  process.stdout.write(
+                    `${fmt.bold(`@${view.id}`)} ${formatRoleChain(view)}\n\n`,
+                  );
+                } else {
+                  process.stdout.write(
+                    `${fmt.yellow('Usage: $role fallback <role> <add <spec> | remove <index|spec> | clear | set <specs...>>')}\n\n`,
+                  );
+                }
               } else if (sub === 'reset' && tokens[1]) {
                 if (tokens[1].toLowerCase() === 'all') {
                   app.roles.resetAllRoles(domain);
@@ -4258,7 +4363,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 }
               } else {
                 process.stdout.write(
-                  `${fmt.yellow('Usage: $role [list | set <role> <spec|inherit> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
+                  `${fmt.yellow('Usage: $role [list | show <role> | set <role> <spec|inherit> [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
                 );
               }
               continue;

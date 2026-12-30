@@ -58,6 +58,7 @@ import {
   type MainOffloadDecision,
   type MainRouteDecision,
   type ReasoningEffort,
+  type RoleFailoverReason,
   type SessionTitleDecision,
   type TaskComplexity,
   type TaskHealthDecision,
@@ -760,6 +761,79 @@ export function classifyPermanentDecisionError(err: unknown): string | undefined
     return 'insufficient_quota';
   }
   if (INVALID_AUTH_RE.test(combined)) return 'invalid_api_key';
+  return undefined;
+}
+
+const RATE_LIMIT_QUOTA_RE =
+  /(?:\b429\b.*(?:quota|credit|credits|balance|billing|plan|limit[\s_-]*(?:exceeded|reached|exhausted)|exhausted|insufficient)|(?:quota|credit|credits|balance|billing|usage[\s_-]*limit|monthly[\s_-]*limit|daily[\s_-]*limit|spending[\s_-]*limit)[\s\S]{0,60}(?:429|exceeded|exhausted|reached|depleted)|resource[\s_-]*exhausted.*(?:quota|credit|billing|limit)|(?:配额|额度|余额|用量|套餐).*(?:用完|耗尽|超限|上限|不足))/iu;
+
+const MODEL_OR_PROVIDER_UNRECOVERABLE_RE =
+  /(?:model(?:[\s_-]+['"`]?[a-z0-9_.:/-]+['"`]?)?[\s_-]+(?:is[\s_-]+)?(?:not[\s_-]*found|does[\s_-]*not[\s_-]*exist|unavailable|unsupported|invalid)|does[\s_-]*not[\s_-]*exist|unknown[\s_-]*model|unsupported[\s_-]*model|invalid[\s_-]*model|no[\s_-]*such[\s_-]*model|insufficient[\s_-]*permissions?|access[\s_-]*denied|not[\s_-]*authorized|forbidden|provider(?:[\s_-]+['"`]?[a-z0-9_.:/-]+['"`]?)?[\s_-]+(?:is[\s_-]+)?(?:disabled|not[\s_-]*found|not[\s_-]*permitted|unavailable|removed)|acp[\s_-]*agent(?:[\s_-]+['"`]?[a-z0-9_.:/-]+['"`]?)?[\s_-]+(?:is[\s_-]+)?(?:disabled|not[\s_-]*found|not[\s_-]*permitted|unavailable|removed)|missing[\s_-]*api[\s_-]*key|no[\s_-]*api[\s_-]*key|模型不存在|无权访问|权限不足|模型不可用)/iu;
+
+const LOCAL_PERMISSION_DENIAL_RE =
+  /(?:workspace\s+write\s+gate|permission\s+policy|readonly[\s_-]*only|user_denied|approval_wait_timeout|non_interactive_ask_denied|EACCES|EPERM)/iu;
+
+/**
+ * Classifies role execution errors that warrant immediate candidate failover:
+ * - `'quota_exhausted'`: HTTP 402, insufficient quota/balance/credit, or 429 quota exhaustion.
+ * - `'unrecoverable_error'`: HTTP 401/403, invalid API key, auth/permission failure,
+ *   model-not-found, or disabled/unavailable provider errors.
+ * Returns `undefined` for transient errors (plain 429 rate limits, 5xx, timeouts, network errors,
+ * or local workspace permission denials) so the active candidate retries normally first.
+ */
+export function classifyRoleFailoverError(
+  err: unknown,
+): Exclude<RoleFailoverReason, 'retry_exhausted'> | undefined {
+  const messages: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; depth < 4 && cur !== undefined && cur !== null; depth += 1) {
+    if (typeof cur === 'string') {
+      messages.push(cur);
+      break;
+    }
+    if (typeof cur === 'object') {
+      const rec = cur as Record<string, unknown>;
+      const status =
+        typeof rec['status'] === 'number'
+          ? rec['status']
+          : typeof rec['statusCode'] === 'number'
+            ? rec['statusCode']
+            : undefined;
+      if (status === 402) return 'quota_exhausted';
+      if (status === 401 || status === 403) return 'unrecoverable_error';
+      if (typeof rec['message'] === 'string' && rec['message'].trim()) {
+        messages.push(rec['message']);
+      }
+      if (typeof rec['code'] === 'string' && rec['code'].trim()) {
+        messages.push(rec['code']);
+      }
+      cur = rec['cause'];
+      continue;
+    }
+    messages.push(String(cur));
+    break;
+  }
+
+  const combined = messages.join(' | ');
+  if (!combined.trim()) return undefined;
+  if (
+    HTTP_402_RE.test(combined) ||
+    INSUFFICIENT_QUOTA_RE.test(combined) ||
+    RATE_LIMIT_QUOTA_RE.test(combined)
+  ) {
+    return 'quota_exhausted';
+  }
+  if (LOCAL_PERMISSION_DENIAL_RE.test(combined)) {
+    return undefined;
+  }
+  if (
+    HTTP_401_RE.test(combined) ||
+    HTTP_403_RE.test(combined) ||
+    INVALID_AUTH_RE.test(combined) ||
+    MODEL_OR_PROVIDER_UNRECOVERABLE_RE.test(combined)
+  ) {
+    return 'unrecoverable_error';
+  }
   return undefined;
 }
 

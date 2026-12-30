@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
 import { captureWorkspaceSnapshotSync } from '../adapters/git/workspace-snapshot.js';
+import { resolveGitCommonRepoRoot } from '../adapters/git/git-delivery-inspector.js';
 import type { AgentExecutionPort, InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { isWorkSessionWriteGatedForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import {
@@ -126,6 +127,7 @@ import {
   formatBinding,
   formatKnowledgeRetrievalWorkerBriefBlock,
   getActiveWorkflowStep,
+  getRoleBindingIdentity,
   inferDefaultSpecialistRole,
   isAbortError,
   isClosedWorkSessionStatus,
@@ -133,11 +135,16 @@ import {
   normalizeSessionTaskStatus,
   normalizeSpecialistRoleId,
   parseRoleAssignReference,
+  stripBindingPermission,
   type AgentBinding,
+  type Domain,
   type PermissionMode,
   type ReasoningEffort,
   type ReviewFindingRecord,
   type RoleDelegationRecord,
+  type RoleFailoverReason,
+  type RoleFailoverTransition,
+  type RoleSessionFailoverState,
   type RunRecord,
   type SessionPlan,
   type SessionTask,
@@ -162,11 +169,12 @@ import { sliceScopedTaskAssistantOutput } from '../domain/verification-gate.js';
 import type { AgentService } from './agent-service.js';
 import { isReadOnlyGateDenialReason, type ChatService, type SendMessageOptions } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
+import { classifyRoleFailoverError } from './decision-service.js';
 import type { DelegationService } from './delegation-service.js';
 import type { RuntimeErrorLogger } from './issue-log-service.js';
 import type { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import { runChatWithPermissionRecovery } from './permission-recovery.js';
-import type { RoleService } from './role-service.js';
+import type { ResolvedRoleExecution, RoleService } from './role-service.js';
 import {
   parseStandardCheckFromTask,
   PartialRerunSideEffectBlockedError,
@@ -274,6 +282,11 @@ function bindingFingerprint(b: AgentBinding): string {
   return `${b.harnessKind}:${b.acpAgentId ?? ''}:${b.providerId ?? ''}:${b.model ?? ''}`;
 }
 
+function toPersistedTaskBinding(binding: AgentBinding): AgentBinding {
+  const { permissionMode: _ignored, ...rest } = binding;
+  return rest;
+}
+
 export class WorkerOutcomeFailureError extends Error {
   readonly code = 'WORKER_OUTCOME_FAILED';
   readonly errorCategory: WorkerOutcomeErrorCategory;
@@ -303,6 +316,7 @@ export class TaskRetryExhaustedError extends Error {
   readonly taskKey?: string;
   readonly roleId?: SpecialistRoleId;
   readonly bindingLabel?: string;
+  readonly attemptedBindings?: readonly string[];
   readonly attempts: number;
   readonly maxAttempts: number;
   readonly sessionPaused: boolean;
@@ -314,6 +328,7 @@ export class TaskRetryExhaustedError extends Error {
     readonly taskKey?: string;
     readonly roleId?: SpecialistRoleId;
     readonly bindingLabel?: string;
+    readonly attemptedBindings?: readonly string[];
     readonly attempts: number;
     readonly maxAttempts: number;
     readonly sessionPaused: boolean;
@@ -326,6 +341,9 @@ export class TaskRetryExhaustedError extends Error {
     if (info.taskKey) this.taskKey = info.taskKey;
     if (info.roleId) this.roleId = info.roleId;
     if (info.bindingLabel) this.bindingLabel = info.bindingLabel;
+    if (info.attemptedBindings && info.attemptedBindings.length > 0) {
+      this.attemptedBindings = [...info.attemptedBindings];
+    }
     this.attempts = info.attempts;
     this.maxAttempts = info.maxAttempts;
     this.sessionPaused = info.sessionPaused;
@@ -1062,14 +1080,21 @@ function extractSummaryFromOutput(text: string): string {
 
 function extractArtifactsFromOutput(text: string): string[] {
   const raw: string[] = [];
-  const section = /^##\s*(?:Artifacts|Files|产出|改动文件)\s*\n+([\s\S]*?)(?=\n##\s|$)/imu.exec(text);
-  if (section?.[1]) {
-    for (const line of section[1].split(/\r?\n/u)) {
-      const cleaned = line
+  const headerRe = /^##\s*(?:Artifacts|Files|产出|改动文件)[ \t]*$/imu;
+  const headerMatch = headerRe.exec(text);
+  if (headerMatch) {
+    const afterHeader = text.slice(headerMatch.index + headerMatch[0].length);
+    for (const line of afterHeader.split(/\r?\n/u)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (/^#{1,6}\s/u.test(trimmed) || /^\s*ARTIFACTS\s*:/iu.test(trimmed)) {
+        break;
+      }
+      const cleaned = trimmed
         .replace(/^\s*[-*•]\s*/u, '')
         .replace(/`/gu, '')
         .trim();
-      if (cleaned && cleaned.length < 240) {
+      if (cleaned && cleaned.length < 512) {
         raw.push(cleaned);
       }
     }
@@ -1078,7 +1103,33 @@ function extractArtifactsFromOutput(text: string): string[] {
   if (inline?.[1]) {
     raw.push(...splitTopLevelArtifactList(inline[1]));
   }
-  return sanitizeArtifacts(raw, { maxItems: 20, maxItemLength: 180 });
+  return sanitizeArtifacts(raw, { maxItems: 20, maxItemLength: 512 });
+}
+
+/**
+ * Preserves the main/common repository root for any artifact located inside an active nested
+ * sub-repo worktree before a later delivery step cleans up that worktree.
+ */
+async function enrichArtifactsWithWorktreeCommonRoots(
+  artifacts: readonly string[],
+  cwd: string,
+  sessionRepoRoot?: string,
+): Promise<string[]> {
+  if (artifacts.length === 0) return [];
+  const resolvedSessionRoot = sessionRepoRoot ? path.resolve(sessionRepoRoot) : undefined;
+  const extraRoots: string[] = [];
+  const seenRoots = new Set<string>();
+  for (const entry of artifacts) {
+    const commonRoot = await resolveGitCommonRepoRoot(entry, cwd).catch(() => undefined);
+    if (!commonRoot) continue;
+    const norm = path.resolve(commonRoot);
+    if (resolvedSessionRoot && norm === resolvedSessionRoot) continue;
+    if (seenRoots.has(norm)) continue;
+    seenRoots.add(norm);
+    extraRoots.push(norm);
+  }
+  if (extraRoots.length === 0) return [...artifacts];
+  return sanitizeArtifacts([...artifacts, ...extraRoots], { maxItems: 24, maxItemLength: 512 });
 }
 
 /**
@@ -1110,6 +1161,11 @@ export class SessionTaskService {
   private defaultTaskAskPermissionProvider: TaskAskPermissionProvider | undefined;
   private readonly listeners = new Set<(event: SessionTaskServiceEvent) => void>();
   private readonly consecutiveFailuresBySession = new Map<string, number>();
+  private readonly taskCandidateAttemptsByTaskId = new Map<
+    string,
+    { readonly candidateIndex: number; readonly bindingIdentity: string; attempts: number }
+  >();
+  private readonly explicitOverrideBindingTaskIds = new Set<string>();
   private readonly dispatchManager = new TaskDispatchManager();
   private readonly activeWorkerSessionIds = new Set<string>();
   private readonly activeTaskByWorkerSession = new Map<string, string>();
@@ -2078,16 +2134,23 @@ export class SessionTaskService {
     },
   ): number {
     this.resetSessionFailureStreak(workSessionId);
+    const session = this.store.getWorkSessionById(workSessionId);
+    const domain = session ? this.store.getDomainById(session.domainId) : undefined;
     const allTasks = this.store.listSessionTasks('work_session', workSessionId);
     const resetFailed = options?.resetFailed !== false;
+    const resetRoles = new Set<SpecialistRoleId>();
     let changed = 0;
     for (const task of allTasks) {
       if (isTaskActivelyExecuting(task)) {
+        this.taskCandidateAttemptsByTaskId.delete(task.id);
+        this.explicitOverrideBindingTaskIds.delete(task.id);
         this.store.updateSessionTask(task.id, {
           status: 'pending',
           error: null,
           finishedAt: null,
+          ...(task.roleId ? { binding: null } : {}),
         });
+        if (task.roleId) resetRoles.add(task.roleId);
         changed += 1;
       } else if (resetFailed && (task.status === 'failed' || task.status === 'blocked')) {
         if (!options?.allowSideEffectReplay) {
@@ -2097,19 +2160,398 @@ export class SessionTaskService {
             continue;
           }
         }
+        this.taskCandidateAttemptsByTaskId.delete(task.id);
+        this.explicitOverrideBindingTaskIds.delete(task.id);
         this.store.updateSessionTask(task.id, {
           status: 'pending',
           error: null,
           finishedAt: null,
           attempts: 0,
+          ...(task.roleId ? { binding: null } : {}),
         });
+        if (task.roleId) resetRoles.add(task.roleId);
         changed += 1;
+      }
+    }
+    if (session?.roleFailoverState && this.roles && domain) {
+      for (const roleId of resetRoles) {
+        const failoverState = session.roleFailoverState[roleId];
+        if (!failoverState) continue;
+        const candidates = this.roles.getRoleCandidateBindings(roleId, domain);
+        const activeId = this.getBindingIdentity(failoverState.activeBinding, domain);
+        const matchedIdx = candidates.findIndex(
+          (c) => this.getBindingIdentity(c, domain) === activeId,
+        );
+        const exhaustedOrStale =
+          matchedIdx < 0 || matchedIdx >= Math.max(0, candidates.length - 1);
+        if (exhaustedOrStale) {
+          this.workSessions.setRoleFailoverState(session.id, roleId, null);
+        }
       }
     }
     if (changed > 0) {
       this.emitTasksChanged('work_session', workSessionId);
     }
     return changed;
+  }
+
+  private resolveEffectiveRoleForTask(task: SessionTask): SpecialistRoleId | undefined {
+    return (
+      task.roleId ??
+      (!task.binding
+        ? inferDefaultSpecialistRole({
+            title: task.title,
+            objective: task.objective,
+            ...(task.taskKind ? { taskKind: task.taskKind } : {}),
+            ...(task.stepId ? { stepId: task.stepId } : {}),
+          })
+        : undefined)
+    );
+  }
+
+  private getBindingIdentity(binding: AgentBinding, domain?: Domain): string {
+    return this.roles
+      ? this.roles.getCanonicalRoleBindingIdentity(binding, domain)
+      : getRoleBindingIdentity(binding);
+  }
+
+  private resolveRoleFailoverContext(
+    session: WorkSession,
+    effectiveRoleId: SpecialistRoleId | undefined,
+    domain: Domain,
+    explicitTaskBinding?: AgentBinding,
+    options?: {
+      readonly taskId?: string;
+      readonly taskAttempts?: number;
+      readonly forceOverrideBinding?: boolean;
+    },
+  ): {
+    readonly candidates: readonly AgentBinding[];
+    readonly failoverState?: RoleSessionFailoverState;
+    readonly activeCandidateIndex: number;
+    readonly preferredBinding?: AgentBinding;
+    readonly overrideBinding?: AgentBinding;
+  } {
+    if (!effectiveRoleId || !this.roles) {
+      return {
+        candidates: [],
+        activeCandidateIndex: 0,
+        ...(explicitTaskBinding ? { overrideBinding: explicitTaskBinding } : {}),
+      };
+    }
+
+    const candidates = this.roles.getRoleCandidateBindings(effectiveRoleId, domain);
+    const liveSession = this.store.getWorkSessionById(session.id) ?? session;
+    const failoverState = liveSession.roleFailoverState?.[effectiveRoleId];
+    let activeCandidateIndex = 0;
+    let preferredBinding: AgentBinding | undefined;
+    if (failoverState) {
+      const stickyIdentity = this.getBindingIdentity(failoverState.activeBinding, domain);
+      const matchedIdx = candidates.findIndex(
+        (c) => this.getBindingIdentity(c, domain) === stickyIdentity,
+      );
+      if (matchedIdx >= 0) {
+        activeCandidateIndex = matchedIdx;
+        preferredBinding = failoverState.activeBinding;
+      }
+    }
+
+    let overrideBinding: AgentBinding | undefined;
+    if (explicitTaskBinding) {
+      if (options?.forceOverrideBinding) {
+        overrideBinding = explicitTaskBinding;
+      } else if (options?.taskId && this.explicitOverrideBindingTaskIds.has(options.taskId)) {
+        overrideBinding = explicitTaskBinding;
+      } else if ((options?.taskAttempts ?? 0) === 0) {
+        overrideBinding = explicitTaskBinding;
+      } else {
+        const expId = this.getBindingIdentity(explicitTaskBinding, domain);
+        const matchesRoleCandidate =
+          candidates.some((c) => this.getBindingIdentity(c, domain) === expId) ||
+          (failoverState !== undefined &&
+            (this.getBindingIdentity(failoverState.activeBinding, domain) === expId ||
+              failoverState.attemptedBindings.some(
+                (b) => this.getBindingIdentity(b, domain) === expId,
+              )));
+        if (!matchesRoleCandidate) {
+          overrideBinding = explicitTaskBinding;
+        }
+      }
+    }
+
+    return {
+      candidates,
+      ...(failoverState ? { failoverState } : {}),
+      activeCandidateIndex,
+      ...(preferredBinding ? { preferredBinding } : {}),
+      ...(overrideBinding ? { overrideBinding } : {}),
+    };
+  }
+
+  private resolveRoleExecutionWithFailover(
+    session: WorkSession,
+    effectiveRoleId: SpecialistRoleId,
+    domain: Domain,
+    options: {
+      readonly callerPermissionMode: PermissionMode;
+      readonly callerReasoningEffort?: ReasoningEffort;
+      readonly explicitTaskBinding?: AgentBinding;
+      readonly taskId?: string;
+      readonly taskKey?: string;
+      readonly taskAttempts?: number;
+      readonly forceOverrideBinding?: boolean;
+    },
+  ): {
+    readonly failoverCtx: ReturnType<SessionTaskService['resolveRoleFailoverContext']>;
+    readonly roleResolution: ResolvedRoleExecution;
+    readonly session: WorkSession;
+  } {
+    const roles = this.roles!;
+    let currentSession = this.store.getWorkSessionById(session.id) ?? session;
+    const maxAttempts = Math.max(1, roles.getRoleCandidateBindings(effectiveRoleId, domain).length + 1);
+    for (let step = 0; step < maxAttempts; step += 1) {
+      currentSession = this.store.getWorkSessionById(session.id) ?? currentSession;
+      const failoverCtx = this.resolveRoleFailoverContext(
+        currentSession,
+        effectiveRoleId,
+        domain,
+        options.explicitTaskBinding,
+        {
+          ...(options.taskId ? { taskId: options.taskId } : {}),
+          ...(options.taskAttempts !== undefined ? { taskAttempts: options.taskAttempts } : {}),
+          ...(options.forceOverrideBinding !== undefined
+            ? { forceOverrideBinding: options.forceOverrideBinding }
+            : {}),
+        },
+      );
+      try {
+        const roleResolution = roles.resolveRoleExecution(effectiveRoleId, {
+          domain,
+          callerPermissionMode: options.callerPermissionMode,
+          ...(options.callerReasoningEffort
+            ? { callerReasoningEffort: options.callerReasoningEffort }
+            : {}),
+          ...(failoverCtx.overrideBinding
+            ? { overrideBinding: failoverCtx.overrideBinding }
+            : failoverCtx.preferredBinding
+              ? { preferredBinding: failoverCtx.preferredBinding }
+              : {}),
+        });
+        return { failoverCtx, roleResolution, session: currentSession };
+      } catch (err) {
+        const reason = classifyRoleFailoverError(err);
+        const canFailover =
+          reason !== undefined &&
+          !failoverCtx.overrideBinding &&
+          failoverCtx.candidates.length > 1 &&
+          failoverCtx.activeCandidateIndex + 1 < failoverCtx.candidates.length;
+        if (!canFailover) {
+          throw err;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        const switched = this.advanceRoleFailoverState(
+          currentSession.id,
+          effectiveRoleId,
+          failoverCtx.activeCandidateIndex,
+          failoverCtx.candidates,
+          reason,
+          message,
+          options.taskKey,
+          0,
+          domain,
+        );
+        this.issueLog?.recordRuntimeError({
+          level: 'warn',
+          source: 'session_task',
+          code: 'ROLE_FAILOVER_SWITCHED',
+          message: `Role @${effectiveRoleId} failed over during resolution (${reason}): ${formatBinding(switched.fromBinding)} -> ${formatBinding(switched.toBinding)}`,
+          domainSlug: domain.slug,
+          workSessionId: currentSession.id,
+          workSessionCode: currentSession.code,
+          ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+          agentRef: formatBinding(switched.toBinding),
+          metadata: {
+            roleId: effectiveRoleId,
+            reason,
+            fromBinding: formatBinding(switched.fromBinding),
+            toBinding: formatBinding(switched.toBinding),
+            error: message,
+            switchedNow: switched.switchedNow,
+            phase: 'resolve',
+          },
+        });
+      }
+    }
+    throw new Error(`Role '@${effectiveRoleId}' exhausted all candidates during resolution.`);
+  }
+
+  private getTaskRetryBudgetForSession(
+    session: WorkSession,
+    task: SessionTask,
+    domain: Domain | undefined,
+    maxAttemptsPerCandidate = MAX_TASK_ATTEMPTS,
+  ): {
+    readonly candidateAttempts: number;
+    readonly maxAttempts: number;
+    readonly remainingRetries: number;
+    readonly exhausted: boolean;
+    readonly hasNextCandidate: boolean;
+  } {
+    const effectiveRoleId = this.resolveEffectiveRoleForTask(task);
+    if (!effectiveRoleId || !this.roles || !domain) {
+      const candidateAttempts = task.attempts;
+      const remainingRetries = Math.max(0, maxAttemptsPerCandidate - candidateAttempts);
+      return {
+        candidateAttempts,
+        maxAttempts: maxAttemptsPerCandidate,
+        remainingRetries,
+        exhausted: candidateAttempts >= maxAttemptsPerCandidate,
+        hasNextCandidate: false,
+      };
+    }
+
+    const failoverCtx = this.resolveRoleFailoverContext(
+      session,
+      effectiveRoleId,
+      domain,
+      task.binding,
+      { taskId: task.id, taskAttempts: task.attempts },
+    );
+    if (failoverCtx.overrideBinding || failoverCtx.candidates.length <= 1) {
+      const candidateAttempts = task.attempts;
+      const remainingRetries = Math.max(0, maxAttemptsPerCandidate - candidateAttempts);
+      return {
+        candidateAttempts,
+        maxAttempts: maxAttemptsPerCandidate,
+        remainingRetries,
+        exhausted: candidateAttempts >= maxAttemptsPerCandidate,
+        hasNextCandidate: false,
+      };
+    }
+
+    const activeBinding =
+      failoverCtx.preferredBinding ?? failoverCtx.candidates[failoverCtx.activeCandidateIndex];
+    const activeIdentity = activeBinding ? this.getBindingIdentity(activeBinding, domain) : '';
+    const tracked = this.taskCandidateAttemptsByTaskId.get(task.id);
+    let candidateAttempts: number;
+    if (tracked && tracked.bindingIdentity === activeIdentity) {
+      candidateAttempts = tracked.attempts;
+    } else if (
+      task.binding &&
+      activeIdentity &&
+      this.getBindingIdentity(task.binding, domain) !== activeIdentity
+    ) {
+      candidateAttempts = 0;
+    } else if (failoverCtx.failoverState && failoverCtx.failoverState.transitions.length > 0) {
+      const relevantTransitions = task.key
+        ? failoverCtx.failoverState.transitions.filter((tr) => tr.taskKey === task.key)
+        : failoverCtx.failoverState.transitions;
+      const consumedPriorAttempts = relevantTransitions.reduce(
+        (sum, tr) => sum + (tr.attemptsConsumed ?? 1),
+        0,
+      );
+      candidateAttempts = Math.max(0, task.attempts - consumedPriorAttempts);
+    } else {
+      candidateAttempts = task.attempts;
+    }
+
+    const hasNextCandidate = failoverCtx.activeCandidateIndex + 1 < failoverCtx.candidates.length;
+    const remainingRetries = Math.max(0, maxAttemptsPerCandidate - candidateAttempts);
+    const effectiveMaxAttempts =
+      Math.max(0, task.attempts - candidateAttempts) + maxAttemptsPerCandidate;
+    return {
+      candidateAttempts,
+      maxAttempts: effectiveMaxAttempts,
+      remainingRetries,
+      exhausted: !hasNextCandidate && candidateAttempts >= maxAttemptsPerCandidate,
+      hasNextCandidate,
+    };
+  }
+
+  getTaskRetryBudget(
+    sessionRef: string,
+    task: SessionTask,
+    options?: { readonly maxAttemptsPerCandidate?: number },
+  ): {
+    readonly candidateAttempts: number;
+    readonly maxAttempts: number;
+    readonly remainingRetries: number;
+    readonly exhausted: boolean;
+    readonly hasNextCandidate: boolean;
+  } {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const domain = this.store.getDomainById(session.domainId);
+    return this.getTaskRetryBudgetForSession(
+      session,
+      task,
+      domain,
+      options?.maxAttemptsPerCandidate ?? MAX_TASK_ATTEMPTS,
+    );
+  }
+
+  private collectAttemptedBindingLabels(
+    session: WorkSession,
+    roleId: SpecialistRoleId | undefined,
+    currentBindingLabel?: string,
+  ): readonly string[] {
+    const live = this.store.getWorkSessionById(session.id) ?? session;
+    const failoverState = roleId ? live.roleFailoverState?.[roleId] : undefined;
+    const labels: string[] = [];
+    const seenBase = new Set<string>();
+    const toBaseLabel = (label: string): string =>
+      label
+        .replace(/\s+\[(?:readonly|ask|auto)\]$/u, '')
+        .replace(/\s+·\s+think:[a-z]+$/iu, '')
+        .trim();
+    const pushLabel = (label: string | undefined): void => {
+      const cleaned = label?.trim();
+      if (!cleaned) return;
+      const base = toBaseLabel(cleaned);
+      if (!base || seenBase.has(base)) return;
+      seenBase.add(base);
+      labels.push(base);
+    };
+    if (failoverState) {
+      for (const b of failoverState.attemptedBindings) {
+        pushLabel(formatBinding(stripBindingPermission(b)));
+      }
+      pushLabel(formatBinding(stripBindingPermission(failoverState.activeBinding)));
+    }
+    if (currentBindingLabel) {
+      pushLabel(currentBindingLabel);
+    }
+    return labels;
+  }
+
+  private advanceRoleFailoverState(
+    sessionId: string,
+    roleId: SpecialistRoleId,
+    currentIdx: number,
+    candidates: readonly AgentBinding[],
+    reason: RoleFailoverReason,
+    errorMessage: string,
+    taskKey?: string,
+    attemptsConsumed?: number,
+    domain?: Domain,
+  ): {
+    readonly state: RoleSessionFailoverState;
+    readonly switchedNow: boolean;
+    readonly fromBinding: AgentBinding;
+    readonly toBinding: AgentBinding;
+  } {
+    return this.workSessions.advanceRoleFailoverState(
+      sessionId,
+      roleId,
+      currentIdx,
+      candidates,
+      reason,
+      errorMessage,
+      {
+        ...(taskKey ? { taskKey } : {}),
+        ...(attemptsConsumed !== undefined ? { attemptsConsumed } : {}),
+        getIdentity: (b) => this.getBindingIdentity(b, domain),
+      },
+    );
   }
 
   getLatestPauseReason(workSessionId: string): string | undefined {
@@ -2129,11 +2571,17 @@ export class SessionTaskService {
       readonly taskTitle?: string;
       readonly roleId?: SpecialistRoleId;
       readonly bindingLabel?: string;
+      readonly attemptedBindings?: readonly string[];
       readonly attempts: number;
       readonly maxAttempts: number;
       readonly error: string;
     },
-  ): { readonly session: WorkSession; readonly pauseReason: string } {
+  ): {
+    readonly session: WorkSession;
+    readonly pauseReason: string;
+    readonly attemptedBindings: readonly string[];
+  } {
+    let current = this.store.getWorkSessionById(session.id) ?? session;
     const taskLabel = details.taskKey
       ? `[${details.taskKey}]${details.taskTitle ? ` ${details.taskTitle}` : ''}`
       : details.taskTitle || '任务';
@@ -2141,9 +2589,15 @@ export class SessionTaskService {
     const modelPart = details.bindingLabel ? ` · ${details.bindingLabel}` : '';
     const retriesCount = Math.max(0, details.maxAttempts - 1);
     const errText = details.error.trim() || '未知错误';
-    const pauseReason = `任务 ${taskLabel}（${roleLabel}${modelPart}）连续失败 ${details.attempts} 次（已用尽 ${retriesCount} 次重试），已自动暂停会话等待处理：${errText}`;
+    const attemptedBindings =
+      details.attemptedBindings && details.attemptedBindings.length > 0
+        ? details.attemptedBindings
+        : this.collectAttemptedBindingLabels(current, details.roleId, details.bindingLabel);
+    const pauseReason =
+      attemptedBindings.length > 1
+        ? `任务 ${taskLabel}（${roleLabel}，已按序尝试候选模型：${attemptedBindings.join(' -> ')}）已耗尽所有候选与重试（共 ${details.attempts} 次尝试），已自动暂停会话等待处理：${errText}`
+        : `任务 ${taskLabel}（${roleLabel}${modelPart}）连续失败 ${details.attempts} 次（已用尽 ${retriesCount} 次重试），已自动暂停会话等待处理：${errText}`;
 
-    let current = this.store.getWorkSessionById(session.id) ?? session;
     if (current.status !== 'paused' && canTransitionWorkSession(current.status, 'paused')) {
       current = this.workSessions.transitionWorkSession(current.id, 'paused', {
         reason: pauseReason,
@@ -2183,13 +2637,14 @@ export class SessionTaskService {
       dedupeKey: `retry_exhausted:${current.id}:${details.taskKey ?? details.taskTitle ?? ''}`,
       metadata: {
         ...(details.roleId ? { roleId: details.roleId } : {}),
+        ...(attemptedBindings.length > 0 ? { attemptedBindings } : {}),
         attempts: details.attempts,
         maxAttempts: details.maxAttempts,
         error: errText,
       },
     });
 
-    return { session: current, pauseReason };
+    return { session: current, pauseReason, attemptedBindings };
   }
 
   // ---- Lightweight Hierarchical Tree API ----
@@ -3207,7 +3662,14 @@ export class SessionTaskService {
         if (
           existing &&
           status === 'pending' &&
-          (existing.attempts >= MAX_TASK_ATTEMPTS ||
+          ((ws &&
+            this.getTaskRetryBudgetForSession(
+              ws,
+              existing,
+              this.store.getDomainById(ws.domainId),
+              MAX_TASK_ATTEMPTS,
+            ).exhausted) ||
+            (!ws && existing.attempts >= MAX_TASK_ATTEMPTS) ||
             (existing.status === 'failed' && ws?.status === 'paused'))
         ) {
           throw new DynamicDagError(
@@ -3820,6 +4282,8 @@ export class SessionTaskService {
       readonly session: WorkSession;
       readonly lastSup: SessionTask;
       readonly inheritedAttempts: number;
+      readonly maxAttempts: number;
+      readonly attemptedBindings: readonly string[];
     };
 
       const outcome = this.runGraphWriteTransaction<
@@ -3955,19 +4419,43 @@ export class SessionTaskService {
         }
       }
 
-      const inheritedAttempts = supersededTasks.reduce(
+      const supDomain = this.store.getDomainById(liveSession.domainId);
+      const supersededBudgets = supersededTasks.map((supTask) => ({
+        task: supTask,
+        budget: this.getTaskRetryBudgetForSession(
+          liveSession,
+          supTask,
+          supDomain,
+          MAX_TASK_ATTEMPTS,
+        ),
+      }));
+      const exhaustedSupEntry = supersededBudgets.find((entry) => entry.budget.exhausted);
+      const maxCandidateSupEntry = supersededBudgets.reduce<
+        (typeof supersededBudgets)[number] | undefined
+      >(
+        (best, cur) =>
+          !best || cur.budget.candidateAttempts > best.budget.candidateAttempts ? cur : best,
+        undefined,
+      );
+      const inheritedAttempts = maxCandidateSupEntry?.budget.candidateAttempts ?? 0;
+      const inheritedTotalAttempts = supersededTasks.reduce(
         (max, supTask) => Math.max(max, supTask.attempts),
         0,
       );
       if (
         supersededTasks.length > 0 &&
-        (liveSession.status === 'paused' || inheritedAttempts >= MAX_TASK_ATTEMPTS)
+        (liveSession.status === 'paused' || Boolean(exhaustedSupEntry))
       ) {
+        const refEntry = exhaustedSupEntry ?? supersededBudgets[supersededBudgets.length - 1]!;
+        const refRoleId = this.resolveEffectiveRoleForTask(refEntry.task);
+        const attemptedBindings = this.collectAttemptedBindingLabels(liveSession, refRoleId);
         return {
           __retryExhausted: true,
           session: liveSession,
-          lastSup: supersededTasks[supersededTasks.length - 1]!,
-          inheritedAttempts,
+          lastSup: refEntry.task,
+          inheritedAttempts: Math.max(inheritedTotalAttempts, refEntry.task.attempts),
+          maxAttempts: refEntry.budget.maxAttempts,
+          attemptedBindings,
         };
       }
 
@@ -4137,6 +4625,28 @@ export class SessionTaskService {
         ...(inheritedAttempts > 0 ? { attempts: inheritedAttempts } : {}),
         status: 'pending',
       });
+      if (inheritedAttempts > 0 && supDomain) {
+        const createdEffectiveRoleId = this.resolveEffectiveRoleForTask(created);
+        if (createdEffectiveRoleId && this.roles) {
+          const createdFailoverCtx = this.resolveRoleFailoverContext(
+            liveSession,
+            createdEffectiveRoleId,
+            supDomain,
+            created.binding,
+            { taskId: created.id, taskAttempts: created.attempts },
+          );
+          const activeBinding =
+            createdFailoverCtx.preferredBinding ??
+            createdFailoverCtx.candidates[createdFailoverCtx.activeCandidateIndex];
+          if (activeBinding && !createdFailoverCtx.overrideBinding) {
+            this.taskCandidateAttemptsByTaskId.set(created.id, {
+              candidateIndex: createdFailoverCtx.activeCandidateIndex,
+              bindingIdentity: this.getBindingIdentity(activeBinding, supDomain),
+              attempts: inheritedAttempts,
+            });
+          }
+        }
+      }
       this.graphMutationCommitHook?.('after_first_write');
 
       const rewiredById = new Map<string, SessionTask>();
@@ -4181,21 +4691,31 @@ export class SessionTaskService {
     });
 
     if (outcome.__retryExhausted) {
-      const { session: liveSession, lastSup, inheritedAttempts } = outcome;
+      const {
+        session: liveSession,
+        lastSup,
+        inheritedAttempts,
+        maxAttempts,
+        attemptedBindings,
+      } = outcome;
       const paused = this.pauseSessionOnRetryExhausted(liveSession, {
         ...(lastSup.key ? { taskKey: lastSup.key } : {}),
         taskTitle: lastSup.title,
         ...(lastSup.roleId ? { roleId: lastSup.roleId } : {}),
-        attempts: Math.max(inheritedAttempts, MAX_TASK_ATTEMPTS),
-        maxAttempts: MAX_TASK_ATTEMPTS,
+        ...(attemptedBindings.length > 0 ? { attemptedBindings } : {}),
+        attempts: Math.max(inheritedAttempts, maxAttempts),
+        maxAttempts,
         error: lastSup.error || this.getLatestPauseReason(liveSession.id) || '已达最大重试次数',
       });
       throw new TaskRetryExhaustedError({
         sessionCode: liveSession.code,
         ...(lastSup.key ? { taskKey: lastSup.key } : {}),
         ...(lastSup.roleId ? { roleId: lastSup.roleId } : {}),
-        attempts: Math.max(inheritedAttempts, MAX_TASK_ATTEMPTS),
-        maxAttempts: MAX_TASK_ATTEMPTS,
+        ...(paused.attemptedBindings.length > 0
+          ? { attemptedBindings: paused.attemptedBindings }
+          : {}),
+        attempts: Math.max(inheritedAttempts, maxAttempts),
+        maxAttempts,
         sessionPaused: true,
         pauseReason: paused.pauseReason,
         ...(lastSup.error ? { lastError: lastSup.error } : {}),
@@ -4243,6 +4763,8 @@ export class SessionTaskService {
       readonly session: WorkSession;
       readonly lastFailed: SessionTask;
       readonly maxDiscardedAttempts: number;
+      readonly maxAttempts: number;
+      readonly attemptedBindings: readonly string[];
     };
 
     const outcome = this.runGraphWriteTransaction<
@@ -4266,19 +4788,35 @@ export class SessionTaskService {
       const toRemove = existing.filter((t) => !protectedClosure.allPreservedIds.has(t.id));
 
       const discardedFailed = toRemove.filter((t) => t.status === 'failed' || t.attempts > 0);
-      const maxDiscardedAttempts = discardedFailed.reduce(
+      const replanDomain = this.store.getDomainById(liveSession.domainId);
+      const discardedBudgets = discardedFailed.map((t) => ({
+        task: t,
+        budget: this.getTaskRetryBudgetForSession(liveSession, t, replanDomain, MAX_TASK_ATTEMPTS),
+      }));
+      const exhaustedDiscardedEntry = discardedBudgets.find((entry) => entry.budget.exhausted);
+      const maxDiscardedAttempts = discardedBudgets.reduce(
+        (max, entry) => Math.max(max, entry.budget.candidateAttempts),
+        0,
+      );
+      const maxDiscardedTotalAttempts = discardedFailed.reduce(
         (max, t) => Math.max(max, t.attempts),
         0,
       );
       if (
         discardedFailed.length > 0 &&
-        (liveSession.status === 'paused' || maxDiscardedAttempts >= MAX_TASK_ATTEMPTS)
+        (liveSession.status === 'paused' || Boolean(exhaustedDiscardedEntry))
       ) {
+        const refEntry =
+          exhaustedDiscardedEntry ?? discardedBudgets[discardedBudgets.length - 1]!;
+        const refRoleId = this.resolveEffectiveRoleForTask(refEntry.task);
+        const attemptedBindings = this.collectAttemptedBindingLabels(liveSession, refRoleId);
         return {
           __retryExhausted: true,
           session: liveSession,
-          lastFailed: discardedFailed[discardedFailed.length - 1]!,
-          maxDiscardedAttempts,
+          lastFailed: refEntry.task,
+          maxDiscardedAttempts: Math.max(maxDiscardedTotalAttempts, refEntry.task.attempts),
+          maxAttempts: refEntry.budget.maxAttempts,
+          attemptedBindings,
         };
       }
 
@@ -4580,35 +5118,58 @@ export class SessionTaskService {
       const createdTasks: SessionTask[] = [];
       for (const item of normalizedNew) {
         const initialAttempts = computeReplannedAttempts(item);
-        createdTasks.push(
-          this.store.createSessionTask({
-            id: item.id,
-            scopeType: 'work_session',
-            scopeId: session.id,
-            key: item.key,
-            ...(item.resolvedParentId ? { parentId: item.resolvedParentId } : {}),
-            position: item.position,
-            ...(item.stepId?.trim() || activeStepId
-              ? { stepId: item.stepId?.trim() || activeStepId! }
-              : {}),
-            origin: item.origin ?? 'dynamic',
-            taskKind: item.taskKind ?? 'task',
-            ...(item.priority !== undefined ? { priority: item.priority } : {}),
-            title: item.title,
-            objective: item.objective,
-            acceptance: item.acceptance,
-            ...(item.validatedSpec ? { acceptanceSpec: item.validatedSpec } : {}),
-            dependsOn: item.dependsOn,
-            ...(item.roleId ? { roleId: item.roleId } : {}),
-            ...(item.binding ? { binding: item.binding } : {}),
-            ...(item.reuseWorkerFromTaskKey?.trim()
-              ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey.trim() }
-              : {}),
-            ...(item.note ? { note: item.note.trim() } : {}),
-            ...(initialAttempts > 0 ? { attempts: initialAttempts } : {}),
-            status: 'pending',
-          }),
-        );
+        const createdTask = this.store.createSessionTask({
+          id: item.id,
+          scopeType: 'work_session',
+          scopeId: session.id,
+          key: item.key,
+          ...(item.resolvedParentId ? { parentId: item.resolvedParentId } : {}),
+          position: item.position,
+          ...(item.stepId?.trim() || activeStepId
+            ? { stepId: item.stepId?.trim() || activeStepId! }
+            : {}),
+          origin: item.origin ?? 'dynamic',
+          taskKind: item.taskKind ?? 'task',
+          ...(item.priority !== undefined ? { priority: item.priority } : {}),
+          title: item.title,
+          objective: item.objective,
+          acceptance: item.acceptance,
+          ...(item.validatedSpec ? { acceptanceSpec: item.validatedSpec } : {}),
+          dependsOn: item.dependsOn,
+          ...(item.roleId ? { roleId: item.roleId } : {}),
+          ...(item.binding ? { binding: item.binding } : {}),
+          ...(item.reuseWorkerFromTaskKey?.trim()
+            ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey.trim() }
+            : {}),
+          ...(item.note ? { note: item.note.trim() } : {}),
+          ...(initialAttempts > 0 ? { attempts: initialAttempts } : {}),
+          status: 'pending',
+        });
+        const isEntryReplanned =
+          maxDiscardedAttempts > 0 && !item.dependsOn.some((dep) => newKeySet.has(dep));
+        if (isEntryReplanned && replanDomain) {
+          const effRoleId = this.resolveEffectiveRoleForTask(createdTask);
+          if (effRoleId && this.roles) {
+            const replanFailoverCtx = this.resolveRoleFailoverContext(
+              liveSession,
+              effRoleId,
+              replanDomain,
+              createdTask.binding,
+              { taskId: createdTask.id, taskAttempts: createdTask.attempts },
+            );
+            const activeBinding =
+              replanFailoverCtx.preferredBinding ??
+              replanFailoverCtx.candidates[replanFailoverCtx.activeCandidateIndex];
+            if (activeBinding && !replanFailoverCtx.overrideBinding) {
+              this.taskCandidateAttemptsByTaskId.set(createdTask.id, {
+                candidateIndex: replanFailoverCtx.activeCandidateIndex,
+                bindingIdentity: this.getBindingIdentity(activeBinding, replanDomain),
+                attempts: maxDiscardedAttempts,
+              });
+            }
+          }
+        }
+        createdTasks.push(createdTask);
         markFirstWrite();
       }
 
@@ -4650,21 +5211,31 @@ export class SessionTaskService {
     });
 
     if (outcome.__retryExhausted) {
-      const { session: liveSession, lastFailed, maxDiscardedAttempts } = outcome;
+      const {
+        session: liveSession,
+        lastFailed,
+        maxDiscardedAttempts,
+        maxAttempts,
+        attemptedBindings,
+      } = outcome;
       const paused = this.pauseSessionOnRetryExhausted(liveSession, {
         ...(lastFailed.key ? { taskKey: lastFailed.key } : {}),
         taskTitle: lastFailed.title,
         ...(lastFailed.roleId ? { roleId: lastFailed.roleId } : {}),
-        attempts: Math.max(maxDiscardedAttempts, MAX_TASK_ATTEMPTS),
-        maxAttempts: MAX_TASK_ATTEMPTS,
+        ...(attemptedBindings.length > 0 ? { attemptedBindings } : {}),
+        attempts: Math.max(maxDiscardedAttempts, maxAttempts),
+        maxAttempts,
         error: lastFailed.error || this.getLatestPauseReason(liveSession.id) || '已达最大重试次数',
       });
       throw new TaskRetryExhaustedError({
         sessionCode: liveSession.code,
         ...(lastFailed.key ? { taskKey: lastFailed.key } : {}),
         ...(lastFailed.roleId ? { roleId: lastFailed.roleId } : {}),
-        attempts: Math.max(maxDiscardedAttempts, MAX_TASK_ATTEMPTS),
-        maxAttempts: MAX_TASK_ATTEMPTS,
+        ...(paused.attemptedBindings.length > 0
+          ? { attemptedBindings: paused.attemptedBindings }
+          : {}),
+        attempts: Math.max(maxDiscardedAttempts, maxAttempts),
+        maxAttempts,
         sessionPaused: true,
         pauseReason: paused.pauseReason,
         ...(lastFailed.error ? { lastError: lastFailed.error } : {}),
@@ -4768,8 +5339,10 @@ export class SessionTaskService {
         );
       }
 
+      const splitDomain = this.store.getDomainById(liveSession.domainId);
       if (
-        target.attempts >= MAX_TASK_ATTEMPTS ||
+        this.getTaskRetryBudgetForSession(liveSession, target, splitDomain, MAX_TASK_ATTEMPTS)
+          .exhausted ||
         (target.status === 'failed' && liveSession.status === 'paused')
       ) {
         return { __retryExhausted: true, session: liveSession, target };
@@ -5010,20 +5583,35 @@ export class SessionTaskService {
 
     if (outcome.__retryExhausted) {
       const { session: liveSession, target } = outcome;
+      const splitDomain = this.store.getDomainById(liveSession.domainId);
+      const splitBudget = this.getTaskRetryBudgetForSession(
+        liveSession,
+        target,
+        splitDomain,
+        MAX_TASK_ATTEMPTS,
+      );
+      const attemptedBindings = this.collectAttemptedBindingLabels(
+        liveSession,
+        this.resolveEffectiveRoleForTask(target),
+      );
       const paused = this.pauseSessionOnRetryExhausted(liveSession, {
         taskKey: target.key!,
         taskTitle: target.title,
         ...(target.roleId ? { roleId: target.roleId } : {}),
-        attempts: Math.max(target.attempts, MAX_TASK_ATTEMPTS),
-        maxAttempts: MAX_TASK_ATTEMPTS,
+        ...(attemptedBindings.length > 0 ? { attemptedBindings } : {}),
+        attempts: Math.max(target.attempts, splitBudget.maxAttempts),
+        maxAttempts: splitBudget.maxAttempts,
         error: target.error || this.getLatestPauseReason(liveSession.id) || '已达最大重试次数',
       });
       throw new TaskRetryExhaustedError({
         sessionCode: liveSession.code,
         taskKey: target.key!,
         ...(target.roleId ? { roleId: target.roleId } : {}),
-        attempts: Math.max(target.attempts, MAX_TASK_ATTEMPTS),
-        maxAttempts: MAX_TASK_ATTEMPTS,
+        ...(paused.attemptedBindings.length > 0
+          ? { attemptedBindings: paused.attemptedBindings }
+          : {}),
+        attempts: Math.max(target.attempts, splitBudget.maxAttempts),
+        maxAttempts: splitBudget.maxAttempts,
         sessionPaused: true,
         pauseReason: paused.pauseReason,
         ...(target.error ? { lastError: target.error } : {}),
@@ -6078,6 +6666,11 @@ export class SessionTaskService {
         ...(validatedAuth ? { validatedAuth } : {}),
       };
     });
+    if (binding !== null) {
+      this.explicitOverrideBindingTaskIds.add(outcome.task.id);
+    } else {
+      this.explicitOverrideBindingTaskIds.delete(outcome.task.id);
+    }
     this.emitTasksChanged('work_session', session.id);
     this.applyPostCommitContinuousSync(
       'work_session',
@@ -6106,8 +6699,7 @@ export class SessionTaskService {
     if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
 
     if (roleId && this.roles) {
-      this.roles.resolveRoleExecution(roleId, {
-        domain,
+      this.resolveRoleExecutionWithFailover(session, roleId, domain, {
         callerPermissionMode: session.permissionMode ?? 'ask',
       });
     }
@@ -6169,6 +6761,9 @@ export class SessionTaskService {
         ...(validatedAuth ? { validatedAuth } : {}),
       };
     });
+    if (options?.clearBinding) {
+      this.explicitOverrideBindingTaskIds.delete(outcome.task.id);
+    }
     this.emitTasksChanged('work_session', session.id);
     this.applyPostCommitContinuousSync(
       'work_session',
@@ -7496,30 +8091,56 @@ export class SessionTaskService {
           })
         : undefined);
 
-    const roleResolution =
-      effectiveRoleId && this.roles
-        ? this.roles.resolveRoleExecution(effectiveRoleId, {
-            domain,
-            callerPermissionMode: effectivePermissionMode,
-            ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
-            ...(found.binding ? { overrideBinding: found.binding } : {}),
-          })
-        : undefined;
+    let failoverCtx: ReturnType<SessionTaskService['resolveRoleFailoverContext']>;
+    let roleResolution: ResolvedRoleExecution | undefined;
+    if (effectiveRoleId && this.roles) {
+      const resolvedWithFailover = this.resolveRoleExecutionWithFailover(
+        session,
+        effectiveRoleId,
+        domain,
+        {
+          callerPermissionMode: effectivePermissionMode,
+          ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+          ...(found.binding ? { explicitTaskBinding: found.binding } : {}),
+          taskId: found.id,
+          ...(found.key ? { taskKey: found.key } : {}),
+          taskAttempts: found.attempts,
+        },
+      );
+      session = resolvedWithFailover.session;
+      failoverCtx = resolvedWithFailover.failoverCtx;
+      roleResolution = resolvedWithFailover.roleResolution;
+    } else {
+      failoverCtx = this.resolveRoleFailoverContext(
+        session,
+        effectiveRoleId,
+        domain,
+        found.binding,
+        { taskId: found.id, taskAttempts: found.attempts },
+      );
+      roleResolution = undefined;
+    }
 
-    const resolved =
+    let resolved =
       roleResolution ??
       this.agents.resolveBinding({
         domain,
         ...(found.binding ? { subtaskBinding: found.binding } : {}),
         permissionModeOverride: effectivePermissionMode,
       });
-    const bindingLabel = formatBinding(resolved.binding);
+    let bindingLabel = formatBinding(resolved.binding);
     const maxRetries = options.enforceRetryLimit
       ? Math.min(Math.max(0, options.maxRetries ?? MAX_TASK_RETRIES), MAX_TASK_RETRIES)
       : Math.max(0, options.maxRetries ?? MAX_TASK_RETRIES);
     const maxAttempts = 1 + maxRetries;
 
     if (options.enforceRetryLimit) {
+      const preBudget = this.getTaskRetryBudgetForSession(session, found, domain, maxAttempts);
+      const attemptedLabels = this.collectAttemptedBindingLabels(
+        session,
+        effectiveRoleId,
+        bindingLabel,
+      );
       if (session.status === 'paused') {
         const pauseReason =
           this.getLatestPauseReason(session.id) ||
@@ -7529,21 +8150,23 @@ export class SessionTaskService {
           ...(found.key ? { taskKey: found.key } : {}),
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
+          ...(attemptedLabels.length > 0 ? { attemptedBindings: attemptedLabels } : {}),
           attempts: found.attempts,
-          maxAttempts,
+          maxAttempts: preBudget.maxAttempts,
           sessionPaused: true,
           pauseReason,
           ...(found.error ? { lastError: found.error } : {}),
         });
       }
-      if (found.attempts >= maxAttempts) {
+      if (preBudget.exhausted) {
         const paused = this.pauseSessionOnRetryExhausted(session, {
           ...(found.key ? { taskKey: found.key } : {}),
           taskTitle: found.title,
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
+          ...(attemptedLabels.length > 0 ? { attemptedBindings: attemptedLabels } : {}),
           attempts: found.attempts,
-          maxAttempts,
+          maxAttempts: preBudget.maxAttempts,
           error: found.error || '已达最大重试次数',
         });
         throw new TaskRetryExhaustedError({
@@ -7551,8 +8174,11 @@ export class SessionTaskService {
           ...(found.key ? { taskKey: found.key } : {}),
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
+          ...(paused.attemptedBindings.length > 0
+            ? { attemptedBindings: paused.attemptedBindings }
+            : {}),
           attempts: found.attempts,
-          maxAttempts,
+          maxAttempts: preBudget.maxAttempts,
           sessionPaused: true,
           pauseReason: paused.pauseReason,
           ...(found.error ? { lastError: found.error } : {}),
@@ -7940,57 +8566,167 @@ export class SessionTaskService {
 
     const effectiveBatchId =
       options.batchId ?? `batch_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const ensuredInfo = options.preClaimed
-      ? {
-          task: options.preClaimed.startedTask,
-          reusedFromKeys: options.preClaimed.reusedFromKeys,
-          contextReuseDecision: options.preClaimed.contextReuseDecision,
-        }
-      : this.ensureWorkerSession(session, found, {
-          ...(effectiveRoleId ? { effectiveRoleId } : {}),
-          binding: resolved.binding,
-          allTasks,
-          ...(options.stickyWorker !== undefined ? { stickyWorker: options.stickyWorker } : {}),
-          batchId: effectiveBatchId,
-        });
-    const { task, reusedFromKeys, contextReuseDecision } = ensuredInfo;
+    let currentPreClaimed = options.preClaimed;
+    let currentTask = found;
+    let currentAllTasks = allTasks;
+    let failoverLoopCount = 0;
+    const MAX_FAILOVER_LOOPS = 32;
 
-    const startedAtMs = Date.now();
-    const priorAttempts = options.preClaimed ? options.preClaimed.priorAttempts : task.attempts;
-    const started = options.preClaimed
-      ? options.preClaimed.startedTask
-      : this.store.updateSessionTask(task.id, {
-          status: 'in_progress',
-          attempts: priorAttempts + 1,
-          error: null,
-          startedAt: new Date(startedAtMs).toISOString(),
-          finishedAt: null,
-          ...(!task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+    while (failoverLoopCount <= MAX_FAILOVER_LOOPS) {
+      if (failoverLoopCount > 0) {
+        session = this.store.getWorkSessionById(session.id) ?? session;
+        currentAllTasks = this.store.listSessionTasks('work_session', session.id);
+        currentTask =
+          this.resolveScopedTask('work_session', session.id, found.id) ?? currentTask;
+        if (effectiveRoleId && this.roles) {
+          const resolvedWithFailover = this.resolveRoleExecutionWithFailover(
+            session,
+            effectiveRoleId,
+            domain,
+            {
+              callerPermissionMode: effectivePermissionMode,
+              ...(options.reasoningEffort
+                ? { callerReasoningEffort: options.reasoningEffort }
+                : {}),
+              ...(currentTask.binding ? { explicitTaskBinding: currentTask.binding } : {}),
+              taskId: currentTask.id,
+              ...(currentTask.key ? { taskKey: currentTask.key } : {}),
+              taskAttempts: currentTask.attempts,
+            },
+          );
+          session = resolvedWithFailover.session;
+          failoverCtx = resolvedWithFailover.failoverCtx;
+          roleResolution = resolvedWithFailover.roleResolution;
+        } else {
+          failoverCtx = this.resolveRoleFailoverContext(
+            session,
+            effectiveRoleId,
+            domain,
+            currentTask.binding,
+            { taskId: currentTask.id, taskAttempts: currentTask.attempts },
+          );
+          roleResolution = undefined;
+        }
+        resolved =
+          roleResolution ??
+          this.agents.resolveBinding({
+            domain,
+            ...(currentTask.binding ? { subtaskBinding: currentTask.binding } : {}),
+            permissionModeOverride: effectivePermissionMode,
+          });
+        bindingLabel = formatBinding(resolved.binding);
+      }
+
+      const persistedExecutedBinding = toPersistedTaskBinding(resolved.binding);
+      const preClaimedBindingMatches =
+        !currentPreClaimed ||
+        !currentPreClaimed.startedTask.binding ||
+        bindingFingerprint(currentPreClaimed.startedTask.binding) ===
+          bindingFingerprint(resolved.binding);
+
+      const ensuredInfo =
+        currentPreClaimed && preClaimedBindingMatches
+          ? {
+              task: currentPreClaimed.startedTask,
+              reusedFromKeys: currentPreClaimed.reusedFromKeys,
+              contextReuseDecision: currentPreClaimed.contextReuseDecision,
+            }
+          : this.ensureWorkerSession(
+              session,
+              currentPreClaimed ? currentPreClaimed.startedTask : currentTask,
+              {
+                ...(effectiveRoleId ? { effectiveRoleId } : {}),
+                binding: resolved.binding,
+                allTasks: currentAllTasks,
+                ...(options.stickyWorker !== undefined
+                  ? { stickyWorker: options.stickyWorker }
+                  : {}),
+                batchId: effectiveBatchId,
+              },
+            );
+      const { task, reusedFromKeys, contextReuseDecision } = ensuredInfo;
+
+      const startedAtMs = Date.now();
+      const priorAttempts = currentPreClaimed ? currentPreClaimed.priorAttempts : task.attempts;
+      let started = currentPreClaimed
+        ? preClaimedBindingMatches
+          ? currentPreClaimed.startedTask
+          : this.store.updateSessionTask(task.id, {
+              ...(effectiveRoleId && !failoverCtx.overrideBinding
+                ? { binding: persistedExecutedBinding }
+                : {}),
+            })
+        : this.store.updateSessionTask(task.id, {
+            status: 'in_progress',
+            attempts: priorAttempts + 1,
+            error: null,
+            startedAt: new Date(startedAtMs).toISOString(),
+            finishedAt: null,
+            ...(!task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+            ...(effectiveRoleId && !failoverCtx.overrideBinding
+              ? { binding: persistedExecutedBinding }
+              : {}),
+          });
+      if (
+        currentPreClaimed &&
+        preClaimedBindingMatches &&
+        effectiveRoleId &&
+        !failoverCtx.overrideBinding &&
+        (!started.binding ||
+          bindingFingerprint(started.binding) !== bindingFingerprint(persistedExecutedBinding))
+      ) {
+        started = this.store.updateSessionTask(started.id, {
+          binding: persistedExecutedBinding,
         });
-    const isCurrentAttemptOwner = (): boolean => {
-      const cur = this.store.getSessionTaskById(started.id);
-      if (!cur) return false;
-      if (cur.attempts !== started.attempts) return false;
-      if (cur.status !== 'in_progress' && cur.status !== 'waiting_approval') return false;
-      if (!this.isWorkSessionLeaseValidForThisInstance(session.id)) return false;
-      return true;
-    };
-    const sid = started.workerSessionId!;
-    this.workerSessionRoleById.set(sid, effectiveRoleId ?? started.roleId);
-    this.workerSessionBatchIdById.set(sid, effectiveBatchId);
-    this.activeWorkerSessionIds.add(sid);
-    this.activeTaskByWorkerSession.set(sid, started.id);
-    this.taskHandoffEvidenceByTaskId.delete(started.id);
-    const brief = this.buildWorkerBrief(
-      session,
-      plan,
-      started,
-      allTasks,
-      reusedFromKeys,
-      effectiveRoleId,
-      contextReuseDecision?.mode,
-      contextReuseDecision?.basis,
-    );
+      }
+
+      const activeCandidateIdentity = this.getBindingIdentity(resolved.binding, domain);
+      const prevCandidateAttempt = this.taskCandidateAttemptsByTaskId.get(started.id);
+      const prevBudgetAttempts =
+        failoverCtx.candidates.length <= 1 || failoverCtx.overrideBinding
+          ? priorAttempts
+          : prevCandidateAttempt
+            ? prevCandidateAttempt.bindingIdentity === activeCandidateIdentity
+              ? prevCandidateAttempt.attempts
+              : 0
+            : this.getTaskRetryBudgetForSession(
+                session,
+                { ...currentTask, attempts: priorAttempts },
+                domain,
+                maxAttempts,
+              ).candidateAttempts;
+      const nextCandidateAttempts = prevBudgetAttempts + 1;
+      this.taskCandidateAttemptsByTaskId.set(started.id, {
+        candidateIndex: failoverCtx.activeCandidateIndex,
+        bindingIdentity: activeCandidateIdentity,
+        attempts: nextCandidateAttempts,
+      });
+
+      const isCurrentAttemptOwner = (): boolean => {
+        const cur = this.store.getSessionTaskById(started.id);
+        if (!cur) return false;
+        if (cur.attempts !== started.attempts) return false;
+        if (cur.status !== 'in_progress' && cur.status !== 'waiting_approval') return false;
+        if (!this.isWorkSessionLeaseValidForThisInstance(session.id)) return false;
+        return true;
+      };
+      const sid = started.workerSessionId!;
+      this.workerSessionRoleById.set(sid, effectiveRoleId ?? started.roleId);
+      this.workerSessionBatchIdById.set(sid, effectiveBatchId);
+      this.activeWorkerSessionIds.add(sid);
+      this.activeTaskByWorkerSession.set(sid, started.id);
+      this.taskHandoffEvidenceByTaskId.delete(started.id);
+      const brief = this.buildWorkerBrief(
+        session,
+        plan,
+        started,
+        currentAllTasks,
+        reusedFromKeys,
+        effectiveRoleId,
+        contextReuseDecision?.mode,
+        contextReuseDecision?.basis,
+      );
+      let shouldFailoverContinue = false;
     const liveAgentLabel = effectiveRoleId
       ? `@${effectiveRoleId} · ${bindingLabel}`
       : resolved.agentRef;
@@ -8435,37 +9171,6 @@ export class SessionTaskService {
 
       if (emptyOrInterrupted) {
         const reason = recovered.failureReason ?? emptyOrInterrupted.reason;
-        const effectiveWorkspaceRoot =
-          session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
-        const isTaskReadOnly = Boolean(
-          (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
-            resolved.binding.permissionMode === 'readonly',
-        );
-        this.taskFailureEvidenceByTaskId.set(
-          started.id,
-          extractStructuredFailureEvidence(reason, {
-            taskObjective: started.objective,
-            isReadOnly: isTaskReadOnly,
-            workspaceRoot: effectiveWorkspaceRoot,
-            logRefId: `${session.code}:${started.key ?? started.id}:attempt-${started.attempts}`,
-          }),
-        );
-        const failed = this.store.updateSessionTask(started.id, {
-          status: 'failed',
-          error: reason,
-          finishedAt: new Date().toISOString(),
-        });
-        this.finalizeTaskLiveView(started.id, 'error', { errorMessage: reason });
-        this.emit({
-          kind: 'task_failed',
-          workSessionId: session.id,
-          sessionCode: session.code,
-          task: failed,
-          ...(effectiveRoleId ? { effectiveRoleId } : {}),
-          error: reason,
-        });
-        this.emitTasksChanged('work_session', session.id);
-        options.callbacks?.onTaskError?.(failed, reason);
         throw new Error(reason);
       }
 
@@ -8741,7 +9446,11 @@ export class SessionTaskService {
       }
 
       let summary = extractSummaryFromOutput(finalOutput);
-      const artifacts = extractArtifactsFromOutput(finalOutput);
+      const artifacts = await enrichArtifactsWithWorktreeCommonRoots(
+        extractArtifactsFromOutput(finalOutput),
+        session.cwd,
+        session.worktree?.repoRoot ?? session.cwd,
+      );
       const checkFilesystem = !(
         effectiveRoleId && STRICT_READONLY_PREFLIGHT_ROLES.has(effectiveRoleId)
       );
@@ -9007,98 +9716,196 @@ export class SessionTaskService {
           : extractedFailure;
       this.taskFailureEvidenceByTaskId.set(started.id, enrichedFailure);
       this.taskHandoffEvidenceByTaskId.delete(started.id);
-      let failedTask = this.store.getSessionTaskById(started.id) ?? started;
-      if (isCurrentAttemptOwner() && failedTask.status !== 'failed') {
-        const attachedPayload = (
-          err as {
-            readonly __p2PersistencePayload?: ReturnType<
-              SessionTaskService['buildTerminalPersistencePayload']
-            >;
-          }
-        )?.__p2PersistencePayload;
-        const failSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
-        const failSnapToken = failSnap.ok
-          ? failSnap.snapshotDigest
-          : `proof_incomplete:${failSnap.reasonCode}`;
-        const latestFailRun = this.store.listRunsBySessionTaskId(started.id, 1)[0];
-        const fallbackResults = [
-          {
-            resultKind: 'worker_outcome' as const,
-            checkId: '',
-            runRef: latestFailRun?.id ?? `run_task_${started.id}_a${started.attempts}`,
-            specVersion: started.acceptanceSpec?.specVersion ?? 1,
-            workspaceSnapshot: failSnapToken,
-            status: 'failed',
-            ...(err instanceof WorkerOutcomeFailureError
-              ? { errorKind: err.errorCategory }
-              : { errorKind: 'runtime_error' }),
-            details: {
-              ...(err instanceof WorkerOutcomeFailureError
-                ? {
-                    errorCategory: err.errorCategory,
-                    hasExternalSideEffect: err.hasExternalSideEffect,
-                    ...(err.sideEffectReason ? { sideEffectReason: err.sideEffectReason } : {}),
-                  }
-                : { hasExternalSideEffect: enrichedFailure.hasExternalSideEffect }),
-              reason: message,
-            },
-          },
-        ];
-        failedTask = this.store.commitTaskAttemptTerminalInTx({
-          workSessionId: session.id,
-          taskId: started.id,
-          expectedAttempt: started.attempts,
-          nextStatus: 'failed',
-          error: message,
-          finishedAt: new Date().toISOString(),
-          acceptanceResults: attachedPayload?.acceptanceResults ?? fallbackResults,
-          reviewFindings: attachedPayload?.reviewFindings ?? [],
-        });
+      const isOwnerForFailure = isCurrentAttemptOwner();
+      if (!isOwnerForFailure) {
         this.finalizeTaskLiveView(started.id, 'error', { errorMessage: message });
-        this.emit({
-          kind: 'task_failed',
-          workSessionId: session.id,
-          sessionCode: session.code,
-          task: failedTask,
-          ...(effectiveRoleId ? { effectiveRoleId } : {}),
-          error: message,
-        });
-        this.emitTasksChanged('work_session', session.id);
-        options.callbacks?.onTaskError?.(failedTask, message);
-      } else {
-        this.finalizeTaskLiveView(started.id, 'error', { errorMessage: message });
-        if (!isCurrentAttemptOwner()) {
-          throw err;
-        }
+        throw err;
       }
 
-      const nextStreak = (this.consecutiveFailuresBySession.get(session.id) ?? 0) + 1;
-      this.consecutiveFailuresBySession.set(session.id, nextStreak);
-      if (options.enforceRetryLimit && (failedTask.attempts >= maxAttempts || nextStreak >= maxAttempts)) {
-        const paused = this.pauseSessionOnRetryExhausted(session, {
-          ...(failedTask.key ? { taskKey: failedTask.key } : {}),
-          taskTitle: failedTask.title,
-          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
-          bindingLabel,
-          attempts: Math.max(failedTask.attempts, nextStreak),
-          maxAttempts,
-          error: message,
+      const immediateFailoverReason =
+        err instanceof PartialRerunSideEffectBlockedError ||
+        (err instanceof WorkerOutcomeFailureError &&
+          err.errorCategory !== 'provider_error_envelope')
+          ? undefined
+          : classifyRoleFailoverError(err);
+
+      const failoverCandidates =
+        effectiveRoleId && this.roles && !failoverCtx.overrideBinding
+          ? this.roles.getRoleCandidateBindings(effectiveRoleId, domain)
+          : [];
+      const currentCandidateIdx =
+        failoverCandidates.length > 0
+          ? (() => {
+              const matched = failoverCandidates.findIndex(
+                (c) => this.getBindingIdentity(c, domain) === activeCandidateIdentity,
+              );
+              return matched >= 0 ? matched : failoverCtx.activeCandidateIndex;
+            })()
+          : 0;
+      const hasNextFailoverCandidate =
+        failoverCandidates.length > 1 &&
+        currentCandidateIdx >= 0 &&
+        currentCandidateIdx + 1 < failoverCandidates.length;
+
+      const failoverTriggerReason: RoleFailoverReason | undefined = hasNextFailoverCandidate
+        ? immediateFailoverReason ??
+          (nextCandidateAttempts >= maxAttempts ? 'retry_exhausted' : undefined)
+        : undefined;
+
+      if (
+        failoverTriggerReason &&
+        effectiveRoleId &&
+        !(err instanceof PartialRerunSideEffectBlockedError) &&
+        failoverLoopCount < MAX_FAILOVER_LOOPS
+      ) {
+        const switched = this.advanceRoleFailoverState(
+          session.id,
+          effectiveRoleId,
+          currentCandidateIdx,
+          failoverCandidates,
+          failoverTriggerReason,
+          message,
+          started.key,
+          nextCandidateAttempts,
+          domain,
+        );
+        this.consecutiveFailuresBySession.set(session.id, 0);
+        this.taskFailureEvidenceByTaskId.delete(started.id);
+        this.taskOutcomeByTaskId.delete(started.id);
+        currentPreClaimed = undefined;
+        shouldFailoverContinue = true;
+        this.issueLog?.recordRuntimeError({
+          level: 'warn',
+          source: 'session_task',
+          code: 'ROLE_FAILOVER_SWITCHED',
+          message: `Role @${effectiveRoleId} failed over (${failoverTriggerReason}): ${formatBinding(switched.fromBinding)} -> ${formatBinding(switched.toBinding)}`,
+          ...(taskDomainSlugOnError ? { domainSlug: taskDomainSlugOnError } : {}),
+          workSessionId: session.id,
+          workSessionCode: session.code,
+          ...(started.key ? { taskKey: started.key } : {}),
+          agentRef: formatBinding(switched.toBinding),
+          metadata: {
+            roleId: effectiveRoleId,
+            reason: failoverTriggerReason,
+            fromBinding: formatBinding(switched.fromBinding),
+            toBinding: formatBinding(switched.toBinding),
+            error: message,
+            switchedNow: switched.switchedNow,
+          },
         });
-        throw new TaskRetryExhaustedError({
-          sessionCode: session.code,
-          ...(failedTask.key ? { taskKey: failedTask.key } : {}),
-          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
-          bindingLabel,
-          attempts: failedTask.attempts,
-          maxAttempts,
-          sessionPaused: true,
-          pauseReason: paused.pauseReason,
-          lastError: message,
-        });
+      } else {
+        let failedTask = this.store.getSessionTaskById(started.id) ?? started;
+        if (failedTask.status !== 'failed') {
+          const attachedPayload = (
+            err as {
+              readonly __p2PersistencePayload?: ReturnType<
+                SessionTaskService['buildTerminalPersistencePayload']
+              >;
+            }
+          )?.__p2PersistencePayload;
+          const failSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
+          const failSnapToken = failSnap.ok
+            ? failSnap.snapshotDigest
+            : `proof_incomplete:${failSnap.reasonCode}`;
+          const latestFailRun = this.store.listRunsBySessionTaskId(started.id, 1)[0];
+          const fallbackResults = [
+            {
+              resultKind: 'worker_outcome' as const,
+              checkId: '',
+              runRef: latestFailRun?.id ?? `run_task_${started.id}_a${started.attempts}`,
+              specVersion: started.acceptanceSpec?.specVersion ?? 1,
+              workspaceSnapshot: failSnapToken,
+              status: 'failed',
+              ...(err instanceof WorkerOutcomeFailureError
+                ? { errorKind: err.errorCategory }
+                : { errorKind: 'runtime_error' }),
+              details: {
+                ...(err instanceof WorkerOutcomeFailureError
+                  ? {
+                      errorCategory: err.errorCategory,
+                      hasExternalSideEffect: err.hasExternalSideEffect,
+                      ...(err.sideEffectReason ? { sideEffectReason: err.sideEffectReason } : {}),
+                    }
+                  : { hasExternalSideEffect: enrichedFailure.hasExternalSideEffect }),
+                reason: message,
+              },
+            },
+          ];
+          failedTask = this.store.commitTaskAttemptTerminalInTx({
+            workSessionId: session.id,
+            taskId: started.id,
+            expectedAttempt: started.attempts,
+            nextStatus: 'failed',
+            error: message,
+            finishedAt: new Date().toISOString(),
+            acceptanceResults: attachedPayload?.acceptanceResults ?? fallbackResults,
+            reviewFindings: attachedPayload?.reviewFindings ?? [],
+          });
+          this.finalizeTaskLiveView(started.id, 'error', { errorMessage: message });
+          this.emit({
+            kind: 'task_failed',
+            workSessionId: session.id,
+            sessionCode: session.code,
+            task: failedTask,
+            ...(effectiveRoleId ? { effectiveRoleId } : {}),
+            error: message,
+          });
+          this.emitTasksChanged('work_session', session.id);
+          options.callbacks?.onTaskError?.(failedTask, message);
+        } else {
+          this.finalizeTaskLiveView(started.id, 'error', { errorMessage: message });
+        }
+
+        const nextStreak = (this.consecutiveFailuresBySession.get(session.id) ?? 0) + 1;
+        this.consecutiveFailuresBySession.set(session.id, nextStreak);
+        const exhaustedAllCandidatesNow =
+          !hasNextFailoverCandidate &&
+          (nextCandidateAttempts >= maxAttempts ||
+            nextStreak >= maxAttempts ||
+            (failoverCandidates.length > 1 && immediateFailoverReason !== undefined));
+        if (options.enforceRetryLimit && exhaustedAllCandidatesNow) {
+          const postBudget = this.getTaskRetryBudgetForSession(
+            session,
+            failedTask,
+            domain,
+            maxAttempts,
+          );
+          const attemptedLabels = this.collectAttemptedBindingLabels(
+            session,
+            effectiveRoleId,
+            bindingLabel,
+          );
+          const paused = this.pauseSessionOnRetryExhausted(session, {
+            ...(failedTask.key ? { taskKey: failedTask.key } : {}),
+            taskTitle: failedTask.title,
+            ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+            bindingLabel,
+            ...(attemptedLabels.length > 0 ? { attemptedBindings: attemptedLabels } : {}),
+            attempts: Math.max(failedTask.attempts, nextStreak),
+            maxAttempts: postBudget.maxAttempts,
+            error: message,
+          });
+          throw new TaskRetryExhaustedError({
+            sessionCode: session.code,
+            ...(failedTask.key ? { taskKey: failedTask.key } : {}),
+            ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+            bindingLabel,
+            ...(paused.attemptedBindings.length > 0
+              ? { attemptedBindings: paused.attemptedBindings }
+              : {}),
+            attempts: failedTask.attempts,
+            maxAttempts: postBudget.maxAttempts,
+            sessionPaused: true,
+            pauseReason: paused.pauseReason,
+            lastError: message,
+          });
+        }
+        throw err;
       }
-      throw err;
     } finally {
-      if (this.activeTaskLiveByTaskId.has(started.id)) {
+      if (shouldFailoverContinue) {
+        this.activeTaskLiveByTaskId.delete(started.id);
+      } else if (this.activeTaskLiveByTaskId.has(started.id)) {
         emitTaskCancelled('Task execution aborted by caller', { settled: true });
       } else {
         this.finalizeTaskLiveView(started.id, 'cancelled');
@@ -9111,7 +9918,7 @@ export class SessionTaskService {
       }
       if (typeof this.bridge?.closeSession === 'function' && started.workerSessionId) {
         const latestTask = this.store.getSessionTaskById(started.id);
-        const taskDone = latestTask?.status === 'done';
+        const taskDone = !shouldFailoverContinue && latestTask?.status === 'done';
         const executedCount = this.stickyWorkerTaskHistory.get(sid)?.length ?? 0;
         const autoStickyActive =
           options.stickyWorker === true ||
@@ -9134,16 +9941,23 @@ export class SessionTaskService {
           !hasExplicitReuseTarget &&
           this.isWorkerOverAutoReuseThreshold(started.workerSessionId);
         const keepWarmForSticky =
-          options.retainWorkerSession === true ||
-          (options.retainWorkerSession !== false &&
-            taskDone &&
-            executedCount < MAX_STICKY_WORKER_TASKS &&
-            (hasExplicitReuseTarget || (autoStickyActive && !overAutoReuseBudget)));
+          !shouldFailoverContinue &&
+          (options.retainWorkerSession === true ||
+            (options.retainWorkerSession !== false &&
+              taskDone &&
+              executedCount < MAX_STICKY_WORKER_TASKS &&
+              (hasExplicitReuseTarget || (autoStickyActive && !overAutoReuseBudget))));
         if (!keepWarmForSticky) {
           await Promise.resolve(this.bridge.closeSession(started.workerSessionId)).catch(() => {});
         }
       }
     }
+      if (!shouldFailoverContinue) {
+        break;
+      }
+      failoverLoopCount += 1;
+    }
+    throw new Error(`Task '${found.key ?? found.id}' exited failover loop unexpectedly.`);
   }
 
   private acquireExclusiveLease(
@@ -9263,7 +10077,11 @@ export class SessionTaskService {
       }
 
       const summary = extractSummaryFromOutput(res.reply.content);
-      const artifacts = extractArtifactsFromOutput(res.reply.content);
+      const artifacts = await enrichArtifactsWithWorktreeCommonRoots(
+        extractArtifactsFromOutput(res.reply.content),
+        active.cwd,
+        active.worktree?.repoRoot ?? active.cwd,
+      );
       let finalSession: WorkSession;
       if (options.enterWaiting) {
         finalSession = this.workSessions.transitionWorkSession(active.id, 'waiting', {
@@ -9471,7 +10289,16 @@ export class SessionTaskService {
         agentRef = res.value.agentRef;
         bindingLabel = res.value.bindingLabel;
         outcomeDecision = res.value.outcomeDecision ?? outcomeDecision;
-      } else if (!isAbortError(res.reason, options.signal)) {
+      }
+      const liveWsForBudget = this.store.getWorkSessionById(session.id) ?? session;
+      const budgetDomain = this.store.getDomainById(liveWsForBudget.domainId);
+      const taskBudget = this.getTaskRetryBudgetForSession(
+        liveWsForBudget,
+        fresh,
+        budgetDomain,
+        MAX_TASK_ATTEMPTS,
+      );
+      if (res.status === 'rejected' && !isAbortError(res.reason, options.signal)) {
         const keyOrId = fresh.key ?? fresh.id;
         failedKeys.push(keyOrId);
         if (res.reason instanceof TaskRetryExhaustedError) {
@@ -9482,12 +10309,12 @@ export class SessionTaskService {
             sessionPaused = true;
             pauseReason = pauseReason ?? res.reason.pauseReason;
           }
-        } else if (fresh.attempts >= MAX_TASK_ATTEMPTS) {
+        } else if (taskBudget.exhausted) {
           exhausted = true;
           retryBudgetExhaustedKeys.push(keyOrId);
         }
       }
-      const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts);
+      const remainingRetries = taskBudget.remainingRetries;
       const outputExcerpt =
         rawOutput && rawOutput.length > 0
           ? rawOutput.length <= 2400
@@ -9507,7 +10334,7 @@ export class SessionTaskService {
         ...(agentRef ? { agentRef } : {}),
         ...(bindingLabel ? { bindingLabel } : {}),
         attempts: fresh.attempts,
-        maxAttempts: MAX_TASK_ATTEMPTS,
+        maxAttempts: taskBudget.maxAttempts,
         remainingRetries,
         ...(exhausted ? { retryBudgetExhausted: true } : {}),
         ...(fresh.summary ? { summary: fresh.summary } : {}),
@@ -10431,17 +11258,36 @@ export class SessionTaskService {
                   ...(freshTask.stepId ? { stepId: freshTask.stepId } : {}),
                 })
               : undefined);
-          const roleResolution =
-            effectiveRoleId && this.roles
-              ? this.roles.resolveRoleExecution(effectiveRoleId, {
-                  domain,
-                  callerPermissionMode: tightenedPerm,
-                  ...(options.reasoningEffort
-                    ? { callerReasoningEffort: options.reasoningEffort }
-                    : {}),
-                  ...(freshTask.binding ? { overrideBinding: freshTask.binding } : {}),
-                })
-              : undefined;
+          let claimFailoverCtx: ReturnType<SessionTaskService['resolveRoleFailoverContext']>;
+          let roleResolution: ResolvedRoleExecution | undefined;
+          if (effectiveRoleId && this.roles) {
+            const resolvedWithFailover = this.resolveRoleExecutionWithFailover(
+              liveWs,
+              effectiveRoleId,
+              domain,
+              {
+                callerPermissionMode: tightenedPerm,
+                ...(options.reasoningEffort
+                  ? { callerReasoningEffort: options.reasoningEffort }
+                  : {}),
+                ...(freshTask.binding ? { explicitTaskBinding: freshTask.binding } : {}),
+                taskId: freshTask.id,
+                ...(freshTask.key ? { taskKey: freshTask.key } : {}),
+                taskAttempts: freshTask.attempts,
+              },
+            );
+            claimFailoverCtx = resolvedWithFailover.failoverCtx;
+            roleResolution = resolvedWithFailover.roleResolution;
+          } else {
+            claimFailoverCtx = this.resolveRoleFailoverContext(
+              liveWs,
+              effectiveRoleId,
+              domain,
+              freshTask.binding,
+              { taskId: freshTask.id, taskAttempts: freshTask.attempts },
+            );
+            roleResolution = undefined;
+          }
           const resolvedBinding =
             roleResolution ??
             this.agents.resolveBinding({
@@ -10464,6 +11310,9 @@ export class SessionTaskService {
             startedAt: new Date().toISOString(),
             finishedAt: null,
             ...(!ensured.task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+            ...(effectiveRoleId && !claimFailoverCtx.overrideBinding
+              ? { binding: toPersistedTaskBinding(resolvedBinding.binding) }
+              : {}),
           });
 
           return {
@@ -10527,6 +11376,12 @@ export class SessionTaskService {
               : undefined;
           const taskTokenUsage = this.store.getSessionTaskTokenUsage(fresh.id);
           const leaseLost = !this.isWorkSessionLeaseValidForThisInstance(session.id);
+          const doneBudget = this.getTaskRetryBudgetForSession(
+            this.store.getWorkSessionById(session.id) ?? session,
+            fresh,
+            domain,
+            MAX_TASK_ATTEMPTS,
+          );
 
           return {
             outcome: leaseLost ? 'cancelled' : 'done',
@@ -10543,8 +11398,8 @@ export class SessionTaskService {
               agentRef: val.agentRef,
               bindingLabel: val.bindingLabel,
               attempts: fresh.attempts,
-              maxAttempts: MAX_TASK_ATTEMPTS,
-              remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts),
+              maxAttempts: doneBudget.maxAttempts,
+              remainingRetries: doneBudget.remainingRetries,
               ...(fresh.summary ? { summary: fresh.summary } : {}),
               ...(outputExcerpt ? { outputExcerpt } : {}),
               artifacts: sanitizeArtifacts(fresh.artifacts),
@@ -10574,6 +11429,12 @@ export class SessionTaskService {
               ? this.getLatestPauseReason(session.id)
               : undefined;
           const leaseLost = !this.isWorkSessionLeaseValidForThisInstance(session.id);
+          const failBudget = this.getTaskRetryBudgetForSession(
+            this.store.getWorkSessionById(session.id) ?? session,
+            fresh,
+            domain,
+            MAX_TASK_ATTEMPTS,
+          );
 
           return {
             outcome: 'failed',
@@ -10589,9 +11450,9 @@ export class SessionTaskService {
               ...(fresh.origin ? { origin: fresh.origin } : {}),
               ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
               attempts: fresh.attempts,
-              maxAttempts: MAX_TASK_ATTEMPTS,
-              remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts),
-              ...(exhausted ? { retryBudgetExhausted: true } : {}),
+              maxAttempts: failBudget.maxAttempts,
+              remainingRetries: failBudget.remainingRetries,
+              ...(exhausted || failBudget.exhausted ? { retryBudgetExhausted: true } : {}),
               artifacts: sanitizeArtifacts(fresh.artifacts),
               error: fresh.error ?? (err instanceof Error ? err.message : String(err)),
               durationMs,
@@ -11172,6 +12033,12 @@ export class SessionTaskService {
       } else if (task.status === 'failed') {
         failedKeys.push(key);
         const error = task.error?.trim() ? clipHeadTail(task.error.trim(), 240) : undefined;
+        const failBudget = this.getTaskRetryBudgetForSession(
+          session,
+          task,
+          this.store.getDomainById(session.domainId),
+          MAX_TASK_ATTEMPTS,
+        );
         completedItems.push({
           key,
           status: 'failed',
@@ -11180,7 +12047,7 @@ export class SessionTaskService {
           ...(outcomeMeta?.errorCategory ? { errorCategory: outcomeMeta.errorCategory } : {}),
           ...(outcomeMeta?.hasExternalSideEffect ? { hasExternalSideEffect: true } : {}),
           attempts: task.attempts,
-          remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - task.attempts),
+          remainingRetries: failBudget.remainingRetries,
         });
       } else if (
         task.status === 'blocked' ||
@@ -11189,6 +12056,12 @@ export class SessionTaskService {
         blockedKeys.push(key);
         if (task.status === 'blocked') {
           const error = task.error?.trim() ? clipHeadTail(task.error.trim(), 240) : undefined;
+          const blockBudget = this.getTaskRetryBudgetForSession(
+            session,
+            task,
+            this.store.getDomainById(session.domainId),
+            MAX_TASK_ATTEMPTS,
+          );
           completedItems.push({
             key,
             status: 'blocked',
@@ -11197,7 +12070,7 @@ export class SessionTaskService {
             ...(outcomeMeta?.errorCategory ? { errorCategory: outcomeMeta.errorCategory } : {}),
             ...(outcomeMeta?.hasExternalSideEffect ? { hasExternalSideEffect: true } : {}),
             attempts: task.attempts,
-            remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - task.attempts),
+            remainingRetries: blockBudget.remainingRetries,
           });
         }
       } else if (task.status === 'done') {
@@ -11381,21 +12254,43 @@ export class SessionTaskService {
             readonly taskTitle?: string;
             readonly roleId?: SpecialistRoleId;
             readonly bindingLabel?: string;
+            readonly attemptedBindings?: readonly string[];
             readonly attempts: number;
+            readonly maxAttempts?: number;
             readonly error: string;
           }
         | undefined;
 
       const executeTaskWithRetries = async (initialTask: SessionTask): Promise<void> => {
         const keyOrId = initialTask.key ?? initialTask.id;
-        for (let retryIdx = 0; retryIdx <= maxTaskRetries; retryIdx += 1) {
+        const domain = this.store.getDomainById(currentSession.domainId);
+        const initRoleId = this.resolveEffectiveRoleForTask(initialTask);
+        const initCandidates =
+          initRoleId && this.roles && domain
+            ? this.roles.getRoleCandidateBindings(initRoleId, domain)
+            : [];
+        const maxLoopIterations = Math.max(
+          1,
+          maxTaskAttempts * Math.max(1, initCandidates.length),
+        );
+        for (let iterIdx = 0; iterIdx < maxLoopIterations; iterIdx += 1) {
           if (options.signal?.aborted) {
             throw new Error('Task execution aborted by caller');
           }
-          if (retryIdx > 0) {
+          if (iterIdx > 0) {
+            const liveWs = this.store.getWorkSessionById(currentSession.id) ?? currentSession;
             const cur = this.store.getSessionTaskById(initialTask.id);
-            if (!cur || cur.attempts >= maxTaskAttempts) {
-              throw new Error(cur?.error ?? 'Max retry attempts exhausted');
+            if (!cur) {
+              throw new Error('Task not found during retry');
+            }
+            const curBudget = this.getTaskRetryBudgetForSession(
+              liveWs,
+              cur,
+              domain,
+              maxTaskAttempts,
+            );
+            if (curBudget.exhausted) {
+              throw new Error(cur.error ?? 'Max retry attempts exhausted');
             }
             this.store.updateSessionTask(initialTask.id, {
               status: 'pending',
@@ -11407,6 +12302,7 @@ export class SessionTaskService {
           try {
             await this.runTask(currentSession.id, keyOrId, {
               permissionMode: effectivePermissionMode,
+              maxRetries: maxTaskRetries,
               ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
               ...(options.signal ? { signal: options.signal } : {}),
               callbacks: options,
@@ -11414,17 +12310,9 @@ export class SessionTaskService {
             return;
           } catch (err) {
             if (isAbortError(err, options.signal)) throw err;
+            const liveWs = this.store.getWorkSessionById(currentSession.id) ?? currentSession;
             const latestTask = this.store.getSessionTaskById(initialTask.id) ?? initialTask;
-            const latestEffectiveRoleId: SpecialistRoleId | undefined =
-              latestTask.roleId ??
-              (!latestTask.binding
-                ? inferDefaultSpecialistRole({
-                    title: latestTask.title,
-                    objective: latestTask.objective,
-                    ...(latestTask.taskKind ? { taskKind: latestTask.taskKind } : {}),
-                    ...(latestTask.stepId ? { stepId: latestTask.stepId } : {}),
-                  })
-                : undefined);
+            const latestEffectiveRoleId = this.resolveEffectiveRoleForTask(latestTask);
             const isLatestReadOnly = Boolean(
               (latestEffectiveRoleId && isReadOnlyRole(latestEffectiveRoleId)) ||
                 latestTask.binding?.permissionMode === 'readonly',
@@ -11438,23 +12326,54 @@ export class SessionTaskService {
                   isReadOnly: isLatestReadOnly,
                   rawOutput: latestTask.error ?? (err instanceof Error ? err.message : String(err)),
                 }).hasSideEffect);
+            const latestBudget = this.getTaskRetryBudgetForSession(
+              liveWs,
+              latestTask,
+              domain,
+              maxTaskAttempts,
+            );
+            const latestFailoverCandidates =
+              latestEffectiveRoleId && this.roles && domain
+                ? this.roles.getRoleCandidateBindings(latestEffectiveRoleId, domain)
+                : [];
+            const immediateUnrecoverableOnLastCandidate =
+              latestFailoverCandidates.length > 1 &&
+              !latestBudget.hasNextCandidate &&
+              !(err instanceof PartialRerunSideEffectBlockedError) &&
+              !(
+                err instanceof WorkerOutcomeFailureError &&
+                err.errorCategory !== 'provider_error_envelope'
+              ) &&
+              classifyRoleFailoverError(err) !== undefined;
             const hasMoreRetries =
               !sideEffectBlocked &&
-              retryIdx < maxTaskRetries &&
-              latestTask.attempts < maxTaskAttempts;
+              !(err instanceof TaskRetryExhaustedError) &&
+              !immediateUnrecoverableOnLastCandidate &&
+              !latestBudget.exhausted &&
+              iterIdx + 1 < maxLoopIterations;
             if (!hasMoreRetries) {
               if (!firstExhaustedDetail) {
-                const domain = this.store.getDomainById(currentSession.domainId);
                 let resolvedLabel: string | undefined;
                 if (domain) {
                   try {
-                    const effRole = latestTask.roleId;
+                    const effRole = latestEffectiveRoleId;
+                    const failoverCtx = this.resolveRoleFailoverContext(
+                      liveWs,
+                      effRole,
+                      domain,
+                      latestTask.binding,
+                      { taskId: latestTask.id, taskAttempts: latestTask.attempts },
+                    );
                     const resolvedCfg =
                       effRole && this.roles
                         ? this.roles.resolveRoleExecution(effRole, {
                             domain,
                             callerPermissionMode: effectivePermissionMode,
-                            ...(latestTask.binding ? { overrideBinding: latestTask.binding } : {}),
+                            ...(failoverCtx.overrideBinding
+                              ? { overrideBinding: failoverCtx.overrideBinding }
+                              : failoverCtx.preferredBinding
+                                ? { preferredBinding: failoverCtx.preferredBinding }
+                                : {}),
                           })
                         : this.agents.resolveBinding({
                             domain,
@@ -11466,12 +12385,19 @@ export class SessionTaskService {
                     resolvedLabel = latestTask.binding ? formatBinding(latestTask.binding) : undefined;
                   }
                 }
+                const attemptedBindings = this.collectAttemptedBindingLabels(
+                  liveWs,
+                  latestEffectiveRoleId,
+                  resolvedLabel,
+                );
                 firstExhaustedDetail = {
                   ...(latestTask.key ? { taskKey: latestTask.key } : {}),
                   taskTitle: latestTask.title,
-                  ...(latestTask.roleId ? { roleId: latestTask.roleId } : {}),
+                  ...(latestEffectiveRoleId ? { roleId: latestEffectiveRoleId } : {}),
                   ...(resolvedLabel ? { bindingLabel: resolvedLabel } : {}),
+                  ...(attemptedBindings.length > 0 ? { attemptedBindings } : {}),
                   attempts: latestTask.attempts,
+                  maxAttempts: latestBudget.maxAttempts,
                   error: latestTask.error ?? (err instanceof Error ? err.message : String(err)),
                 };
               }
@@ -11578,7 +12504,7 @@ export class SessionTaskService {
         };
         const paused = this.pauseSessionOnRetryExhausted(currentSession, {
           ...detail,
-          maxAttempts: maxTaskAttempts,
+          maxAttempts: detail.maxAttempts ?? maxTaskAttempts,
         });
         updatedSession = paused.session;
         pausedByRetryExhaustion = true;
@@ -11741,6 +12667,13 @@ export class SessionTaskService {
       let outcomeDecision: WorkerOutcomeDecision | undefined = this.getTaskOutcomeDecision(fresh.id);
       let exhausted = false;
 
+      const liveWsForRetryBudget = this.store.getWorkSessionById(session.id) ?? session;
+      const retryBudget = this.getTaskRetryBudgetForSession(
+        liveWsForRetryBudget,
+        fresh,
+        this.store.getDomainById(liveWsForRetryBudget.domainId),
+        MAX_TASK_ATTEMPTS,
+      );
       if (outcome.kind === 'done' || outcome.kind === 'blocked') {
         rawOutput = outcome.result.rawOutput?.trim();
         preflightWarnings =
@@ -11763,13 +12696,13 @@ export class SessionTaskService {
         }
       } else if (outcome.kind === 'failed') {
         failedKeys.push(keyOrId);
-        if (fresh.attempts >= MAX_TASK_ATTEMPTS) {
+        if (retryBudget.exhausted) {
           exhausted = true;
           retryBudgetExhaustedKeys.push(keyOrId);
         }
       }
 
-      const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts);
+      const remainingRetries = retryBudget.remainingRetries;
       const outputExcerpt =
         rawOutput && rawOutput.length > 0
           ? rawOutput.length <= 2400
@@ -11796,7 +12729,7 @@ export class SessionTaskService {
         ...(agentRef ? { agentRef } : {}),
         ...(bindingLabel ? { bindingLabel } : {}),
         attempts: fresh.attempts,
-        maxAttempts: MAX_TASK_ATTEMPTS,
+        maxAttempts: retryBudget.maxAttempts,
         remainingRetries,
         ...(exhausted ? { retryBudgetExhausted: true } : {}),
         ...(fresh.summary ? { summary: fresh.summary } : {}),
@@ -12036,17 +12969,41 @@ export class SessionTaskService {
           })
         : undefined);
 
-    const roleResolution =
-      effectiveRoleId && this.roles
-        ? this.roles.resolveRoleExecution(effectiveRoleId, {
-            domain,
-            callerPermissionMode: effectivePermissionMode,
-            ...(options?.reasoningEffort
-              ? { callerReasoningEffort: options.reasoningEffort }
-              : {}),
-            ...(nextBinding ? { overrideBinding: nextBinding } : {}),
-          })
-        : undefined;
+    let retryFailoverCtx: ReturnType<SessionTaskService['resolveRoleFailoverContext']>;
+    let roleResolution: ResolvedRoleExecution | undefined;
+    if (effectiveRoleId && this.roles) {
+      const resolvedWithFailover = this.resolveRoleExecutionWithFailover(
+        session,
+        effectiveRoleId,
+        domain,
+        {
+          callerPermissionMode: effectivePermissionMode,
+          ...(options?.reasoningEffort
+            ? { callerReasoningEffort: options.reasoningEffort }
+            : {}),
+          ...(nextBinding ? { explicitTaskBinding: nextBinding } : {}),
+          taskId: task.id,
+          ...(task.key ? { taskKey: task.key } : {}),
+          taskAttempts: task.attempts,
+          forceOverrideBinding: Boolean(options?.newBinding),
+        },
+      );
+      retryFailoverCtx = resolvedWithFailover.failoverCtx;
+      roleResolution = resolvedWithFailover.roleResolution;
+    } else {
+      retryFailoverCtx = this.resolveRoleFailoverContext(
+        session,
+        effectiveRoleId,
+        domain,
+        nextBinding,
+        {
+          taskId: task.id,
+          taskAttempts: task.attempts,
+          forceOverrideBinding: Boolean(options?.newBinding),
+        },
+      );
+      roleResolution = undefined;
+    }
     const resolved =
       roleResolution ??
       this.agents.resolveBinding({
@@ -12065,7 +13022,7 @@ export class SessionTaskService {
       );
     }
 
-    // 3. Paused state, external side-effect replay guard, and retry budget pre-validation (attempts strictly <= MAX_TASK_ATTEMPTS = 3).
+    // 3. Paused state, external side-effect replay guard, and per-candidate retry budget pre-validation.
     // Phase 5 Q1 (P1-5): Unconditional side-effect replay guard (decoupled from ORC_EXP_PARTIAL_RERUN and enforceRetryLimit)
     if (!options?.allowSideEffectReplay) {
       const sideEffectGuard = this.detectTaskSideEffectReplayBlock(task, {
@@ -12079,7 +13036,18 @@ export class SessionTaskService {
         );
       }
     }
+    const preRetryBudget = this.getTaskRetryBudgetForSession(
+      session,
+      task,
+      domain,
+      MAX_TASK_ATTEMPTS,
+    );
     if (options?.enforceRetryLimit) {
+      const attemptedLabels = this.collectAttemptedBindingLabels(
+        session,
+        effectiveRoleId,
+        bindingLabel,
+      );
       if (session.status === 'paused') {
         const pauseReason =
           this.getLatestPauseReason(session.id) ||
@@ -12089,21 +13057,23 @@ export class SessionTaskService {
           ...(task.key ? { taskKey: task.key } : {}),
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
+          ...(attemptedLabels.length > 0 ? { attemptedBindings: attemptedLabels } : {}),
           attempts: task.attempts,
-          maxAttempts: MAX_TASK_ATTEMPTS,
+          maxAttempts: preRetryBudget.maxAttempts,
           sessionPaused: true,
           pauseReason,
           ...(task.error ? { lastError: task.error } : {}),
         });
       }
-      if (task.attempts >= MAX_TASK_ATTEMPTS) {
+      if (preRetryBudget.exhausted) {
         const paused = this.pauseSessionOnRetryExhausted(session, {
           ...(task.key ? { taskKey: task.key } : {}),
           taskTitle: task.title,
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
+          ...(attemptedLabels.length > 0 ? { attemptedBindings: attemptedLabels } : {}),
           attempts: task.attempts,
-          maxAttempts: MAX_TASK_ATTEMPTS,
+          maxAttempts: preRetryBudget.maxAttempts,
           error: task.error || '已达最大重试次数',
         });
         throw new TaskRetryExhaustedError({
@@ -12111,8 +13081,11 @@ export class SessionTaskService {
           ...(task.key ? { taskKey: task.key } : {}),
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
           bindingLabel,
+          ...(paused.attemptedBindings.length > 0
+            ? { attemptedBindings: paused.attemptedBindings }
+            : {}),
           attempts: task.attempts,
-          maxAttempts: MAX_TASK_ATTEMPTS,
+          maxAttempts: preRetryBudget.maxAttempts,
           sessionPaused: true,
           pauseReason: paused.pauseReason,
           ...(task.error ? { lastError: task.error } : {}),
@@ -12148,7 +13121,7 @@ export class SessionTaskService {
     // 5. Prepare task fields and claim unique execution slot atomically (no awaits before startDispatch).
     if (
       !options?.enforceRetryLimit &&
-      (task.attempts >= MAX_TASK_ATTEMPTS ||
+      (preRetryBudget.exhausted ||
         session.status === 'paused' ||
         session.status === 'failed')
     ) {
@@ -12156,7 +13129,17 @@ export class SessionTaskService {
     }
 
     const shouldResetUserAttempts =
-      !options?.enforceRetryLimit && task.attempts >= MAX_TASK_ATTEMPTS;
+      !options?.enforceRetryLimit && preRetryBudget.exhausted;
+    if (shouldResetUserAttempts) {
+      this.taskCandidateAttemptsByTaskId.delete(task.id);
+    }
+    if (options?.newBinding !== undefined) {
+      if (options.newBinding === null) {
+        this.explicitOverrideBindingTaskIds.delete(task.id);
+      } else {
+        this.explicitOverrideBindingTaskIds.add(task.id);
+      }
+    }
 
     this.store.updateSessionTask(task.id, {
       status: 'pending',
@@ -12378,7 +13361,15 @@ export class SessionTaskService {
       }
     }
 
+    const syncRetryDomain = this.store.getDomainById(session.domainId);
+    const syncRetryBudget = this.getTaskRetryBudgetForSession(
+      session,
+      task,
+      syncRetryDomain,
+      MAX_TASK_ATTEMPTS,
+    );
     if (options?.enforceRetryLimit) {
+      const attemptedLabels = this.collectAttemptedBindingLabels(session, effectiveRoleId);
       if (session.status === 'paused') {
         const pauseReason =
           this.getLatestPauseReason(session.id) ||
@@ -12386,44 +13377,59 @@ export class SessionTaskService {
         throw new TaskRetryExhaustedError({
           sessionCode: session.code,
           ...(task.key ? { taskKey: task.key } : {}),
-          ...(task.roleId ? { roleId: task.roleId } : {}),
+          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          ...(attemptedLabels.length > 0 ? { attemptedBindings: attemptedLabels } : {}),
           attempts: task.attempts,
-          maxAttempts: MAX_TASK_ATTEMPTS,
+          maxAttempts: syncRetryBudget.maxAttempts,
           sessionPaused: true,
           pauseReason,
           ...(task.error ? { lastError: task.error } : {}),
         });
       }
-      if (task.attempts >= MAX_TASK_ATTEMPTS) {
+      if (syncRetryBudget.exhausted) {
         const paused = this.pauseSessionOnRetryExhausted(session, {
           ...(task.key ? { taskKey: task.key } : {}),
           taskTitle: task.title,
-          ...(task.roleId ? { roleId: task.roleId } : {}),
+          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          ...(attemptedLabels.length > 0 ? { attemptedBindings: attemptedLabels } : {}),
           attempts: task.attempts,
-          maxAttempts: MAX_TASK_ATTEMPTS,
+          maxAttempts: syncRetryBudget.maxAttempts,
           error: task.error || '已达最大重试次数',
         });
         throw new TaskRetryExhaustedError({
           sessionCode: session.code,
           ...(task.key ? { taskKey: task.key } : {}),
-          ...(task.roleId ? { roleId: task.roleId } : {}),
+          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          ...(paused.attemptedBindings.length > 0
+            ? { attemptedBindings: paused.attemptedBindings }
+            : {}),
           attempts: task.attempts,
-          maxAttempts: MAX_TASK_ATTEMPTS,
+          maxAttempts: syncRetryBudget.maxAttempts,
           sessionPaused: true,
           pauseReason: paused.pauseReason,
           ...(task.error ? { lastError: task.error } : {}),
         });
       }
     } else if (
-      task.attempts >= MAX_TASK_ATTEMPTS ||
+      syncRetryBudget.exhausted ||
       session.status === 'paused' ||
       session.status === 'failed'
     ) {
       this.resetSessionFailureStreak(session.id);
     }
 
-    const shouldResetUserAttempts =
-      !options?.enforceRetryLimit && task.attempts >= MAX_TASK_ATTEMPTS;
+    const shouldResetUserAttempts = !options?.enforceRetryLimit && syncRetryBudget.exhausted;
+    if (shouldResetUserAttempts) {
+      this.taskCandidateAttemptsByTaskId.delete(task.id);
+    }
+
+    if (options?.newBinding !== undefined) {
+      if (options.newBinding === null) {
+        this.explicitOverrideBindingTaskIds.delete(task.id);
+      } else {
+        this.explicitOverrideBindingTaskIds.add(task.id);
+      }
+    }
 
     this.store.updateSessionTask(task.id, {
       status: 'pending',

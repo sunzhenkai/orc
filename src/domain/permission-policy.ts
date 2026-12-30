@@ -17,10 +17,13 @@ import {
   type TurnDangerGrantMatcherId,
 } from './dangerous-actions.js';
 import {
+  buildExactGitPushCommand,
   matchesGitPushScopeBinding,
   parseManagedGitPushCommand,
+  selectMatchingGitPushScopeForToolArgs,
   type GitPushPreCheckResult,
   type GitPushScopeBinding,
+  type GitPushToolFilterArgs,
 } from './git-delivery-scope.js';
 import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from './internal-mcp.js';
 import {
@@ -457,6 +460,22 @@ function matchesTurnDangerGrantCommand(
     return allowedMatchers.includes('orc_github_issue_create');
   }
 
+  // Dedicated `git_push` tool: strictly requires an exact bound `gitPushScope` matching tool args.
+  if (allHits.every((hit) => hit.reasonKey === 'git_push_tool')) {
+    if (!allowedMatchers.includes('git_push') || !gitPushScope) return false;
+    const unwrapped = resolveEffectivePluginToolRequest(request);
+    const toolArgs = unwrapped?.inputArgs;
+    const filterArgs: GitPushToolFilterArgs = {
+      ...(typeof toolArgs?.['repo'] === 'string' ? { repo: toolArgs['repo'] } : {}),
+      ...(typeof toolArgs?.['repoRoot'] === 'string' ? { repoRoot: toolArgs['repoRoot'] } : {}),
+      ...(typeof toolArgs?.['sha'] === 'string' ? { sha: toolArgs['sha'] } : {}),
+      ...(typeof toolArgs?.['remote'] === 'string' ? { remote: toolArgs['remote'] } : {}),
+      ...(typeof toolArgs?.['branch'] === 'string' ? { branch: toolArgs['branch'] } : {}),
+      ...(typeof toolArgs?.['targetRef'] === 'string' ? { targetRef: toolArgs['targetRef'] } : {}),
+    };
+    return selectMatchingGitPushScopeForToolArgs([gitPushScope], filterArgs).ok;
+  }
+
   const kind = inferToolKind(request.toolName, request.toolKind);
   if (NON_EXECUTE_TOOL_KINDS_FOR_GRANT.has(kind)) {
     return false;
@@ -589,6 +608,8 @@ export class TurnDangerGrantStore {
   private readonly grantsByWorkSession = new Map<string, MutableTurnDangerGrant[]>();
   private readonly remotePublishBlocks = new Map<string, TurnRemotePublishBlock>();
   private readonly consumedGitPushExecutions = new Map<string, ConsumedGitPushExecutionRecord[]>();
+  private readonly boundGitPushScopesByWorkSession = new Map<string, readonly GitPushScopeBinding[]>();
+  private readonly gitPushScopeErrorByWorkSession = new Map<string, string>();
 
   private pruneExpired(workSessionId: string, now: number): MutableTurnDangerGrant[] {
     const existing = this.grantsByWorkSession.get(workSessionId);
@@ -651,10 +672,20 @@ export class TurnDangerGrantStore {
 
     if (normalized.length === 0) {
       this.grantsByWorkSession.delete(trimmedId);
+      this.boundGitPushScopesByWorkSession.delete(trimmedId);
       return [];
     }
 
     this.grantsByWorkSession.set(trimmedId, normalized);
+    const scopes = normalized
+      .map((g) => g.gitPushScope)
+      .filter((s): s is GitPushScopeBinding => Boolean(s));
+    if (scopes.length > 0) {
+      this.boundGitPushScopesByWorkSession.set(trimmedId, scopes);
+      this.gitPushScopeErrorByWorkSession.delete(trimmedId);
+    } else {
+      this.boundGitPushScopesByWorkSession.delete(trimmedId);
+    }
     return normalized.map((g) => ({ ...g }));
   }
 
@@ -745,17 +776,45 @@ export class TurnDangerGrantStore {
     return [...(this.consumedGitPushExecutions.get(trimmedId) ?? [])];
   }
 
+  /**
+   * Returns the exact `GitPushScopeBinding`(s) bound for the current turn (remains readable
+   * by the dedicated `git_push` tool right after `consumeMatchingGrant` authorizes execution,
+   * and is always cleared when `clearWorkSessionGrants` runs in turn `finally`).
+   */
+  getTurnBoundGitPushScopes(workSessionId: string): readonly GitPushScopeBinding[] {
+    const trimmedId = workSessionId.trim();
+    if (!trimmedId) return [];
+    return this.boundGitPushScopesByWorkSession.get(trimmedId) ?? [];
+  }
+
+  setGitPushScopeError(workSessionId: string, reason: string): void {
+    const trimmedId = workSessionId.trim();
+    const trimmedReason = reason.trim();
+    if (!trimmedId || !trimmedReason) return;
+    this.gitPushScopeErrorByWorkSession.set(trimmedId, trimmedReason);
+  }
+
+  getGitPushScopeError(workSessionId: string): string | undefined {
+    const trimmedId = workSessionId.trim();
+    if (!trimmedId) return undefined;
+    return this.gitPushScopeErrorByWorkSession.get(trimmedId);
+  }
+
   clearWorkSessionGrants(workSessionId?: string): void {
     if (!workSessionId) {
       this.grantsByWorkSession.clear();
       this.remotePublishBlocks.clear();
       this.consumedGitPushExecutions.clear();
+      this.boundGitPushScopesByWorkSession.clear();
+      this.gitPushScopeErrorByWorkSession.clear();
       return;
     }
     const trimmedId = workSessionId.trim();
     this.grantsByWorkSession.delete(trimmedId);
     this.remotePublishBlocks.delete(trimmedId);
     this.consumedGitPushExecutions.delete(trimmedId);
+    this.boundGitPushScopesByWorkSession.delete(trimmedId);
+    this.gitPushScopeErrorByWorkSession.delete(trimmedId);
   }
 }
 
@@ -1454,9 +1513,16 @@ export function createPermissionPolicyHandler(
     const activeGitPushScopes = workSessionId
       ? (options.turnDangerGrants?.getActiveGitPushScopes(workSessionId) ?? [])
       : [];
-    const rawCommandText = extractShellCommandFromRequest(request, true);
+    const gitPushScopeError = workSessionId
+      ? options.turnDangerGrants?.getGitPushScopeError(workSessionId)
+      : undefined;
+    const isGitPushToolAttempt = assessment.reasonKey === 'git_push_tool';
+    const rawCommandText = isGitPushToolAttempt
+      ? undefined
+      : extractShellCommandFromRequest(request, true);
     const isGitPushAttempt = Boolean(
-      assessment.reasonKey === 'git_push' ||
+      isGitPushToolAttempt ||
+        assessment.reasonKey === 'git_push' ||
         (rawCommandText && /\bgit\b[\s\S]*\bpush\b/iu.test(rawCommandText)),
     );
 
@@ -1479,16 +1545,68 @@ export function createPermissionPolicyHandler(
     }
 
     // Phase 5 Q3:
-    // 1) When active exact-object git push scope(s) exist, NEVER relax to floating branch/HEAD,
-    //    force push, compound shell, cross-repo `-C`, or unverified commit SHAs, and run live
-    //    pre-execution check before allowing.
-    // 2) For ALL managed WorkSession/TaskWorker git pushes (even without a pre-seeded turn grant
-    //    going through interactive `onAsk`), strictly forbid floating refs, `--force`, and
-    //    compound shell, and run live pre-execution check before allowing!
+    // 1) Dedicated `git_push` tool: strictly binds to an authorized exact-object `gitPushScope`
+    //    (never executes without user-confirmed scope binding, and runs live pre-execution check).
+    // 2) Shell `git push` when active exact-object git push scope(s) exist: NEVER relax to
+    //    floating branch/HEAD, force push, compound shell, cross-repo `-C`, or unverified SHAs.
+    // 3) For ALL managed WorkSession/TaskWorker shell git pushes (even without a pre-seeded grant),
+    //    strictly forbid floating refs, `--force`, and compound shell, and run live pre-check!
     let matchedScope: GitPushScopeBinding | undefined;
     let unscopedPreRemoteSha: string | undefined;
 
-    if (isGitPushAttempt && (activeGitPushScopes.length > 0 || isManagedSessionAgent)) {
+    if (isGitPushToolAttempt) {
+      if (activeGitPushScopes.length === 0) {
+        const optionId = matchOptionId(request, 'reject_once');
+        return {
+          outcome: 'deny',
+          ...(optionId ? { optionId } : {}),
+          reason: `git_push_scope_unresolved:${gitPushScopeError ?? '当前回合没有已授权的推送范围（gitPushScope）。请先经用户明确确认推送目标。'}`,
+        };
+      }
+      const unwrapped = resolveEffectivePluginToolRequest(request);
+      const toolArgs = unwrapped?.inputArgs;
+      const filterArgs: GitPushToolFilterArgs = {
+        ...(typeof toolArgs?.['repo'] === 'string' ? { repo: toolArgs['repo'] } : {}),
+        ...(typeof toolArgs?.['repoRoot'] === 'string' ? { repoRoot: toolArgs['repoRoot'] } : {}),
+        ...(typeof toolArgs?.['sha'] === 'string' ? { sha: toolArgs['sha'] } : {}),
+        ...(typeof toolArgs?.['remote'] === 'string' ? { remote: toolArgs['remote'] } : {}),
+        ...(typeof toolArgs?.['branch'] === 'string' ? { branch: toolArgs['branch'] } : {}),
+        ...(typeof toolArgs?.['targetRef'] === 'string' ? { targetRef: toolArgs['targetRef'] } : {}),
+      };
+      const selected = selectMatchingGitPushScopeForToolArgs(activeGitPushScopes, filterArgs);
+      if (!selected.ok) {
+        const optionId = matchOptionId(request, 'reject_once');
+        return {
+          outcome: 'deny',
+          ...(optionId ? { optionId } : {}),
+          reason: `git_push_scope_violation:push_scope_mismatch:${selected.reason}`,
+        };
+      }
+      matchedScope = selected.scope;
+      if (options.preExecuteGitPushCheck) {
+        const pre = await options.preExecuteGitPushCheck(
+          matchedScope,
+          buildExactGitPushCommand(matchedScope),
+          matchedScope.repoRoot,
+        );
+        if (!pre.ok) {
+          const optionId = matchOptionId(request, 'reject_once');
+          return {
+            outcome: 'deny',
+            ...(optionId ? { optionId } : {}),
+            reason: `git_push_precheck_failed:${pre.code}:${pre.reason}`,
+          };
+        }
+      }
+    } else if (isGitPushAttempt && (activeGitPushScopes.length > 0 || gitPushScopeError || isManagedSessionAgent)) {
+      if (activeGitPushScopes.length === 0 && gitPushScopeError) {
+        const optionId = matchOptionId(request, 'reject_once');
+        return {
+          outcome: 'deny',
+          ...(optionId ? { optionId } : {}),
+          reason: `git_push_scope_unresolved:${gitPushScopeError}`,
+        };
+      }
       if (!rawCommandText) {
         const optionId = matchOptionId(request, 'reject_once');
         return {

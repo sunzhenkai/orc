@@ -57,6 +57,7 @@ export interface RoleSpec {
 
 export interface RoleBindingProfile {
   readonly binding?: AgentBinding;
+  readonly fallbacks?: readonly AgentBinding[];
   readonly systemPromptOverride?: string;
 }
 
@@ -260,7 +261,8 @@ export const BUILT_IN_ROLE_SPECS: Readonly<Record<RoleId, RoleSpec>> = {
       'You handle simple, short, low-overhead chores: quick lookups, small edits, script/command execution, and copy/text cleanup.',
       '- Act directly and finish cleanly with minimal chatter—no speculative refactoring or scope creep.',
       '- If the task turns out to require cross-module changes, deep debugging, or architectural tradeoffs, stop early and recommend upgrading to `$ship`, `$fix`, or `$shape`.',
-      '- When you modify files, summarize the result briefly and list modified files on a line starting with `ARTIFACTS: ...`.',
+      '- **Managed `git push` Discipline**: Prefer the dedicated `git_push` tool to execute authorized pushes (Orc runs pre-checks, executes the exact push without shell assembly, and verifies remote readback). Only if `git_push` is unavailable, run each `git push` as its own standalone shell command using literal values only (`git [-C <abs-repo-path>] push [--] <remote> <40-char-sha>:refs/heads/<branch>`); NEVER chain `git push` with `&&`, `||`, `;`, `|`, newlines, env-var prefixes, `$VAR` expansion, floating branch/`HEAD`, or force flags—run secret-scan, push, and post-push checks in separate calls.',
+      '- When you modify or deliver files, summarize the result briefly and list modified file paths (prefer absolute paths for nested repos) under `## Artifacts` or `ARTIFACTS: ...`.',
     ].join('\n'),
   },
 };
@@ -417,6 +419,41 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
 }
 
+export function getRoleBindingIdentity(binding: AgentBinding): string {
+  const target =
+    binding.harnessKind === 'acp'
+      ? (binding.acpAgentId ?? '').trim()
+      : (binding.providerId ?? '').trim();
+  const model = (binding.model ?? '').trim();
+  return `${binding.harnessKind}:${target}:${model}`;
+}
+
+export function getRoleProfileCandidates(
+  profile?: RoleBindingProfile,
+): readonly AgentBinding[] {
+  if (!profile) return [];
+  const candidates: AgentBinding[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (binding: AgentBinding | undefined): void => {
+    if (!binding) return;
+    const key = getRoleBindingIdentity(binding);
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(binding);
+  };
+  pushUnique(profile.binding);
+  if (Array.isArray(profile.fallbacks)) {
+    for (const fb of profile.fallbacks) {
+      pushUnique(fb);
+    }
+  }
+  return candidates;
+}
+
+export function sanitizeRoleBinding(raw: unknown): AgentBinding | undefined {
+  return sanitizeBinding(raw);
+}
+
 function sanitizeBinding(raw: unknown): AgentBinding | undefined {
   if (!isPlainRecord(raw)) return undefined;
   const harnessKind = raw['harnessKind'];
@@ -469,13 +506,29 @@ export function normalizeRoleProfilesConfig(raw: unknown): RoleProfilesConfig {
     const entry = rawRoles[roleId];
     if (!isPlainRecord(entry)) continue;
     const binding = sanitizeBinding(entry['binding']);
+    const seen = new Set<string>();
+    if (binding) {
+      seen.add(getRoleBindingIdentity(binding));
+    }
+    const fallbacks: AgentBinding[] = [];
+    if (Array.isArray(entry['fallbacks'])) {
+      for (const rawFallback of entry['fallbacks']) {
+        const fb = sanitizeBinding(rawFallback);
+        if (!fb) continue;
+        const key = getRoleBindingIdentity(fb);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fallbacks.push(fb);
+      }
+    }
     const systemPromptOverride =
       typeof entry['systemPromptOverride'] === 'string' && entry['systemPromptOverride'].trim()
         ? entry['systemPromptOverride'].trim()
         : undefined;
-    if (binding || systemPromptOverride) {
+    if (binding || fallbacks.length > 0 || systemPromptOverride) {
       roles[roleId] = {
         ...(binding ? { binding } : {}),
+        ...(fallbacks.length > 0 ? { fallbacks } : {}),
         ...(systemPromptOverride ? { systemPromptOverride } : {}),
       };
     }

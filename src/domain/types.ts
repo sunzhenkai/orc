@@ -3,7 +3,15 @@ import type { DomainPolicy } from './domain-policy.js';
 import type { LanguagePreference } from './i18n.js';
 import type { WorkSessionKnowledgeRetrievalSnapshot } from './knowledge-retrieval.js';
 import type { OutputMode } from './output-mode.js';
-import type { RoleDelegationMode, RoleDelegationStatus, RoleId, SpecialistRoleId } from './roles.js';
+import {
+  SINGLE_BINDING_ROLE_IDS,
+  sanitizeRoleBinding,
+  type RoleDelegationMode,
+  type RoleDelegationStatus,
+  type RoleId,
+  type SingleBindingRoleId,
+  type SpecialistRoleId,
+} from './roles.js';
 import type {
   SessionStyle,
   TaskComplexity,
@@ -501,6 +509,8 @@ export {
   type PostCompletionHookConfig,
 } from './post-completion.js';
 export {
+  getRoleBindingIdentity,
+  getRoleProfileCandidates,
   inferDefaultSpecialistRole,
   isRoleId,
   isSingleBindingRoleId,
@@ -508,6 +518,7 @@ export {
   normalizeRoleId,
   normalizeSpecialistRoleId,
   parseRoleAssignReference,
+  sanitizeRoleBinding,
   type CouncilConfig,
   type CouncilRunPayload,
   type CouncilSeat,
@@ -857,6 +868,141 @@ export interface SessionPlan {
   readonly createdAt: string;
 }
 
+export const ROLE_FAILOVER_REASONS = [
+  'quota_exhausted',
+  'unrecoverable_error',
+  'retry_exhausted',
+] as const;
+export type RoleFailoverReason = (typeof ROLE_FAILOVER_REASONS)[number];
+
+export function isRoleFailoverReason(value: unknown): value is RoleFailoverReason {
+  return (
+    typeof value === 'string' &&
+    (ROLE_FAILOVER_REASONS as readonly string[]).includes(value)
+  );
+}
+
+export interface RoleFailoverTransition {
+  readonly fromIndex: number;
+  readonly toIndex: number;
+  readonly fromBinding: AgentBinding;
+  readonly toBinding: AgentBinding;
+  readonly reason: RoleFailoverReason;
+  readonly error: string;
+  readonly taskKey?: string;
+  readonly attemptsConsumed?: number;
+  readonly switchedAt: string;
+}
+
+export interface RoleSessionFailoverState {
+  readonly activeCandidateIndex: number;
+  readonly activeBinding: AgentBinding;
+  readonly attemptedBindings: readonly AgentBinding[];
+  readonly transitions: readonly RoleFailoverTransition[];
+  readonly updatedAt: string;
+}
+
+export type WorkSessionRoleFailoverMap = Readonly<
+  Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>>
+>;
+
+export function normalizeStoredRoleFailoverState(
+  raw: unknown,
+): WorkSessionRoleFailoverMap | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const out: Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>> = {};
+
+  for (const roleId of SINGLE_BINDING_ROLE_IDS) {
+    const entry = record[roleId];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const e = entry as Record<string, unknown>;
+    const rawIdx = e['activeCandidateIndex'];
+    if (typeof rawIdx !== 'number' || !Number.isInteger(rawIdx) || rawIdx < 0) continue;
+    const activeBinding = sanitizeRoleBinding(e['activeBinding']);
+    if (!activeBinding) continue;
+
+    const attemptedBindings: AgentBinding[] = [];
+    if (Array.isArray(e['attemptedBindings'])) {
+      for (const item of e['attemptedBindings']) {
+        const sanitized = sanitizeRoleBinding(item);
+        if (sanitized) attemptedBindings.push(sanitized);
+      }
+    }
+    if (attemptedBindings.length === 0) {
+      attemptedBindings.push(activeBinding);
+    }
+
+    const transitions: RoleFailoverTransition[] = [];
+    if (Array.isArray(e['transitions'])) {
+      for (const rawTr of e['transitions']) {
+        if (!rawTr || typeof rawTr !== 'object' || Array.isArray(rawTr)) continue;
+        const tr = rawTr as Record<string, unknown>;
+        const fromIndex = tr['fromIndex'];
+        const toIndex = tr['toIndex'];
+        if (
+          typeof fromIndex !== 'number' ||
+          !Number.isInteger(fromIndex) ||
+          fromIndex < 0 ||
+          typeof toIndex !== 'number' ||
+          !Number.isInteger(toIndex) ||
+          toIndex < 0
+        ) {
+          continue;
+        }
+        const fromBinding = sanitizeRoleBinding(tr['fromBinding']);
+        const toBinding = sanitizeRoleBinding(tr['toBinding']);
+        const reason = tr['reason'];
+        const switchedAt =
+          typeof tr['switchedAt'] === 'string' && tr['switchedAt'].trim()
+            ? tr['switchedAt'].trim()
+            : undefined;
+        if (!fromBinding || !toBinding || !isRoleFailoverReason(reason) || !switchedAt) {
+          continue;
+        }
+        const error = typeof tr['error'] === 'string' ? tr['error'] : '';
+        const taskKey =
+          typeof tr['taskKey'] === 'string' && tr['taskKey'].trim()
+            ? tr['taskKey'].trim()
+            : undefined;
+        const rawAttemptsConsumed = tr['attemptsConsumed'];
+        const attemptsConsumed =
+          typeof rawAttemptsConsumed === 'number' &&
+          Number.isInteger(rawAttemptsConsumed) &&
+          rawAttemptsConsumed >= 0
+            ? rawAttemptsConsumed
+            : undefined;
+        transitions.push({
+          fromIndex,
+          toIndex,
+          fromBinding,
+          toBinding,
+          reason,
+          error,
+          ...(taskKey ? { taskKey } : {}),
+          ...(attemptsConsumed !== undefined ? { attemptsConsumed } : {}),
+          switchedAt,
+        });
+      }
+    }
+
+    const updatedAt =
+      typeof e['updatedAt'] === 'string' && e['updatedAt'].trim()
+        ? e['updatedAt'].trim()
+        : '';
+
+    out[roleId] = {
+      activeCandidateIndex: rawIdx,
+      activeBinding,
+      attemptedBindings,
+      transitions,
+      updatedAt,
+    };
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Layer 2 entity: independent concurrent workstream (`S-n`, preserving migrated `P-n` codes).
  */
@@ -876,6 +1022,7 @@ export interface WorkSession {
   readonly cwd: string;
   readonly worktree?: WorktreeInfo;
   readonly knowledgeRetrieval?: WorkSessionKnowledgeRetrievalSnapshot;
+  readonly roleFailoverState?: Readonly<Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>>>;
   readonly originSessionId?: string;
   readonly transcriptSessionId: string;
   readonly activePlanVersion: number | null;

@@ -137,11 +137,17 @@ export const TUI_EN = {
   'tui.mission.todosControls': '· Ctrl+O expand · Ctrl+B board',
   'tui.mission.todosControlsExpanded': '· Ctrl+O collapse · Ctrl+B board',
   'tui.mission.moreTodos': '… +{count} more steps (Ctrl+O expand · Ctrl+B board)',
+  'tui.mission.moreTodosOne': '… +{count} more step (Ctrl+O expand · Ctrl+B board)',
   'tui.mission.moreTodosFocused':
     '… {count} steps hidden (active/next shown · Ctrl+O expand · Ctrl+B board)',
+  'tui.mission.moreTodosFocusedOne':
+    '… {count} step hidden (active/next shown · Ctrl+O expand · Ctrl+B board)',
   'tui.mission.moreTodosViewport': '… +{count} more steps (viewport height · Ctrl+B board)',
+  'tui.mission.moreTodosViewportOne': '… +{count} more step (viewport height · Ctrl+B board)',
   'tui.mission.moreTodosViewportFocused':
     '… {count} steps hidden (viewport height · active/next shown · Ctrl+B board)',
+  'tui.mission.moreTodosViewportFocusedOne':
+    '… {count} step hidden (viewport height · active/next shown · Ctrl+B board)',
   'tui.mission.stuckHint':
     '⚠ Still running ({prefix} {dur}) · suspected stuck{reason} · Esc pause · Ctrl+X main',
   'tui.mission.runningHint': 'Running ({prefix} {dur}){detail} · Esc pause · Ctrl+X main',
@@ -882,10 +888,16 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.mission.todosControls': '· Ctrl+O 展开 · Ctrl+B 看板',
   'tui.mission.todosControlsExpanded': '· Ctrl+O 收起 · Ctrl+B 看板',
   'tui.mission.moreTodos': '… 另有 {count} 步（Ctrl+O 展开 · Ctrl+B 看板）',
+  'tui.mission.moreTodosOne': '… 另有 {count} 步（Ctrl+O 展开 · Ctrl+B 看板）',
   'tui.mission.moreTodosFocused':
     '… 已折叠 {count} 步（优先显示进行中/待办 · Ctrl+O 展开 · Ctrl+B 看板）',
+  'tui.mission.moreTodosFocusedOne':
+    '… 已折叠 {count} 步（优先显示进行中/待办 · Ctrl+O 展开 · Ctrl+B 看板）',
   'tui.mission.moreTodosViewport': '… 窗口高度受限另有 {count} 步（Ctrl+B 看板查看全部）',
+  'tui.mission.moreTodosViewportOne': '… 窗口高度受限另有 {count} 步（Ctrl+B 看板查看全部）',
   'tui.mission.moreTodosViewportFocused':
+    '… 窗口高度受限隐藏 {count} 步（已优先显示进行中/待办 · Ctrl+B 看板查看全部）',
+  'tui.mission.moreTodosViewportFocusedOne':
     '… 窗口高度受限隐藏 {count} 步（已优先显示进行中/待办 · Ctrl+B 看板查看全部）',
   'tui.mission.stuckHint':
     '⚠ 仍在运行 ({prefix} {dur}) · 疑似卡死{reason} · Esc 暂停 · Ctrl+X 回主会话',

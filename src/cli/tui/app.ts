@@ -10508,11 +10508,19 @@ export class OrcTuiController {
       seenAcpIds.add(entry.id);
       const disc = discoveredById.get(entry.id);
       const statusTag = disc ? disc.status : 'configured';
+      const cached = this.acpModelsCache.get(entry.id);
+      const modelHint =
+        cached && cached.availableModels.length > 0
+          ? `${cached.availableModels.length} models`
+          : cached?.currentModelId
+            ? `default: ${cached.currentModelId}`
+            : undefined;
       items.push({
         id: `acp:${entry.id}`,
         group: 'ACP',
         label: entry.id,
-        description: `${entry.name} · ${statusTag} · ${entry.command}`,
+        description: [entry.name, modelHint, statusTag, entry.command].filter(Boolean).join(' · '),
+        searchText: [disc?.acpCommand, disc?.resolvedCommand, entry.command].filter(Boolean).join(' '),
         ...(activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId === entry.id
           ? { badge: 'active' }
           : {}),
@@ -10528,7 +10536,8 @@ export class OrcTuiController {
         id: `connect:${disc.id}`,
         group: disc.status === 'ready' ? 'CONNECT' : 'BRIDGE',
         label: disc.id,
-        description: `${disc.name} · ${disc.status} (click to auto-sync & connect via ACP)`,
+        description: `${disc.name} · ${disc.status} (auto-sync & pick model+effort)`,
+        searchText: [disc.acpCommand, disc.resolvedCommand].filter(Boolean).join(' '),
         value: `connect:${disc.id}`,
       });
     }
@@ -10564,15 +10573,17 @@ export class OrcTuiController {
     }
 
     const subtitle = targetSubtaskKey
-      ? `Step 1/2 · Pick agent for ${targetSubtaskKey}`
-      : `Active: ${activeInfo.label} · Ctrl+L for models`;
+      ? `Step 1/3 · Pick agent for ${targetSubtaskKey}`
+      : `Active: ${activeInfo.label} · Enter chains model & effort`;
 
     const modal = new FuzzyPickerModal(
       targetSubtaskKey ? `Select Agent for ${targetSubtaskKey}` : 'Select Agent',
       items,
       (picked) => {
         this.closeOverlay();
-        void this.applyAgentSelection(picked.value, discoveredById, targetSubtaskKey);
+        void this.applyAgentSelection(picked.value, discoveredById, targetSubtaskKey, {
+          chainModelEffort: true,
+        });
       },
       () => this.closeOverlay(),
       () => this.tui.requestRender(),
@@ -10585,6 +10596,7 @@ export class OrcTuiController {
     value: string,
     discoveredById: ReadonlyMap<string, DiscoveredLocalAgent>,
     targetSubtaskKey?: string,
+    options?: { readonly chainModelEffort?: boolean },
   ): Promise<void> {
     if (value === '__save_preset__') {
       this.composer.editor.setText('$preset save ');
@@ -10608,6 +10620,8 @@ export class OrcTuiController {
       void this.openAgentPicker(targetSubtaskKey);
       return;
     }
+
+    const chainModelEffort = Boolean(options?.chainModelEffort);
 
     try {
       if (value.startsWith('preset:')) {
@@ -10647,28 +10661,97 @@ export class OrcTuiController {
           this.refreshUi();
           return;
         }
-        let binding: AgentBinding;
+        const existingTask = this.app.store.getSessionTaskByKey(
+          'work_session',
+          this.activeWorkSession.id,
+          targetSubtaskKey,
+        );
+        const existingEffort = existingTask?.binding?.reasoningEffort;
         if (value === 'builtin:native' || value === 'builtin:pi') {
           const kind = value.slice(8) as LlmHarnessKind;
           const activeProv = this.app.agents.getActiveProvider();
           if (!activeProv) {
             throw new Error('No active LLM provider configured. Run $provider first.');
           }
-          binding = {
+          if (chainModelEffort) {
+            this.openBuiltinModelAndEffortFlow({
+              engine: kind,
+              targetSubtaskKey,
+              stepOffset: 1,
+              onCancelModel: () => void this.openAgentPicker(targetSubtaskKey),
+            });
+            return;
+          }
+          const binding: AgentBinding = {
             harnessKind: kind,
             providerId: activeProv.id,
             model: activeProv.defaultModel,
           };
-        } else if (value.startsWith('connect:')) {
-          const id = value.slice(8);
-          const disc = discoveredById.get(id);
-          if (!disc) throw new Error(`Discovered ACP agent '${id}' not found.`);
-          this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: false });
-          binding = { harnessKind: 'acp', acpAgentId: id };
-        } else {
-          const id = value.slice(4);
-          binding = { harnessKind: 'acp', acpAgentId: id };
+          const updated = this.app.sessionTasks.assignTaskWorker(
+            this.activeWorkSession.id,
+            targetSubtaskKey,
+            binding,
+          );
+          this.feed.addNotice(
+            'ok',
+            `Assigned ${updated.key ?? updated.id} → ${formatBinding(updated.binding)}`,
+          );
+          this.refreshUi();
+          return;
         }
+        let acpId: string;
+        if (value.startsWith('connect:')) {
+          acpId = value.slice(8);
+          const disc = discoveredById.get(acpId);
+          if (!disc) throw new Error(`Discovered ACP agent '${acpId}' not found.`);
+          this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: false });
+        } else {
+          acpId = value.slice(4);
+        }
+        if (chainModelEffort) {
+          const currentModel =
+            existingTask?.binding?.harnessKind === 'acp' &&
+            existingTask.binding.acpAgentId === acpId
+              ? existingTask.binding.model
+              : undefined;
+          await this.openAcpModelAndEffortFlow({
+            acpId,
+            modelTitle: `Select Model for ${targetSubtaskKey} (acp:${acpId})`,
+            effortTitle: (modelDisplay) => `Select Effort for ${targetSubtaskKey} (${modelDisplay})`,
+            stepOffset: 1,
+            ...(currentModel ? { currentModel } : {}),
+            currentEffort: existingEffort ?? this.reasoningEffort,
+            ...(existingEffort ? { escEffort: existingEffort } : {}),
+            effortEscHint: existingEffort
+              ? `Esc keeps think:${existingEffort}`
+              : 'Esc uses default effort',
+            fallbackEffortOnLoadError: true,
+            onComplete: ({ model, effort }) => {
+              if (!this.activeWorkSession) return;
+              const binding: AgentBinding = {
+                harnessKind: 'acp',
+                acpAgentId: acpId,
+                ...(model ? { model } : {}),
+                ...(effort ? { reasoningEffort: effort } : {}),
+              };
+              const updated = this.app.sessionTasks.assignTaskWorker(
+                this.activeWorkSession.id,
+                targetSubtaskKey,
+                binding,
+              );
+              this.feed.addNotice(
+                'ok',
+                `Assigned ${updated.key ?? updated.id} → ${formatBinding(updated.binding)}`,
+              );
+              this.refreshUi();
+            },
+            onCancelModel: () => {
+              void this.openAgentPicker(targetSubtaskKey);
+            },
+          });
+          return;
+        }
+        const binding: AgentBinding = { harnessKind: 'acp', acpAgentId: acpId };
         const updated = this.app.sessionTasks.assignTaskWorker(
           this.activeWorkSession.id,
           targetSubtaskKey,
@@ -10697,6 +10780,26 @@ export class OrcTuiController {
             permissionMode: this.permissionMode,
           };
           this.bindingOverrideFromPreset = false;
+          this.syncActivePresetState();
+          void this.refreshWorkspaceAndDiagnostics();
+          if (chainModelEffort) {
+            this.refreshUi();
+            this.openBuiltinModelAndEffortFlow({
+              engine: kind,
+              stepOffset: 1,
+              modelEscHint: `Esc keeps ${activeProv.defaultModel}`,
+              onCancelModel: () => {
+                this.feed.addNotice(
+                  'ok',
+                  `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
+                  'Press Ctrl+L to choose another model from this provider.',
+                  { dedupKey: 'pref:agent' },
+                );
+                this.refreshUi();
+              },
+            });
+            return;
+          }
           this.feed.addNotice(
             'ok',
             `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
@@ -10713,39 +10816,106 @@ export class OrcTuiController {
             { dedupKey: 'pref:agent' },
           );
         }
-      } else if (value.startsWith('connect:')) {
-        const id = value.slice(8);
-        const disc = discoveredById.get(id);
-        if (!disc) throw new Error(`Discovered ACP agent '${id}' not found.`);
-        this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: true });
-        this.app.agents.setDefaultHarnessKind('acp');
+      } else if (value.startsWith('connect:') || value.startsWith('acp:')) {
+        const isConnect = value.startsWith('connect:');
+        const id = isConnect ? value.slice(8) : value.slice(4);
+        let discName: string | undefined;
+        if (isConnect) {
+          const disc = discoveredById.get(id);
+          if (!disc) throw new Error(`Discovered ACP agent '${id}' not found.`);
+          discName = disc.name;
+          this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: true });
+          this.app.agents.setDefaultHarnessKind('acp');
+        } else {
+          this.app.agents.updateHarnixSettings({ defaultKind: 'acp', acp: { defaultAgentId: id } });
+        }
+        const prevModel =
+          this.bindingOverride?.harnessKind === 'acp' && this.bindingOverride.acpAgentId === id
+            ? this.bindingOverride.model
+            : undefined;
         this.bindingOverride = {
           harnessKind: 'acp',
           acpAgentId: id,
+          ...(prevModel ? { model: prevModel } : {}),
           permissionMode: this.permissionMode,
         };
         this.bindingOverrideFromPreset = false;
-        this.feed.addNotice(
-          'ok',
-          `Synced & connected ACP agent → acp:${id} (${disc.name})`,
-          `Press Ctrl+L to pick models supported by ${id} (permission: ${this.permissionMode}).`,
-          { dedupKey: 'pref:agent' },
-        );
-      } else if (value.startsWith('acp:')) {
-        const id = value.slice(4);
-        this.app.agents.updateHarnixSettings({ defaultKind: 'acp', acp: { defaultAgentId: id } });
-        this.bindingOverride = {
-          harnessKind: 'acp',
-          acpAgentId: id,
-          permissionMode: this.permissionMode,
-        };
-        this.bindingOverrideFromPreset = false;
-        this.feed.addNotice(
-          'ok',
-          `Connected ACP agent → acp:${id}`,
-          `Press Ctrl+L to pick models supported by ${id}.`,
-          { dedupKey: 'pref:agent' },
-        );
+        this.syncActivePresetState();
+        void this.refreshWorkspaceAndDiagnostics();
+
+        if (chainModelEffort) {
+          const keptEffort = this.reasoningEffort;
+          this.refreshUi();
+          await this.openAcpModelAndEffortFlow({
+            acpId: id,
+            modelTitle: `Select Model (acp:${id})`,
+            effortTitle: (modelDisplay) => `Select Effort (${modelDisplay})`,
+            stepOffset: 1,
+            ...(prevModel ? { currentModel: prevModel } : {}),
+            currentEffort: keptEffort,
+            escEffort: keptEffort,
+            modelEscHint: 'Esc keeps default',
+            effortEscHint: `Esc keeps think:${keptEffort}`,
+            fallbackEffortOnLoadError: true,
+            onComplete: ({ model, effort, effortChosen }) => {
+              const finalEffort = effort ?? keptEffort;
+              if (effortChosen && effort) {
+                this.reasoningEffort = effort;
+                this.app.updateUiPreferences({ reasoningEffort: effort });
+                if (this.activeWorkSession && !this.attachedTask) {
+                  this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, effort);
+                }
+              }
+              this.bindingOverride = {
+                harnessKind: 'acp',
+                acpAgentId: id,
+                ...(model ? { model } : {}),
+                reasoningEffort: finalEffort,
+                permissionMode: this.permissionMode,
+              };
+              this.bindingOverrideFromPreset = false;
+              this.syncActivePresetState();
+              const prefix = isConnect ? `Synced & connected` : `Connected`;
+              const target = model ? `acp:${id}@${model}` : `acp:${id} default`;
+              const suffix = effortChosen
+                ? `· think:${finalEffort}`
+                : `(kept think:${keptEffort})`;
+              this.feed.addNotice('ok', `${prefix} → ${target} ${suffix}`, undefined, {
+                dedupKey: 'pref:agent',
+              });
+              this.refreshUi();
+            },
+            onCancelModel: () => {
+              const verb = isConnect
+                ? `Synced & connected ACP agent → acp:${id}${discName ? ` (${discName})` : ''}`
+                : `Connected ACP agent → acp:${id}`;
+              this.feed.addNotice(
+                'ok',
+                `${verb} (default model · kept think:${keptEffort})`,
+                `Press Ctrl+L to pick models supported by ${id}.`,
+                { dedupKey: 'pref:agent' },
+              );
+              this.refreshUi();
+            },
+          });
+          return;
+        }
+
+        if (isConnect) {
+          this.feed.addNotice(
+            'ok',
+            `Synced & connected ACP agent → acp:${id}${discName ? ` (${discName})` : ''}`,
+            `Press Ctrl+L to pick models supported by ${id} (permission: ${this.permissionMode}).`,
+            { dedupKey: 'pref:agent' },
+          );
+        } else {
+          this.feed.addNotice(
+            'ok',
+            `Connected ACP agent → acp:${id}`,
+            `Press Ctrl+L to pick models supported by ${id}.`,
+            { dedupKey: 'pref:agent' },
+          );
+        }
       }
       this.syncActivePresetState();
       void this.refreshWorkspaceAndDiagnostics();
@@ -10794,7 +10964,7 @@ export class OrcTuiController {
       undefined,
       options.currentEffort,
     );
-    this.openOverlay(modal, '80%');
+    this.openOverlay(modal, '84%');
   }
 
   private openPresetPicker(options?: { readonly onReturn?: () => void }): void {
@@ -11065,173 +11235,199 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
-  /**
-   * Dedicated Model selector (Ctrl+L / $model): strictly lists models for the
-   * currently active agent (either active Provider models for native/pi, or
-   * probed models advertised by the active ACP agent).
-   */
-  private async openModelPicker(
-    targetSubtaskKey?: string,
-    pickerOpts?: { readonly allProviders?: boolean; readonly forceRefresh?: boolean },
-  ): Promise<void> {
-    const activeInfo = this.resolveActiveBindingInfo();
+  private resolveAcpAdvertisedEfforts(
+    state: ResolvedAcpModelsState,
+    selectedModel?: string,
+  ):
+    | readonly {
+        readonly value: string;
+        readonly name?: string;
+        readonly description?: string;
+      }[]
+    | undefined {
+    const effectiveModelKey = selectedModel ?? state.currentModelId;
+    const perModelLevels = effectiveModelKey
+      ? state.modelThoughtLevels?.[effectiveModelKey]
+      : undefined;
+    if (perModelLevels && perModelLevels.length > 0) {
+      return perModelLevels.map((value) => {
+        const matched = state.thoughtLevel?.availableValues.find(
+          (o) => o.value.toLowerCase() === value.toLowerCase(),
+        );
+        return matched ?? { value };
+      });
+    }
+    if (
+      state.thoughtLevel?.availableValues &&
+      (!selectedModel || selectedModel === state.currentModelId)
+    ) {
+      return state.thoughtLevel.availableValues;
+    }
+    return undefined;
+  }
 
-    // Branch A: Active agent is an ACP coding agent -> instant local config/cache first, live ACP probe on demand
-    if (!targetSubtaskKey && activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId) {
-      const acpId = activeInfo.acpAgentId;
-      let state = pickerOpts?.forceRefresh ? undefined : this.acpModelsCache.get(acpId);
-      if (!state) {
-        if (pickerOpts?.forceRefresh) {
-          this.setBusy(true, `Probing live ACP models for ${acpId}`);
-        }
-        try {
-          state = await this.app.agents.listAcpModels(acpId, this.currentCwd(), {
-            forceLiveProbe: Boolean(pickerOpts?.forceRefresh),
-          });
-          this.acpModelsCache.set(acpId, state);
-          this.refreshUi();
-        } catch (err) {
-          this.feed.addNotice(
-            'warn',
-            `Could not load models for acp:${acpId}`,
-            `${err instanceof Error ? err.message : String(err)}\nYou can still specify a model directly via $model <modelId>, or switch agent with Ctrl+G.`,
-          );
-          this.refreshUi();
-          return;
-        } finally {
-          if (pickerOpts?.forceRefresh) {
-            this.setBusy(false);
-          }
-        }
+  private async openAcpModelAndEffortFlow(options: {
+    readonly acpId: string;
+    readonly modelTitle: string;
+    readonly effortTitle: (modelDisplay: string) => string;
+    readonly stepOffset: 0 | 1;
+    readonly currentModel?: string;
+    readonly currentEffort: ReasoningEffort;
+    readonly escEffort?: ReasoningEffort;
+    readonly modelEscHint?: string;
+    readonly effortEscHint: string;
+    readonly forceRefresh?: boolean;
+    readonly fallbackEffortOnLoadError?: boolean;
+    readonly onComplete: (result: {
+      readonly model?: string;
+      readonly effort?: ReasoningEffort;
+      readonly effortChosen: boolean;
+    }) => void;
+    readonly onCancelModel: () => void;
+  }): Promise<void> {
+    const { acpId, stepOffset } = options;
+    let state = options.forceRefresh ? undefined : this.acpModelsCache.get(acpId);
+    if (!state) {
+      if (options.forceRefresh) {
+        this.setBusy(true, `Probing live ACP models for ${acpId}`);
       }
-
-      const items: PickerItem<string>[] = [
-        {
-          id: '__acp_default__',
-          group: 'DEFAULT',
-          label: state.currentModelId ? `default (${state.currentModelId})` : 'default',
-          description: `Let acp:${acpId} use its own default model`,
-          ...(!activeInfo.model ? { badge: 'active' } : {}),
-          value: '__acp_default__',
-        },
-        ...state.availableModels.map((m) => ({
-          id: m.id,
-          group: 'MODEL',
-          label: m.id,
-          description: [m.name !== m.id ? m.name : '', m.description].filter(Boolean).join(' · ') || `acp:${acpId}`,
-          ...(activeInfo.model === m.id || (!activeInfo.model && state.currentModelId === m.id)
-            ? { badge: 'active' }
-            : {}),
-          value: m.id,
-        })),
-        {
-          id: '__refresh_acp_models__',
-          group: 'SYNC',
-          label: `↻ Probe live ACP process (${acpId})`,
-          description: 'Spawn live ACP probe & merge with local config (slower)',
-          value: '__refresh_acp_models__',
-        },
-      ];
-
-      const sourceLabel = state.detail ?? state.source;
-      const modal = new FuzzyPickerModal(
-        `Select Model (acp:${acpId})`,
-        items,
-        (picked) => {
-          this.closeOverlay();
-          if (picked.value === '__refresh_acp_models__') {
-            void this.openModelPicker(undefined, { forceRefresh: true });
-            return;
-          }
-          const isDefault = picked.value === '__acp_default__';
-          const selectedModel = isDefault ? undefined : picked.value;
-          const nextBinding: AgentBinding = {
-            harnessKind: 'acp',
-            acpAgentId: acpId,
-            ...(selectedModel ? { model: selectedModel } : {}),
-            permissionMode: this.permissionMode,
-          };
-          const modelDisplay = selectedModel ? `acp:${acpId}@${selectedModel}` : `acp:${acpId} default`;
-          const keptEffort = this.reasoningEffort;
-          const effectiveModelKey = selectedModel ?? state.currentModelId;
-          const perModelLevels = effectiveModelKey
-            ? state.modelThoughtLevels?.[effectiveModelKey]
-            : undefined;
-          const advertisedEfforts =
-            perModelLevels && perModelLevels.length > 0
-              ? perModelLevels.map((value) => {
-                  const matched = state.thoughtLevel?.availableValues.find(
-                    (o) => o.value.toLowerCase() === value.toLowerCase(),
-                  );
-                  return matched ?? { value };
-                })
-              : state.thoughtLevel?.availableValues &&
-                  (!selectedModel || selectedModel === state.currentModelId)
-                ? state.thoughtLevel.availableValues
-                : undefined;
+      try {
+        state = await this.app.agents.listAcpModels(acpId, this.currentCwd(), {
+          forceLiveProbe: Boolean(options.forceRefresh),
+        });
+        this.acpModelsCache.set(acpId, state);
+        this.refreshUi();
+      } catch (err) {
+        this.feed.addNotice(
+          'warn',
+          `Could not load models for acp:${acpId}`,
+          `${err instanceof Error ? err.message : String(err)}\nYou can still specify a model directly via $model <modelId>, or switch agent with Ctrl+G.`,
+        );
+        this.refreshUi();
+        if (options.fallbackEffortOnLoadError) {
           this.openEffortPicker({
-            title: `Select Effort (${modelDisplay})`,
-            subtitle: `Step 2/2 · Esc keeps think:${keptEffort}`,
-            currentEffort: keptEffort,
-            ...(advertisedEfforts ? { availableEfforts: advertisedEfforts } : {}),
+            title: options.effortTitle(`acp:${acpId} default`),
+            subtitle: `Step ${2 + stepOffset}/${2 + stepOffset} · ${options.effortEscHint}`,
+            currentEffort: options.currentEffort,
             onSelect: (effort) => {
-              this.reasoningEffort = effort;
-              this.app.updateUiPreferences({ reasoningEffort: effort });
-              this.bindingOverride = {
-                ...nextBinding,
-                reasoningEffort: effort,
-              };
-              this.bindingOverrideFromPreset = false;
-              if (this.activeWorkSession && !this.attachedTask) {
-                this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, effort);
-              }
-              this.syncActivePresetState();
-              this.feed.addNotice(
-                'ok',
-                isDefault
-                  ? `Model reset to acp:${acpId} default · think:${effort}`
-                  : `Active model → acp:${acpId}@${selectedModel} · think:${effort}`,
-                undefined,
-                { dedupKey: 'pref:model' },
-              );
-              this.refreshUi();
+              options.onComplete({ effort, effortChosen: true });
             },
             onCancel: () => {
-              this.bindingOverride = {
-                ...nextBinding,
-                reasoningEffort: keptEffort,
-              };
-              this.bindingOverrideFromPreset = false;
-              this.syncActivePresetState();
-              this.feed.addNotice(
-                'ok',
-                isDefault
-                  ? `Model reset to acp:${acpId} default (kept think:${keptEffort})`
-                  : `Active model → acp:${acpId}@${selectedModel} (kept think:${keptEffort})`,
-                undefined,
-                { dedupKey: 'pref:model' },
-              );
-              this.refreshUi();
+              options.onComplete({
+                ...(options.escEffort ? { effort: options.escEffort } : {}),
+                effortChosen: false,
+              });
             },
           });
-        },
-        () => this.closeOverlay(),
-        () => this.tui.requestRender(),
-        state.availableModels.length > 0
-          ? `Step 1/2 · ${state.availableModels.length} model(s) · ${sourceLabel}`
-          : 'Step 1/2 · No local or advertised model list found',
-      );
-      this.openOverlay(modal, '82%');
-      return;
+        } else {
+          options.onCancelModel();
+        }
+        return;
+      } finally {
+        if (options.forceRefresh) {
+          this.setBusy(false);
+        }
+      }
     }
 
-    // Branch B: Built-in LLM harness (native / pi) -> show active Provider models only
+    const items: PickerItem<string>[] = [
+      {
+        id: '__acp_default__',
+        group: 'DEFAULT',
+        label: state.currentModelId ? `default (${state.currentModelId})` : 'default',
+        description: `Let acp:${acpId} use its own default model`,
+        ...(!options.currentModel ? { badge: 'active' } : {}),
+        value: '__acp_default__',
+      },
+      ...state.availableModels.map((m) => ({
+        id: m.id,
+        group: 'MODEL',
+        label: m.id,
+        description:
+          [m.name !== m.id ? m.name : '', m.description].filter(Boolean).join(' · ') ||
+          `acp:${acpId}`,
+        ...(options.currentModel === m.id || (!options.currentModel && state.currentModelId === m.id)
+          ? { badge: 'active' }
+          : {}),
+        value: m.id,
+      })),
+      {
+        id: '__refresh_acp_models__',
+        group: 'SYNC',
+        label: `↻ Probe live ACP process (${acpId})`,
+        description: 'Spawn live ACP probe & merge with local config (slower)',
+        value: '__refresh_acp_models__',
+      },
+    ];
+
+    const sourceLabel = state.detail ?? state.source;
+    const stepPrefix = `Step ${1 + stepOffset}/${2 + stepOffset}`;
+    const baseSubtitle =
+      state.availableModels.length > 0
+        ? stepOffset === 0 && !options.modelEscHint
+          ? `${stepPrefix} · ${state.availableModels.length} model(s) · ${sourceLabel}`
+          : `${stepPrefix} · ${state.availableModels.length} model(s)`
+        : `${stepPrefix} · No local or advertised model list found`;
+    const subtitle = options.modelEscHint ? `${baseSubtitle} · ${options.modelEscHint}` : baseSubtitle;
+
+    const modal = new FuzzyPickerModal(
+      options.modelTitle,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        if (picked.value === '__refresh_acp_models__') {
+          void this.openAcpModelAndEffortFlow({ ...options, forceRefresh: true });
+          return;
+        }
+        const isDefault = picked.value === '__acp_default__';
+        const selectedModel = isDefault ? undefined : picked.value;
+        const modelDisplay = selectedModel ? `acp:${acpId}@${selectedModel}` : `acp:${acpId} default`;
+        const advertisedEfforts = this.resolveAcpAdvertisedEfforts(state, selectedModel);
+        this.openEffortPicker({
+          title: options.effortTitle(modelDisplay),
+          subtitle: `Step ${2 + stepOffset}/${2 + stepOffset} · ${options.effortEscHint}`,
+          currentEffort: options.currentEffort,
+          ...(advertisedEfforts ? { availableEfforts: advertisedEfforts } : {}),
+          onSelect: (effort) => {
+            options.onComplete({
+              ...(selectedModel ? { model: selectedModel } : {}),
+              effort,
+              effortChosen: true,
+            });
+          },
+          onCancel: () => {
+            options.onComplete({
+              ...(selectedModel ? { model: selectedModel } : {}),
+              ...(options.escEffort ? { effort: options.escEffort } : {}),
+              effortChosen: false,
+            });
+          },
+        });
+      },
+      () => {
+        this.closeOverlay();
+        options.onCancelModel();
+      },
+      () => this.tui.requestRender(),
+      subtitle,
+    );
+    this.openOverlay(modal, '82%');
+  }
+
+  private openBuiltinModelAndEffortFlow(options: {
+    readonly engine: LlmHarnessKind;
+    readonly targetSubtaskKey?: string;
+    readonly allProviders?: boolean;
+    readonly stepOffset: 0 | 1;
+    readonly modelEscHint?: string;
+    readonly onCancelModel?: () => void;
+  }): void {
+    const activeInfo = this.resolveActiveBindingInfo();
     const enabledProviders = this.app.agents.listProviders().filter((p) => p.enabled);
     const activeProvider = this.app.agents.getActiveProvider();
-    const engine: LlmHarnessKind =
-      activeInfo.harnessKind === 'pi' ? 'pi' : activeInfo.harnessKind === 'native' ? 'native' : this.llmHarnessKind;
+    const { engine, targetSubtaskKey, stepOffset } = options;
 
-    const providersToShow = pickerOpts?.allProviders
+    const providersToShow = options.allProviders
       ? enabledProviders
       : activeProvider
         ? [activeProvider]
@@ -11246,12 +11442,8 @@ export class OrcTuiController {
         const metaTags: string[] = [];
         if (meta?.contextWindow) metaTags.push(`${formatTokenCount(meta.contextWindow)} ctx`);
         if (meta?.reasoning) metaTags.push('reasoning');
-        const label = pickerOpts?.allProviders ? `${p.id} / ${m}` : m;
-        const descParts = [
-          p.id,
-          ...metaTags,
-          ...(m === p.defaultModel ? ['default'] : []),
-        ];
+        const label = options.allProviders ? `${p.id} / ${m}` : m;
+        const descParts = [p.id, ...metaTags, ...(m === p.defaultModel ? ['default'] : [])];
         items.push({
           id: `${engine}:${p.id}@${m}`,
           group: 'MODEL',
@@ -11263,7 +11455,7 @@ export class OrcTuiController {
       }
     }
 
-    if (!targetSubtaskKey && !pickerOpts?.allProviders && enabledProviders.length > 1) {
+    if (!targetSubtaskKey && !options.allProviders && enabledProviders.length > 1) {
       items.push({
         id: '__show_all_providers__',
         group: 'MORE',
@@ -11283,11 +11475,15 @@ export class OrcTuiController {
       return;
     }
 
-    const scopeSubtitle = pickerOpts?.allProviders
-      ? `Step 1/2 · All ${enabledProviders.length} providers · ${engine}`
+    const stepPrefix = `Step ${1 + stepOffset}/${2 + stepOffset}`;
+    const baseSubtitle = options.allProviders
+      ? `${stepPrefix} · All ${enabledProviders.length} providers · ${engine}`
       : activeProvider
-        ? `Step 1/2 · Provider: ${activeProvider.id} · ${engine}`
-        : `Step 1/2 · Engine: ${engine}`;
+        ? `${stepPrefix} · Provider: ${activeProvider.id} · ${engine}`
+        : `${stepPrefix} · Engine: ${engine}`;
+    const scopeSubtitle = options.modelEscHint
+      ? `${baseSubtitle} · ${options.modelEscHint}`
+      : baseSubtitle;
 
     const modal = new FuzzyPickerModal(
       targetSubtaskKey ? `Select Model for ${targetSubtaskKey}` : 'Select Model',
@@ -11295,14 +11491,18 @@ export class OrcTuiController {
       (picked) => {
         this.closeOverlay();
         if (picked.value === '__show_all_providers__') {
-          void this.openModelPicker(targetSubtaskKey, { allProviders: true });
+          this.openBuiltinModelAndEffortFlow({ ...options, allProviders: true });
           return;
         }
         try {
           const parsed = parseBindingSpec(picked.value, { permissionMode: this.permissionMode });
           const targetTask =
             targetSubtaskKey && this.activeWorkSession
-              ? this.app.store.getSessionTaskByKey('work_session', this.activeWorkSession.id, targetSubtaskKey)
+              ? this.app.store.getSessionTaskByKey(
+                  'work_session',
+                  this.activeWorkSession.id,
+                  targetSubtaskKey,
+                )
               : undefined;
           const keptEffort: ReasoningEffort =
             targetSubtaskKey && targetTask?.binding?.reasoningEffort
@@ -11378,7 +11578,7 @@ export class OrcTuiController {
             title: targetSubtaskKey
               ? `Select Effort for ${targetSubtaskKey} (${label})`
               : `Select Effort (${label})`,
-            subtitle: `Step 2/2 · Esc keeps think:${keptEffort}`,
+            subtitle: `Step ${2 + stepOffset}/${2 + stepOffset} · Esc keeps think:${keptEffort}`,
             currentEffort: keptEffort,
             ...(advertisedEfforts ? { availableEfforts: advertisedEfforts } : {}),
             onSelect: (effort) => applyModelAndEffort(effort),
@@ -11389,11 +11589,91 @@ export class OrcTuiController {
           this.refreshUi();
         }
       },
-      () => this.closeOverlay(),
+      () => {
+        this.closeOverlay();
+        options.onCancelModel?.();
+      },
       () => this.tui.requestRender(),
       scopeSubtitle,
     );
     this.openOverlay(modal, '82%');
+  }
+
+  /**
+   * Dedicated Model selector (Ctrl+L / $model): strictly lists models for the
+   * currently active agent (either active Provider models for native/pi, or
+   * probed models advertised by the active ACP agent).
+   */
+  private async openModelPicker(
+    targetSubtaskKey?: string,
+    pickerOpts?: { readonly allProviders?: boolean; readonly forceRefresh?: boolean },
+  ): Promise<void> {
+    const activeInfo = this.resolveActiveBindingInfo();
+
+    // Branch A: Active agent is an ACP coding agent -> instant local config/cache first, live ACP probe on demand
+    if (!targetSubtaskKey && activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId) {
+      const acpId = activeInfo.acpAgentId;
+      const keptEffort = this.reasoningEffort;
+      await this.openAcpModelAndEffortFlow({
+        acpId,
+        modelTitle: `Select Model (acp:${acpId})`,
+        effortTitle: (modelDisplay) => `Select Effort (${modelDisplay})`,
+        stepOffset: 0,
+        ...(activeInfo.model ? { currentModel: activeInfo.model } : {}),
+        currentEffort: keptEffort,
+        escEffort: keptEffort,
+        effortEscHint: `Esc keeps think:${keptEffort}`,
+        ...(pickerOpts?.forceRefresh ? { forceRefresh: true } : {}),
+        onComplete: ({ model, effort, effortChosen }) => {
+          const finalEffort = effort ?? keptEffort;
+          if (effortChosen && effort) {
+            this.reasoningEffort = effort;
+            this.app.updateUiPreferences({ reasoningEffort: effort });
+            if (this.activeWorkSession && !this.attachedTask) {
+              this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, effort);
+            }
+          }
+          this.bindingOverride = {
+            harnessKind: 'acp',
+            acpAgentId: acpId,
+            ...(model ? { model } : {}),
+            reasoningEffort: finalEffort,
+            permissionMode: this.permissionMode,
+          };
+          this.bindingOverrideFromPreset = false;
+          this.syncActivePresetState();
+          this.feed.addNotice(
+            'ok',
+            effortChosen
+              ? model
+                ? `Active model → acp:${acpId}@${model} · think:${finalEffort}`
+                : `Model reset to acp:${acpId} default · think:${finalEffort}`
+              : model
+                ? `Active model → acp:${acpId}@${model} (kept think:${keptEffort})`
+                : `Model reset to acp:${acpId} default (kept think:${keptEffort})`,
+            undefined,
+            { dedupKey: 'pref:model' },
+          );
+          this.refreshUi();
+        },
+        onCancelModel: () => {},
+      });
+      return;
+    }
+
+    // Branch B: Built-in LLM harness (native / pi) -> show active Provider models only
+    const engine: LlmHarnessKind =
+      activeInfo.harnessKind === 'pi'
+        ? 'pi'
+        : activeInfo.harnessKind === 'native'
+          ? 'native'
+          : this.llmHarnessKind;
+    this.openBuiltinModelAndEffortFlow({
+      engine,
+      ...(targetSubtaskKey ? { targetSubtaskKey } : {}),
+      ...(pickerOpts?.allProviders ? { allProviders: true } : {}),
+      stepOffset: 0,
+    });
   }
 
   private async openProviderHub(options?: { readonly onReturn?: () => void }): Promise<void> {
@@ -11628,9 +11908,25 @@ export class OrcTuiController {
   private buildCandidateBindingItems(options: {
     readonly includeInherit?: boolean;
     readonly currentBinding?: AgentBinding;
-  } = {}): PickerItem<{ readonly kind: 'inherit' } | { readonly kind: 'binding'; readonly binding: AgentBinding }>[] {
+  } = {}): PickerItem<
+    | { readonly kind: 'inherit' }
+    | { readonly kind: 'preset'; readonly binding: AgentBinding }
+    | { readonly kind: 'binding'; readonly binding: AgentBinding }
+    | {
+        readonly kind: 'acp';
+        readonly acpAgentId: string;
+        readonly connectDiscovered?: DiscoveredLocalAgent;
+      }
+  >[] {
     const items: PickerItem<
-      { readonly kind: 'inherit' } | { readonly kind: 'binding'; readonly binding: AgentBinding }
+      | { readonly kind: 'inherit' }
+      | { readonly kind: 'preset'; readonly binding: AgentBinding }
+      | { readonly kind: 'binding'; readonly binding: AgentBinding }
+      | {
+          readonly kind: 'acp';
+          readonly acpAgentId: string;
+          readonly connectDiscovered?: DiscoveredLocalAgent;
+        }
     >[] = [];
 
     // Saved Agent + Model + Effort presets pinned at very top for one-click role/council binding
@@ -11655,7 +11951,7 @@ export class OrcTuiController {
         label: preset.label ? `${preset.id} (${preset.label})` : preset.id,
         description: [formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
         ...(isCurrent ? { badge: 'active' } : {}),
-        value: { kind: 'binding', binding },
+        value: { kind: 'preset', binding },
       });
     }
 
@@ -11675,12 +11971,22 @@ export class OrcTuiController {
       for (const model of models) {
         for (const kind of ['native', 'pi'] as const) {
           const binding: AgentBinding = { harnessKind: kind, providerId: p.id, model };
+          const isCurrent = Boolean(
+            options.currentBinding?.harnessKind === kind &&
+              options.currentBinding.providerId === p.id &&
+              options.currentBinding.model === model,
+          );
+          const badge = isCurrent
+            ? 'active'
+            : model === p.defaultModel && kind === 'native'
+              ? 'default'
+              : undefined;
           items.push({
             id: `${kind}:${p.id}@${model}`,
             group: kind.toUpperCase(),
             label: `${kind}:${p.id}@${model}`,
-            description: `${p.name} (${p.kind})`,
-            ...(model === p.defaultModel && kind === 'native' ? { badge: 'default' } : {}),
+            description: `${p.name} (${p.kind}) · pick effort`,
+            ...(badge ? { badge } : {}),
             value: { kind: 'binding', binding },
           });
         }
@@ -11688,17 +11994,160 @@ export class OrcTuiController {
     }
 
     const settings = this.app.agents.getHarnixSettings();
+    const discoveredById = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
+    const seenAcpIds = new Set<string>();
     for (const acp of Object.values(settings.acp.agents).filter((a) => a.enabled)) {
-      const binding: AgentBinding = { harnessKind: 'acp', acpAgentId: acp.id };
+      seenAcpIds.add(acp.id);
+      const disc = discoveredById.get(acp.id);
+      const cached = this.acpModelsCache.get(acp.id);
+      const modelHint =
+        cached && cached.availableModels.length > 0
+          ? `${cached.availableModels.length} models`
+          : cached?.currentModelId
+            ? `default: ${cached.currentModelId}`
+            : undefined;
+      const isCurrent = Boolean(
+        options.currentBinding?.harnessKind === 'acp' &&
+          options.currentBinding.acpAgentId === acp.id,
+      );
       items.push({
         id: `acp:${acp.id}`,
         group: 'ACP',
         label: `acp:${acp.id}`,
-        description: `${acp.name} (${acp.command})`,
-        value: { kind: 'binding', binding },
+        description: [acp.name, modelHint, `(${acp.command})`, 'pick model+effort']
+          .filter(Boolean)
+          .join(' · '),
+        searchText: [disc?.acpCommand, disc?.resolvedCommand, acp.command].filter(Boolean).join(' '),
+        ...(isCurrent ? { badge: 'active' } : {}),
+        value: { kind: 'acp', acpAgentId: acp.id },
+      });
+    }
+
+    for (const disc of this.discoveredAcpAgents) {
+      if (disc.status === 'not_found' || seenAcpIds.has(disc.id)) continue;
+      seenAcpIds.add(disc.id);
+      items.push({
+        id: `connect:${disc.id}`,
+        group: disc.status === 'ready' ? 'CONNECT' : 'BRIDGE',
+        label: `acp:${disc.id}`,
+        description: `${disc.name} · ${disc.status} · auto-sync & pick model+effort`,
+        searchText: [disc.acpCommand, disc.resolvedCommand].filter(Boolean).join(' '),
+        value: { kind: 'acp', acpAgentId: disc.id, connectDiscovered: disc },
       });
     }
     return items;
+  }
+
+  private resolveCandidateBindingSelection(
+    choice:
+      | { readonly kind: 'inherit' }
+      | { readonly kind: 'preset'; readonly binding: AgentBinding }
+      | { readonly kind: 'binding'; readonly binding: AgentBinding }
+      | {
+          readonly kind: 'acp';
+          readonly acpAgentId: string;
+          readonly connectDiscovered?: DiscoveredLocalAgent;
+        },
+    options: {
+      readonly targetLabel: string;
+      readonly currentBinding?: AgentBinding;
+      readonly onResolve: (binding: AgentBinding | null) => void;
+      readonly onBack: () => void;
+    },
+  ): void {
+    if (choice.kind === 'inherit') {
+      options.onResolve(null);
+      return;
+    }
+    if (choice.kind === 'preset') {
+      options.onResolve(choice.binding);
+      return;
+    }
+    if (choice.kind === 'binding') {
+      const existingEffort = options.currentBinding?.reasoningEffort;
+      const currentEffort = existingEffort ?? this.reasoningEffort;
+      const label = `${choice.binding.providerId ?? choice.binding.harnessKind}@${choice.binding.model ?? 'default'}`;
+      const modelMeta =
+        choice.binding.providerId && choice.binding.model
+          ? this.app.agents.getModelMetadata(choice.binding.providerId, choice.binding.model)
+          : undefined;
+      const advertisedEfforts =
+        modelMeta?.reasoningEfforts && modelMeta.reasoningEfforts.length > 0
+          ? modelMeta.reasoningEfforts.map((value) => ({ value }))
+          : undefined;
+      this.openEffortPicker({
+        title: `Select Effort for ${options.targetLabel} (${label})`,
+        subtitle: existingEffort
+          ? `Step 2/2 · Esc keeps think:${existingEffort}`
+          : 'Step 2/2 · Esc uses default effort',
+        currentEffort,
+        ...(advertisedEfforts ? { availableEfforts: advertisedEfforts } : {}),
+        onSelect: (effort) => {
+          options.onResolve({ ...choice.binding, reasoningEffort: effort });
+        },
+        onCancel: () => {
+          options.onResolve(
+            existingEffort
+              ? { ...choice.binding, reasoningEffort: existingEffort }
+              : choice.binding,
+          );
+        },
+      });
+      return;
+    }
+
+    // ACP agent -> auto-sync if newly discovered, then chain Model -> Effort
+    try {
+      if (choice.connectDiscovered) {
+        this.app.agents.syncDiscoveredAcpAgent(choice.connectDiscovered, { setAsDefault: false });
+      }
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+      options.onBack();
+      return;
+    }
+
+    const currentModel =
+      options.currentBinding?.harnessKind === 'acp' &&
+      options.currentBinding.acpAgentId === choice.acpAgentId
+        ? options.currentBinding.model
+        : undefined;
+    const existingEffort = options.currentBinding?.reasoningEffort;
+    const currentEffort = existingEffort ?? this.reasoningEffort;
+    void this.openAcpModelAndEffortFlow({
+      acpId: choice.acpAgentId,
+      modelTitle: `Select Model for ${options.targetLabel} (acp:${choice.acpAgentId})`,
+      effortTitle: (modelDisplay) => `Select Effort for ${options.targetLabel} (${modelDisplay})`,
+      stepOffset: 1,
+      ...(currentModel ? { currentModel } : {}),
+      currentEffort,
+      ...(existingEffort ? { escEffort: existingEffort } : {}),
+      effortEscHint: existingEffort
+        ? `Esc keeps think:${existingEffort}`
+        : 'Esc uses default effort',
+      fallbackEffortOnLoadError: true,
+      onComplete: ({ model, effort }) => {
+        options.onResolve({
+          harnessKind: 'acp',
+          acpAgentId: choice.acpAgentId,
+          ...(model ? { model } : {}),
+          ...(effort ? { reasoningEffort: effort } : {}),
+        });
+      },
+      onCancelModel: () => {
+        options.onBack();
+      },
+    });
+  }
+
+  private formatRoleCandidateChain(
+    view: ReturnType<OrcApp['roles']['getRoleView']>,
+  ): string {
+    if (view.configuredFallbacks.length === 0) {
+      return view.effectiveLabel;
+    }
+    return `${view.effectiveLabel} -> ${view.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`;
   }
 
   private openRoleStudioPicker(options?: { readonly onReturn?: () => void }): void {
@@ -11707,23 +12156,28 @@ export class OrcTuiController {
       id: r.id,
       group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
       label: `@${r.id} (${r.spec.name} · ${r.spec.titleZh})`,
-      description: `${r.effectiveLabel} — ${r.spec.summary}`,
-      badge: r.inherited ? 'inherit' : 'custom',
+      description: `${this.formatRoleCandidateChain(r)} — ${r.spec.summary}`,
+      badge:
+        r.configuredFallbacks.length > 0
+          ? `${r.inherited ? 'inherit' : 'custom'}+${r.configuredFallbacks.length}`
+          : r.inherited
+            ? 'inherit'
+            : 'custom',
       value: r.id,
     }));
 
     const modal = new FuzzyPickerModal(
-      'Specialist Roles & Council (harness+model)',
+      'Specialist Roles & Council (harness+model + fallbacks)',
       items,
       (picked) => {
         this.closeOverlay();
-        const childReturn = options?.onReturn
-          ? { onReturn: () => this.openRoleStudioPicker(options) }
-          : undefined;
+        const childReturn = {
+          onReturn: () => this.openRoleStudioPicker(options),
+        };
         if (picked.value === 'council') {
           this.openCouncilManagerPicker(childReturn);
         } else if (isSingleBindingRoleId(picked.value)) {
-          this.openRoleBindingPicker(picked.value, childReturn);
+          this.openRoleCandidateManagerPicker(picked.value, childReturn);
         }
       },
       () => {
@@ -11734,7 +12188,224 @@ export class OrcTuiController {
         }
       },
       () => this.tui.requestRender(),
-      'Select a role to bind harness+model or manage Council seats',
+      'Select a role to manage primary + fallback candidates or Council seats',
+    );
+    this.openOverlay(modal, '88%');
+  }
+
+  private openRoleCandidateManagerPicker(
+    roleId: SingleBindingRoleId,
+    options?: { readonly onReturn?: () => void },
+  ): void {
+    const view = this.app.roles.getRoleView(roleId, this.domain);
+    const spec = view.spec;
+    const fallbacks = view.configuredFallbacks;
+    type RoleManagerChoice =
+      | { readonly action: 'set_primary' }
+      | { readonly action: 'reset_inherit' }
+      | { readonly action: 'add_fallback' }
+      | { readonly action: 'move_up'; readonly index: number }
+      | { readonly action: 'move_down'; readonly index: number }
+      | { readonly action: 'remove_fallback'; readonly index: number }
+      | { readonly action: 'clear_fallbacks' }
+      | { readonly action: 'show' };
+
+    const items: PickerItem<RoleManagerChoice>[] = [
+      {
+        id: 'set_primary',
+        group: 'PRIMARY',
+        label: `Set Primary Binding (current: ${view.effectiveLabel})`,
+        description: 'Choose primary harness+model or saved preset (keeps existing fallbacks)',
+        value: { action: 'set_primary' },
+      },
+      ...(!view.inherited || fallbacks.length > 0
+        ? [
+            {
+              id: 'reset_inherit',
+              group: 'PRIMARY',
+              label: `Reset @${roleId} to inherit default`,
+              description: 'Clears primary binding and all configured fallbacks',
+              value: { action: 'reset_inherit' as const },
+            },
+          ]
+        : []),
+      {
+        id: 'add_fallback',
+        group: 'FALLBACKS',
+        label: `Add Ordered Fallback Candidate (${fallbacks.length} configured)`,
+        description: 'Append a backup harness+model used automatically on quota/error failover',
+        value: { action: 'add_fallback' },
+      },
+      ...fallbacks.flatMap((fb, idx): PickerItem<RoleManagerChoice>[] => {
+        const fbLabel = formatBinding(fb);
+        const rowItems: PickerItem<RoleManagerChoice>[] = [];
+        if (idx > 0) {
+          rowItems.push({
+            id: `up:${idx}`,
+            group: `FALLBACK #${idx + 1}`,
+            label: `↑ Move up: ${fbLabel}`,
+            description: `Promote fallback #${idx + 1} to #${idx}`,
+            value: { action: 'move_up', index: idx },
+          });
+        }
+        if (idx < fallbacks.length - 1) {
+          rowItems.push({
+            id: `down:${idx}`,
+            group: `FALLBACK #${idx + 1}`,
+            label: `↓ Move down: ${fbLabel}`,
+            description: `Demote fallback #${idx + 1} to #${idx + 2}`,
+            value: { action: 'move_down', index: idx },
+          });
+        }
+        rowItems.push({
+          id: `rm:${idx}`,
+          group: `FALLBACK #${idx + 1}`,
+          label: `× Remove fallback #${idx + 1}: ${fbLabel}`,
+          description: 'Remove this backup candidate from the role failover chain',
+          value: { action: 'remove_fallback', index: idx },
+        });
+        return rowItems;
+      }),
+      ...(fallbacks.length > 0
+        ? [
+            {
+              id: 'clear_fallbacks',
+              group: 'FALLBACKS',
+              label: `Clear all ${fallbacks.length} fallback(s)`,
+              description: 'Keep primary binding and remove all backup candidates',
+              value: { action: 'clear_fallbacks' as const },
+            },
+          ]
+        : []),
+      {
+        id: 'show',
+        group: 'INFO',
+        label: `Show @${roleId} candidate chain summary`,
+        description: this.formatRoleCandidateChain(view),
+        value: { action: 'show' },
+      },
+    ];
+
+    const modal = new FuzzyPickerModal(
+      `@${roleId} (${spec.name} · ${spec.titleZh}) — Primary & Fallbacks`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        const reopenSelf = (): void => {
+          this.openRoleCandidateManagerPicker(roleId, options);
+        };
+        if (picked.value.action === 'show') {
+          this.renderRoleOverviewNotice(roleId);
+          this.refreshUi();
+          return;
+        }
+        if (picked.value.action === 'set_primary') {
+          this.openRoleBindingPicker(roleId, { onReturn: reopenSelf });
+          return;
+        }
+        if (picked.value.action === 'reset_inherit') {
+          try {
+            const updated = this.app.roles.setRoleBinding(roleId, null, { domain: this.domain });
+            this.feed.addNotice('ok', `Reset @${roleId} → ${updated.effectiveLabel}`);
+          } catch (err) {
+            this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+          }
+          this.refreshUi();
+          reopenSelf();
+          return;
+        }
+        if (picked.value.action === 'add_fallback') {
+          const candidates = this.buildCandidateBindingItems({ includeInherit: false });
+          const subModal = new FuzzyPickerModal(
+            `Add Fallback Candidate for @${roleId}`,
+            candidates,
+            (choice) => {
+              this.closeOverlay();
+              if (choice.value.kind === 'binding') {
+                try {
+                  const updated = this.app.roles.addRoleFallback(roleId, choice.value.binding, {
+                    domain: this.domain,
+                  });
+                  this.feed.addNotice(
+                    'ok',
+                    `Added fallback to @${roleId} → ${this.formatRoleCandidateChain(updated)}`,
+                  );
+                } catch (err) {
+                  this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+                }
+                this.refreshUi();
+              }
+              reopenSelf();
+            },
+            reopenSelf,
+            () => this.tui.requestRender(),
+            'Pick a backup preset or harness+model candidate',
+          );
+          this.openOverlay(subModal, '86%');
+          return;
+        }
+        if (picked.value.action === 'move_up' || picked.value.action === 'move_down') {
+          const idx = picked.value.index;
+          const targetIdx = picked.value.action === 'move_up' ? idx - 1 : idx + 1;
+          if (idx >= 0 && targetIdx >= 0 && idx < fallbacks.length && targetIdx < fallbacks.length) {
+            const reordered = [...fallbacks];
+            const tmp = reordered[idx]!;
+            reordered[idx] = reordered[targetIdx]!;
+            reordered[targetIdx] = tmp;
+            try {
+              const updated = this.app.roles.setRoleFallbacks(roleId, reordered, {
+                domain: this.domain,
+              });
+              this.feed.addNotice(
+                'ok',
+                `Reordered @${roleId} fallbacks → ${this.formatRoleCandidateChain(updated)}`,
+              );
+            } catch (err) {
+              this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+            }
+          }
+          this.refreshUi();
+          reopenSelf();
+          return;
+        }
+        if (picked.value.action === 'remove_fallback') {
+          try {
+            const res = this.app.roles.removeRoleFallback(roleId, picked.value.index, {
+              domain: this.domain,
+            });
+            this.feed.addNotice(
+              res.removed ? 'ok' : 'warn',
+              res.removed
+                ? `Removed fallback from @${roleId} → ${this.formatRoleCandidateChain(res.view)}`
+                : `Fallback #${picked.value.index + 1} not found.`,
+            );
+          } catch (err) {
+            this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+          }
+          this.refreshUi();
+          reopenSelf();
+          return;
+        }
+        if (picked.value.action === 'clear_fallbacks') {
+          try {
+            const updated = this.app.roles.clearRoleFallbacks(roleId, { domain: this.domain });
+            this.feed.addNotice('ok', `Cleared fallbacks on @${roleId} → ${updated.effectiveLabel}`);
+          } catch (err) {
+            this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+          }
+          this.refreshUi();
+          reopenSelf();
+        }
+      },
+      () => {
+        if (options?.onReturn) {
+          options.onReturn();
+        } else {
+          this.closeOverlay();
+        }
+      },
+      () => this.tui.requestRender(),
+      'Configure primary binding, add/reorder/remove ordered fallbacks',
     );
     this.openOverlay(modal, '88%');
   }
@@ -11749,26 +12420,38 @@ export class OrcTuiController {
       includeInherit: true,
       ...(currentBinding ? { currentBinding } : {}),
     });
+    const subtitle = currentBinding
+      ? `Now: ${formatBinding(currentBinding)} · Agent → model+effort`
+      : 'Preset = 1-click · Agent → model+effort';
     const modal = new FuzzyPickerModal(
       `Bind @${roleId} (${spec.name} · ${spec.titleZh})`,
       items,
       (picked) => {
         this.closeOverlay();
-        try {
-          if (picked.value.kind === 'inherit') {
-            const view = this.app.roles.resetRole(roleId, this.domain);
-            this.feed.addNotice('ok', `Reset @${roleId} → ${view.effectiveLabel}`);
-          } else {
-            const view = this.app.roles.setRoleBinding(roleId, picked.value.binding, {
-              domain: this.domain,
-            });
-            this.feed.addNotice('ok', `Bound @${roleId} → ${view.effectiveLabel}`);
-          }
-        } catch (err) {
-          this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
-        }
-        this.refreshUi();
-        options?.onReturn?.();
+        this.resolveCandidateBindingSelection(picked.value, {
+          targetLabel: `@${roleId}`,
+          ...(currentBinding ? { currentBinding } : {}),
+          onResolve: (resolvedBinding) => {
+            try {
+              if (resolvedBinding === null) {
+                const view = this.app.roles.resetRole(roleId, this.domain);
+                this.feed.addNotice('ok', `Reset @${roleId} → ${view.effectiveLabel}`);
+              } else {
+                const view = this.app.roles.setRoleBinding(roleId, resolvedBinding, {
+                  domain: this.domain,
+                });
+                this.feed.addNotice('ok', `Bound @${roleId} → ${view.effectiveLabel}`);
+              }
+            } catch (err) {
+              this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+            }
+            this.refreshUi();
+            options?.onReturn?.();
+          },
+          onBack: () => {
+            this.openRoleBindingPicker(roleId, options);
+          },
+        });
       },
       () => {
         if (options?.onReturn) {
@@ -11778,7 +12461,7 @@ export class OrcTuiController {
         }
       },
       () => this.tui.requestRender(),
-      'Pick a saved preset or harness+model combination (or inherit)',
+      subtitle,
     );
     this.openOverlay(modal, '86%');
   }
@@ -11843,31 +12526,95 @@ export class OrcTuiController {
           return;
         }
         if (picked.value.action === 'set_master') {
-          const candidates = this.buildCandidateBindingItems({
-            includeInherit: true,
-            ...(council.masterBinding ? { currentBinding: council.masterBinding } : {}),
-          });
+          const openSetMaster = (): void => {
+            const candidates = this.buildCandidateBindingItems({
+              includeInherit: true,
+              ...(council.masterBinding ? { currentBinding: council.masterBinding } : {}),
+            });
+            const subModal = new FuzzyPickerModal(
+              'Select Council Master (harness+model)',
+              candidates,
+              (choice) => {
+                this.closeOverlay();
+                this.resolveCandidateBindingSelection(choice.value, {
+                  targetLabel: 'Council Master',
+                  ...(council.masterBinding ? { currentBinding: council.masterBinding } : {}),
+                  onResolve: (resolvedBinding) => {
+                    try {
+                      const updated = this.app.roles.setCouncilMaster(resolvedBinding, {
+                        domain: this.domain,
+                      });
+                      this.feed.addNotice(
+                        'ok',
+                        `Council master → ${updated.council?.effectiveMasterLabel ?? 'default'}`,
+                      );
+                    } catch (err) {
+                      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+                    }
+                    this.refreshUi();
+                    if (options?.onReturn) {
+                      this.openCouncilManagerPicker(options);
+                    }
+                  },
+                  onBack: openSetMaster,
+                });
+              },
+              () => {
+                if (options?.onReturn) {
+                  this.openCouncilManagerPicker(options);
+                } else {
+                  this.closeOverlay();
+                }
+              },
+              () => this.tui.requestRender(),
+              `Current: ${council.effectiveMasterLabel} · Preset = 1-click, Agent → model & effort`,
+            );
+            this.openOverlay(subModal, '86%');
+          };
+          openSetMaster();
+          return;
+        }
+        // add_seat
+        const openAddSeat = (): void => {
+          const candidates = this.buildCandidateBindingItems({ includeInherit: false });
           const subModal = new FuzzyPickerModal(
-            'Select Council Master (harness+model)',
+            `Add Councillor Seat to '${council.activePreset}'`,
             candidates,
             (choice) => {
               this.closeOverlay();
-              try {
-                const updated = this.app.roles.setCouncilMaster(
-                  choice.value.kind === 'inherit' ? null : choice.value.binding,
-                  { domain: this.domain },
-                );
-                this.feed.addNotice(
-                  'ok',
-                  `Council master → ${updated.council?.effectiveMasterLabel ?? 'default'}`,
-                );
-              } catch (err) {
-                this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
-              }
-              this.refreshUi();
-              if (options?.onReturn) {
-                this.openCouncilManagerPicker(options);
-              }
+              this.resolveCandidateBindingSelection(choice.value, {
+                targetLabel: `Council Seat`,
+                onResolve: (resolvedBinding) => {
+                  if (!resolvedBinding) {
+                    if (options?.onReturn) {
+                      this.openCouncilManagerPicker(options);
+                    }
+                    return;
+                  }
+                  try {
+                    const existingNames = new Set(council.seats.map((s) => s.name.toLowerCase()));
+                    const defaults = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
+                    let seatName = defaults.find((n) => !existingNames.has(n));
+                    if (!seatName) {
+                      seatName = `seat${council.seats.length + 1}`;
+                    }
+                    this.app.roles.setCouncilSeat(seatName, resolvedBinding, {
+                      domain: this.domain,
+                    });
+                    this.feed.addNotice(
+                      'ok',
+                      `Added Council seat [${seatName}] → ${formatBinding(resolvedBinding)}`,
+                    );
+                  } catch (err) {
+                    this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+                  }
+                  this.refreshUi();
+                  if (options?.onReturn) {
+                    this.openCouncilManagerPicker(options);
+                  }
+                },
+                onBack: openAddSeat,
+              });
             },
             () => {
               if (options?.onReturn) {
@@ -11877,55 +12624,11 @@ export class OrcTuiController {
               }
             },
             () => this.tui.requestRender(),
+            'Preset = 1-click, Agent → model & effort',
           );
           this.openOverlay(subModal, '86%');
-          return;
-        }
-        // add_seat
-        const candidates = this.buildCandidateBindingItems({ includeInherit: false });
-        const subModal = new FuzzyPickerModal(
-          `Add Councillor Seat to '${council.activePreset}'`,
-          candidates,
-          (choice) => {
-            this.closeOverlay();
-            if (choice.value.kind !== 'binding') {
-              if (options?.onReturn) {
-                this.openCouncilManagerPicker(options);
-              }
-              return;
-            }
-            try {
-              const existingNames = new Set(council.seats.map((s) => s.name.toLowerCase()));
-              const defaults = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
-              let seatName = defaults.find((n) => !existingNames.has(n));
-              if (!seatName) {
-                seatName = `seat${council.seats.length + 1}`;
-              }
-              this.app.roles.setCouncilSeat(seatName, choice.value.binding, {
-                domain: this.domain,
-              });
-              this.feed.addNotice(
-                'ok',
-                `Added Council seat [${seatName}] → ${formatBinding(choice.value.binding)}`,
-              );
-            } catch (err) {
-              this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
-            }
-            this.refreshUi();
-            if (options?.onReturn) {
-              this.openCouncilManagerPicker(options);
-            }
-          },
-          () => {
-            if (options?.onReturn) {
-              this.openCouncilManagerPicker(options);
-            } else {
-              this.closeOverlay();
-            }
-          },
-          () => this.tui.requestRender(),
-        );
-        this.openOverlay(subModal, '86%');
+        };
+        openAddSeat();
       },
       () => {
         if (options?.onReturn) {
@@ -11947,9 +12650,14 @@ export class OrcTuiController {
     for (const r of roles) {
       const perm = r.permissionPolicy === 'readonly' ? 'readonly' : 'workspace';
       lines.push(
-        `@${r.id.padEnd(12)} [${perm.padEnd(9)}]  ${r.effectiveLabel}`,
+        `@${r.id.padEnd(12)} [${perm.padEnd(9)}]  ${this.formatRoleCandidateChain(r)}`,
         `  ${r.spec.name} (${r.spec.titleZh}) — ${r.spec.summary}`,
       );
+      if (r.configuredFallbacks.length > 0) {
+        lines.push(
+          `  Fallbacks: ${r.configuredFallbacks.map((fb, idx) => `#${idx + 1} ${formatBinding(fb)}`).join(' -> ')}`,
+        );
+      }
       if (r.council) {
         lines.push(
           `  Preset: ${r.council.activePreset} (all: ${r.council.presetNames.join(', ')}) · Master: ${r.council.effectiveMasterLabel}`,
@@ -12004,24 +12712,139 @@ export class OrcTuiController {
       if (!roleArg || !specArg) {
         this.feed.addNotice(
           'warn',
-          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer> <preset|harness:id[@model]|inherit> [--effort <off|minimal|low|medium|high|xhigh|max>]',
+          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer|helper> <preset|harness:id[@model]|inherit> [--effort <level>] [--fallback <spec>...]',
         );
         this.refreshUi();
         return;
       }
-      const effortIdx = tokens.indexOf('--effort');
-      const effort =
-        effortIdx >= 0 && tokens[effortIdx + 1]
-          ? parseReasoningEffortStrict(tokens[effortIdx + 1]!)
-          : undefined;
+      let effort: ReasoningEffort | undefined;
+      const fallbackSpecs: string[] = [];
+      for (let i = 3; i < tokens.length; i += 1) {
+        const tok = tokens[i]!;
+        if (tok === '--effort' && tokens[i + 1]) {
+          effort = parseReasoningEffortStrict(tokens[i + 1]!);
+          i += 1;
+        } else if ((tok === '--fallback' || tok === '-f') && tokens[i + 1]) {
+          fallbackSpecs.push(tokens[i + 1]!);
+          i += 1;
+        }
+      }
       const binding =
         specArg.toLowerCase() === 'inherit'
           ? null
           : this.app.agents.resolveBindingOrPresetSpec(specArg, {
               ...(effort ? { reasoningEffort: effort } : {}),
             }).binding;
-      const updated = this.app.roles.setRoleBinding(roleArg, binding, { domain: this.domain });
-      this.feed.addNotice('ok', `Role @${updated.id} → ${updated.effectiveLabel}`);
+      const fallbacks =
+        fallbackSpecs.length > 0
+          ? fallbackSpecs.map((s) => this.app.agents.resolveBindingOrPresetSpec(s).binding)
+          : undefined;
+      const updated = this.app.roles.setRoleBinding(roleArg, binding, {
+        domain: this.domain,
+        ...(fallbacks !== undefined ? { fallbacks } : {}),
+      });
+      this.feed.addNotice('ok', `Role @${updated.id} → ${this.formatRoleCandidateChain(updated)}`);
+      this.refreshUi();
+      return;
+    }
+
+    if (sub === 'fallback' || sub === 'fallbacks') {
+      const fbActions = new Set(['add', 'remove', 'rm', 'clear', 'set', 'list', 'show']);
+      const tok1 = tokens[1] ?? '';
+      const tok2 = tokens[2] ?? '';
+      const actionFirst = fbActions.has(tok1.toLowerCase());
+      const action = (actionFirst ? tok1 : tok2 || 'show').toLowerCase();
+      const roleArg = actionFirst ? tok2 : tok1;
+      const extraArgs = tokens.slice(3);
+
+      if (!roleArg) {
+        this.feed.addNotice(
+          'warn',
+          'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>',
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'add' && extraArgs[0]) {
+        const effortIdx = extraArgs.indexOf('--effort');
+        const effort =
+          effortIdx >= 0 && extraArgs[effortIdx + 1]
+            ? parseReasoningEffortStrict(extraArgs[effortIdx + 1]!)
+            : undefined;
+        const binding = this.app.agents.resolveBindingOrPresetSpec(extraArgs[0], {
+          ...(effort ? { reasoningEffort: effort } : {}),
+        }).binding;
+        const updated = this.app.roles.addRoleFallback(roleArg, binding, { domain: this.domain });
+        this.feed.addNotice(
+          'ok',
+          `Added fallback to @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if ((action === 'remove' || action === 'rm') && extraArgs[0]) {
+        const res = this.app.roles.removeRoleFallback(roleArg, extraArgs[0], {
+          domain: this.domain,
+        });
+        this.feed.addNotice(
+          res.removed ? 'ok' : 'warn',
+          res.removed
+            ? `Removed fallback from @${res.view.id} → ${this.formatRoleCandidateChain(res.view)}`
+            : `Fallback '${extraArgs[0]}' not found on @${res.view.id}.`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'clear') {
+        const updated = this.app.roles.clearRoleFallbacks(roleArg, { domain: this.domain });
+        this.feed.addNotice(
+          'ok',
+          `Cleared fallbacks on @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'set' && extraArgs.length > 0) {
+        let effort: ReasoningEffort | undefined;
+        const specs: string[] = [];
+        for (let i = 0; i < extraArgs.length; i += 1) {
+          if (extraArgs[i] === '--effort' && extraArgs[i + 1]) {
+            effort = parseReasoningEffortStrict(extraArgs[i + 1]!);
+            i += 1;
+          } else {
+            specs.push(extraArgs[i]!);
+          }
+        }
+        const bindings =
+          specs.length === 1 &&
+          (specs[0]!.toLowerCase() === 'none' || specs[0]!.toLowerCase() === 'clear')
+            ? []
+            : specs.map(
+                (s) =>
+                  this.app.agents.resolveBindingOrPresetSpec(s, {
+                    ...(effort ? { reasoningEffort: effort } : {}),
+                  }).binding,
+              );
+        const updated = this.app.roles.setRoleFallbacks(roleArg, bindings, {
+          domain: this.domain,
+        });
+        this.feed.addNotice(
+          'ok',
+          `Updated fallbacks for @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      if (action === 'list' || action === 'show') {
+        const roleId = this.app.roles.requireRoleId(roleArg);
+        this.renderRoleOverviewNotice(roleId);
+        this.refreshUi();
+        return;
+      }
+      this.feed.addNotice(
+        'warn',
+        'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>',
+      );
       this.refreshUi();
       return;
     }
@@ -14066,6 +14889,7 @@ export class OrcTuiController {
     const wtDomainOverride = this.domain.policy?.safety?.useWorktree;
     const roles = this.app.roles.listRoles(this.domain);
     const roleCustomCount = roles.filter((r) => !r.inherited).length;
+    const roleFallbackCount = roles.reduce((sum, r) => sum + r.configuredFallbacks.length, 0);
     const presetCount = this.app.agents.listAgentPresets().length;
     const activePreset = this.resolveActivePreset();
     const activeProvider = this.app.agents.getActiveProvider()?.id;
@@ -14098,6 +14922,7 @@ export class OrcTuiController {
       defaultSessionStyle: prefs.defaultSessionStyle,
       roleTotalCount: roles.length,
       roleCustomCount,
+      roleFallbackCount,
       presetCount,
       ...(activePreset ? { activePresetId: activePreset.id } : {}),
       providerCount,

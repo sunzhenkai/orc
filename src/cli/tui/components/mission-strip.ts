@@ -870,10 +870,14 @@ export class MissionStripComponent implements Component {
               : Math.max(1, availTodoRows - 1);
         }
       } else if (boundedMaxHeight === undefined) {
-        maxTodoRows = COMPACT_MAX_TODO_ROWS;
+        // Avoid zero-savings fold when total === cap + 1 (footer would occupy the saved row).
+        maxTodoRows =
+          totalTreeNodes <= COMPACT_MAX_TODO_ROWS + 1
+            ? totalTreeNodes
+            : COMPACT_MAX_TODO_ROWS;
       } else {
         const availTodoRows = boundedMaxHeight - nonTodoChromeRows;
-        const effectiveCap = Math.min(COMPACT_MAX_TODO_ROWS, availTodoRows);
+        const effectiveCap = Math.min(COMPACT_MAX_TODO_ROWS + 1, availTodoRows);
         maxTodoRows =
           totalTreeNodes <= effectiveCap
             ? totalTreeNodes
@@ -894,13 +898,22 @@ export class MissionStripComponent implements Component {
       lines.push(...rendered.lines);
       if (rendered.hiddenCount > 0) {
         const hasFocusedSkip = rendered.hiddenBefore > 0 || rendered.hiddenMiddle > 0;
+        const isSingular = rendered.hiddenCount === 1;
         const moreKey = expandDetails
           ? hasFocusedSkip
-            ? 'tui.mission.moreTodosViewportFocused'
-            : 'tui.mission.moreTodosViewport'
+            ? isSingular
+              ? 'tui.mission.moreTodosViewportFocusedOne'
+              : 'tui.mission.moreTodosViewportFocused'
+            : isSingular
+              ? 'tui.mission.moreTodosViewportOne'
+              : 'tui.mission.moreTodosViewport'
           : hasFocusedSkip
-            ? 'tui.mission.moreTodosFocused'
-            : 'tui.mission.moreTodos';
+            ? isSingular
+              ? 'tui.mission.moreTodosFocusedOne'
+              : 'tui.mission.moreTodosFocused'
+            : isSingular
+              ? 'tui.mission.moreTodosOne'
+              : 'tui.mission.moreTodos';
         lines.push(
           fitWidth(
             `${bar}   ${palette.subtle(t(moreKey, { count: rendered.hiddenCount }))}`,

@@ -670,8 +670,8 @@ export function createSessionTasksPlugin(
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
         '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only/diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, multi-step implementation, and cross-module deep research should be delegated to Layer 3 Role Workers). Decompose delegated work into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write UI/UX implementation, `fixer` read-write feature/bug/test/delivery implementation, `helper` read-write mechanical CLI/Git/API/test/build/incremental-scan/MR create-or-update chores & script/command execution) via `task_set_tree` or `task_upsert`, and dispatch wave by wave using async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })`. When a follow-up task operates in the same worktree and benefits from prior context, set `reuseWorkerFromTaskKey` to reuse that earlier task’s warm worker session. Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
         '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any", yieldToRunner?: boolean, detail?: "compact"|"full" })` · `task_get_output({ taskRef, offset?, maxChars?, tail? })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
-        '- **Strict Role Model Binding (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured model. NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
-        `- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async \`task_dispatch\` (defaults to \`mode: "next_wave"\`) followed by \`task_wait({ runId, maxWaitMs: 120000 })\` ${fullWaitLoopNote} instead of blocking \`task_run\`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via \`reuseWorkerFromTaskKey\` where appropriate, and inspect structured reports (\`summary\`, \`outputExcerpt\`, \`artifacts\`, \`error\`, \`attempts\`, \`remainingRetries\`, \`failedKeys\`, \`blockedKeys\`, \`sessionPaused\`, \`pauseReason\`, \`pendingProposals\`, \`remainingTasks\`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, \`orc\` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (\`$resume\`).`,
+        '- **Strict Role Model Binding & Ordered Fallbacks (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured primary/fallback candidate list. When the user configured ordered fallbacks for a role, `orc` automatically fails over to the next configured candidate on quota/unrecoverable errors or after retry exhaustion and sticks to it within this WorkSession (without mutating global role settings). NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
+        `- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async \`task_dispatch\` (defaults to \`mode: "next_wave"\`) followed by \`task_wait({ runId, maxWaitMs: 120000 })\` ${fullWaitLoopNote} instead of blocking \`task_run\`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via \`reuseWorkerFromTaskKey\` where appropriate, and inspect structured reports (\`summary\`, \`outputExcerpt\`, \`artifacts\`, \`error\`, \`attempts\`, \`remainingRetries\`, \`failedKeys\`, \`blockedKeys\`, \`sessionPaused\`, \`pauseReason\`, \`pendingProposals\`, \`remainingTasks\`). Each failing task has at most **2 retries** per candidate (3 attempts per candidate, carried over across remediation/replan replacements; if ordered fallbacks are configured for the role, \`orc\` automatically switches candidates before pausing). Once all configured candidates and retries are exhausted, \`orc\` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, attempted model(s), and exact failure reason to the user so they can resolve it and resume (\`$resume\`).`,
         ...(asyncRetryHintLine ? [asyncRetryHintLine] : []),
         ...(compactToolsHintLine ? [compactToolsHintLine] : []),
         ...(standardCheckHintLine ? [standardCheckHintLine] : []),
@@ -1228,11 +1228,15 @@ export function createSessionTasksPlugin(
                         t.id === lookupRef ||
                         t.key?.toLowerCase() === lookupRef.toLowerCase(),
                     );
+                  const existingBudget = existing
+                    ? sessionTasks.getTaskRetryBudget(scope.scopeId, existing)
+                    : undefined;
                   if (
                     existing &&
-                    (existing.attempts >= MAX_TASK_ATTEMPTS ||
+                    (existingBudget?.exhausted ||
                       (existing.status === 'failed' && ws.status === 'paused'))
                   ) {
+                    const maxAttempts = existingBudget?.maxAttempts ?? MAX_TASK_ATTEMPTS;
                     return {
                       content: JSON.stringify(
                         {
@@ -1241,8 +1245,8 @@ export function createSessionTasksPlugin(
                           sessionPaused: ws.status === 'paused',
                           taskKey: existing.key ?? existing.id,
                           attempts: existing.attempts,
-                          maxAttempts: MAX_TASK_ATTEMPTS,
-                          error: `Task '${existing.key ?? existing.id}' already exhausted its ${MAX_TASK_RETRIES} retries (attempts=${existing.attempts}/${MAX_TASK_ATTEMPTS}). Do not reset it to pending; report the failure reason to the user and wait for $resume.`,
+                          maxAttempts,
+                          error: `Task '${existing.key ?? existing.id}' already exhausted its ${MAX_TASK_RETRIES} retries (attempts=${existing.attempts}/${maxAttempts}). Do not reset it to pending; report the failure reason to the user and wait for $resume.`,
                         },
                         null,
                         2,
@@ -1323,7 +1327,10 @@ export function createSessionTasksPlugin(
                   'stepId',
                   'parentId',
                 ].filter((k) => args[k] !== undefined);
-                const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - item.attempts);
+                const remainingRetries =
+                  scope.scopeType === 'work_session'
+                    ? sessionTasks.getTaskRetryBudget(scope.scopeId, item).remainingRetries
+                    : Math.max(0, MAX_TASK_ATTEMPTS - item.attempts);
                 return {
                   content: JSON.stringify({
                     ok: true,
@@ -1398,13 +1405,17 @@ export function createSessionTasksPlugin(
                       t.id === taskRef ||
                       t.key?.toLowerCase() === taskRef.toLowerCase(),
                   );
+                const existingBudget = existing
+                  ? sessionTasks.getTaskRetryBudget(scope.scopeId, existing)
+                  : undefined;
                 if (
                   existing &&
                   existing.status === 'failed' &&
-                  (existing.attempts >= MAX_TASK_ATTEMPTS || ws.status === 'paused')
+                  (existingBudget?.exhausted || ws.status === 'paused')
                 ) {
+                  const maxAttempts = existingBudget?.maxAttempts ?? MAX_TASK_ATTEMPTS;
                   return {
-                    content: `Cannot remove failed task '${existing.key ?? existing.id}' after retry budget exhaustion (${existing.attempts}/${MAX_TASK_ATTEMPTS} attempts). Leave the paused task intact so the user can inspect the failure and resume with $resume.`,
+                    content: `Cannot remove failed task '${existing.key ?? existing.id}' after retry budget exhaustion (${existing.attempts}/${maxAttempts} attempts). Leave the paused task intact so the user can inspect the failure and resume with $resume.`,
                     isError: true,
                   };
                 }
@@ -1950,7 +1961,8 @@ export function createSessionTasksPlugin(
                       status: res.task.status,
                       ...(res.task.roleId ? { roleId: res.task.roleId } : {}),
                       attempts: res.task.attempts,
-                      remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - res.task.attempts),
+                      remainingRetries: sessionTasks.getTaskRetryBudget(scope.scopeId, res.task)
+                        .remainingRetries,
                       rewiredKeys: res.rewiredTasks.map((t) => t.key ?? t.id),
                       affectedKeys: res.affectedKeys,
                       graphVersion: res.graphVersion,
@@ -3187,7 +3199,7 @@ export function createSessionTasksPlugin(
             tier: 'side_effect',
             name: 'task_retry',
             description:
-              'Retry a failed or pending task worker using its role’s user-configured model (at most 2 retries / 3 total attempts; exhausting retries automatically pauses the WorkSession). Pass async=true (with optional requestId for idempotent replay) to dispatch in background and collect results via task_wait without risking 180s MCP timeouts. Arbitrary provider/model overrides are disallowed.',
+              'Retry a failed or pending task worker using its role’s user-configured primary/fallback candidates (at most 2 retries / 3 attempts per candidate; ordered fallbacks switch automatically and stick per session; exhausting all candidates automatically pauses the WorkSession). Pass async=true (with optional requestId for idempotent replay) to dispatch in background and collect results via task_wait without risking 180s MCP timeouts. Arbitrary provider/model overrides are disallowed.',
             parameters: {
               type: 'object',
               properties: {
@@ -3314,6 +3326,9 @@ export function createSessionTasksPlugin(
                         taskKey: err.taskKey ?? taskRef,
                         ...(err.roleId ? { roleId: err.roleId } : {}),
                         ...(err.bindingLabel ? { bindingLabel: err.bindingLabel } : {}),
+                        ...(err.attemptedBindings && err.attemptedBindings.length > 0
+                          ? { attemptedBindings: err.attemptedBindings }
+                          : {}),
                         attempts: err.attempts,
                         maxAttempts: err.maxAttempts,
                         remainingRetries: 0,
@@ -3322,7 +3337,7 @@ export function createSessionTasksPlugin(
                         pauseReason: err.pauseReason,
                         error: err.lastError ?? err.message,
                         guidance:
-                          'Retry budget (2 retries) exhausted and the WorkSession has been automatically PAUSED. Stop retrying immediately, do NOT probe other models/providers, and report the exact failure reason to the user so they can resolve it and resume ($resume).',
+                          'All configured role candidate(s) and retry budget (2 retries per candidate) are exhausted and the WorkSession has been automatically PAUSED. Stop retrying immediately, do NOT probe unconfigured models/providers or switch to unrelated roles, and report the failed role, attempted agent+model list, and exact failure reason to the user so they can resolve it and resume ($resume).',
                       },
                       null,
                       2,
@@ -3356,7 +3371,7 @@ export function createSessionTasksPlugin(
                         t.key?.toLowerCase() === taskRef.toLowerCase(),
                     );
                   if (fresh) {
-                    const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts);
+                    const budget = sessionTasks.getTaskRetryBudget(scope.scopeId, fresh);
                     return {
                       content: JSON.stringify(
                         {
@@ -3364,12 +3379,12 @@ export function createSessionTasksPlugin(
                           taskKey: fresh.key ?? fresh.id,
                           ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
                           attempts: fresh.attempts,
-                          maxAttempts: MAX_TASK_ATTEMPTS,
-                          remainingRetries,
-                          retryBudgetExhausted: remainingRetries === 0,
+                          maxAttempts: budget.maxAttempts,
+                          remainingRetries: budget.remainingRetries,
+                          retryBudgetExhausted: budget.exhausted,
                           sessionPaused: false,
                           error: err instanceof Error ? err.message : String(err),
-                          guidance: `Task failed (${remainingRetries}/${MAX_TASK_RETRIES} retries left). Strictly keep the role's configured model — do NOT override with other providers/models.`,
+                          guidance: `Task failed (${budget.remainingRetries}/${MAX_TASK_RETRIES} retries left on active role candidate). Strictly keep the role's user-configured primary/fallback candidates — do NOT override with arbitrary providers/models or switch to unrelated roles.`,
                         },
                         null,
                         2,

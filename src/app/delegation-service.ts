@@ -11,6 +11,8 @@ import {
 } from '../adapters/storage/sqlite-store.js';
 import {
   BUILT_IN_ROLE_SPECS,
+  getRoleBindingIdentity,
+  isSingleBindingRoleId,
   type CouncilRunPayload,
   type CouncilSeat,
   type CouncilSeatResult,
@@ -18,6 +20,7 @@ import {
   type RoleDelegationRecord,
   type RoleDelegationStatus,
   type RoleId,
+  type SingleBindingRoleId,
 } from '../domain/roles.js';
 import {
   buildOutputModeSystemPrompt,
@@ -28,18 +31,23 @@ import {
   formatBinding,
   sumHarnessUsages,
   type AgentBinding,
+  type Domain,
   type PermissionMode,
   type ReasoningEffort,
+  type RoleFailoverReason,
+  type RoleSessionFailoverState,
   type SessionApprovalStore,
   type StoredUsage,
   type UiPreferences,
 } from '../domain/types.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
+import { classifyRoleFailoverError } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type { RuntimeErrorLogger } from './issue-log-service.js';
 import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
-import type { RoleService } from './role-service.js';
+import type { ResolvedRoleExecution, RoleService } from './role-service.js';
+import type { WorkSessionService } from './work-session-service.js';
 import type { WorkspaceService } from './workspace-service.js';
 
 function summarizeText(text: string, maxLen = 400): string {
@@ -164,6 +172,7 @@ export interface DelegationServiceOptions {
   readonly staleLeaseTtlMs?: number;
   readonly approvalStore?: SessionApprovalStore;
   readonly issueLog?: RuntimeErrorLogger;
+  readonly workSessions?: WorkSessionService;
 }
 
 export class DelegationService {
@@ -174,6 +183,7 @@ export class DelegationService {
   private readonly staleLeaseTtlMs: number;
   private readonly approvalStore?: SessionApprovalStore;
   private readonly issueLog?: RuntimeErrorLogger;
+  private workSessions?: WorkSessionService;
 
   constructor(
     private readonly store: SqliteStore,
@@ -192,10 +202,143 @@ export class DelegationService {
     if (options.issueLog) {
       this.issueLog = options.issueLog;
     }
+    if (options.workSessions) {
+      this.workSessions = options.workSessions;
+    }
     // Safely reclaim only dead-PID / expired / unowned delegations without disturbing live sibling processes
     this.store.recoverStaleRoleDelegations({
       selfOwnerToken: this.instanceToken,
       staleTtlMs: this.staleLeaseTtlMs,
+    });
+  }
+
+  setWorkSessions(workSessions: WorkSessionService): void {
+    this.workSessions = workSessions;
+  }
+
+  private resolveStickyCandidateContext(
+    workSessionId: string | undefined,
+    roleId: SingleBindingRoleId,
+    domain: Domain,
+  ): {
+    readonly candidates: readonly AgentBinding[];
+    readonly activeCandidateIndex: number;
+    readonly preferredBinding?: AgentBinding;
+  } {
+    const candidates = this.roles.getRoleCandidateBindings(roleId, domain);
+    if (!workSessionId) {
+      return { candidates, activeCandidateIndex: 0 };
+    }
+    const ws = this.store.getWorkSessionById(workSessionId);
+    const failoverState = ws?.roleFailoverState?.[roleId];
+    if (!failoverState) {
+      return { candidates, activeCandidateIndex: 0 };
+    }
+    const stickyIdentity = this.roles.getCanonicalRoleBindingIdentity(
+      failoverState.activeBinding,
+      domain,
+    );
+    const matchedIdx = candidates.findIndex(
+      (c) => this.roles.getCanonicalRoleBindingIdentity(c, domain) === stickyIdentity,
+    );
+    if (matchedIdx >= 0) {
+      return {
+        candidates,
+        activeCandidateIndex: matchedIdx,
+        preferredBinding: failoverState.activeBinding,
+      };
+    }
+    return { candidates, activeCandidateIndex: 0 };
+  }
+
+  private advanceWorkSessionFailover(
+    workSessionId: string,
+    roleId: SingleBindingRoleId,
+    currentIdx: number,
+    candidates: readonly AgentBinding[],
+    reason: RoleFailoverReason,
+    errorMessage: string,
+    domain: Domain,
+  ): {
+    readonly state: RoleSessionFailoverState;
+    readonly fromBinding: AgentBinding;
+    readonly toBinding: AgentBinding;
+  } {
+    const getIdentity = (b: AgentBinding) =>
+      this.roles.getCanonicalRoleBindingIdentity(b, domain);
+    if (this.workSessions) {
+      return this.workSessions.advanceRoleFailoverState(
+        workSessionId,
+        roleId,
+        currentIdx,
+        candidates,
+        reason,
+        errorMessage,
+        { getIdentity },
+      );
+    }
+    const stripPerm = (b: AgentBinding): AgentBinding => {
+      const { permissionMode: _ignored, ...rest } = b;
+      return rest;
+    };
+    return this.store.runInTransaction(() => {
+      const ws = this.store.getWorkSessionById(workSessionId);
+      const existing = ws?.roleFailoverState?.[roleId];
+      if (existing) {
+        const existingId = getIdentity(existing.activeBinding);
+        const existingIdx = candidates.findIndex((c) => getIdentity(c) === existingId);
+        if (existingIdx > currentIdx && existingIdx < candidates.length) {
+          return {
+            state: existing,
+            fromBinding: candidates[currentIdx]!,
+            toBinding: existing.activeBinding,
+          };
+        }
+      }
+      const nextIndex = currentIdx + 1;
+      const fromBinding = stripPerm(candidates[currentIdx]!);
+      const toBinding = stripPerm(candidates[nextIndex]!);
+      const now = new Date().toISOString();
+      const attempted: AgentBinding[] = [];
+      const seen = new Set<string>();
+      const pushUnique = (b: AgentBinding): void => {
+        const key = getIdentity(b) || getRoleBindingIdentity(b);
+        if (seen.has(key)) return;
+        seen.add(key);
+        attempted.push(stripPerm(b));
+      };
+      for (const prev of existing?.attemptedBindings ?? []) {
+        pushUnique(prev);
+      }
+      pushUnique(fromBinding);
+      pushUnique(toBinding);
+      const nextState: RoleSessionFailoverState = {
+        activeCandidateIndex: nextIndex,
+        activeBinding: toBinding,
+        attemptedBindings: attempted,
+        transitions: [
+          ...(existing?.transitions ?? []),
+          {
+            fromIndex: currentIdx,
+            toIndex: nextIndex,
+            fromBinding,
+            toBinding,
+            reason,
+            error: errorMessage,
+            switchedAt: now,
+          },
+        ],
+        updatedAt: now,
+      };
+      if (ws) {
+        this.store.updateWorkSession(ws.id, {
+          roleFailoverState: {
+            ...(ws.roleFailoverState ?? {}),
+            [roleId]: nextState,
+          },
+        });
+      }
+      return { state: nextState, fromBinding, toBinding };
     });
   }
 
@@ -347,17 +490,76 @@ export class DelegationService {
 
     const domain = this.domains.resolve(options.domainSlug);
     const cwd = this.domains.resolveCwd(domain, options.cwd);
-    const resolved = this.roles.resolveRoleExecution(roleId, {
-      domain,
-      callerPermissionMode: options.permissionMode ?? 'ask',
-      ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
-      ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
-    });
+    const canFailoverInWorkSession =
+      isSingleBindingRoleId(roleId) &&
+      !options.overrideBinding &&
+      Boolean(options.workSessionId);
 
-    const bindingLabel = formatBinding(resolved.binding);
+    const resolveActiveSpecialist = (): {
+      readonly resolved: ResolvedRoleExecution;
+      readonly candidates: readonly AgentBinding[];
+      readonly activeCandidateIndex: number;
+    } => {
+      if (!canFailoverInWorkSession || !isSingleBindingRoleId(roleId)) {
+        const resolved = this.roles.resolveRoleExecution(roleId, {
+          domain,
+          callerPermissionMode: options.permissionMode ?? 'ask',
+          ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+          ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+        });
+        return { resolved, candidates: [], activeCandidateIndex: 0 };
+      }
+      const maxSteps = Math.max(
+        1,
+        this.roles.getRoleCandidateBindings(roleId, domain).length + 1,
+      );
+      for (let step = 0; step < maxSteps; step += 1) {
+        const stickyCtx = this.resolveStickyCandidateContext(
+          options.workSessionId,
+          roleId,
+          domain,
+        );
+        try {
+          const resolved = this.roles.resolveRoleExecution(roleId, {
+            domain,
+            callerPermissionMode: options.permissionMode ?? 'ask',
+            ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+            ...(stickyCtx.preferredBinding ? { preferredBinding: stickyCtx.preferredBinding } : {}),
+          });
+          return {
+            resolved,
+            candidates: stickyCtx.candidates,
+            activeCandidateIndex: stickyCtx.activeCandidateIndex,
+          };
+        } catch (err) {
+          const reason = classifyRoleFailoverError(err);
+          const hasNext =
+            reason !== undefined &&
+            stickyCtx.candidates.length > 1 &&
+            stickyCtx.activeCandidateIndex + 1 < stickyCtx.candidates.length;
+          if (!hasNext) {
+            throw err;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          this.advanceWorkSessionFailover(
+            options.workSessionId!,
+            roleId,
+            stickyCtx.activeCandidateIndex,
+            stickyCtx.candidates,
+            reason,
+            message,
+            domain,
+          );
+        }
+      }
+      throw new Error(`Role '@${roleId}' exhausted all candidates during resolution.`);
+    };
+
+    let currentAttempt = resolveActiveSpecialist();
+    let resolved = currentAttempt.resolved;
+    let bindingLabel = formatBinding(resolved.binding);
     const delegationId =
       existingDelegationId ?? `dlg_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const ephemeralSessionId = `role_${roleId}_${delegationId}`;
     const startedAt = Date.now();
 
     if (!existingDelegationId) {
@@ -379,17 +581,6 @@ export class DelegationService {
     this.startDelegationHeartbeat(delegationId);
 
     const runSessionId = options.persistToSessionId ?? options.parentSessionId;
-    const trackedRun =
-      runSessionId && this.store.getSession(runSessionId)
-        ? this.store.createRun({
-            sessionId: runSessionId,
-            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
-            harnessKind: resolved.binding.harnessKind,
-            agentRef: resolved.agentRef,
-            ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
-          })
-        : undefined;
-
     if (options.persistToSessionId && this.store.getSession(options.persistToSessionId)) {
       this.store.appendMessage({
         sessionId: options.persistToSessionId,
@@ -398,150 +589,207 @@ export class DelegationService {
       });
     }
 
+    const maxFailoverAttempts = canFailoverInWorkSession
+      ? Math.max(1, currentAttempt.candidates.length)
+      : 1;
+
     try {
-      const prepared = await this.preparePromptAndContext(
-        cwd,
-        cleanPrompt,
-        resolved.binding.harnessKind,
-        options.injectWorkspaceContext ?? true,
-        resolved.binding.acpAgentId,
-      );
-      const effectiveOutputMode = options.outputMode ?? this.resolveDefaultOutputMode();
-      const outputModePrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
-      const systemPrompt = [
-        domain.systemPrompt,
-        prepared.workspaceSystemPrompt,
-        resolved.roleSystemPrompt,
-        options.extraSystemPrompt,
-        outputModePrompt,
-      ]
-        .filter((s): s is string => Boolean(s && s.trim()))
-        .join('\n\n');
+      for (let attemptIdx = 0; attemptIdx < maxFailoverAttempts; attemptIdx += 1) {
+        if (attemptIdx > 0) {
+          currentAttempt = resolveActiveSpecialist();
+          resolved = currentAttempt.resolved;
+          bindingLabel = formatBinding(resolved.binding);
+        }
 
-      const execFn = async () =>
-        executeBridgeWithPermissionRecovery(this.bridge, {
-          sessionId: ephemeralSessionId,
-          cwd,
-          input: prepared.modelInput,
-          ...(systemPrompt ? { systemPrompt } : {}),
-          binding: resolved.binding,
-          settings: resolved.settings,
-          ...(resolved.provider ? { provider: resolved.provider } : {}),
-          ...(prepared.readonlyAllowedRoots.length > 0
-            ? { readonlyAllowedRoots: prepared.readonlyAllowedRoots }
-            : {}),
-          reasoningEffort: resolved.effectiveReasoningEffort,
-          dangerGuard: this.resolveDangerGuard(),
-          ...(this.approvalStore ? { approvalStore: this.approvalStore } : {}),
-          approvalScope: {
-            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
-            sessionId: options.persistToSessionId ?? options.parentSessionId ?? ephemeralSessionId,
-          },
-          ...(options.isWorkspaceReadOnly
-            ? { isWorkspaceReadOnly: options.isWorkspaceReadOnly }
-            : {}),
-          ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
-          ...(options.onEvent ? { onEvent: options.onEvent } : {}),
-          ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
-        },
-        {
-          ...(this.issueLog ? { issueLog: this.issueLog } : {}),
-          domainSlug: domain.slug,
-          ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
-          agentRef: resolved.agentRef,
-        },
-      );
+        const ephemeralSessionId =
+          attemptIdx === 0
+            ? `role_${roleId}_${delegationId}`
+            : `role_${roleId}_${delegationId}_fb${attemptIdx}`;
 
-      const response = await execFn();
+        const trackedRun =
+          runSessionId && this.store.getSession(runSessionId)
+            ? this.store.createRun({
+                sessionId: runSessionId,
+                ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                harnessKind: resolved.binding.harnessKind,
+                agentRef: resolved.agentRef,
+                ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+              })
+            : undefined;
 
-      const durationMs = Date.now() - startedAt;
-      const content = response.result.text;
-      const warnings = [...prepared.warnings, ...response.warnings];
-
-      if (trackedRun) {
-        this.store.finishRun(trackedRun.id, {
-          status: 'completed',
-          usage: { ...response.result.usage, externalContext: true },
-        });
-      }
-
-      if (options.persistToSessionId && this.store.getSession(options.persistToSessionId)) {
-        this.store.appendMessage({
-          sessionId: options.persistToSessionId,
-          role: 'assistant',
-          content: `[${resolved.spec.name} · ${bindingLabel}]\n\n${content}`,
-          ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
-          usage: toExternalContextUsage(response.result.usage),
-        });
-      }
-
-      const delegation = this.store.updateRoleDelegation(delegationId, {
-        status: 'completed',
-        resultSummary: summarizeText(content),
-        resultContent: content,
-        durationMs,
-        finishedAt: new Date().toISOString(),
-      });
-      this.notifyStateChanged(options.onStateChanged);
-
-      return {
-        delegation,
-        content,
-        ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
-        agentRef: resolved.agentRef,
-        ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
-        bindingLabel,
-        usage: response.result.usage,
-        warnings,
-        durationMs,
-      };
-    } catch (err) {
-      const durationMs = Date.now() - startedAt;
-      const aborted = Boolean(options.signal?.aborted);
-      const message = err instanceof Error ? err.message : String(err);
-      if (trackedRun) {
-        this.store.finishRun(trackedRun.id, {
-          status: aborted ? 'cancelled' : 'failed',
-          error: message,
-        });
-      }
-      if (!aborted) {
-        this.issueLog?.recordRuntimeError({
-          level: 'error',
-          source: 'chat',
-          code: 'DELEGATION_FAILED',
-          error: err,
-          message: `Specialist delegation '@${roleId}' failed: ${message}`,
-          domainSlug: domain.slug,
-          sessionId: options.persistToSessionId ?? options.parentSessionId ?? ephemeralSessionId,
-          ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
-          agentRef: resolved.agentRef,
-          ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
-          metadata: {
-            delegationId,
-            roleId,
-            durationMs,
-          },
-        });
-      }
-      this.store.updateRoleDelegation(delegationId, {
-        status: aborted ? 'cancelled' : 'failed',
-        error: message,
-        durationMs,
-        finishedAt: new Date().toISOString(),
-      });
-      this.notifyStateChanged(options.onStateChanged);
-      throw err;
-    } finally {
-      this.stopDelegationHeartbeat(delegationId);
-      if (resolved.binding.harnessKind === 'acp') {
         try {
-          await this.bridge.closeSession(ephemeralSessionId);
-        } catch {
-          // Non-fatal cleanup
+          const prepared = await this.preparePromptAndContext(
+            cwd,
+            cleanPrompt,
+            resolved.binding.harnessKind,
+            options.injectWorkspaceContext ?? true,
+            resolved.binding.acpAgentId,
+          );
+          const effectiveOutputMode = options.outputMode ?? this.resolveDefaultOutputMode();
+          const outputModePrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
+          const systemPrompt = [
+            domain.systemPrompt,
+            prepared.workspaceSystemPrompt,
+            resolved.roleSystemPrompt,
+            options.extraSystemPrompt,
+            outputModePrompt,
+          ]
+            .filter((s): s is string => Boolean(s && s.trim()))
+            .join('\n\n');
+
+          const execFn = async () =>
+            executeBridgeWithPermissionRecovery(
+              this.bridge,
+              {
+                sessionId: ephemeralSessionId,
+                cwd,
+                input: prepared.modelInput,
+                ...(systemPrompt ? { systemPrompt } : {}),
+                binding: resolved.binding,
+                settings: resolved.settings,
+                ...(resolved.provider ? { provider: resolved.provider } : {}),
+                ...(prepared.readonlyAllowedRoots.length > 0
+                  ? { readonlyAllowedRoots: prepared.readonlyAllowedRoots }
+                  : {}),
+                reasoningEffort: resolved.effectiveReasoningEffort,
+                dangerGuard: this.resolveDangerGuard(),
+                ...(this.approvalStore ? { approvalStore: this.approvalStore } : {}),
+                approvalScope: {
+                  ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                  sessionId:
+                    options.persistToSessionId ?? options.parentSessionId ?? ephemeralSessionId,
+                },
+                ...(options.isWorkspaceReadOnly
+                  ? { isWorkspaceReadOnly: options.isWorkspaceReadOnly }
+                  : {}),
+                ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
+                ...(options.signal ? { signal: options.signal } : {}),
+                ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+                ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+              },
+              {
+                ...(this.issueLog ? { issueLog: this.issueLog } : {}),
+                domainSlug: domain.slug,
+                ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                agentRef: resolved.agentRef,
+              },
+            );
+
+          const response = await execFn();
+
+          const durationMs = Date.now() - startedAt;
+          const content = response.result.text;
+          const warnings = [...prepared.warnings, ...response.warnings];
+
+          if (trackedRun) {
+            this.store.finishRun(trackedRun.id, {
+              status: 'completed',
+              usage: { ...response.result.usage, externalContext: true },
+            });
+          }
+
+          if (options.persistToSessionId && this.store.getSession(options.persistToSessionId)) {
+            this.store.appendMessage({
+              sessionId: options.persistToSessionId,
+              role: 'assistant',
+              content: `[${resolved.spec.name} · ${bindingLabel}]\n\n${content}`,
+              ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
+              usage: toExternalContextUsage(response.result.usage),
+            });
+          }
+
+          const delegation = this.store.updateRoleDelegation(delegationId, {
+            status: 'completed',
+            resultSummary: summarizeText(content),
+            resultContent: content,
+            durationMs,
+            finishedAt: new Date().toISOString(),
+          });
+          this.notifyStateChanged(options.onStateChanged);
+
+          return {
+            delegation,
+            content,
+            ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
+            agentRef: resolved.agentRef,
+            ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+            bindingLabel,
+            usage: response.result.usage,
+            warnings,
+            durationMs,
+          };
+        } catch (err) {
+          const aborted = Boolean(options.signal?.aborted);
+          const message = err instanceof Error ? err.message : String(err);
+          if (trackedRun) {
+            this.store.finishRun(trackedRun.id, {
+              status: aborted ? 'cancelled' : 'failed',
+              error: message,
+            });
+          }
+
+          const failoverReason =
+            !aborted && canFailoverInWorkSession && isSingleBindingRoleId(roleId)
+              ? classifyRoleFailoverError(err)
+              : undefined;
+          const hasNextCandidate =
+            failoverReason !== undefined &&
+            currentAttempt.candidates.length > 1 &&
+            currentAttempt.activeCandidateIndex + 1 < currentAttempt.candidates.length;
+          if (hasNextCandidate && isSingleBindingRoleId(roleId) && options.workSessionId) {
+            this.advanceWorkSessionFailover(
+              options.workSessionId,
+              roleId,
+              currentAttempt.activeCandidateIndex,
+              currentAttempt.candidates,
+              failoverReason,
+              message,
+              domain,
+            );
+            continue;
+          }
+
+          const durationMs = Date.now() - startedAt;
+          if (!aborted) {
+            this.issueLog?.recordRuntimeError({
+              level: 'error',
+              source: 'chat',
+              code: 'DELEGATION_FAILED',
+              error: err,
+              message: `Specialist delegation '@${roleId}' failed: ${message}`,
+              domainSlug: domain.slug,
+              sessionId: options.persistToSessionId ?? options.parentSessionId ?? ephemeralSessionId,
+              ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+              agentRef: resolved.agentRef,
+              ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+              metadata: {
+                delegationId,
+                roleId,
+                durationMs,
+              },
+            });
+          }
+          this.store.updateRoleDelegation(delegationId, {
+            status: aborted ? 'cancelled' : 'failed',
+            error: message,
+            durationMs,
+            finishedAt: new Date().toISOString(),
+          });
+          this.notifyStateChanged(options.onStateChanged);
+          throw err;
+        } finally {
+          if (resolved.binding.harnessKind === 'acp') {
+            try {
+              await this.bridge.closeSession(ephemeralSessionId);
+            } catch {
+              // Non-fatal cleanup
+            }
+          }
         }
       }
+      throw new Error(`Specialist delegation '@${roleId}' exhausted all candidates.`);
+    } finally {
+      this.stopDelegationHeartbeat(delegationId);
     }
   }
 

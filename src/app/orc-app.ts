@@ -79,6 +79,7 @@ import {
 } from '../domain/skill-policy.js';
 import { createCapabilityPlugin } from '../plugins/capability-plugin.js';
 import { createExternalMcpPlugin } from '../plugins/external-mcp-plugin.js';
+import { createGitDeliveryPlugin } from '../plugins/git-delivery-plugin.js';
 import { createKnowledgePlugin } from '../plugins/knowledge-plugin.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
 import {
@@ -338,6 +339,7 @@ export class OrcApp {
       this.bridge,
       this.decisions,
     );
+    this.delegations.setWorkSessions(this.workSessions);
     this.worktrees = new WorktreeService(
       this.store,
       this.domains,
@@ -547,6 +549,7 @@ export class OrcApp {
     this.plugins.register(createExternalMcpPlugin(this));
     this.plugins.register(createSessionTasksPlugin(this.sessionTasks, this.workSessions));
     this.plugins.register(createWorkSessionsPlugin(this));
+    this.plugins.register(createGitDeliveryPlugin(this));
     registerBuiltInReadOnlySymbolTools(this.plugins, {
       ...(options.env ? { env: options.env } : {}),
     });

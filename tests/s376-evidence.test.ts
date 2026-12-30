@@ -999,9 +999,9 @@ describe('S-376 P2 S2 / F2 / S7 / F4: review parser hardening & permission denia
   });
 });
 
-describe('S-376 P2 SQLite v22 migration, CAS, idempotency, non-cascade deletion & AcceptanceSpec validation', () => {
-  it('verifies v22 schema, idempotent vs conflicting result writes, row_version CAS, non-cascade finding preservation, legacy v21 upgrade, and AcceptanceSpec bounds', async () => {
-    expect(LATEST_MIGRATION_VERSION).toBe(22);
+describe('S-376 P2 SQLite v23 migration, CAS, idempotency, non-cascade deletion & AcceptanceSpec validation', () => {
+  it('verifies v23 schema, idempotent vs conflicting result writes, row_version CAS, non-cascade finding preservation, legacy v22 upgrade, and AcceptanceSpec bounds', async () => {
+    expect(LATEST_MIGRATION_VERSION).toBe(23);
 
     // 1) AcceptanceSpec validation bounds (<=16 checks, unique IDs, valid templates, safe paths, enforced missing_check_spec)
     const tooManyChecks = Array.from({ length: MAX_ACCEPTANCE_CHECKS_PER_TASK + 1 }, (_, i) => ({
@@ -1137,8 +1137,8 @@ describe('S-376 P2 SQLite v22 migration, CAS, idempotency, non-cascade deletion 
       store.close();
     }
 
-    // 3) Legacy pre-v22 upgrade compatibility: simulate v21 DB (drop v22 tables & schema_migrations=22), reopen via createOrcApp
-    const legacyDbPath = path.join(dir, 'legacy-v21.db');
+    // 3) Legacy pre-v23 upgrade compatibility: simulate v22 DB (drop v23 tables & schema_migrations=23), reopen via createOrcApp
+    const legacyDbPath = path.join(dir, 'legacy-v22.db');
     {
       const seedApp = createOrcApp({
         dbPath: legacyDbPath,
@@ -1148,30 +1148,30 @@ describe('S-376 P2 SQLite v22 migration, CAS, idempotency, non-cascade deletion 
       });
       seedProvidersAndRoles(seedApp);
       const ws = seedApp.workSessions.createWorkSession({
-        title: 'Legacy v21 Session',
-        goal: 'Test v21 -> v22 upgrade',
+        title: 'Legacy v22 Session',
+        goal: 'Test v22 -> v23 upgrade',
         cwd: dir,
         useWorktree: false,
       });
       seedApp.sessionTasks.upsertTask('work_session', ws.id, {
         key: 'LEGACY-1',
-        title: 'Pre-v22 task',
+        title: 'Pre-v23 task',
         objective: 'Legacy work',
         roleId: 'fixer',
       });
       await seedApp.close();
     }
-    // Roll back v22 metadata to simulate a v21 database on disk
+    // Roll back v23 metadata to simulate a v22 database on disk
     {
       const raw = new DatabaseSync(legacyDbPath);
       try {
         raw.exec('DROP TABLE IF EXISTS task_acceptance_results; DROP TABLE IF EXISTS review_findings;');
-        raw.prepare('DELETE FROM schema_migrations WHERE version >= 22').run();
+        raw.prepare('DELETE FROM schema_migrations WHERE version >= 23').run();
       } finally {
         raw.close();
       }
     }
-    // Reopen -> cleanly applies v22 migration and preserves legacy task!
+    // Reopen -> cleanly applies v23 migration and preserves legacy task!
     {
       const upgraded = createOrcApp({
         dbPath: legacyDbPath,
@@ -1187,7 +1187,7 @@ describe('S-376 P2 SQLite v22 migration, CAS, idempotency, non-cascade deletion 
         sessions[0]!.id,
         'LEGACY-1',
       );
-      expect(legacyTask?.title).toBe('Pre-v22 task');
+      expect(legacyTask?.title).toBe('Pre-v23 task');
       expect(upgraded.store.listTaskAcceptanceResults({ taskId: legacyTask!.id })).toEqual([]);
     }
   });

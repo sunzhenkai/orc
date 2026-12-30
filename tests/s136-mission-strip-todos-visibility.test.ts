@@ -791,4 +791,153 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
       }
     });
   });
+
+  it('avoids zero-savings compact fold on 7-task flat list, folds 8-task and bounded maxHeight=6 lists cleanly, and uses singular wording when hiddenCount === 1', () => {
+    withLocale('en-US', () => {
+      const session = makeFakeSession();
+
+      // (a) 7-task flat list (T1..T4 done, T5 active, T6..T7 pending) in compact mode:
+      //     unbounded & bounded with availTodoRows >= 7 show all 7 tasks with no hidden footer
+      const sevenSpecs: TreeSpec[] = [
+        { key: 'T1', title: 'Explore CLI and TUI', status: 'done' },
+        { key: 'T2', title: 'Update tracking issue', status: 'done' },
+        { key: 'T3', title: 'Implement domain layer', status: 'done' },
+        { key: 'T4', title: 'Implement storage layer', status: 'done' },
+        { key: 'T5', title: 'Implement runtime failover', status: 'in_progress' },
+        { key: 'T6', title: 'Wire CLI/TUI controls', status: 'pending' },
+        { key: 'T7', title: 'Run verification suite', status: 'pending' },
+      ];
+      const sevenSnap = buildSnapshot(sevenSpecs);
+      const sevenStrip = new MissionStripComponent({
+        session,
+        tasks: sevenSnap.flat,
+        taskTree: sevenSnap,
+        runningSinceByTaskKey: new Map([['T5', Date.now() - 4_000]]),
+        activeToolByTaskKey: new Map(),
+        expandDetails: false,
+      });
+
+      const unboundedSeven = sevenStrip.render(120).map(stripAnsi).join('\n');
+      for (let i = 1; i <= 7; i += 1) {
+        expect(unboundedSeven).toContain(`[T${i}]`);
+      }
+      expect(unboundedSeven).not.toContain('hidden');
+      expect(unboundedSeven).not.toContain('more step');
+
+      // nonTodoChromeRows = 4 (session header + todos header + hint + trailing blank) => maxHeight 11 gives availTodoRows = 7
+      const boundedSevenLines = sevenStrip.renderWithinHeight(120, 11);
+      expect(boundedSevenLines.length).toBeLessThanOrEqual(11);
+      const boundedSeven = boundedSevenLines.map(stripAnsi).join('\n');
+      for (let i = 1; i <= 7; i += 1) {
+        expect(boundedSeven).toContain(`[T${i}]`);
+      }
+      expect(boundedSeven).not.toContain('hidden');
+      expect(boundedSeven).not.toContain('more step');
+
+      // (b) 8-task flat list folds to 6 rows + "2 steps hidden"
+      const eightSpecs: TreeSpec[] = [
+        ...sevenSpecs,
+        { key: 'T8', title: 'Finalize release notes', status: 'pending' },
+      ];
+      const eightSnap = buildSnapshot(eightSpecs);
+      const eightStrip = new MissionStripComponent({
+        session,
+        tasks: eightSnap.flat,
+        taskTree: eightSnap,
+        runningSinceByTaskKey: new Map([['T5', Date.now() - 4_000]]),
+        activeToolByTaskKey: new Map(),
+        expandDetails: false,
+      });
+      const eightLines = eightStrip.render(120).map(stripAnsi);
+      const eightPlain = eightLines.join('\n');
+      const eightTodoRows = eightLines.filter((line) => /\[T\d+\]/u.test(line));
+      expect(eightTodoRows).toHaveLength(COMPACT_MAX_TODO_ROWS);
+      expect(eightPlain).not.toContain('[T1]');
+      expect(eightPlain).not.toContain('[T2]');
+      expect(eightPlain).toContain('[T5]');
+      expect(eightPlain).toContain('[T8]');
+      expect(eightPlain).toContain('2 steps hidden (active/next shown · Ctrl+O expand · Ctrl+B board)');
+
+      // (c) 7-task list with availTodoRows === 6 (maxHeight = 4 chrome + 6 = 10) folds to 5 rows + "2 steps hidden" within maxHeight
+      const boundedSixLines = sevenStrip.renderWithinHeight(120, 10);
+      expect(boundedSixLines.length).toBeLessThanOrEqual(10);
+      const boundedSixStripped = boundedSixLines.map(stripAnsi);
+      const boundedSixPlain = boundedSixStripped.join('\n');
+      const boundedSixTodoRows = boundedSixStripped.filter((line) => /\[T\d+\]/u.test(line));
+      expect(boundedSixTodoRows).toHaveLength(5);
+      expect(boundedSixPlain).toContain('[T5]');
+      expect(boundedSixPlain).toContain('2 steps hidden (active/next shown · Ctrl+O expand · Ctrl+B board)');
+
+      // (d) Singular wording when hiddenCount === 1 (tiny viewport availTodoRows <= 1 with 2 tasks)
+      const twoFocusedSnap = buildSnapshot([
+        { key: 'T1', title: 'Completed setup', status: 'done' },
+        { key: 'T2', title: 'Active task', status: 'in_progress' },
+      ]);
+      const compactFocusedOne = new MissionStripComponent({
+        session,
+        tasks: twoFocusedSnap.flat,
+        taskTree: twoFocusedSnap,
+        runningSinceByTaskKey: new Map([['T2', Date.now() - 2_000]]),
+        activeToolByTaskKey: new Map(),
+        expandDetails: false,
+      })
+        .renderWithinHeight(120, 5) // availTodoRows = 1
+        .map(stripAnsi)
+        .join('\n');
+      expect(compactFocusedOne).toContain('[T2]');
+      expect(compactFocusedOne).not.toContain('[T1]');
+      expect(compactFocusedOne).toContain('1 step hidden (active/next shown · Ctrl+O expand · Ctrl+B board)');
+      expect(compactFocusedOne).not.toContain('1 steps hidden');
+
+      const twoPendingSnap = buildSnapshot([
+        { key: 'T1', title: 'First pending', status: 'pending' },
+        { key: 'T2', title: 'Second pending', status: 'pending' },
+      ]);
+      const compactTrailingOne = new MissionStripComponent({
+        session,
+        tasks: twoPendingSnap.flat,
+        taskTree: twoPendingSnap,
+        runningSinceByTaskKey: new Map(),
+        activeToolByTaskKey: new Map(),
+        expandDetails: false,
+      })
+        .renderWithinHeight(120, 5) // availTodoRows = 1
+        .map(stripAnsi)
+        .join('\n');
+      expect(compactTrailingOne).toContain('[T1]');
+      expect(compactTrailingOne).not.toContain('[T2]');
+      expect(compactTrailingOne).toContain('+1 more step (Ctrl+O expand · Ctrl+B board)');
+      expect(compactTrailingOne).not.toContain('more steps');
+
+      const expandedFocusedOne = new MissionStripComponent({
+        session,
+        tasks: twoFocusedSnap.flat,
+        taskTree: twoFocusedSnap,
+        runningSinceByTaskKey: new Map([['T2', Date.now() - 2_000]]),
+        activeToolByTaskKey: new Map(),
+        expandDetails: true,
+      })
+        .renderWithinHeight(120, 5) // availTodoRows = 1
+        .map(stripAnsi)
+        .join('\n');
+      expect(expandedFocusedOne).toContain(
+        '1 step hidden (viewport height · active/next shown · Ctrl+B board)',
+      );
+      expect(expandedFocusedOne).not.toContain('1 steps hidden');
+
+      const expandedTrailingOne = new MissionStripComponent({
+        session,
+        tasks: twoPendingSnap.flat,
+        taskTree: twoPendingSnap,
+        runningSinceByTaskKey: new Map(),
+        activeToolByTaskKey: new Map(),
+        expandDetails: true,
+      })
+        .renderWithinHeight(120, 5) // availTodoRows = 1
+        .map(stripAnsi)
+        .join('\n');
+      expect(expandedTrailingOne).toContain('+1 more step (viewport height · Ctrl+B board)');
+      expect(expandedTrailingOne).not.toContain('more steps');
+    });
+  });
 });
