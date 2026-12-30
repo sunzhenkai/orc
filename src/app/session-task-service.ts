@@ -188,6 +188,11 @@ export type WorkSessionMcpBridgeProvider = (
   session: WorkSession,
 ) => TaskMcpBridgePayload | undefined | Promise<TaskMcpBridgePayload | undefined>;
 
+export type TaskAskPermissionProvider = (
+  session: WorkSession,
+  task: SessionTask,
+) => InteractivePermissionPrompt | undefined;
+
 const SplitTaskItemSchema = z.object({
   key: z.string().min(1),
   title: z.string().min(1),
@@ -314,6 +319,14 @@ export type SessionTaskServiceEvent =
       readonly task: SessionTask;
       readonly effectiveRoleId?: SpecialistRoleId;
       readonly error: string;
+    }
+  | {
+      readonly kind: 'task_cancelled';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly task: SessionTask;
+      readonly effectiveRoleId?: SpecialistRoleId;
+      readonly reason?: string;
     };
 
 export interface SplitDynamicSubTaskInput {
@@ -615,6 +628,7 @@ export class SessionTaskService {
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
   private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
+  private defaultTaskAskPermissionProvider: TaskAskPermissionProvider | undefined;
   private readonly listeners = new Set<(event: SessionTaskServiceEvent) => void>();
   private readonly consecutiveFailuresBySession = new Map<string, number>();
   private readonly dispatchManager = new TaskDispatchManager();
@@ -896,6 +910,10 @@ export class SessionTaskService {
 
   setDefaultWorkSessionMcpBridgeProvider(provider?: WorkSessionMcpBridgeProvider): void {
     this.defaultWorkSessionMcpBridgeProvider = provider;
+  }
+
+  setDefaultTaskAskPermissionProvider(provider?: TaskAskPermissionProvider): void {
+    this.defaultTaskAskPermissionProvider = provider;
   }
 
   resetSessionFailureStreak(workSessionId: string): void {
@@ -2766,6 +2784,24 @@ export class SessionTaskService {
     const sid = started.workerSessionId!;
     this.activeWorkerSessionIds.add(sid);
     this.activeTaskByWorkerSession.set(sid, started.id);
+    let emittedCancel = false;
+    const emitTaskCancelled = (reason?: string): void => {
+      if (emittedCancel) return;
+      emittedCancel = true;
+      const latestTask = this.store.getSessionTaskById(started.id) ?? started;
+      this.emit({
+        kind: 'task_cancelled',
+        workSessionId: session.id,
+        sessionCode: session.code,
+        task: latestTask.workerSessionId ? latestTask : { ...latestTask, workerSessionId: sid },
+        ...(effectiveRoleId ? { effectiveRoleId } : {}),
+        ...(reason ? { reason } : {}),
+      });
+    };
+    const onSignalAbort = (): void => {
+      emitTaskCancelled('Task execution aborted by caller');
+    };
+    options.signal?.addEventListener('abort', onSignalAbort, { once: true });
 
     try {
       this.emit({
@@ -2782,6 +2818,9 @@ export class SessionTaskService {
       options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
       const brief = this.buildWorkerBrief(session, plan, started, allTasks, reusedFromKeys);
       const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, started);
+      const effectiveOnAskPermission =
+        this.defaultTaskAskPermissionProvider?.(session, started) ??
+        options.callbacks?.onAskPermission;
       const workerOptions: SendMessageOptions = {
         sessionId: started.workerSessionId!,
         workSessionId: session.id,
@@ -2827,7 +2866,7 @@ export class SessionTaskService {
           });
           await options.callbacks?.onTaskEvent?.(started, ev);
         },
-        ...(options.callbacks?.onAskPermission
+        ...(effectiveOnAskPermission
           ? {
               onAskPermission: async (req, kind, meta?: InteractivePermissionPromptMeta) => {
                 const nowMs = Date.now();
@@ -2863,7 +2902,7 @@ export class SessionTaskService {
                 this.store.updateSessionTask(started.id, { status: 'waiting_approval' });
                 this.emitTasksChanged('work_session', session.id);
                 try {
-                  return await options.callbacks!.onAskPermission!(req, kind, meta);
+                  return await effectiveOnAskPermission(req, kind, meta);
                 } finally {
                   this.pendingApprovalsByTaskId.delete(started.id);
                   const cur = this.store.getSessionTaskById(started.id);
@@ -2895,6 +2934,7 @@ export class SessionTaskService {
           });
           this.emitTasksChanged('work_session', session.id);
         }
+        emitTaskCancelled('Task execution aborted by caller');
         throw new Error('Task execution aborted by caller');
       }
 
@@ -3098,6 +3138,7 @@ export class SessionTaskService {
           });
           this.emitTasksChanged('work_session', session.id);
         }
+        emitTaskCancelled(err instanceof Error ? err.message : 'Task execution aborted by caller');
         throw err;
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -3147,6 +3188,7 @@ export class SessionTaskService {
       throw err;
     } finally {
       this.pendingApprovalsByTaskId.delete(started.id);
+      options.signal?.removeEventListener('abort', onSignalAbort);
       this.activeWorkerSessionIds.delete(sid);
       if (this.activeTaskByWorkerSession.get(sid) === started.id) {
         this.activeTaskByWorkerSession.delete(sid);
@@ -3935,12 +3977,27 @@ export class SessionTaskService {
 
   cancelActiveDispatches(sessionRefOrId: string): void {
     let workSessionId = sessionRefOrId;
+    let sessionCode = '';
     try {
-      workSessionId = this.workSessions.getWorkSession(sessionRefOrId).id;
+      const ws = this.workSessions.getWorkSession(sessionRefOrId);
+      workSessionId = ws.id;
+      sessionCode = ws.code;
     } catch {
       // Allow direct workSessionId cancellation even after session removal
     }
     this.dispatchManager.cancelSession(workSessionId);
+    for (const [workerSessionId, taskId] of this.activeTaskByWorkerSession.entries()) {
+      const task = this.store.getSessionTaskById(taskId);
+      if (task && task.scopeType === 'work_session' && task.scopeId === workSessionId) {
+        this.emit({
+          kind: 'task_cancelled',
+          workSessionId,
+          sessionCode: sessionCode || workSessionId,
+          task: task.workerSessionId ? task : { ...task, workerSessionId },
+          reason: 'Work session active dispatches cancelled',
+        });
+      }
+    }
   }
 
   setActiveRunnerTurn(workSessionId: string, turnSeq: number): void {
@@ -4560,25 +4617,57 @@ export class SessionTaskService {
     if (!found) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
     const task = this.ensureWorkerSession(session, found).task;
     const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, task);
-    const res = await this.chat.sendMessage({
-      sessionId: task.workerSessionId!,
-      workSessionId: session.id,
-      sessionTaskId: task.id,
-      sessionCode: session.code,
-      ...(task.key ? { taskKey: task.key } : {}),
-      agentMode: 'task_worker',
-      ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
-      input,
-      ...(task.binding ? { overrideBinding: task.binding } : {}),
-      ...(taskMcp?.mcpServers ? { mcpServers: taskMcp.mcpServers } : {}),
-      ...(taskMcp?.extraEnvOverrides ? { extraEnvOverrides: taskMcp.extraEnvOverrides } : {}),
-      ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
-      ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-      ...(options?.signal ? { signal: options.signal } : {}),
-      ...(options?.onEvent ? { onEvent: options.onEvent } : {}),
-      ...(options?.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
-    });
-    return { task: this.store.getSessionTaskById(task.id) ?? task, reply: res.reply, warnings: res.warnings };
+    const effectiveOnAskPermission =
+      this.defaultTaskAskPermissionProvider?.(session, task) ?? options?.onAskPermission;
+    const workerSid = task.workerSessionId!;
+    let emittedCancel = false;
+    const emitTaskCancelled = (reason?: string): void => {
+      if (emittedCancel) return;
+      emittedCancel = true;
+      const latestTask = this.store.getSessionTaskById(task.id) ?? task;
+      this.emit({
+        kind: 'task_cancelled',
+        workSessionId: session.id,
+        sessionCode: session.code,
+        task: latestTask.workerSessionId ? latestTask : { ...latestTask, workerSessionId: workerSid },
+        ...(reason ? { reason } : {}),
+      });
+    };
+    const onSignalAbort = (): void => {
+      emitTaskCancelled('Task worker chat aborted by caller');
+    };
+    options?.signal?.addEventListener('abort', onSignalAbort, { once: true });
+    try {
+      const res = await this.chat.sendMessage({
+        sessionId: workerSid,
+        workSessionId: session.id,
+        sessionTaskId: task.id,
+        sessionCode: session.code,
+        ...(task.key ? { taskKey: task.key } : {}),
+        agentMode: 'task_worker',
+        ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
+        input,
+        ...(task.binding ? { overrideBinding: task.binding } : {}),
+        ...(taskMcp?.mcpServers ? { mcpServers: taskMcp.mcpServers } : {}),
+        ...(taskMcp?.extraEnvOverrides ? { extraEnvOverrides: taskMcp.extraEnvOverrides } : {}),
+        ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(options?.onEvent ? { onEvent: options.onEvent } : {}),
+        ...(effectiveOnAskPermission ? { onAskPermission: effectiveOnAskPermission } : {}),
+      });
+      if (options?.signal?.aborted) {
+        emitTaskCancelled('Task worker chat aborted by caller');
+      }
+      return { task: this.store.getSessionTaskById(task.id) ?? task, reply: res.reply, warnings: res.warnings };
+    } catch (err) {
+      if (isAbortError(err, options?.signal)) {
+        emitTaskCancelled(err instanceof Error ? err.message : 'Task worker chat aborted by caller');
+      }
+      throw err;
+    } finally {
+      options?.signal?.removeEventListener('abort', onSignalAbort);
+    }
   }
 
   completeTask(sessionRef: string, taskRef: string, summary?: string): SessionTask {

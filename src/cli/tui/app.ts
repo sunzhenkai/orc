@@ -1332,18 +1332,14 @@ export class OrcTuiController {
 
     this.app.workSessionRunner.setDefaultRuntimeProviders({
       buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
-      onAskPermission: (ws) =>
-        this.createPermissionPrompt({
-          workSessionId: ws.id,
-          sessionCode: ws.code,
-          sessionTitle: ws.title,
-          sessionId: ws.transcriptSessionId,
-          sessionKind: 'work',
-        }),
+      onAskPermission: (ws) => this.createWorkSessionPermissionPrompt(ws),
     });
     this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(this.buildTaskWorkerMcpBridgeLazy());
     this.app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(
       this.buildWorkSessionMcpBridgeLazy(),
+    );
+    this.app.sessionTasks.setDefaultTaskAskPermissionProvider((ws, task) =>
+      this.createTaskWorkerPermissionPrompt(ws, task),
     );
 
     this.composer.editor.onChange = (text) => {
@@ -1422,10 +1418,18 @@ export class OrcTuiController {
             }
           }
         }
-      } else if (ev.kind === 'task_finished' || ev.kind === 'task_failed') {
+      } else if (
+        ev.kind === 'task_finished' ||
+        ev.kind === 'task_failed' ||
+        ev.kind === 'task_cancelled'
+      ) {
         this.runningSinceByTaskKey.delete(ev.task.id);
         this.activeToolByTaskKey.delete(ev.task.id);
         this.runningTaskMetaById.delete(ev.task.id);
+        if (ev.task.workerSessionId) {
+          this.cancelPendingApprovalsForSession(ev.task.workerSessionId);
+          this.clearPermissionApprovals(ev.task.workerSessionId);
+        }
         this.invalidateTokenUsageCaches(ev.workSessionId);
         this.syncWorkingIndicators();
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
@@ -2925,10 +2929,13 @@ export class OrcTuiController {
 
   private currentApprovalSourceMeta(): ApprovalSourceMeta | undefined {
     if (this.activeWorkSession) {
+      const workerSessionId = this.attachedTask?.workerSessionId;
       return {
         workSessionId: this.activeWorkSession.id,
         sessionCode: this.activeWorkSession.code,
         sessionTitle: this.activeWorkSession.title,
+        sessionId: workerSessionId ?? this.activeWorkSession.transcriptSessionId,
+        sessionKind: workerSessionId ? 'task_worker' : 'work',
       };
     }
     return {
@@ -5647,10 +5654,19 @@ export class OrcTuiController {
     }
   }
 
+  private hasPendingApprovalForWorkSession(workSessionId: string): boolean {
+    return (
+      this.activeApprovalEntry?.workSessionId === workSessionId ||
+      this.approvalQueue.some((e) => e.workSessionId === workSessionId)
+    );
+  }
+
   private cancelPendingApprovalsForSession(sessionId: string): void {
+    const affectedWorkSessionIds = new Set<string>();
     for (let i = this.approvalQueue.length - 1; i >= 0; i -= 1) {
       if (this.approvalQueue[i]!.sessionId === sessionId) {
         const [removed] = this.approvalQueue.splice(i, 1);
+        if (removed?.workSessionId) affectedWorkSessionIds.add(removed.workSessionId);
         if (removed && !removed.settled) {
           this.cleanupApprovalEntryTimers(removed);
           removed.settled = true;
@@ -5664,6 +5680,7 @@ export class OrcTuiController {
     if (this.activeApprovalEntry?.sessionId === sessionId) {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
+      if (entry.workSessionId) affectedWorkSessionIds.add(entry.workSessionId);
       const release = this.activeApprovalReleaseBlocked;
       this.activeApprovalReleaseBlocked = undefined;
       release?.();
@@ -5677,6 +5694,11 @@ export class OrcTuiController {
       }
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
+    }
+    for (const workSessionId of affectedWorkSessionIds) {
+      if (!this.hasPendingApprovalForWorkSession(workSessionId)) {
+        this.app.workSessionRunner.setWaitingApproval(workSessionId, false);
+      }
     }
   }
 
@@ -5703,6 +5725,29 @@ export class OrcTuiController {
     }
   }
 
+  private createWorkSessionPermissionPrompt(ws: WorkSession): InteractivePermissionPrompt {
+    return this.createPermissionPrompt({
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+      sessionTitle: ws.title,
+      sessionId: ws.transcriptSessionId,
+      sessionKind: 'work',
+    });
+  }
+
+  private createTaskWorkerPermissionPrompt(
+    ws: WorkSession,
+    task: SessionTask,
+  ): InteractivePermissionPrompt {
+    return this.createPermissionPrompt({
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+      sessionTitle: ws.title,
+      ...(task.workerSessionId ? { sessionId: task.workerSessionId } : {}),
+      sessionKind: 'task_worker',
+    });
+  }
+
   private createPermissionPrompt(source?: ApprovalSourceMeta): InteractivePermissionPrompt {
     return (
       request: PermissionRequest,
@@ -5723,6 +5768,7 @@ export class OrcTuiController {
           resolve('deny');
           return;
         }
+        this.clearAutoSummaryTimer();
         this.app.lifecycleHooks.notifyPermissionWaiting({
           requestId: request.requestId,
           toolName: request.toolName,
@@ -6117,6 +6163,10 @@ export class OrcTuiController {
       const key = task.key ?? task.id;
       this.runningSinceByTaskKey.delete(key);
       this.activeToolByTaskKey.delete(key);
+      if (task.workerSessionId) {
+        this.cancelPendingApprovalsForSession(task.workerSessionId);
+        this.clearPermissionApprovals(task.workerSessionId);
+      }
       const ws = this.app.store.getWorkSessionById(workSessionId);
       const title =
         outcome === 'completed'
@@ -6221,9 +6271,20 @@ export class OrcTuiController {
     const finished = ev.event;
     this.invalidateTokenUsageCaches(finished.session.id);
     this.notifiedStuckAlertKeyBySessionId.delete(finished.session.id);
-    this.cancelPendingApprovalsForWorkSession(finished.session.id);
-    this.clearPermissionApprovals(finished.session.id);
-    this.clearPermissionApprovals(finished.session.transcriptSessionId);
+    const isTerminalOrAborted =
+      finished.outcome === 'cancelled' ||
+      finished.session.status === 'done' ||
+      finished.session.status === 'cancelled' ||
+      finished.session.status === 'failed' ||
+      finished.session.status === 'paused';
+    if (isTerminalOrAborted) {
+      this.cancelPendingApprovalsForWorkSession(finished.session.id);
+      this.clearPermissionApprovals(finished.session.id);
+      this.clearPermissionApprovals(finished.session.transcriptSessionId);
+    } else {
+      this.cancelPendingApprovalsForSession(finished.session.transcriptSessionId);
+      this.clearPermissionApprovals(finished.session.transcriptSessionId);
+    }
     if (this.activeWorkSession?.id === finished.session.id) {
       this.activeWorkSession = finished.session;
       this.feed.pruneNoticesByDedupKey('nav:queued-followup');
@@ -6265,6 +6326,7 @@ export class OrcTuiController {
       return false;
     }
     if (this.tui.hasOverlay()) return false;
+    if (this.activeApprovalEntry || this.approvalQueue.length > 0) return false;
     if (this.queuedInputs.length > 0) return false;
     if (this.composer.editor.getText().trim().length > 0) return false;
     return !this.activeWorkSession && !this.attachedTask;
@@ -8294,10 +8356,27 @@ export class OrcTuiController {
               ? this.app.store.getWorkSessionById(scope.workSessionId)
               : this.app.store.getWorkSessionByRef(scope.sessionCode!);
             if (scopedWs) {
+              let resolvedSessionId = scope.sessionId;
+              if (!resolvedSessionId && scope.taskKey) {
+                const scopedTask =
+                  this.app.store.getSessionTaskByKey('work_session', scopedWs.id, scope.taskKey) ??
+                  this.app.store.getSessionTaskById(scope.taskKey);
+                if (
+                  scopedTask?.scopeType === 'work_session' &&
+                  scopedTask.scopeId === scopedWs.id
+                ) {
+                  resolvedSessionId = scopedTask.workerSessionId;
+                }
+              }
+              resolvedSessionId ??= scopedWs.transcriptSessionId;
+              const scopedSession = this.app.store.getSession(resolvedSessionId);
               return this.createPermissionPrompt({
                 workSessionId: scopedWs.id,
                 sessionCode: scopedWs.code,
                 sessionTitle: scopedWs.title,
+                sessionId: resolvedSessionId,
+                sessionKind:
+                  scopedSession?.kind ?? (scope.taskKey ? 'task_worker' : 'work'),
               });
             }
           }
@@ -8498,20 +8577,16 @@ export class OrcTuiController {
       if (!this.closed) {
         this.app.workSessionRunner.setDefaultRuntimeProviders({
           buildMcpBridge: this.buildWorkSessionMcpBridgeSync(server),
-          onAskPermission: (ws) =>
-            this.createPermissionPrompt({
-              workSessionId: ws.id,
-              sessionCode: ws.code,
-              sessionTitle: ws.title,
-              sessionId: ws.transcriptSessionId,
-              sessionKind: 'work',
-            }),
+          onAskPermission: (ws) => this.createWorkSessionPermissionPrompt(ws),
         });
         this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(
           this.buildTaskWorkerMcpBridgeSync(server),
         );
         this.app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(
           this.buildWorkSessionMcpBridgeSync(server),
+        );
+        this.app.sessionTasks.setDefaultTaskAskPermissionProvider((ws, task) =>
+          this.createTaskWorkerPermissionPrompt(ws, task),
         );
       }
       if (this.closed) {
@@ -9019,12 +9094,7 @@ export class OrcTuiController {
         outputMode: this.outputMode,
         processControl: this.buildProcessControlPort(),
         buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
-        onAskPermission: (ws) =>
-          this.createPermissionPrompt({
-            workSessionId: ws.id,
-            sessionCode: ws.code,
-            sessionTitle: ws.title,
-          }),
+        onAskPermission: (ws) => this.createWorkSessionPermissionPrompt(ws),
       });
       const ws = res.handle.session;
       if (options?.keepFocus) {
@@ -9146,12 +9216,7 @@ export class OrcTuiController {
           ...(wsDispatchEffort.explicitReasoningEffort ? { explicitReasoningEffort: true } : {}),
           agentLabel: this.resolveActiveAgentLabel(),
           originSessionId: this.mainSession.id,
-          onAskPermission: (ws) =>
-            this.createPermissionPrompt({
-              workSessionId: ws.id,
-              sessionCode: ws.code,
-              sessionTitle: ws.title,
-            }),
+          onAskPermission: (ws) => this.createWorkSessionPermissionPrompt(ws),
         });
         this.activeWorkSession = handle.session;
         this.feed.addNotice(
@@ -9324,11 +9389,9 @@ export class OrcTuiController {
           permissionMode: this.permissionMode,
           reasoningEffort: this.reasoningEffort,
           onAskPermission: (ws) =>
-            this.createPermissionPrompt({
-              workSessionId: ws.id,
-              sessionCode: ws.code,
-              sessionTitle: ws.title,
-            }),
+            task.workerSessionId
+              ? this.createTaskWorkerPermissionPrompt(ws, task)
+              : this.createWorkSessionPermissionPrompt(ws),
           callbacks: {
             onTaskStart: (startedTask) => {
               const k = startedTask.key ?? startedTask.id;
@@ -12358,12 +12421,7 @@ export class OrcTuiController {
       processControl,
       ...(explicitConfirmationMeta ? { explicitConfirmationMeta } : {}),
       buildMcpBridge: this.buildWorkSessionMcpBridgeLazy(),
-      onAskPermission: (ws) =>
-        this.createPermissionPrompt({
-          workSessionId: ws.id,
-          sessionCode: ws.code,
-          sessionTitle: ws.title,
-        }),
+      onAskPermission: (ws) => this.createWorkSessionPermissionPrompt(ws),
     });
 
     if (opts.optimisticMainFeed) {
@@ -14258,12 +14316,7 @@ export class OrcTuiController {
         sessionKind: 'main',
         sessionTitle: this.mainSession.title,
       }),
-      onWorkSessionAskPermission: (ws) =>
-        this.createPermissionPrompt({
-          workSessionId: ws.id,
-          sessionCode: ws.code,
-          sessionTitle: ws.title,
-        }),
+      onWorkSessionAskPermission: (ws) => this.createWorkSessionPermissionPrompt(ws),
     });
 
     if (!handle.queued && !this.activeWorkSession && !this.attachedTask) {
@@ -17446,6 +17499,7 @@ export class OrcTuiController {
     this.app.workSessionRunner.setDefaultRuntimeProviders({});
     this.app.sessionTasks.setDefaultTaskMcpBridgeProvider(undefined);
     this.app.sessionTasks.setDefaultWorkSessionMcpBridgeProvider(undefined);
+    this.app.sessionTasks.setDefaultTaskAskPermissionProvider(undefined);
     this.ipcServerStartPromise = undefined;
     if (this.ipcServer) {
       const srv = this.ipcServer;
