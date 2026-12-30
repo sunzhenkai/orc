@@ -37,6 +37,7 @@ import {
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 import type { DomainService } from './domain-service.js';
+import type { RuntimeErrorLogger } from './issue-log-service.js';
 import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
@@ -162,6 +163,7 @@ export interface DelegationServiceOptions {
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
   readonly approvalStore?: SessionApprovalStore;
+  readonly issueLog?: RuntimeErrorLogger;
 }
 
 export class DelegationService {
@@ -171,6 +173,7 @@ export class DelegationService {
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
   private readonly approvalStore?: SessionApprovalStore;
+  private readonly issueLog?: RuntimeErrorLogger;
 
   constructor(
     private readonly store: SqliteStore,
@@ -185,6 +188,9 @@ export class DelegationService {
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     if (options.approvalStore) {
       this.approvalStore = options.approvalStore;
+    }
+    if (options.issueLog) {
+      this.issueLog = options.issueLog;
     }
     // Safely reclaim only dead-PID / expired / unowned delegations without disturbing live sibling processes
     this.store.recoverStaleRoleDelegations({
@@ -438,7 +444,14 @@ export class DelegationService {
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.onEvent ? { onEvent: options.onEvent } : {}),
           ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
-        });
+        },
+        {
+          ...(this.issueLog ? { issueLog: this.issueLog } : {}),
+          domainSlug: domain.slug,
+          ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+          agentRef: resolved.agentRef,
+        },
+      );
 
       const response = await execFn();
 
@@ -491,6 +504,25 @@ export class DelegationService {
         this.store.finishRun(trackedRun.id, {
           status: aborted ? 'cancelled' : 'failed',
           error: message,
+        });
+      }
+      if (!aborted) {
+        this.issueLog?.recordRuntimeError({
+          level: 'error',
+          source: 'chat',
+          code: 'DELEGATION_FAILED',
+          error: err,
+          message: `Specialist delegation '@${roleId}' failed: ${message}`,
+          domainSlug: domain.slug,
+          sessionId: options.persistToSessionId ?? options.parentSessionId ?? ephemeralSessionId,
+          ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+          agentRef: resolved.agentRef,
+          ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+          metadata: {
+            delegationId,
+            roleId,
+            durationMs,
+          },
         });
       }
       this.store.updateRoleDelegation(delegationId, {
@@ -659,7 +691,14 @@ export class DelegationService {
                       },
                     }
                   : {}),
-              });
+              },
+              {
+                ...(this.issueLog ? { issueLog: this.issueLog } : {}),
+                domainSlug: domain.slug,
+                ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                agentRef: entry.resolved.agentRef,
+              },
+            );
 
             const response = await execSeat();
 
@@ -680,6 +719,28 @@ export class DelegationService {
             options.onSeatFinish?.(seatResult);
             return seatResult;
           } catch (err) {
+            const seatDurationMs = Date.now() - seatStart;
+            const seatErrMsg = err instanceof Error ? err.message : String(err);
+            if (!options.signal?.aborted) {
+              this.issueLog?.recordRuntimeError({
+                level: 'error',
+                source: 'chat',
+                code: 'COUNCIL_SEAT_FAILED',
+                error: err,
+                message: `Council seat '${entry.seat.name}' (${entry.bindingLabel}) failed: ${seatErrMsg}`,
+                domainSlug: domain.slug,
+                sessionId: seatSessionId,
+                ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                agentRef: entry.resolved.agentRef,
+                ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
+                metadata: {
+                  delegationId,
+                  preset: plan.preset,
+                  seatName: entry.seat.name,
+                  durationMs: seatDurationMs,
+                },
+              });
+            }
             const seatResult: CouncilSeatResult = {
               name: entry.seat.name,
               ...(entry.seat.focus ? { focus: entry.seat.focus } : {}),
@@ -687,8 +748,8 @@ export class DelegationService {
               agentRef: entry.resolved.agentRef,
               ...(entry.resolved.binding.model ? { model: entry.resolved.binding.model } : {}),
               status: options.signal?.aborted ? 'cancelled' : 'failed',
-              error: err instanceof Error ? err.message : String(err),
-              durationMs: Date.now() - seatStart,
+              error: seatErrMsg,
+              durationMs: seatDurationMs,
               warnings: [],
             };
             options.onSeatFinish?.(seatResult);
@@ -874,7 +935,14 @@ export class DelegationService {
             ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
             ...(options.signal ? { signal: options.signal } : {}),
             ...(options.onMasterEvent ? { onEvent: options.onMasterEvent } : {}),
-          });
+          },
+          {
+            ...(this.issueLog ? { issueLog: this.issueLog } : {}),
+            domainSlug: domain.slug,
+            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+            agentRef: plan.master.resolved.agentRef,
+          },
+        );
 
         const masterRes = await execMaster();
 
@@ -911,6 +979,23 @@ export class DelegationService {
         }
         masterStatus = 'fallback_raw';
         masterError = err instanceof Error ? err.message : String(err);
+        this.issueLog?.recordRuntimeError({
+          level: 'error',
+          source: 'chat',
+          code: 'COUNCIL_MASTER_FAILED',
+          error: err,
+          message: `Council master (${plan.master.bindingLabel}) failed: ${masterError}`,
+          domainSlug: domain.slug,
+          sessionId: masterSessionId,
+          ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+          agentRef: plan.master.resolved.agentRef,
+          ...(plan.master.resolved.binding.model ? { model: plan.master.resolved.binding.model } : {}),
+          metadata: {
+            delegationId,
+            preset: plan.preset,
+            durationMs: Date.now() - startedAt,
+          },
+        });
         allWarnings.push(
           `Council Master (${plan.master.bindingLabel}) failed: ${masterError}. Returned raw councillor outputs instead.`,
         );

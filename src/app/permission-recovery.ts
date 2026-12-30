@@ -1,4 +1,4 @@
-import type { HarnessEvent } from 'harnix';
+import { inferToolKind, type HarnessEvent } from 'harnix';
 import type {
   AgentExecutionPort,
   ExecuteAgentRequest,
@@ -8,6 +8,7 @@ import {
   classifyReadOnlyShellCommand,
   extractShellCommandFromRequest,
 } from '../domain/readonly-shell.js';
+import { extractCollapsedToolErrorLine } from '../domain/tool-error-summary.js';
 import { redactPermissionSummary } from '../domain/types.js';
 import { detectEmptyOrInterruptedTurn } from '../domain/work-session-state-machine.js';
 import {
@@ -17,7 +18,13 @@ import {
   type SendMessageOptions,
   type SendMessageResult,
 } from './chat-service.js';
-import { redactSensitiveText } from './issue-log-service.js';
+import {
+  buildToolErrorDedupeKey,
+  classifyPermissionDenialCode,
+  isExemptPermissionDenialReason,
+  redactSensitiveText,
+  type RuntimeErrorLogger,
+} from './issue-log-service.js';
 
 export const DEFAULT_MAX_PERMISSION_DENIAL_RECOVERIES = 1;
 
@@ -124,6 +131,8 @@ function formatFinalRecoveryFailure(
 export interface ChatPermissionRecoveryOptions {
   readonly maxRecoveries?: number;
   readonly signal?: AbortSignal;
+  readonly issueLog?: RuntimeErrorLogger;
+  readonly domainSlug?: string;
 }
 
 export interface ChatPermissionRecoveryResult {
@@ -203,6 +212,23 @@ export async function runChatWithPermissionRecovery(
         recoveries + 1,
         extractLatestDenyDetail(denied),
       );
+      options.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'permission',
+        code: 'PERMISSION_RECOVERY_EXHAUSTED',
+        message: failureReason,
+        ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+        sessionId: baseOptions.sessionId,
+        ...(baseOptions.workSessionId ? { workSessionId: baseOptions.workSessionId } : {}),
+        ...(baseOptions.sessionCode ? { workSessionCode: baseOptions.sessionCode } : {}),
+        ...(baseOptions.taskKey ? { taskKey: baseOptions.taskKey } : {}),
+        metadata: {
+          recoveries,
+          isRepeat,
+          deniedCount: denied.length,
+          ...(firstDenialSummary ? { firstDenialSummary } : {}),
+        },
+      });
       return { result, emptyOrInterrupted, failureReason, recoveries };
     }
 
@@ -214,6 +240,28 @@ export async function runChatWithPermissionRecovery(
 
 export interface BridgePermissionRecoveryOptions {
   readonly maxRecoveries?: number;
+  readonly issueLog?: RuntimeErrorLogger;
+  readonly domainSlug?: string;
+  readonly workSessionId?: string;
+  readonly workSessionCode?: string;
+  readonly taskKey?: string;
+  readonly agentRef?: string;
+}
+
+function isBridgeShellLikeTool(toolName: string): boolean {
+  const lower = toolName.trim().toLowerCase();
+  if (
+    lower === 'run_command' ||
+    lower === 'bash' ||
+    lower === 'sh' ||
+    lower === 'shell' ||
+    lower === 'exec' ||
+    lower === 'execute' ||
+    lower === 'terminal'
+  ) {
+    return true;
+  }
+  return inferToolKind(toolName) === 'execute';
 }
 
 /**
@@ -238,17 +286,125 @@ export async function executeBridgeWithPermissionRecovery(
   while (true) {
     const toolMetaById = new Map<string, DeniedPermissionRecord>();
     const deniedPermissions: DeniedPermissionRecord[] = [];
+    const deniedToolCallIds = new Set<string>();
 
     const wrappedOnEvent = async (event: HarnessEvent): Promise<void> => {
       if (event.type === 'agent.session_bound' && event.remoteSessionId) {
         liveAcpSessionId = event.remoteSessionId;
       } else if (event.type === 'tool.started') {
-        if (!toolMetaById.has(event.toolCallId)) {
-          toolMetaById.set(event.toolCallId, {
-            requestId: event.toolCallId,
-            toolName: event.toolName,
-            ...(event.title ? { toolTitle: sanitizeSummary(event.title) } : {}),
-          });
+        const rawCmd =
+          event.input !== undefined
+            ? extractShellCommandFromRequest({ input: event.input })
+            : undefined;
+        const existing = toolMetaById.get(event.toolCallId);
+        toolMetaById.set(event.toolCallId, {
+          ...(existing ?? { requestId: event.toolCallId }),
+          toolName: event.toolName,
+          ...(event.title ? { toolTitle: sanitizeSummary(event.title) } : {}),
+          ...(rawCmd ? { commandSummary: sanitizeSummary(rawCmd) } : {}),
+        });
+      } else if (event.type === 'tool.completed') {
+        if (event.isError && !deniedToolCallIds.has(event.toolCallId)) {
+          const meta = toolMetaById.get(event.toolCallId);
+          const toolName =
+            meta?.toolName ??
+            ('toolName' in event && typeof event.toolName === 'string'
+              ? event.toolName
+              : 'unknown');
+          const rawContent = typeof event.content === 'string' ? event.content : '';
+          const redactedContent = redactSensitiveText(rawContent);
+          const summaryLine =
+            extractCollapsedToolErrorLine(redactedContent, 240) ||
+            redactedContent.trim().slice(0, 240);
+          const isOffload = /main_session_offload_triggered/iu.test(rawContent);
+          const isAbortedTool =
+            Boolean(baseRequest.signal?.aborted) &&
+            /\b(?:abort(?:ed)?|cancel(?:led|ed)?)\b/iu.test(summaryLine);
+          if (!isOffload && !isAbortedTool) {
+            const commandSummary = meta?.commandSummary;
+            const isReadOnlyShellMsg = /Blocked non-readonly command in readonly mode/iu.test(
+              rawContent,
+            );
+            if (isReadOnlyShellMsg) {
+              options.issueLog?.recordRuntimeError({
+                level: 'warn',
+                source: 'permission',
+                code: 'READONLY_SHELL_BLOCKED',
+                message: summaryLine || `Read-only shell blocked tool '${toolName}'`,
+                ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+                sessionId: baseRequest.sessionId,
+                ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                ...(options.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
+                ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                ...(options.agentRef ? { agentRef: options.agentRef } : {}),
+                ...(baseRequest.binding.model ? { model: baseRequest.binding.model } : {}),
+                dedupeKey: buildToolErrorDedupeKey(
+                  baseRequest.sessionId,
+                  toolName,
+                  commandSummary || summaryLine,
+                ),
+                metadata: {
+                  toolCallId: event.toolCallId,
+                  toolName,
+                  ...(commandSummary ? { command: commandSummary } : {}),
+                  ...(summaryLine ? { errorSummary: summaryLine } : {}),
+                },
+              });
+            } else if (isBridgeShellLikeTool(toolName)) {
+              const timedOut = /\btimed?\s*out\b/iu.test(rawContent);
+              options.issueLog?.recordRuntimeError({
+                level: 'error',
+                source: 'command',
+                code: timedOut ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED',
+                message: commandSummary
+                  ? `${summaryLine || 'Command failed'} (${commandSummary})`
+                  : summaryLine || `Command tool '${toolName}' failed`,
+                ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+                sessionId: baseRequest.sessionId,
+                ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                ...(options.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
+                ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                ...(options.agentRef ? { agentRef: options.agentRef } : {}),
+                ...(baseRequest.binding.model ? { model: baseRequest.binding.model } : {}),
+                dedupeKey: buildToolErrorDedupeKey(
+                  baseRequest.sessionId,
+                  toolName,
+                  commandSummary || summaryLine,
+                ),
+                metadata: {
+                  toolCallId: event.toolCallId,
+                  toolName,
+                  ...(commandSummary ? { command: commandSummary } : {}),
+                  ...(summaryLine ? { errorSummary: summaryLine } : {}),
+                },
+              });
+            } else {
+              options.issueLog?.recordRuntimeError({
+                level: 'error',
+                source: 'tool',
+                code: 'TOOL_FAILED',
+                message: `Tool '${toolName}' failed: ${summaryLine || 'tool returned error'}`,
+                ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+                sessionId: baseRequest.sessionId,
+                ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+                ...(options.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
+                ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                ...(options.agentRef ? { agentRef: options.agentRef } : {}),
+                ...(baseRequest.binding.model ? { model: baseRequest.binding.model } : {}),
+                dedupeKey: buildToolErrorDedupeKey(
+                  baseRequest.sessionId,
+                  toolName,
+                  summaryLine || toolName,
+                ),
+                metadata: {
+                  toolCallId: event.toolCallId,
+                  toolName,
+                  ...(meta?.toolTitle ? { toolTitle: meta.toolTitle } : {}),
+                  ...(summaryLine ? { errorSummary: summaryLine } : {}),
+                },
+              });
+            }
+          }
         }
       } else if (event.type === 'permission.requested') {
         const { request } = event;
@@ -265,11 +421,40 @@ export async function executeBridgeWithPermissionRecovery(
         const meta = toolMetaById.get(event.requestId);
         const reason = event.decision.reason;
         const { denyDetail, ...baseMeta } = meta ?? { requestId: event.requestId };
+        const effectiveDenyDetail = isReadOnlyGateDenialReason(reason) ? denyDetail : undefined;
         deniedPermissions.push({
           ...baseMeta,
-          ...(isReadOnlyGateDenialReason(reason) && denyDetail ? { denyDetail } : {}),
+          ...(effectiveDenyDetail ? { denyDetail: effectiveDenyDetail } : {}),
           ...(reason ? { reason } : {}),
         });
+        deniedToolCallIds.add(event.requestId);
+        if (!isExemptPermissionDenialReason(reason)) {
+          const code = classifyPermissionDenialCode(reason);
+          const target =
+            baseMeta.commandSummary || baseMeta.toolTitle || baseMeta.toolName || 'tool';
+          options.issueLog?.recordRuntimeError({
+            level: 'warn',
+            source: 'permission',
+            code,
+            message: `Permission denied for '${target}' (${reason ?? 'denied'})${effectiveDenyDetail ? `: ${effectiveDenyDetail}` : ''}`,
+            ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+            sessionId: baseRequest.sessionId,
+            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+            ...(options.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
+            ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+            ...(options.agentRef ? { agentRef: options.agentRef } : {}),
+            ...(baseRequest.binding.model ? { model: baseRequest.binding.model } : {}),
+            dedupeKey: `perm:${baseRequest.sessionId}:${event.requestId}:${code}`,
+            metadata: {
+              requestId: event.requestId,
+              ...(baseMeta.toolName ? { toolName: baseMeta.toolName } : {}),
+              ...(baseMeta.toolTitle ? { toolTitle: baseMeta.toolTitle } : {}),
+              ...(baseMeta.commandSummary ? { command: baseMeta.commandSummary } : {}),
+              ...(reason ? { reason } : {}),
+              ...(effectiveDenyDetail ? { denyDetail: effectiveDenyDetail } : {}),
+            },
+          });
+        }
       }
       if (baseRequest.onEvent) {
         await baseRequest.onEvent(event);
@@ -280,6 +465,20 @@ export async function executeBridgeWithPermissionRecovery(
       ...baseRequest,
       ...(liveAcpSessionId ? { acpSessionId: liveAcpSessionId } : {}),
       ...(recoveryInput ? { input: recoveryInput } : {}),
+      ...(options.issueLog && !baseRequest.issueLog
+        ? {
+            issueLog: options.issueLog,
+            logContext: {
+              ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+              sessionId: baseRequest.sessionId,
+              ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+              ...(options.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
+              ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+              ...(options.agentRef ? { agentRef: options.agentRef } : {}),
+              ...(baseRequest.binding.model ? { model: baseRequest.binding.model } : {}),
+            },
+          }
+        : {}),
       onEvent: wrappedOnEvent,
     };
 
@@ -300,7 +499,7 @@ export async function executeBridgeWithPermissionRecovery(
     if (!emptyOrInterrupted || emptyOrInterrupted.code !== 'empty_output_after_permission_denial') {
       // Preserve non-denial empty-text behavior for existing mock/unit tests that return { text: '' } without denials
       if (emptyOrInterrupted && deniedPermissions.length > 0 && !baseRequest.signal?.aborted) {
-        throw new Error(
+        const err = new Error(
           formatFinalRecoveryFailure(
             emptyOrInterrupted.reason,
             firstDenialSummary,
@@ -308,6 +507,25 @@ export async function executeBridgeWithPermissionRecovery(
             extractLatestDenyDetail(deniedPermissions),
           ),
         );
+        options.issueLog?.recordRuntimeError({
+          level: 'warn',
+          source: 'permission',
+          code: 'PERMISSION_RECOVERY_EXHAUSTED',
+          error: err,
+          message: err.message,
+          ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+          sessionId: baseRequest.sessionId,
+          ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+          ...(options.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
+          ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+          ...(options.agentRef ? { agentRef: options.agentRef } : {}),
+          ...(baseRequest.binding.model ? { model: baseRequest.binding.model } : {}),
+          metadata: {
+            recoveries,
+            deniedCount: deniedPermissions.length,
+          },
+        });
+        throw err;
       }
       return {
         ...response,
@@ -332,7 +550,7 @@ export async function executeBridgeWithPermissionRecovery(
     const fp = denialFingerprint(deniedPermissions);
     const isRepeat = fp.length > 0 && seenFingerprints.has(fp);
     if (recoveries >= maxRecoveries || isRepeat) {
-      throw new Error(
+      const err = new Error(
         formatFinalRecoveryFailure(
           emptyOrInterrupted.reason,
           firstDenialSummary,
@@ -340,6 +558,27 @@ export async function executeBridgeWithPermissionRecovery(
           extractLatestDenyDetail(deniedPermissions),
         ),
       );
+      options.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'permission',
+        code: 'PERMISSION_RECOVERY_EXHAUSTED',
+        error: err,
+        message: err.message,
+        ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+        sessionId: baseRequest.sessionId,
+        ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+        ...(options.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
+        ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+        ...(options.agentRef ? { agentRef: options.agentRef } : {}),
+        ...(baseRequest.binding.model ? { model: baseRequest.binding.model } : {}),
+        metadata: {
+          recoveries,
+          isRepeat,
+          deniedCount: deniedPermissions.length,
+          ...(firstDenialSummary ? { firstDenialSummary } : {}),
+        },
+      });
+      throw err;
     }
 
     if (fp.length > 0) seenFingerprints.add(fp);

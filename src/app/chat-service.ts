@@ -1,5 +1,11 @@
 import path from 'node:path';
-import type { HarnessEvent, HarnessMessage, HarnessUsage, PermissionRequest } from 'harnix';
+import {
+  inferToolKind,
+  type HarnessEvent,
+  type HarnessMessage,
+  type HarnessUsage,
+  type PermissionRequest,
+} from 'harnix';
 import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
@@ -49,12 +55,22 @@ import {
   type AgentPluginRegistry,
 } from '../plugins/registry.js';
 import type { AgentMode, OrcProcessControlPort } from '../plugins/types.js';
+import { parseExternalMcpToolName } from '../domain/external-mcp.js';
+import { extractInternalOrcMcpToolName } from '../domain/internal-mcp.js';
+import { extractCollapsedToolErrorLine } from '../domain/tool-error-summary.js';
 import type { ActiveTurnHookRegistry, ActiveTurnHooks } from './active-turn-hooks.js';
 import type { AgentService } from './agent-service.js';
 import type { CapabilityService } from './capability-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
-import type { IssueLogService } from './issue-log-service.js';
+import {
+  buildMcpErrorDedupeKey,
+  buildToolErrorDedupeKey,
+  classifyPermissionDenialCode,
+  isExemptPermissionDenialReason,
+  redactSensitiveText,
+  type IssueLogService,
+} from './issue-log-service.js';
 import type { LifecycleHookService } from './lifecycle-hook-service.js';
 import { sanitizeRunEventPayload } from './run-event-sanitizer.js';
 import type { RoleService } from './role-service.js';
@@ -741,7 +757,26 @@ export class ChatService {
     const activeTools = new Map<string, string>();
     const toolMetaById = new Map<string, DeniedPermissionRecord>();
     const deniedPermissions: DeniedPermissionRecord[] = [];
+    const deniedToolCallIds = new Set<string>();
     const recentToolLabels: string[] = [];
+    let loggedRunFailure = false;
+
+    const isShellLikeTool = (toolName: string, isPluginTool: boolean): boolean => {
+      if (isPluginTool) return false;
+      const lower = toolName.trim().toLowerCase();
+      if (
+        lower === 'run_command' ||
+        lower === 'bash' ||
+        lower === 'sh' ||
+        lower === 'shell' ||
+        lower === 'exec' ||
+        lower === 'execute' ||
+        lower === 'terminal'
+      ) {
+        return true;
+      }
+      return inferToolKind(toolName) === 'execute';
+    };
 
     const formatToolLabel = (name: string, title?: string): string => {
       const cleanTitle = title?.replace(/\s+/gu, ' ').trim();
@@ -872,6 +907,20 @@ export class ChatService {
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(this.issueLog
+          ? {
+              issueLog: this.issueLog,
+              logContext: {
+                domainSlug: domain.slug,
+                sessionId: session.id,
+                ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+                ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+                ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                agentRef: resolved.agentRef,
+                ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+              },
+            }
+          : {}),
         onEvent: async (event) => {
           if (event.type === 'agent.session_bound' && event.remoteSessionId) {
             if (event.remoteSessionId !== liveAcpSessionId && this.store.getSession(session.id)) {
@@ -886,18 +935,163 @@ export class ChatService {
             toolStartedCount += 1;
             const label = formatToolLabel(event.toolName, event.title);
             activeTools.set(event.toolCallId, label);
-            if (!toolMetaById.has(event.toolCallId)) {
-              toolMetaById.set(event.toolCallId, {
-                requestId: event.toolCallId,
-                toolName: event.toolName,
-                ...(event.title ? { toolTitle: redactPermissionSummary(event.title) } : {}),
-              });
-            }
+            const rawCmd =
+              event.input !== undefined
+                ? extractShellCommandFromRequest({ input: event.input })
+                : undefined;
+            const commandSummary = rawCmd ? redactPermissionSummary(rawCmd) : undefined;
+            const existingMeta = toolMetaById.get(event.toolCallId);
+            toolMetaById.set(event.toolCallId, {
+              ...(existingMeta ?? { requestId: event.toolCallId }),
+              toolName: event.toolName,
+              ...(event.title ? { toolTitle: redactPermissionSummary(event.title) } : {}),
+              ...(commandSummary ? { commandSummary } : {}),
+            });
             recentToolLabels.push(label);
             if (recentToolLabels.length > 6) recentToolLabels.shift();
           } else if (event.type === 'tool.completed') {
             toolCompletedCount += 1;
             activeTools.delete(event.toolCallId);
+            if (event.isError && !deniedToolCallIds.has(event.toolCallId)) {
+              const meta = toolMetaById.get(event.toolCallId);
+              const toolName =
+                meta?.toolName ??
+                ('toolName' in event && typeof event.toolName === 'string'
+                  ? event.toolName
+                  : 'unknown');
+              const rawContent = typeof event.content === 'string' ? event.content : '';
+              const redactedContent = redactSensitiveText(rawContent);
+              const summaryLine =
+                extractCollapsedToolErrorLine(redactedContent, 240) ||
+                redactedContent.trim().slice(0, 240);
+              const isOffload = /main_session_offload_triggered/iu.test(rawContent);
+              const isAbortedTool =
+                Boolean(options.signal?.aborted) &&
+                /\b(?:abort(?:ed)?|cancel(?:led|ed)?)\b/iu.test(summaryLine);
+              if (!isOffload && !isAbortedTool) {
+                const pluginMeta = pluginBundle
+                  ? resolveToolMetaFromMap(toolName, pluginBundle.toolMetaByName)
+                  : undefined;
+                const innerToolName = extractInternalOrcMcpToolName(toolName) ?? toolName.trim();
+                const parsedExternalMcp = parseExternalMcpToolName(innerToolName);
+                const extServerId = pluginMeta?.externalServerId ?? parsedExternalMcp?.serverId;
+                const extToolName =
+                  pluginMeta?.externalToolName ?? parsedExternalMcp?.toolName ?? innerToolName;
+                const isReadOnlyShellMsg = /Blocked non-readonly command in readonly mode/iu.test(
+                  rawContent,
+                );
+                const commandSummary = meta?.commandSummary;
+                if (isReadOnlyShellMsg) {
+                  this.issueLog?.recordRuntimeError({
+                    level: 'warn',
+                    source: 'permission',
+                    code: 'READONLY_SHELL_BLOCKED',
+                    message: summaryLine || `Read-only shell blocked tool '${toolName}'`,
+                    domainSlug: domain.slug,
+                    sessionId: session.id,
+                    ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+                    ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+                    ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                    agentRef: resolved.agentRef,
+                    ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+                    dedupeKey: buildToolErrorDedupeKey(
+                      session.id,
+                      toolName,
+                      commandSummary || summaryLine,
+                    ),
+                    metadata: {
+                      runId: run.id,
+                      toolCallId: event.toolCallId,
+                      toolName,
+                      ...(commandSummary ? { command: commandSummary } : {}),
+                      ...(summaryLine ? { errorSummary: summaryLine } : {}),
+                    },
+                  });
+                } else if (isShellLikeTool(toolName, Boolean(pluginMeta || extServerId))) {
+                  const timedOut = /\btimed?\s*out\b/iu.test(rawContent);
+                  const code = timedOut ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED';
+                  this.issueLog?.recordRuntimeError({
+                    level: 'error',
+                    source: 'command',
+                    code,
+                    message: commandSummary
+                      ? `${summaryLine || 'Command failed'} (${commandSummary})`
+                      : summaryLine || `Command tool '${toolName}' failed`,
+                    domainSlug: domain.slug,
+                    sessionId: session.id,
+                    ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+                    ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+                    ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                    agentRef: resolved.agentRef,
+                    ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+                    dedupeKey: buildToolErrorDedupeKey(
+                      session.id,
+                      toolName,
+                      commandSummary || summaryLine,
+                    ),
+                    metadata: {
+                      runId: run.id,
+                      toolCallId: event.toolCallId,
+                      toolName,
+                      ...(commandSummary ? { command: commandSummary } : {}),
+                      ...(summaryLine ? { errorSummary: summaryLine } : {}),
+                    },
+                  });
+                } else if (extServerId) {
+                  this.issueLog?.recordRuntimeError({
+                    level: 'error',
+                    source: 'mcp',
+                    code: 'MCP_CALL_FAILED',
+                    message: `External MCP tool '${toolName}' failed: ${summaryLine || 'tool error'}`,
+                    domainSlug: domain.slug,
+                    sessionId: session.id,
+                    ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+                    ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+                    ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                    agentRef: resolved.agentRef,
+                    ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+                    dedupeKey: buildMcpErrorDedupeKey(
+                      extServerId,
+                      extToolName,
+                      summaryLine || extToolName,
+                    ),
+                    metadata: {
+                      runId: run.id,
+                      toolCallId: event.toolCallId,
+                      serverId: extServerId,
+                      toolName,
+                      ...(summaryLine ? { errorSummary: summaryLine } : {}),
+                    },
+                  });
+                } else {
+                  this.issueLog?.recordRuntimeError({
+                    level: 'error',
+                    source: 'tool',
+                    code: 'TOOL_FAILED',
+                    message: `Tool '${toolName}' failed: ${summaryLine || 'tool returned error'}`,
+                    domainSlug: domain.slug,
+                    sessionId: session.id,
+                    ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+                    ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+                    ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                    agentRef: resolved.agentRef,
+                    ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+                    dedupeKey: buildToolErrorDedupeKey(
+                      session.id,
+                      toolName,
+                      summaryLine || toolName,
+                    ),
+                    metadata: {
+                      runId: run.id,
+                      toolCallId: event.toolCallId,
+                      toolName,
+                      ...(meta?.toolTitle ? { toolTitle: meta.toolTitle } : {}),
+                      ...(summaryLine ? { errorSummary: summaryLine } : {}),
+                    },
+                  });
+                }
+              }
+            }
           } else if (event.type === 'usage.updated') {
             latestStreamUsage = mergeLiveHarnessUsage(latestStreamUsage, event.usage);
           } else if (event.type === 'permission.requested') {
@@ -927,10 +1121,69 @@ export class ChatService {
             const meta = toolMetaById.get(event.requestId);
             const reason = event.decision.reason;
             const { denyDetail, ...baseMeta } = meta ?? { requestId: event.requestId };
+            const effectiveDenyDetail = isReadOnlyGateDenialReason(reason) ? denyDetail : undefined;
             deniedPermissions.push({
               ...baseMeta,
-              ...(isReadOnlyGateDenialReason(reason) && denyDetail ? { denyDetail } : {}),
+              ...(effectiveDenyDetail ? { denyDetail: effectiveDenyDetail } : {}),
               ...(reason ? { reason } : {}),
+            });
+            deniedToolCallIds.add(event.requestId);
+            if (!isExemptPermissionDenialReason(reason)) {
+              const code = classifyPermissionDenialCode(reason);
+              const target =
+                baseMeta.commandSummary || baseMeta.toolTitle || baseMeta.toolName || 'tool';
+              this.issueLog?.recordRuntimeError({
+                level: 'warn',
+                source: 'permission',
+                code,
+                message: `Permission denied for '${target}' (${reason ?? 'denied'})${effectiveDenyDetail ? `: ${effectiveDenyDetail}` : ''}`,
+                domainSlug: domain.slug,
+                sessionId: session.id,
+                ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+                ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+                ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+                agentRef: resolved.agentRef,
+                ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+                dedupeKey: `perm:${session.id}:${event.requestId}:${code}`,
+                metadata: {
+                  runId: run.id,
+                  requestId: event.requestId,
+                  ...(baseMeta.toolName ? { toolName: baseMeta.toolName } : {}),
+                  ...(baseMeta.toolTitle ? { toolTitle: baseMeta.toolTitle } : {}),
+                  ...(baseMeta.commandSummary ? { command: baseMeta.commandSummary } : {}),
+                  ...(reason ? { reason } : {}),
+                  ...(effectiveDenyDetail ? { denyDetail: effectiveDenyDetail } : {}),
+                  permissionMode: effectivePermissionMode,
+                  agentMode: effectiveAgentMode,
+                },
+              });
+            }
+          } else if (event.type === 'run.failed' && !options.signal?.aborted) {
+            const evPayload = event as unknown as { readonly error?: unknown; readonly message?: unknown };
+            const rawErr =
+              (typeof evPayload.error === 'string' && evPayload.error.trim()) ||
+              (evPayload.error instanceof Error && evPayload.error.message.trim()) ||
+              (typeof evPayload.message === 'string' && evPayload.message.trim()) ||
+              'Agent run failed';
+            loggedRunFailure = true;
+            this.issueLog?.recordRuntimeError({
+              level: 'error',
+              source: 'chat',
+              code: 'RUN_FAILED',
+              message: rawErr,
+              domainSlug: domain.slug,
+              sessionId: session.id,
+              ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+              ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+              ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+              agentRef: resolved.agentRef,
+              ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+              dedupeKey: `run_fail:${run.id}`,
+              metadata: {
+                runId: run.id,
+                toolCallCount: toolStartedCount,
+                toolCompletedCount,
+              },
             });
           }
 
@@ -1012,6 +1265,29 @@ export class ChatService {
         status: finalStatus,
         usage: finalUsage,
       });
+
+      if (finalStatus === 'failed' && !loggedRunFailure && !options.signal?.aborted) {
+        this.issueLog?.recordRuntimeError({
+          level: 'error',
+          source: 'chat',
+          code: 'RUN_FAILED',
+          message: `Agent run finished with stopReason='error'`,
+          domainSlug: domain.slug,
+          sessionId: session.id,
+          ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+          ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+          ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+          agentRef: resolved.agentRef,
+          ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+          dedupeKey: `run_fail:${run.id}`,
+          metadata: {
+            runId: run.id,
+            stopReason: response.result.stopReason,
+            toolCallCount: toolStartedCount,
+            toolCompletedCount,
+          },
+        });
+      }
 
       const postWarnings = [...preWarnings, ...response.warnings];
       if (trimmedReplyText.length === 0 && deniedPermissions.length > 0) {
@@ -1102,20 +1378,27 @@ export class ChatService {
         );
       }
       if (!isAborted) {
-        this.issueLog?.recordRuntimeError({
-          source: 'chat',
-          error: err,
-          message,
-          domainSlug: domain.slug,
-          sessionId: session.id,
-          agentRef: resolved.agentRef,
-          ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
-          metadata: {
-            runId: run.id,
-            toolCallCount: toolStartedCount,
-            toolCompletedCount,
-          },
-        });
+        if (loggedRunFailure) {
+          this.issueLog?.markErrorRecorded(err);
+        } else {
+          this.issueLog?.recordRuntimeError({
+            source: 'chat',
+            error: err,
+            message,
+            domainSlug: domain.slug,
+            sessionId: session.id,
+            ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+            ...(resolvedSessionCode ? { workSessionCode: resolvedSessionCode } : {}),
+            ...(options.taskKey ? { taskKey: options.taskKey } : {}),
+            agentRef: resolved.agentRef,
+            ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+            metadata: {
+              runId: run.id,
+              toolCallCount: toolStartedCount,
+              toolCompletedCount,
+            },
+          });
+        }
       }
       throw err;
     } finally {

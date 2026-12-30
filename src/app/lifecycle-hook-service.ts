@@ -7,6 +7,7 @@ import path from 'node:path';
 import tls from 'node:tls';
 import type { SecretStore } from '../adapters/secrets/secret-store.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import type { RuntimeErrorLogger } from './issue-log-service.js';
 import { ConcurrencySemaphore } from '../domain/concurrency.js';
 import {
   DEFAULT_LIFECYCLE_HOOK_MAX_CONCURRENCY,
@@ -40,6 +41,7 @@ export interface LifecycleHookDeliveryResult {
 
 export interface LifecycleHookServiceOptions {
   readonly maxConcurrency?: number;
+  readonly issueLog?: RuntimeErrorLogger;
 }
 
 function expandHome(rawPath: string): string {
@@ -109,17 +111,23 @@ export class LifecycleHookService {
   private readonly activeControllers = new Set<AbortController>();
   private readonly recentPermissionRequestIds = new Set<string>();
   private closed = false;
+  private issueLog: RuntimeErrorLogger | undefined;
 
   constructor(
     private readonly store: SqliteStore,
     private readonly secrets: SecretStore,
     options?: LifecycleHookServiceOptions,
   ) {
+    this.issueLog = options?.issueLog;
     const cap = Math.max(
       1,
       Math.min(32, Math.floor(options?.maxConcurrency ?? DEFAULT_LIFECYCLE_HOOK_MAX_CONCURRENCY)),
     );
     this.semaphore = new ConcurrencySemaphore(cap);
+  }
+
+  setIssueLog(issueLog?: RuntimeErrorLogger): void {
+    this.issueLog = issueLog;
   }
 
   // ---- Config CRUD (global ~/.orc/orc.db settings) ----
@@ -323,8 +331,9 @@ export class LifecycleHookService {
     const ac = new AbortController();
     this.activeControllers.add(ac);
 
+    let result: LifecycleHookDeliveryResult;
     try {
-      return await this.semaphore.run(async () => {
+      result = await this.semaphore.run(async () => {
         if (this.closed || ac.signal.aborted) {
           return {
             hookId: hook.id,
@@ -341,7 +350,7 @@ export class LifecycleHookService {
         return this.deliverExec(hook, payload, startedAt, ac.signal);
       }, ac.signal);
     } catch (err) {
-      return {
+      result = {
         hookId: hook.id,
         transport: hook.transport,
         event: payload.event,
@@ -352,6 +361,31 @@ export class LifecycleHookService {
     } finally {
       this.activeControllers.delete(ac);
     }
+
+    if (!result.ok && !this.closed && !ac.signal.aborted) {
+      const code = result.timedOut ? 'HOOK_TIMEOUT' : 'HOOK_FAILED';
+      this.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'hook',
+        code,
+        message: `Lifecycle hook '${hook.id}' (${hook.transport}/${payload.event}) failed: ${result.error ?? 'unknown error'}`,
+        ...(payload.domainSlug ? { domainSlug: payload.domainSlug } : {}),
+        ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+        ...(payload.workSessionId ? { workSessionId: payload.workSessionId } : {}),
+        ...(payload.sessionCode ? { workSessionCode: payload.sessionCode } : {}),
+        metadata: {
+          hookId: hook.id,
+          transport: hook.transport,
+          event: payload.event,
+          ...(result.statusCode !== undefined ? { statusCode: result.statusCode } : {}),
+          ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
+          ...(result.timedOut ? { timedOut: true } : {}),
+          latencyMs: result.latencyMs,
+        },
+      });
+    }
+
+    return result;
   }
 
   private async deliverWebhook(

@@ -68,6 +68,7 @@ import {
   formatRuntimeErrorList,
   installProcessErrorHooks,
   parseIssueCommandArgs,
+  redactSensitiveText,
 } from '../../app/issue-log-service.js';
 import type { MainRunnerEvent } from '../../app/main-session-runner.js';
 import { executeDecisionSlashCommand } from '../../app/decision-service.js';
@@ -8869,6 +8870,7 @@ export class OrcTuiController {
             cwd: this.currentCwd(),
           })),
           approvalStore: this.app.permissionApprovals,
+          issueLog: this.app.issueLog,
         });
       }
       const server = this.ipcServer;
@@ -8881,7 +8883,7 @@ export class OrcTuiController {
           if (!this.closed) {
             this.app.issueLog.recordRuntimeError({
               level: 'warn',
-              source: 'other',
+              source: 'ipc',
               code: 'IPC_SERVER_START_FAILED',
               error: err,
               message: `Failed to start orc IPC server: ${err instanceof Error ? err.message : String(err)}`,
@@ -13167,6 +13169,24 @@ export class OrcTuiController {
       if (ac.signal.aborted) busyOutcome = 'cancelled';
     } catch (err) {
       busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (!ac.signal.aborted) {
+        this.app.issueLog.recordRuntimeError({
+          level: 'error',
+          source: 'tui',
+          code: 'TUI_SPECIALIST_FAILED',
+          error: err,
+          domainSlug: this.domain.slug,
+          sessionId: this.currentSessionId(),
+          ...(this.activeWorkSession
+            ? {
+                workSessionId: this.activeWorkSession.id,
+                workSessionCode: this.activeWorkSession.code,
+              }
+            : {}),
+          ...(this.attachedTask?.key ? { taskKey: this.attachedTask.key } : {}),
+          metadata: { roleId, durationMs: Date.now() - startedAt },
+        });
+      }
       if (feedItem) {
         feedItem.durationMs = Date.now() - startedAt;
         if (ac.signal.aborted) {
@@ -13286,6 +13306,24 @@ export class OrcTuiController {
       if (ac.signal.aborted) busyOutcome = 'cancelled';
     } catch (err) {
       busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (!ac.signal.aborted) {
+        this.app.issueLog.recordRuntimeError({
+          level: 'error',
+          source: 'tui',
+          code: 'TUI_COUNCIL_FAILED',
+          error: err,
+          domainSlug: this.domain.slug,
+          sessionId: this.currentSessionId(),
+          ...(this.activeWorkSession
+            ? {
+                workSessionId: this.activeWorkSession.id,
+                workSessionCode: this.activeWorkSession.code,
+              }
+            : {}),
+          ...(this.attachedTask?.key ? { taskKey: this.attachedTask.key } : {}),
+          metadata: { preset: presetLabel, durationMs: Date.now() - startedAt },
+        });
+      }
       if (feedItem) {
         feedItem.durationMs = Date.now() - startedAt;
         if (ac.signal.aborted) {
@@ -13602,6 +13640,27 @@ export class OrcTuiController {
       if (ac.signal.aborted) busyOutcome = 'cancelled';
     } catch (err) {
       busyOutcome = ac.signal.aborted ? 'cancelled' : 'error';
+      if (!ac.signal.aborted) {
+        this.app.issueLog.recordRuntimeError({
+          level: 'error',
+          source: 'tui',
+          code: 'TUI_REVIEW_FAILED',
+          error: err,
+          domainSlug: this.domain.slug,
+          sessionId: this.currentSessionId(),
+          ...(this.activeWorkSession
+            ? {
+                workSessionId: this.activeWorkSession.id,
+                workSessionCode: this.activeWorkSession.code,
+              }
+            : {}),
+          ...(this.attachedTask?.key ? { taskKey: this.attachedTask.key } : {}),
+          metadata: {
+            ...(parsed.engine ? { engine: parsed.engine } : {}),
+            durationMs: Date.now() - startedAt,
+          },
+        });
+      }
       if (feedItem) {
         feedItem.durationMs = Date.now() - startedAt;
         if (ac.signal.aborted) {
@@ -14789,6 +14848,27 @@ export class OrcTuiController {
           });
         }
       } catch (err) {
+        const isAbort =
+          err instanceof Error &&
+          (err.name === 'AbortError' || /\b(?:abort(?:ed)?|cancelled)\b/iu.test(err.message));
+        if (!isAbort) {
+          this.app.issueLog.recordRuntimeError({
+            level: 'error',
+            source: 'tui',
+            code: 'TUI_COMMAND_FAILED',
+            error: err,
+            domainSlug: this.domain.slug,
+            sessionId: this.currentSessionId(),
+            ...(this.activeWorkSession
+              ? {
+                  workSessionId: this.activeWorkSession.id,
+                  workSessionCode: this.activeWorkSession.code,
+                }
+              : {}),
+            ...(this.attachedTask?.key ? { taskKey: this.attachedTask.key } : {}),
+            metadata: { command: cmdName, rawCommand: redactSensitiveText(trimmed).slice(0, 120) },
+          });
+        }
         this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
         this.refreshUi();
       }
@@ -17541,6 +17621,27 @@ export class OrcTuiController {
         }
       }
     } catch (err) {
+      const isAbort =
+        err instanceof Error &&
+        (err.name === 'AbortError' || /\b(?:abort(?:ed)?|cancelled)\b/iu.test(err.message));
+      if (!isAbort) {
+        this.app.issueLog.recordRuntimeError({
+          level: 'error',
+          source: 'tui',
+          code: 'TUI_COMMAND_FAILED',
+          error: err,
+          domainSlug: this.domain.slug,
+          sessionId: this.currentSessionId(),
+          ...(this.activeWorkSession
+            ? {
+                workSessionId: this.activeWorkSession.id,
+                workSessionCode: this.activeWorkSession.code,
+              }
+            : {}),
+          ...(this.attachedTask?.key ? { taskKey: this.attachedTask.key } : {}),
+          metadata: { command: cmdName, rawCommand: redactSensitiveText(trimmed).slice(0, 120) },
+        });
+      }
       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
       this.refreshUi();
     }

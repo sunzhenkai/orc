@@ -40,6 +40,7 @@ import {
   type ReviewScopeMode,
 } from '../domain/review.js';
 import { parseRoleAssignReference, type RoleId } from '../domain/roles.js';
+import type { RuntimeErrorLogger } from './issue-log-service.js';
 import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
 import {
   formatBinding,
@@ -128,6 +129,7 @@ export interface RunReviewOptions {
 
 export interface ReviewServiceOptions {
   readonly orcHome?: string;
+  readonly issueLog?: RuntimeErrorLogger;
 }
 
 function isoDateLocal(): string {
@@ -156,6 +158,7 @@ function slugifyRepoDirName(repoName: string): string {
 
 export class ReviewService {
   private readonly orcHome: string | undefined;
+  private readonly issueLog: RuntimeErrorLogger | undefined;
   private readonly activeReviews = new Map<string, ActiveReviewEntry>();
 
   constructor(
@@ -167,6 +170,7 @@ export class ReviewService {
     options?: ReviewServiceOptions,
   ) {
     this.orcHome = options?.orcHome;
+    this.issueLog = options?.issueLog;
   }
 
   listActiveReviews(filter?: {
@@ -699,18 +703,27 @@ export class ReviewService {
         }
 
         options.onProgress?.(`Running ACP native ${resolution.commandName} via ${acpAgentId}…`);
-        const response = await executeBridgeWithPermissionRecovery(this.bridge, {
-          sessionId,
-          cwd: preview.gitRoot,
-          input: resolution.invocation,
-          systemPrompt: buildAcpNativeReviewSystemPrompt(preview, options.contextNote),
-          binding: resolved.binding,
-          settings: resolved.settings,
-          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
-          ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
-          ...(options.onEvent ? { onEvent: options.onEvent } : {}),
-        });
+        const response = await executeBridgeWithPermissionRecovery(
+          this.bridge,
+          {
+            sessionId,
+            cwd: preview.gitRoot,
+            input: resolution.invocation,
+            systemPrompt: buildAcpNativeReviewSystemPrompt(preview, options.contextNote),
+            binding: resolved.binding,
+            settings: resolved.settings,
+            ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+            ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+          },
+          {
+            ...(this.issueLog ? { issueLog: this.issueLog } : {}),
+            domainSlug: domain.slug,
+            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+            agentRef: resolved.agentRef,
+          },
+        );
         rawOutput = response.result.text;
         extraWarnings.push(...response.warnings);
       } else {
@@ -739,26 +752,35 @@ export class ReviewService {
         }
 
         options.onProgress?.(`Running builtin review via ${resolved.agentRef}…`);
-        const response = await executeBridgeWithPermissionRecovery(this.bridge, {
-          sessionId,
-          cwd: preview.gitRoot,
-          input: userPrompt,
-          systemPrompt,
-          binding: resolved.binding,
-          settings: resolved.settings,
-          ...(resolved.provider ? { provider: resolved.provider } : {}),
-          ...(extraTools ? { extraTools } : {}),
-          ...(useReadonlyGitTools
-            ? {
-                toolTierResolver: (name) =>
-                  REVIEW_READONLY_TOOL_NAMES.has(name) ? 'readonly' : undefined,
-              }
-            : {}),
-          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
-          ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
-          ...(options.onEvent ? { onEvent: options.onEvent } : {}),
-        });
+        const response = await executeBridgeWithPermissionRecovery(
+          this.bridge,
+          {
+            sessionId,
+            cwd: preview.gitRoot,
+            input: userPrompt,
+            systemPrompt,
+            binding: resolved.binding,
+            settings: resolved.settings,
+            ...(resolved.provider ? { provider: resolved.provider } : {}),
+            ...(extraTools ? { extraTools } : {}),
+            ...(useReadonlyGitTools
+              ? {
+                  toolTierResolver: (name) =>
+                    REVIEW_READONLY_TOOL_NAMES.has(name) ? 'readonly' : undefined,
+                }
+              : {}),
+            ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+            ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+          },
+          {
+            ...(this.issueLog ? { issueLog: this.issueLog } : {}),
+            domainSlug: domain.slug,
+            ...(options.workSessionId ? { workSessionId: options.workSessionId } : {}),
+            agentRef: resolved.agentRef,
+          },
+        );
         rawOutput = response.result.text;
         extraWarnings.push(...response.warnings);
       }

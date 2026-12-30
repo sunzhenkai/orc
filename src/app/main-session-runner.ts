@@ -661,6 +661,7 @@ export class MainSessionRunner {
     let outcome: MainTurnFinishedEvent['outcome'] = 'completed';
     let reply: StoredMessage | undefined;
     let error: string | undefined;
+    let errorObj: unknown;
 
     try {
       // Layer 0: Pre-turn Decision routing (direct vs immediate background WorkSession dispatch)
@@ -838,6 +839,7 @@ export class MainSessionRunner {
       } else {
         outcome = 'failed';
         error = err instanceof Error ? err.message : String(err);
+        errorObj = err;
       }
     } finally {
       if (run.timeBudgetTimer) clearTimeout(run.timeBudgetTimer);
@@ -860,6 +862,7 @@ export class MainSessionRunner {
         options.domainSlug ?? this.store.listDomains().find((d) => d.id === domainId)?.slug;
       this.issueLog?.recordRuntimeError({
         source: 'main_runner',
+        ...(errorObj !== undefined ? { error: errorObj } : {}),
         message: error || 'Main session turn failed',
         ...(domainSlug ? { domainSlug } : {}),
         sessionId: session.id,

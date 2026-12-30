@@ -116,6 +116,7 @@ import type { AgentService } from './agent-service.js';
 import type { ChatService, SendMessageOptions } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DelegationService } from './delegation-service.js';
+import type { RuntimeErrorLogger } from './issue-log-service.js';
 import type { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import { runChatWithPermissionRecovery } from './permission-recovery.js';
 import type { RoleService } from './role-service.js';
@@ -703,6 +704,7 @@ export interface SessionTaskServiceOptions {
   readonly dynamicBackfillEnabled?: boolean;
   readonly smartContextReuseEnabled?: boolean;
   readonly standardCheckProcessRunner?: StandardCheckProcessRunner;
+  readonly issueLog?: RuntimeErrorLogger;
 }
 
 export interface TaskConcurrencyProfile {
@@ -975,6 +977,7 @@ export class SessionTaskService {
   private readonly lastContextReuseDecisionByTaskId = new Map<string, ContextReuseDecision>();
   private readonly taskHandoffEvidenceByTaskId = new Map<string, CapturedTaskHandoff>();
   private readonly taskFailureEvidenceByTaskId = new Map<string, StructuredFailureEvidence>();
+  private readonly issueLog: RuntimeErrorLogger | undefined;
   private readonly standardCheckExecutor: StandardCheckExecutor;
   private readonly autoReuseStats = {
     checked: 0,
@@ -1018,6 +1021,7 @@ export class SessionTaskService {
     this.artifactHandoffEnabledOverride = options.artifactHandoffEnabled;
     this.dynamicBackfillEnabledOverride = options.dynamicBackfillEnabled;
     this.smartContextReuseEnabledOverride = options.smartContextReuseEnabled;
+    this.issueLog = options.issueLog;
     this.standardCheckExecutor = new StandardCheckExecutor({
       ...(options.env ? { env: options.env } : {}),
       ...(options.standardCheckEnabled !== undefined
@@ -1032,6 +1036,7 @@ export class SessionTaskService {
       ...(options.standardCheckProcessRunner
         ? { processRunner: options.standardCheckProcessRunner }
         : {}),
+      ...(options.issueLog ? { issueLog: options.issueLog } : {}),
     });
   }
 
@@ -1780,6 +1785,27 @@ export class SessionTaskService {
 
     this.emitTasksChanged('work_session', current.id);
     this.cancelActiveDispatches(session.id);
+
+    const domainSlug = this.store.getDomainById(current.domainId)?.slug;
+    this.issueLog?.recordRuntimeError({
+      level: 'error',
+      source: 'session_task',
+      code: 'TASK_RETRY_EXHAUSTED',
+      message: pauseReason,
+      ...(domainSlug ? { domainSlug } : {}),
+      workSessionId: current.id,
+      workSessionCode: current.code,
+      ...(details.taskKey ? { taskKey: details.taskKey } : {}),
+      ...(details.bindingLabel ? { agentRef: details.bindingLabel } : {}),
+      dedupeKey: `retry_exhausted:${current.id}:${details.taskKey ?? details.taskTitle ?? ''}`,
+      metadata: {
+        ...(details.roleId ? { roleId: details.roleId } : {}),
+        attempts: details.attempts,
+        maxAttempts: details.maxAttempts,
+        error: errText,
+      },
+    });
+
     return { session: current, pauseReason };
   }
 
@@ -2920,6 +2946,7 @@ export class SessionTaskService {
     ].join('\n');
 
     const wsMcp = await this.defaultWorkSessionMcpBridgeProvider?.(session);
+    const splitDomainSlug = this.store.getDomainById(session.domainId)?.slug;
     const recovered = await runChatWithPermissionRecovery(
       (opts) => this.chat.sendMessage(opts),
       {
@@ -2936,7 +2963,11 @@ export class SessionTaskService {
         ...(wsMcp?.mcpServers ? { mcpServers: wsMcp.mcpServers } : {}),
         ...(wsMcp?.extraEnvOverrides ? { extraEnvOverrides: wsMcp.extraEnvOverrides } : {}),
       },
-      { ...(options?.signal ? { signal: options.signal } : {}) },
+      {
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(this.issueLog ? { issueLog: this.issueLog } : {}),
+        ...(splitDomainSlug ? { domainSlug: splitDomainSlug } : {}),
+      },
     );
     if (recovered.emptyOrInterrupted) {
       throw new Error(recovered.failureReason ?? recovered.emptyOrInterrupted.reason);
@@ -3839,6 +3870,20 @@ export class SessionTaskService {
         : parseStandardCheckFromTask(found);
 
       if (parsedCheck.kind === 'rejected') {
+        const domainSlug = this.store.getDomainById(session.domainId)?.slug;
+        const rejectErr = new Error(parsedCheck.reason);
+        this.issueLog?.recordRuntimeError({
+          level: 'warn',
+          source: 'check',
+          code: 'CHECK_DENIED',
+          error: rejectErr,
+          message: parsedCheck.reason,
+          ...(domainSlug ? { domainSlug } : {}),
+          workSessionId: session.id,
+          workSessionCode: session.code,
+          ...(found.key ? { taskKey: found.key } : {}),
+          metadata: { taskId: found.id, reason: parsedCheck.reason },
+        });
         const failed = this.store.updateSessionTask(found.id, {
           status: 'failed',
           error: parsedCheck.reason,
@@ -3854,7 +3899,7 @@ export class SessionTaskService {
         });
         this.emitTasksChanged('work_session', session.id);
         options.callbacks?.onTaskError?.(failed, parsedCheck.reason);
-        throw new Error(parsedCheck.reason);
+        throw rejectErr;
       }
 
       if (parsedCheck.kind === 'matched') {
@@ -4366,10 +4411,15 @@ export class SessionTaskService {
           : {}),
       };
 
+      const taskDomainSlug = this.store.getDomainById(session.domainId)?.slug;
       const recovered = await runChatWithPermissionRecovery(
         (opts) => this.chat.sendMessage(opts),
         workerOptions,
-        { ...(options.signal ? { signal: options.signal } : {}) },
+        {
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(this.issueLog ? { issueLog: this.issueLog } : {}),
+          ...(taskDomainSlug ? { domainSlug: taskDomainSlug } : {}),
+        },
       );
       const { result, emptyOrInterrupted } = recovered;
 
@@ -4629,6 +4679,26 @@ export class SessionTaskService {
         throw err;
       }
       const message = err instanceof Error ? err.message : String(err);
+      const taskDomainSlugOnError = this.store.getDomainById(session.domainId)?.slug;
+      this.issueLog?.recordRuntimeError({
+        level: 'error',
+        source: 'session_task',
+        code: 'TASK_FAILED',
+        error: err,
+        message: message || `Task '${started.key ?? started.id}' failed`,
+        ...(taskDomainSlugOnError ? { domainSlug: taskDomainSlugOnError } : {}),
+        ...(started.workerSessionId ? { sessionId: started.workerSessionId } : {}),
+        workSessionId: session.id,
+        workSessionCode: session.code,
+        ...(started.key ? { taskKey: started.key } : {}),
+        agentRef: resolved.agentRef,
+        ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+        metadata: {
+          taskId: started.id,
+          attempts: started.attempts,
+          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+        },
+      });
       const effectiveWorkspaceRoot =
         session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
       const isTaskReadOnly = Boolean(

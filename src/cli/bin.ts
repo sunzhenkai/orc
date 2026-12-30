@@ -435,6 +435,7 @@ async function withCliIpcServer<T>(
       cwd: fallbackDomain.defaultCwd ?? process.cwd(),
     })),
     approvalStore: app.permissionApprovals,
+    issueLog: app.issueLog,
   });
 
   const buildWorkSessionMcpBridge = (ws: WorkSession) => {
@@ -583,6 +584,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     } catch (err) {
       app.issueLog.recordRuntimeError({
         source: 'cli',
+        code: 'CLI_COMMAND_FAILED',
         error: err,
         metadata: { argv: process.argv.slice(2, 6) },
       });

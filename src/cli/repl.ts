@@ -28,6 +28,7 @@ import {
   formatRuntimeErrorList,
   installProcessErrorHooks,
   parseIssueCommandArgs,
+  redactSensitiveText,
 } from '../app/issue-log-service.js';
 import {
   formatWorkSessionRunningSummary,
@@ -643,6 +644,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             cwd: currentCwd(),
           })),
           approvalStore: app.permissionApprovals,
+          issueLog: app.issueLog,
         });
       }
       const server = replIpcServer;
@@ -655,7 +657,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           if (!replClosed) {
             app.issueLog.recordRuntimeError({
               level: 'warn',
-              source: 'other',
+              source: 'ipc',
               code: 'IPC_SERVER_START_FAILED',
               error: err,
               message: `Failed to start orc REPL IPC server: ${err instanceof Error ? err.message : String(err)}`,
@@ -4876,6 +4878,29 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         // Regular message routed to attached task worker, active WorkSession, or Main
         await runChatTurn(trimmed);
       } catch (err) {
+        const isAbort =
+          err instanceof Error &&
+          (err.name === 'AbortError' || /\b(?:abort(?:ed)?|cancelled)\b/iu.test(err.message));
+        if (!isAbort) {
+          const parsedCmd = parseDollarCommand(trimmed);
+          app.issueLog.recordRuntimeError({
+            level: 'error',
+            source: 'cli',
+            code: parsedCmd ? 'CLI_COMMAND_FAILED' : 'REPL_TURN_FAILED',
+            error: err,
+            domainSlug: domain.slug,
+            sessionId: currentSessionId(),
+            ...(activeWorkSession
+              ? { workSessionId: activeWorkSession.id, workSessionCode: activeWorkSession.code }
+              : {}),
+            ...(attachedTask?.key ? { taskKey: attachedTask.key } : {}),
+            metadata: {
+              ...(parsedCmd
+                ? { command: parsedCmd.name, rawCommand: redactSensitiveText(trimmed).slice(0, 120) }
+                : {}),
+            },
+          });
+        }
         process.stdout.write(`${fmt.red(err instanceof Error ? err.message : String(err))}\n\n`);
       }
     }

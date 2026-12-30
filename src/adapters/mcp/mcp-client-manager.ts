@@ -1,4 +1,9 @@
 import {
+  buildMcpErrorDedupeKey,
+  redactSensitiveText,
+  type RuntimeErrorLogger,
+} from '../../app/issue-log-service.js';
+import {
   collectEffectiveServerAllowlist,
   DEFAULT_EXTERNAL_MCP_IDLE_TTL_MS,
   type ExternalMcpConfig,
@@ -6,6 +11,7 @@ import {
   type ExternalMcpToolCallResult,
   type ExternalMcpToolDescriptor,
 } from '../../domain/external-mcp.js';
+import { extractCollapsedToolErrorLine } from '../../domain/tool-error-summary.js';
 import type { McpKbToolCaller } from '../knowledge/mcp-kb-adapter.js';
 import type { SecretStore } from '../secrets/secret-store.js';
 import { StreamableHttpMcpTransport } from './http-transport.js';
@@ -26,6 +32,7 @@ export interface McpClientManagerOptions {
   readonly secrets: SecretStore;
   readonly idleTtlMs?: number;
   readonly transportFactory?: (server: ExternalMcpServerConfig) => ExternalMcpTransport;
+  readonly issueLog?: RuntimeErrorLogger;
 }
 
 interface ManagedClientEntry {
@@ -68,8 +75,10 @@ export class McpClientManager {
   private readonly idleTtlMs: number;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private closed = false;
+  private issueLog: RuntimeErrorLogger | undefined;
 
   constructor(private readonly options: McpClientManagerOptions) {
+    this.issueLog = options.issueLog;
     this.idleTtlMs = options.idleTtlMs ?? DEFAULT_EXTERNAL_MCP_IDLE_TTL_MS;
     if (this.idleTtlMs > 0) {
       const intervalMs = Math.max(1_000, Math.min(60_000, Math.floor(this.idleTtlMs / 2)));
@@ -78,6 +87,10 @@ export class McpClientManager {
       }, intervalMs);
       this.sweepTimer.unref?.();
     }
+  }
+
+  setIssueLog(issueLog?: RuntimeErrorLogger): void {
+    this.issueLog = issueLog;
   }
 
   // ---- Strictly synchronous snapshot accessors ----
@@ -228,14 +241,30 @@ export class McpClientManager {
         latencyMs: Date.now() - startedAt,
       };
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const latencyMs = Date.now() - startedAt;
+      if (!this.closed && !signal?.aborted) {
+        this.issueLog?.recordRuntimeError({
+          level: 'warn',
+          source: 'mcp',
+          code: 'MCP_PROBE_FAILED',
+          error: err,
+          message: `External MCP server '${server.id}' probe failed: ${errMsg}`,
+          metadata: {
+            serverId: server.id,
+            transport: server.transport,
+            latencyMs,
+          },
+        });
+      }
       return {
         ok: false,
         serverId: server.id,
         transport: server.transport,
         toolCount: 0,
         tools: [],
-        latencyMs: Date.now() - startedAt,
-        error: err instanceof Error ? err.message : String(err),
+        latencyMs,
+        error: errMsg,
       };
     }
   }
@@ -266,8 +295,23 @@ export class McpClientManager {
       tasks.push(
         this.refreshServerTools(server.id, options?.signal)
           .then(() => {})
-          .catch(() => {
+          .catch((err) => {
             // Non-fatal: a single unreachable external MCP server must never break a turn.
+            if (!this.closed && !options?.signal?.aborted) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              this.issueLog?.recordRuntimeError({
+                level: 'warn',
+                source: 'mcp',
+                code: 'MCP_PREWARM_FAILED',
+                error: err,
+                message: `External MCP server '${server.id}' prewarm failed: ${errMsg}`,
+                ...(options?.domainSlug ? { domainSlug: options.domainSlug } : {}),
+                metadata: {
+                  serverId: server.id,
+                  transport: server.transport,
+                },
+              });
+            }
           }),
       );
     }
@@ -283,11 +327,49 @@ export class McpClientManager {
     args: Readonly<Record<string, unknown>>,
     signal?: AbortSignal,
   ): Promise<ExternalMcpToolCallResult> {
-    const server = this.findServerConfig(serverId);
-    const client = await this.ensureClient(server, signal);
-    const result = await client.transport.callTool(toolName, args, signal);
-    client.lastUsedAt = Date.now();
-    return result;
+    try {
+      const server = this.findServerConfig(serverId);
+      const client = await this.ensureClient(server, signal);
+      const result = await client.transport.callTool(toolName, args, signal);
+      client.lastUsedAt = Date.now();
+      if (result.isError && !this.closed && !signal?.aborted) {
+        const redactedContent = redactSensitiveText(result.content);
+        const summaryLine =
+          extractCollapsedToolErrorLine(redactedContent, 240) ||
+          redactedContent.trim().slice(0, 240);
+        this.issueLog?.recordRuntimeError({
+          level: 'error',
+          source: 'mcp',
+          code: 'MCP_CALL_FAILED',
+          message: `External MCP tool '${server.id}:${toolName}' failed: ${summaryLine || 'tool error'}`,
+          dedupeKey: buildMcpErrorDedupeKey(server.id, toolName, summaryLine || toolName),
+          metadata: {
+            serverId: server.id,
+            transport: server.transport,
+            toolName,
+            ...(summaryLine ? { errorSummary: summaryLine } : {}),
+          },
+        });
+      }
+      return result;
+    } catch (err) {
+      if (!this.closed && !signal?.aborted) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.issueLog?.recordRuntimeError({
+          level: 'error',
+          source: 'mcp',
+          code: 'MCP_CALL_FAILED',
+          error: err,
+          message: `External MCP tool '${serverId}:${toolName}' threw: ${errMsg}`,
+          dedupeKey: buildMcpErrorDedupeKey(serverId, toolName, errMsg),
+          metadata: {
+            serverId,
+            toolName,
+          },
+        });
+      }
+      throw err;
+    }
   }
 
   async evictIdle(nowMs = Date.now()): Promise<number> {

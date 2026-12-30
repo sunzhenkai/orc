@@ -25,6 +25,7 @@ import type {
   SpecialistRoleId,
   TurnDangerGrantStore,
 } from '../domain/types.js';
+import type { RuntimeErrorLogger } from './issue-log-service.js';
 
 export type StandardCheckTemplateId =
   | 'tsc_noemit'
@@ -198,6 +199,7 @@ export interface StandardCheckExecutorOptions {
   readonly incrementalVerifyEnabled?: boolean;
   readonly partialRerunEnabled?: boolean;
   readonly processRunner?: StandardCheckProcessRunner;
+  readonly issueLog?: RuntimeErrorLogger;
 }
 
 export const DEFAULT_STANDARD_CHECK_TIMEOUT_MS = 60_000;
@@ -1607,6 +1609,7 @@ export class StandardCheckExecutor {
   private readonly incrementalVerifyEnabledOverride: boolean | undefined;
   private readonly partialRerunEnabledOverride: boolean | undefined;
   private readonly processRunner: StandardCheckProcessRunner;
+  private readonly issueLog: RuntimeErrorLogger | undefined;
   private readonly inFlightByKey = new Map<string, Promise<StandardCheckExecutionResult>>();
   private readonly sessionCacheByKey = new Map<string, SessionCachedCheckEntry>();
 
@@ -1616,6 +1619,7 @@ export class StandardCheckExecutor {
     this.incrementalVerifyEnabledOverride = options.incrementalVerifyEnabled;
     this.partialRerunEnabledOverride = options.partialRerunEnabled;
     this.processRunner = options.processRunner ?? defaultProcessRunner;
+    this.issueLog = options.issueLog;
   }
 
   isStandardCheckEnabled(): boolean {
@@ -1671,6 +1675,17 @@ export class StandardCheckExecutor {
     });
 
     if (plan.mode === 'blocked_side_effect') {
+      this.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'check',
+        code: 'CHECK_SIDE_EFFECT_BLOCKED',
+        message: `Standard check partial rerun blocked due to external side effects (${options.originalSpec.templateId}): ${plan.reason}`,
+        workSessionId: ctx.workSessionId,
+        metadata: {
+          templateId: options.originalSpec.templateId,
+          reason: plan.reason,
+        },
+      });
       return {
         status: 'blocked_side_effect',
         plan,
@@ -1782,6 +1797,19 @@ export class StandardCheckExecutor {
     // 1. Strict template, argument, and workspace containment validation (zero side effects on failure)
     const validated = validateAndBuildCommandPlan(ctx.workspaceRoot, spec);
     if (!validated.ok) {
+      this.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'check',
+        code: 'CHECK_DENIED',
+        message: `Standard check '${spec.templateId}' validation rejected: ${validated.reason}`,
+        workSessionId: ctx.workSessionId,
+        metadata: {
+          templateId: spec.templateId,
+          reason: validated.reason,
+          ...(ctx.effectiveRoleId ? { roleId: ctx.effectiveRoleId } : {}),
+          permissionMode: ctx.permissionMode,
+        },
+      });
       return {
         status: 'denied',
         executed: false,
@@ -1801,6 +1829,20 @@ export class StandardCheckExecutor {
 
     // 2. Role validation
     if (ctx.effectiveRoleId && !ALLOWED_CHECK_ROLES.has(ctx.effectiveRoleId)) {
+      const roleReason = `Role '${ctx.effectiveRoleId}' is not permitted to execute standard checks.`;
+      this.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'check',
+        code: 'CHECK_DENIED',
+        message: roleReason,
+        workSessionId: ctx.workSessionId,
+        metadata: {
+          templateId: spec.templateId,
+          command: plan.displayCommand,
+          roleId: ctx.effectiveRoleId,
+          permissionMode: ctx.permissionMode,
+        },
+      });
       return {
         status: 'denied',
         executed: false,
@@ -1813,7 +1855,7 @@ export class StandardCheckExecutor {
         durationMs: 0,
         resourceBounds,
         redactedLog: '',
-        reason: `Role '${ctx.effectiveRoleId}' is not permitted to execute standard checks.`,
+        reason: roleReason,
         cacheHit: false,
         dedupedInFlight: false,
         forcedFullVerify,
@@ -1846,6 +1888,21 @@ export class StandardCheckExecutor {
     );
 
     if (decision.outcome !== 'allow') {
+      const policyDenyReason = `Denied by permission policy (${decision.reason ?? decision.outcome}).`;
+      this.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'check',
+        code: 'CHECK_DENIED',
+        message: `Standard check '${plan.displayCommand}' denied: ${policyDenyReason}`,
+        workSessionId: ctx.workSessionId,
+        metadata: {
+          templateId: spec.templateId,
+          command: plan.displayCommand,
+          reason: decision.reason ?? decision.outcome,
+          ...(ctx.effectiveRoleId ? { roleId: ctx.effectiveRoleId } : {}),
+          permissionMode: effectiveMode,
+        },
+      });
       return {
         status: 'denied',
         executed: false,
@@ -1858,7 +1915,7 @@ export class StandardCheckExecutor {
         durationMs: 0,
         resourceBounds,
         redactedLog: '',
-        reason: `Denied by permission policy (${decision.reason ?? decision.outcome}).`,
+        reason: policyDenyReason,
         cacheHit: false,
         dedupedInFlight: false,
         forcedFullVerify,
@@ -1957,6 +2014,27 @@ export class StandardCheckExecutor {
             logRefId: `${ctx.workSessionId}:${spec.templateId}:${preFingerprint.fingerprint.slice(0, 8)}`,
           })
         : undefined;
+
+      if (!passed && !ctx.signal?.aborted) {
+        const failReason = proc.timedOut
+          ? `Standard check '${plan.displayCommand}' timed out after ${timeoutMs}ms.`
+          : `Standard check '${plan.displayCommand}' exited with code ${proc.exitCode ?? 'null'}.`;
+        this.issueLog?.recordRuntimeError({
+          level: 'error',
+          source: 'check',
+          code: proc.timedOut ? 'CHECK_TIMEOUT' : 'CHECK_FAILED',
+          message: failReason,
+          workSessionId: ctx.workSessionId,
+          metadata: {
+            templateId: spec.templateId,
+            command: plan.displayCommand,
+            exitCode: proc.exitCode,
+            timedOut: proc.timedOut,
+            durationMs: proc.durationMs,
+            ...(redactedLog ? { logExcerpt: redactedLog.slice(0, 400) } : {}),
+          },
+        });
+      }
 
       const result: StandardCheckExecutionResult = {
         status: passed ? 'passed' : 'failed',

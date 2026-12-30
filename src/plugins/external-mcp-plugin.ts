@@ -70,6 +70,7 @@ export function createExternalMcpPlugin(host: ExternalMcpPluginHost): AgentPlugi
         pluginId: 'external-mcp',
         tier: exposed.tier,
         externalServerId: exposed.serverId,
+        externalToolName: exposed.descriptor.name,
         approvalKind: exposed.approvalKind,
         ...(exposed.destructive ? { destructive: true } : {}),
         ...(exposed.descriptor.annotations ? { annotations: exposed.descriptor.annotations } : {}),

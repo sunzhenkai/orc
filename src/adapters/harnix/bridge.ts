@@ -63,7 +63,8 @@ import {
 } from '../acp/acp-compat.js';
 import { probeAcpAgentCommands, type ProbeAcpCommandsResult } from '../acp/acp-review.js';
 import type { SecretStore } from '../secrets/secret-store.js';
-import { createLocalWorkspaceTools } from '../tools/local-tools.js';
+import type { RuntimeErrorLogger } from '../../app/issue-log-service.js';
+import { createLocalWorkspaceTools, type LocalToolsLogContext } from '../tools/local-tools.js';
 
 export {
   resolveEffectivePluginToolRequest,
@@ -149,6 +150,9 @@ export interface ExecuteAgentRequest {
   readonly onAskPermission?: InteractivePermissionPrompt;
   /** Optional interactive approval wait timeout in ms (>0 fails closed with reason 'approval_wait_timeout'). */
   readonly approvalWaitTimeoutMs?: number;
+  /** Optional runtime error logger & context forwarded to local workspace tools. */
+  readonly issueLog?: RuntimeErrorLogger;
+  readonly logContext?: LocalToolsLogContext;
 }
 
 export interface ExecuteAgentResponse {
@@ -922,6 +926,8 @@ export class HarnixBridge implements AgentExecutionPort {
           ...(request.readonlyAllowedRoots && request.readonlyAllowedRoots.length > 0
             ? { readonlyAllowedRoots: request.readonlyAllowedRoots }
             : {}),
+          ...(request.issueLog ? { issueLog: request.issueLog } : {}),
+          ...(request.logContext ? { logContext: request.logContext } : {}),
         });
       const seenNames = new Set(baseTools.map((t) => t.name));
       const tools: HarnessTool[] = [

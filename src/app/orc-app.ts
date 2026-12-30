@@ -277,6 +277,8 @@ export class OrcApp {
       ...(resolvedOrcHome ? [{ orcHome: resolvedOrcHome }] : []),
     );
     this.decisions.setIssueLog(this.issueLog);
+    this.mcpClients.setIssueLog(this.issueLog);
+    this.lifecycleHooks.setIssueLog(this.issueLog);
     this.delegations = new DelegationService(
       this.store,
       this.domains,
@@ -287,6 +289,7 @@ export class OrcApp {
         instanceToken: this.instanceToken,
         staleLeaseTtlMs: this.staleLeaseTtlMs,
         approvalStore: this.permissionApprovals,
+        issueLog: this.issueLog,
       },
     );
     this.plugins = new AgentPluginRegistry();
@@ -326,7 +329,10 @@ export class OrcApp {
       this.agents,
       this.roles,
       this.bridge,
-      ...(resolvedOrcHome ? [{ orcHome: resolvedOrcHome }] : []),
+      {
+        ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
+        issueLog: this.issueLog,
+      },
     );
     this.sessionTasks = new SessionTaskService(
       this.store,
@@ -343,6 +349,7 @@ export class OrcApp {
         turnDangerGrants: this.turnDangerGrants,
         knowledgeRetrieval: this.knowledgeRetrieval,
         efficiencyFlags: this.efficiencyFlags,
+        issueLog: this.issueLog,
         ...(options.env ? { env: options.env } : {}),
         ...(options.standardCheckProcessRunner
           ? { standardCheckProcessRunner: options.standardCheckProcessRunner }

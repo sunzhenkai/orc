@@ -3,6 +3,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { HarnessTool } from 'harnix';
+import type { RuntimeErrorLogger } from '../../app/issue-log-service.js';
+import { buildToolErrorDedupeKey, redactSensitiveText } from '../../app/issue-log-service.js';
+import { redactPermissionSummary } from '../../domain/permission-policy.js';
 import { classifyReadOnlyShellCommand } from '../../domain/readonly-shell.js';
 import { stripHerdrEnv } from '../herdr/herdr-reporter.js';
 
@@ -210,6 +213,16 @@ async function resolveReadScopedPath(
   return resolved;
 }
 
+export interface LocalToolsLogContext {
+  readonly domainSlug?: string;
+  readonly sessionId?: string;
+  readonly workSessionId?: string;
+  readonly workSessionCode?: string;
+  readonly taskKey?: string;
+  readonly agentRef?: string;
+  readonly model?: string;
+}
+
 export interface LocalToolsOptions {
   readonly cwd: string;
   readonly allowWriteAndExec?: boolean;
@@ -217,6 +230,8 @@ export interface LocalToolsOptions {
   readonly shellMode?: 'full' | 'readonly' | 'none';
   readonly readonlyAllowedRoots?: readonly string[];
   readonly homeDir?: string;
+  readonly issueLog?: RuntimeErrorLogger;
+  readonly logContext?: LocalToolsLogContext;
 }
 
 /**
@@ -347,11 +362,34 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
       async execute(args, ctx) {
         const command = typeof args['command'] === 'string' ? args['command'].trim() : '';
         if (!command) return { content: 'Missing required argument: command', isError: true };
+        const commandSummary = redactPermissionSummary(command);
+        const logCtx = options.logContext;
         if (shellMode === 'readonly') {
           const check = classifyReadOnlyShellCommand(command);
           if (!check.allowed) {
+            const detail = check.detail ?? check.reasonCode ?? 'readonly_shell_denied';
+            options.issueLog?.recordRuntimeError({
+              level: 'warn',
+              source: 'permission',
+              code: 'READONLY_SHELL_BLOCKED',
+              message: `Blocked non-readonly command in readonly mode: ${detail}`,
+              ...(logCtx?.domainSlug ? { domainSlug: logCtx.domainSlug } : {}),
+              ...(logCtx?.sessionId ? { sessionId: logCtx.sessionId } : {}),
+              ...(logCtx?.workSessionId ? { workSessionId: logCtx.workSessionId } : {}),
+              ...(logCtx?.workSessionCode ? { workSessionCode: logCtx.workSessionCode } : {}),
+              ...(logCtx?.taskKey ? { taskKey: logCtx.taskKey } : {}),
+              ...(logCtx?.agentRef ? { agentRef: logCtx.agentRef } : {}),
+              ...(logCtx?.model ? { model: logCtx.model } : {}),
+              dedupeKey: buildToolErrorDedupeKey(logCtx?.sessionId, 'run_command', commandSummary || detail),
+              metadata: {
+                toolName: 'run_command',
+                command: commandSummary,
+                reason: check.reasonCode ?? 'readonly_shell_denied',
+                detail,
+              },
+            });
             return {
-              content: `Blocked non-readonly command in readonly mode: ${check.detail ?? check.reasonCode ?? 'readonly_shell_denied'}`,
+              content: `Blocked non-readonly command in readonly mode: ${detail}`,
               isError: true,
             };
           }
@@ -380,6 +418,33 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
             : res.aborted
               ? 'Command aborted'
               : `Command failed (exit ${res.exitCode ?? res.signal ?? 'error'})`;
+          if (!res.aborted) {
+            options.issueLog?.recordRuntimeError({
+              level: 'error',
+              source: 'command',
+              code: res.timedOut ? 'COMMAND_TIMEOUT' : 'COMMAND_FAILED',
+              message: commandSummary ? `${reason}: ${commandSummary}` : reason,
+              ...(logCtx?.domainSlug ? { domainSlug: logCtx.domainSlug } : {}),
+              ...(logCtx?.sessionId ? { sessionId: logCtx.sessionId } : {}),
+              ...(logCtx?.workSessionId ? { workSessionId: logCtx.workSessionId } : {}),
+              ...(logCtx?.workSessionCode ? { workSessionCode: logCtx.workSessionCode } : {}),
+              ...(logCtx?.taskKey ? { taskKey: logCtx.taskKey } : {}),
+              ...(logCtx?.agentRef ? { agentRef: logCtx.agentRef } : {}),
+              ...(logCtx?.model ? { model: logCtx.model } : {}),
+              dedupeKey: buildToolErrorDedupeKey(logCtx?.sessionId, 'run_command', commandSummary || reason),
+              metadata: {
+                toolName: 'run_command',
+                command: commandSummary,
+                exitCode: res.exitCode,
+                ...(res.signal ? { signal: res.signal } : {}),
+                timedOut: res.timedOut,
+                timeoutMs,
+                ...(res.stderr.trim()
+                  ? { stderr: redactSensitiveText(res.stderr.trim()).slice(0, 400) }
+                  : {}),
+              },
+            });
+          }
           const parts = [
             reason,
             res.stdout ? `[stdout]\n${res.stdout}` : '',
@@ -388,6 +453,25 @@ export function createLocalWorkspaceTools(options: LocalToolsOptions): HarnessTo
           return { content: parts.join('\n').slice(0, MAX_CMD_OUTPUT_BYTES), isError: true };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          options.issueLog?.recordRuntimeError({
+            level: 'error',
+            source: 'command',
+            code: 'COMMAND_FAILED',
+            error: err,
+            message: commandSummary ? `Command failed (${commandSummary}): ${message}` : `Command failed: ${message}`,
+            ...(logCtx?.domainSlug ? { domainSlug: logCtx.domainSlug } : {}),
+            ...(logCtx?.sessionId ? { sessionId: logCtx.sessionId } : {}),
+            ...(logCtx?.workSessionId ? { workSessionId: logCtx.workSessionId } : {}),
+            ...(logCtx?.workSessionCode ? { workSessionCode: logCtx.workSessionCode } : {}),
+            ...(logCtx?.taskKey ? { taskKey: logCtx.taskKey } : {}),
+            ...(logCtx?.agentRef ? { agentRef: logCtx.agentRef } : {}),
+            ...(logCtx?.model ? { model: logCtx.model } : {}),
+            dedupeKey: buildToolErrorDedupeKey(logCtx?.sessionId, 'run_command', commandSummary || message),
+            metadata: {
+              toolName: 'run_command',
+              command: commandSummary,
+            },
+          });
           return {
             content: `Command failed: ${message}`.slice(0, MAX_CMD_OUTPUT_BYTES),
             isError: true,

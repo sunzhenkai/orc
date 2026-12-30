@@ -6,8 +6,17 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { HarnessToolResult, PermissionRequest } from 'harnix';
+import {
+  buildMcpErrorDedupeKey,
+  buildToolErrorDedupeKey,
+  isExemptPermissionDenialReason,
+  redactSensitiveText,
+  type RuntimeErrorLogger,
+} from '../../app/issue-log-service.js';
 import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
+import { parseExternalMcpToolName } from '../../domain/external-mcp.js';
 import { isReadOnlyOrcSlashCommand } from '../../domain/orc-command.js';
+import { extractCollapsedToolErrorLine } from '../../domain/tool-error-summary.js';
 import {
   evaluateIpcPluginPermission,
   SessionApprovalStore,
@@ -54,6 +63,7 @@ export interface OrcIpcServerOptions {
   readonly getDangerGuard?: () => boolean;
   readonly assessGreyZoneDanger?: IpcGreyZoneDangerAssessor;
   readonly approvalStore?: SessionApprovalStore;
+  readonly issueLog?: RuntimeErrorLogger;
 }
 
 function readHeader(req: http.IncomingMessage, name: string): string | undefined {
@@ -287,7 +297,7 @@ export class OrcIpcServer {
     ctx: AgentPluginContext,
     scope?: IpcContextScope,
     signal?: AbortSignal,
-  ): Promise<{ allowed: boolean; reason?: string }> {
+  ): Promise<{ allowed: boolean; reason?: string; policyReason?: string }> {
     const workSessionId = scope?.workSessionId ?? ctx.workSessionId;
     const sessionId = scope?.sessionId ?? ctx.sessionId;
     const rawAsk = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
@@ -339,19 +349,35 @@ export class OrcIpcServer {
     );
 
     return decision.allowed
-      ? { allowed: true }
-      : { allowed: false, ...(decision.reason ? { reason: decision.reason } : {}) };
+      ? { allowed: true, ...(decision.policyReason ? { policyReason: decision.policyReason } : {}) }
+      : {
+          allowed: false,
+          ...(decision.reason ? { reason: decision.reason } : {}),
+          ...(decision.policyReason ? { policyReason: decision.policyReason } : {}),
+        };
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    if (!this.authorize(req)) {
-      this.sendJson(res, 401, { ok: false, error: 'Unauthorized' });
-      return;
-    }
-
     const method = req.method ?? 'GET';
     const urlPath = (req.url ?? '/').split('?')[0] ?? '/';
     const scope = readScopeHeaders(req);
+
+    if (!this.authorize(req)) {
+      this.options.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'ipc',
+        code: 'IPC_UNAUTHORIZED',
+        message: `Unauthorized IPC request: ${method} ${urlPath}`,
+        ...(scope?.sessionId ? { sessionId: scope.sessionId } : {}),
+        ...(scope?.workSessionId ? { workSessionId: scope.workSessionId } : {}),
+        ...(scope?.sessionCode ? { workSessionCode: scope.sessionCode } : {}),
+        ...(scope?.taskKey ? { taskKey: scope.taskKey } : {}),
+        dedupeKey: `ipc_unauth:${method}:${urlPath}`,
+        metadata: { method, urlPath },
+      });
+      this.sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      return;
+    }
 
     try {
       if (method === 'GET' && urlPath === '/health') {
@@ -390,10 +416,24 @@ export class OrcIpcServer {
         const bundle = this.options.registry.resolve(ctx);
         const tool = bundle.tools.find((t) => t.name === toolName);
         if (!tool) {
+          const msg = `Tool '${toolName}' is not available in current '${ctx.mode}' mode.`;
+          this.options.issueLog?.recordRuntimeError({
+            level: 'warn',
+            source: 'ipc',
+            code: 'IPC_TOOL_UNAVAILABLE',
+            message: msg,
+            domainSlug: ctx.domainSlug,
+            ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+            ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+            ...(ctx.sessionCode ? { workSessionCode: ctx.sessionCode } : {}),
+            ...(ctx.taskKey ? { taskKey: ctx.taskKey } : {}),
+            dedupeKey: buildToolErrorDedupeKey(ctx.sessionId, toolName || 'unknown', msg),
+            metadata: { toolName, mode: ctx.mode, endpoint: '/tools/call' },
+          });
           this.sendJson(res, 404, {
             ok: false,
             result: {
-              content: `Tool '${toolName}' is not available in current '${ctx.mode}' mode.`,
+              content: msg,
               isError: true,
             } satisfies HarnessToolResult,
           });
@@ -408,11 +448,40 @@ export class OrcIpcServer {
         try {
           const decision = await this.checkPermission(tool, toolArgs, ctx, scope, ac.signal);
           if (!decision.allowed) {
+            const denyContent = decision.reason ?? `Tool '${toolName}' denied.`;
+            if (!isExemptPermissionDenialReason(decision.policyReason)) {
+              const redactedDenyContent = redactSensitiveText(denyContent);
+              const parsedExt = parseExternalMcpToolName(tool.name);
+              const extServerId = tool.externalServerId ?? parsedExt?.serverId;
+              const extToolName = tool.externalToolName ?? parsedExt?.toolName ?? tool.name;
+              const denyDedupeKey = extServerId
+                ? buildMcpErrorDedupeKey(extServerId, extToolName, redactedDenyContent)
+                : buildToolErrorDedupeKey(ctx.sessionId, tool.name, redactedDenyContent);
+              this.options.issueLog?.recordRuntimeError({
+                level: 'warn',
+                source: 'ipc',
+                code: 'IPC_SCOPE_DENIED',
+                message: `IPC tool '${toolName}' denied (${decision.policyReason ?? 'denied'}): ${redactedDenyContent}`,
+                domainSlug: ctx.domainSlug,
+                ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                ...(ctx.sessionCode ? { workSessionCode: ctx.sessionCode } : {}),
+                ...(ctx.taskKey ? { taskKey: ctx.taskKey } : {}),
+                dedupeKey: denyDedupeKey,
+                metadata: {
+                  toolName: tool.name,
+                  mode: ctx.mode,
+                  permissionMode: ctx.permissionMode,
+                  ...(decision.policyReason ? { policyReason: decision.policyReason } : {}),
+                  ...(decision.reason ? { reason: decision.reason } : {}),
+                },
+              });
+            }
             if (!res.writableEnded) {
               this.sendJson(res, 200, {
                 ok: true,
                 result: {
-                  content: decision.reason ?? `Tool '${toolName}' denied.`,
+                  content: denyContent,
                   isError: true,
                 } satisfies HarnessToolResult,
               });
@@ -425,6 +494,35 @@ export class OrcIpcServer {
             sessionId: ctx.sessionId,
             signal: ac.signal,
           });
+          if (result.isError && !ac.signal.aborted && !tool.externalServerId) {
+            const redactedResultContent = redactSensitiveText(result.content);
+            const summaryLine =
+              extractCollapsedToolErrorLine(redactedResultContent, 240) ||
+              redactedResultContent.trim().slice(0, 240);
+            if (!/main_session_offload_triggered/iu.test(result.content)) {
+              this.options.issueLog?.recordRuntimeError({
+                level: 'error',
+                source: 'ipc',
+                code: 'IPC_TOOL_FAILED',
+                message: `IPC tool '${tool.name}' failed: ${summaryLine || 'tool error'}`,
+                domainSlug: ctx.domainSlug,
+                ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                ...(ctx.sessionCode ? { workSessionCode: ctx.sessionCode } : {}),
+                ...(ctx.taskKey ? { taskKey: ctx.taskKey } : {}),
+                dedupeKey: buildToolErrorDedupeKey(
+                  ctx.sessionId,
+                  tool.name,
+                  summaryLine || tool.name,
+                ),
+                metadata: {
+                  toolName: tool.name,
+                  mode: ctx.mode,
+                  ...(summaryLine ? { errorSummary: summaryLine } : {}),
+                },
+              });
+            }
+          }
           if (!res.writableEnded) {
             this.sendJson(res, 200, { ok: true, result });
           }
@@ -445,7 +543,20 @@ export class OrcIpcServer {
         const bundle = this.options.registry.resolve(ctx);
         const execTool = bundle.tools.find((t) => t.name === 'orc_exec_command');
         if (!execTool) {
-          this.sendJson(res, 403, { ok: false, error: 'orc_exec_command not available in current mode' });
+          const msg = 'orc_exec_command not available in current mode';
+          this.options.issueLog?.recordRuntimeError({
+            level: 'warn',
+            source: 'ipc',
+            code: 'IPC_TOOL_UNAVAILABLE',
+            message: `${msg} (mode=${ctx.mode})`,
+            domainSlug: ctx.domainSlug,
+            ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+            ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+            ...(ctx.sessionCode ? { workSessionCode: ctx.sessionCode } : {}),
+            ...(ctx.taskKey ? { taskKey: ctx.taskKey } : {}),
+            metadata: { command, mode: ctx.mode, endpoint: '/command' },
+          });
+          this.sendJson(res, 403, { ok: false, error: msg });
           return;
         }
         const ac = new AbortController();
@@ -462,8 +573,29 @@ export class OrcIpcServer {
             ac.signal,
           );
           if (!decision.allowed) {
+            const denyMsg = decision.reason ?? 'Permission denied';
+            if (!isExemptPermissionDenialReason(decision.policyReason)) {
+              const redactedCommand = redactSensitiveText(command).slice(0, 120);
+              this.options.issueLog?.recordRuntimeError({
+                level: 'warn',
+                source: 'ipc',
+                code: 'IPC_SCOPE_DENIED',
+                message: `IPC command '${redactedCommand}' denied (${decision.policyReason ?? 'denied'}): ${redactSensitiveText(denyMsg)}`,
+                domainSlug: ctx.domainSlug,
+                ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+                ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+                ...(ctx.sessionCode ? { workSessionCode: ctx.sessionCode } : {}),
+                ...(ctx.taskKey ? { taskKey: ctx.taskKey } : {}),
+                metadata: {
+                  command: redactedCommand,
+                  mode: ctx.mode,
+                  permissionMode: ctx.permissionMode,
+                  ...(decision.policyReason ? { policyReason: decision.policyReason } : {}),
+                },
+              });
+            }
             if (!res.writableEnded) {
-              this.sendJson(res, 403, { ok: false, error: decision.reason ?? 'Permission denied' });
+              this.sendJson(res, 403, { ok: false, error: denyMsg });
             }
             return;
           }
@@ -471,6 +603,29 @@ export class OrcIpcServer {
             { command },
             { runId: `ctl_${crypto.randomUUID().slice(0, 8)}`, sessionId: ctx.sessionId, signal: ac.signal },
           );
+          if (result.isError && !ac.signal.aborted) {
+            const redactedCommand = redactSensitiveText(command).slice(0, 120);
+            const redactedResultContent = redactSensitiveText(result.content);
+            const summaryLine =
+              extractCollapsedToolErrorLine(redactedResultContent, 240) ||
+              redactedResultContent.trim().slice(0, 240);
+            this.options.issueLog?.recordRuntimeError({
+              level: 'error',
+              source: 'ipc',
+              code: 'IPC_COMMAND_FAILED',
+              message: `IPC command '${redactedCommand}' failed: ${summaryLine || 'command error'}`,
+              domainSlug: ctx.domainSlug,
+              ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+              ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+              ...(ctx.sessionCode ? { workSessionCode: ctx.sessionCode } : {}),
+              ...(ctx.taskKey ? { taskKey: ctx.taskKey } : {}),
+              metadata: {
+                command: redactedCommand,
+                mode: ctx.mode,
+                ...(summaryLine ? { errorSummary: summaryLine } : {}),
+              },
+            });
+          }
           if (!res.writableEnded) {
             this.sendJson(res, 200, { ok: !result.isError, result });
           }
@@ -482,6 +637,17 @@ export class OrcIpcServer {
 
       this.sendJson(res, 404, { ok: false, error: `Unknown endpoint: ${method} ${urlPath}` });
     } catch (err) {
+      this.options.issueLog?.recordRuntimeError({
+        level: 'error',
+        source: 'ipc',
+        code: 'IPC_REQUEST_ERROR',
+        error: err,
+        ...(scope?.sessionId ? { sessionId: scope.sessionId } : {}),
+        ...(scope?.workSessionId ? { workSessionId: scope.workSessionId } : {}),
+        ...(scope?.sessionCode ? { workSessionCode: scope.sessionCode } : {}),
+        ...(scope?.taskKey ? { taskKey: scope.taskKey } : {}),
+        metadata: { method, urlPath },
+      });
       this.sendJson(res, 500, {
         ok: false,
         error: err instanceof Error ? err.message : String(err),

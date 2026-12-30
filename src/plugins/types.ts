@@ -130,6 +130,8 @@ export interface RegisteredPluginTool extends HarnessTool {
   readonly tier: PluginToolTier;
   /** External MCP server identifier when proxied via `external-mcp` plugin. */
   readonly externalServerId?: string;
+  /** Original upstream tool name on the external MCP server (before `ext_<server>__` namespacing). */
+  readonly externalToolName?: string;
   /** Server-isolated SessionApprovalStore key (e.g. `mcp:<serverId>:<tier>`). */
   readonly approvalKind?: string;
   /** True when destructiveHint or local policy forces per-call dangerGuard confirmation. */

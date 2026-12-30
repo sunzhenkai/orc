@@ -1238,6 +1238,7 @@ export class WorkSessionRunner {
     let lastOutcome: 'completed' | 'cancelled' | 'failed' = 'completed';
     let lastReplyText = '';
     let lastError: string | undefined;
+    let lastErrorObj: unknown;
     let lastRunId: string | undefined;
     let lastDenied: readonly DeniedPermissionRecord[] | undefined;
 
@@ -1820,6 +1821,7 @@ export class WorkSessionRunner {
       } else {
         lastOutcome = 'failed';
         lastError = err instanceof Error ? err.message : String(err);
+        lastErrorObj = err;
       }
     } finally {
       run.notifyFollowUp = undefined;
@@ -1847,6 +1849,7 @@ export class WorkSessionRunner {
     if (lastOutcome === 'failed') {
       this.issueLog?.recordRuntimeError({
         source: 'work_session',
+        ...(lastErrorObj !== undefined ? { error: lastErrorObj } : {}),
         message: lastError || 'Work session turn failed',
         workSessionId: run.workSessionId,
         workSessionCode: run.view.sessionCode,
@@ -2086,6 +2089,7 @@ export class WorkSessionRunner {
     void (async () => {
       let outcome: 'completed' | 'cancelled' | 'failed' = 'completed';
       let error: string | undefined;
+      let errorObj: unknown;
       let directReply: string | undefined;
       let pausedByRetryExhaustion = false;
       let pauseReason: string | undefined;
@@ -2185,6 +2189,7 @@ export class WorkSessionRunner {
         } else {
           outcome = 'failed';
           error = err instanceof Error ? err.message : String(err);
+          errorObj = err;
         }
       }
 
@@ -2197,15 +2202,16 @@ export class WorkSessionRunner {
       run.view.stream.durationMs = durationMs;
       run.view.stream.status =
         outcome === 'completed' ? 'done' : outcome === 'cancelled' ? 'cancelled' : 'error';
-      if (outcome === 'failed' || pausedByRetryExhaustion) {
+      if (outcome === 'failed' && !pausedByRetryExhaustion) {
         this.issueLog?.recordRuntimeError({
           source: 'session_task',
+          ...(errorObj !== undefined ? { error: errorObj } : {}),
           message: error || 'Work session task execution failed',
           workSessionId: session.id,
           workSessionCode: session.code,
           sessionId: session.transcriptSessionId,
           ...(run.view.stream.agentLabel ? { agentRef: run.view.stream.agentLabel } : {}),
-          metadata: { durationMs, ...(pausedByRetryExhaustion ? { pausedByRetryExhaustion: true } : {}) },
+          metadata: { durationMs },
         });
       }
 
@@ -2422,9 +2428,11 @@ export class WorkSessionRunner {
           error = err instanceof Error ? err.message : String(err);
           this.issueLog?.recordRuntimeError({
             source: 'session_task',
+            error: err,
             message: error || `Task '${task.key ?? task.id}' failed`,
             workSessionId: session.id,
             workSessionCode: session.code,
+            ...(task.key ? { taskKey: task.key } : {}),
             sessionId: task.workerSessionId ?? session.transcriptSessionId,
           });
         }

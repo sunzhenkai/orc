@@ -4,6 +4,7 @@ import path from 'node:path';
 import { resolveOrcHome } from '../adapters/secrets/secret-store.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { scoreWeightedFields } from '../domain/fuzzy-search.js';
+import { extractInternalOrcMcpToolName } from '../domain/internal-mcp.js';
 import { summarizeSessionTasks } from '../domain/session-task-tree.js';
 import { formatBinding, type AgentBinding, type DecisionLogRecord, type Domain, type RunEventRecord, type StoredMessage, type WorkSession } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
@@ -26,17 +27,27 @@ export type IssueSeverity = (typeof ISSUE_SEVERITIES)[number];
 
 export type IssueSource = 'user' | 'agent' | 'auto';
 
-export type RuntimeErrorSource =
-  | 'chat'
-  | 'main_runner'
-  | 'work_session'
-  | 'session_task'
-  | 'decision'
-  | 'acp'
-  | 'process'
-  | 'cli'
-  | 'tui'
-  | 'other';
+export const RUNTIME_ERROR_SOURCES = [
+  'chat',
+  'main_runner',
+  'work_session',
+  'session_task',
+  'decision',
+  'acp',
+  'process',
+  'cli',
+  'tui',
+  'permission',
+  'command',
+  'tool',
+  'ipc',
+  'hook',
+  'check',
+  'mcp',
+  'other',
+] as const;
+
+export type RuntimeErrorSource = (typeof RUNTIME_ERROR_SOURCES)[number];
 
 export interface IssueLogPaths {
   readonly orcHome: string;
@@ -81,6 +92,15 @@ export interface RecordRuntimeErrorInput {
   readonly agentRef?: string;
   readonly model?: string;
   readonly metadata?: Record<string, unknown>;
+  /** Optional explicit deduplication key for the time-window throttle. */
+  readonly dedupeKey?: string;
+  /** Optional per-call override for deduplication window in ms (0 disables dedupe for this call). */
+  readonly dedupeWindowMs?: number;
+}
+
+export interface RuntimeErrorLogger {
+  recordRuntimeError(input: RecordRuntimeErrorInput): RuntimeErrorRecord | undefined;
+  markErrorRecorded?(error: unknown): void;
 }
 
 export interface IssueContextSnapshot {
@@ -232,10 +252,85 @@ export interface IssueLogServiceOptions {
   readonly orcHome?: string;
   readonly maxRuntimeLogBytes?: number;
   readonly maxRuntimeLogBackups?: number;
+  readonly dedupeWindowMs?: number;
 }
 
 const DEFAULT_MAX_RUNTIME_LOG_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_RUNTIME_LOG_BACKUPS = 3;
+export const DEFAULT_RUNTIME_ERROR_DEDUPE_WINDOW_MS = 5_000;
+export const DEFAULT_MAX_METADATA_STRING_LENGTH = 500;
+const DEFAULT_MAX_METADATA_OBJECT_KEYS = 40;
+const MAX_DEDUPE_ENTRIES = 512;
+
+export interface RedactValueOptions {
+  readonly maxStringLength?: number;
+  readonly maxObjectKeys?: number;
+}
+
+/**
+ * Normalizes a permission denial reason into a canonical runtime error code.
+ */
+export function classifyPermissionDenialCode(reason?: string): string {
+  const normalized = reason?.trim().toLowerCase() ?? '';
+  if (!normalized) return 'PERMISSION_DENIED';
+  if (normalized === 'readonly_shell_denied') return 'READONLY_SHELL_BLOCKED';
+  if (
+    normalized === 'dangerous_action_requires_confirmation' ||
+    normalized.startsWith('user_denied_dangerous:')
+  ) {
+    return 'DANGER_GUARD_DENIED';
+  }
+  if (normalized === 'approval_wait_timeout') return 'APPROVAL_WAIT_TIMEOUT';
+  if (
+    normalized === 'workspace_readonly_phase_gate' ||
+    normalized === 'plugin_denied_in_phase_gate' ||
+    normalized === 'work_session_orchestration_only'
+  ) {
+    return 'PHASE_GATE_DENIED';
+  }
+  return 'PERMISSION_DENIED';
+}
+
+/**
+ * Returns true when a permission denial is an expected control-flow transition
+ * (e.g., Main session offloading write intent to a WorkSession) rather than an error.
+ */
+export function isExemptPermissionDenialReason(reason?: string): boolean {
+  return reason?.trim().toLowerCase() === 'main_session_offload_triggered';
+}
+
+function normalizeDedupeSnippet(raw: string): string {
+  return redactSensitiveText(raw)
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, 120)
+    .toLowerCase();
+}
+
+/**
+ * Builds a canonical cross-layer deduplication key for tool/command/IPC failures
+ * so the same failure observed in local-tools, OrcIpcServer, and ChatService is persisted once.
+ */
+export function buildToolErrorDedupeKey(
+  scopeId: string | undefined,
+  toolName: string,
+  detail: string,
+): string {
+  const baseTool = (extractInternalOrcMcpToolName(toolName) ?? toolName).trim().toLowerCase();
+  return `tool_err:${scopeId ?? ''}:${baseTool}:${normalizeDedupeSnippet(detail)}`;
+}
+
+/**
+ * Builds a canonical cross-layer deduplication key for external MCP tool failures
+ * shared between McpClientManager and ChatService.
+ */
+export function buildMcpErrorDedupeKey(
+  serverId: string,
+  toolName: string,
+  detail: string,
+): string {
+  return `mcp_err:${serverId.trim().toLowerCase()}:${toolName.trim().toLowerCase()}:${normalizeDedupeSnippet(detail)}`;
+}
 
 export function isIssueCategory(value: string): value is IssueCategory {
   return (ISSUE_CATEGORIES as readonly string[]).includes(value);
@@ -289,13 +384,92 @@ export function redactSensitiveText(input: string): string {
   out = out.replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/gu, '[REDACTED_SLACK_TOKEN]');
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu, '[REDACTED_AWS_KEY]');
 
-  // Key-value / JSON secret fields
+  // CLI secret headers: -H "Authorization: ..." / --header "X-API-Key: ..." / Cookie
   out = out.replace(
-    /((?:["'])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|authorization)(?:["'])?\s*[:=]\s*)(["']?)([^"'\s,;}\]]{6,})(\2)/giu,
-    (_m, prefix: string, quote: string, val: string) => {
-      if (val.startsWith('[REDACTED') || val === 'undefined' || val === 'null') {
-        return `${prefix}${quote}${val}${quote}`;
+    /(^|[\s;|&(])(-H|--header)((?:\s+|=))(["'])([^"']*?(?:authorization|proxy-authorization|x-api-key|api[-_]?key|x-auth-token|x-secret|cookie)\s*:\s*)([^"']+)(\4)/giu,
+    (
+      full,
+      lead: string,
+      flag: string,
+      sep: string,
+      quote: string,
+      headerPrefix: string,
+      val: string,
+      endQuote: string,
+    ) => {
+      const trimmedVal = val.trim();
+      if (
+        trimmedVal.startsWith('[REDACTED') ||
+        /^(?:Bearer|Basic)\s+\[REDACTED\]$/iu.test(trimmedVal)
+      ) {
+        return full;
       }
+      return `${lead}${flag}${sep}${quote}${headerPrefix}[REDACTED]${endQuote}`;
+    },
+  );
+
+  // CLI basic-auth user:pass flags: curl -u user:pass / --user=user:pass
+  out = out.replace(
+    /(^|[\s;|&(])(-u|--user)((?:\s+|=))(["']?)([^"'\s:]+:)([^"'\s]+)(\4)/giu,
+    (
+      full,
+      lead: string,
+      flag: string,
+      sep: string,
+      quote: string,
+      userPart: string,
+      passVal: string,
+      endQuote: string,
+    ) => {
+      if (passVal.startsWith('[REDACTED')) return full;
+      return `${lead}${flag}${sep}${quote}${userPart}[REDACTED]${endQuote}`;
+    },
+  );
+
+  // CLI secret flags: --token val, --api-key=val, --password "my secret", --github-token abc
+  out = out.replace(
+    /(^|[\s;|&(])(--(?:[a-z0-9_-]*[-_])?(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|auth[-_]?token|secret[-_]?key|client[-_]?secret|private[-_]?key|password|passwd|passphrase|secret|token|credential|authorization))(=|\s+)(?!--)("[^"]*"|'[^']*'|[^\s,;}\]]+)/giu,
+    (full, lead: string, flag: string, sep: string, rawVal: string) => {
+      const stripped = rawVal.replace(/^["']|["']$/gu, '');
+      if (
+        stripped.startsWith('[REDACTED') ||
+        stripped === 'undefined' ||
+        stripped === 'null' ||
+        stripped === 'true' ||
+        stripped === 'false'
+      ) {
+        return full;
+      }
+      const quote =
+        (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+        (rawVal.startsWith("'") && rawVal.endsWith("'"))
+          ? rawVal[0]!
+          : '';
+      return `${lead}${flag}${sep}${quote}[REDACTED]${quote}`;
+    },
+  );
+
+  // Key-value / env-var / JSON secret fields
+  out = out.replace(
+    /((?:["'])?(?:[a-z0-9_]*[_-])?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|passphrase|secret|token|authorization)(?:["'])?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)/giu,
+    (full, prefix: string, rawVal: string) => {
+      const stripped = rawVal.replace(/^["']|["']$/gu, '');
+      if (
+        !stripped ||
+        stripped.startsWith('[REDACTED') ||
+        stripped === 'undefined' ||
+        stripped === 'null' ||
+        stripped === 'true' ||
+        stripped === 'false' ||
+        /^(?:Bearer|Basic)\b/iu.test(stripped)
+      ) {
+        return full;
+      }
+      const quote =
+        (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+        (rawVal.startsWith("'") && rawVal.endsWith("'"))
+          ? rawVal[0]!
+          : '';
       return `${prefix}${quote}[REDACTED]${quote}`;
     },
   );
@@ -303,39 +477,124 @@ export function redactSensitiveText(input: string): string {
   return out;
 }
 
-export function redactSensitiveValue(value: unknown, depth = 0): unknown {
+const SENSITIVE_OBJECT_KEY_RE =
+  /^(?:[a-z0-9_]*[_-])?(?:api[_-]?key|apikey|secret|password|passwd|passphrase|token|authorization|private[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|credential|cookie)$/iu;
+
+const SENSITIVE_CLI_FLAG_NAME_RE =
+  /^--(?:[a-z0-9_-]*[-_])?(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|auth[-_]?token|secret[-_]?key|client[-_]?secret|private[-_]?key|password|passwd|passphrase|secret|token|credential|authorization)$/iu;
+
+const SENSITIVE_HEADER_VALUE_RE =
+  /^([^:\r\n]*?(?:authorization|proxy-authorization|x-api-key|api[-_]?key|x-auth-token|x-secret|cookie)\s*:\s*)(.+)$/iu;
+
+function redactSplitCliArgValue(
+  prevFlag: string,
+  rawArg: string,
+  maxStringLength?: number,
+): string | undefined {
+  const trimmedFlag = prevFlag.trim();
+  const trimmedArg = rawArg.trim();
+  if (!trimmedArg) return undefined;
+
+  if (SENSITIVE_CLI_FLAG_NAME_RE.test(trimmedFlag)) {
+    if (trimmedArg.startsWith('--')) return undefined;
+    if (
+      trimmedArg.startsWith('[REDACTED') ||
+      trimmedArg === 'undefined' ||
+      trimmedArg === 'null' ||
+      trimmedArg === 'true' ||
+      trimmedArg === 'false'
+    ) {
+      return capRedactedString(rawArg, maxStringLength);
+    }
+    return '[REDACTED]';
+  }
+
+  if (trimmedFlag === '-u' || trimmedFlag === '--user') {
+    const colonIdx = rawArg.indexOf(':');
+    if (colonIdx > 0 && colonIdx < rawArg.length - 1) {
+      return capRedactedString(`${rawArg.slice(0, colonIdx + 1)}[REDACTED]`, maxStringLength);
+    }
+    return undefined;
+  }
+
+  if (trimmedFlag === '-H' || trimmedFlag === '--header') {
+    const hdrMatch = SENSITIVE_HEADER_VALUE_RE.exec(rawArg);
+    if (hdrMatch?.[1] && hdrMatch[2]) {
+      const valRedacted = redactSensitiveText(hdrMatch[2].trim());
+      if (
+        valRedacted.startsWith('[REDACTED') ||
+        /^(?:Bearer|Basic)\s+\[REDACTED\]$/iu.test(valRedacted)
+      ) {
+        return capRedactedString(`${hdrMatch[1]}${valRedacted}`, maxStringLength);
+      }
+      return capRedactedString(`${hdrMatch[1]}[REDACTED]`, maxStringLength);
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
+function capRedactedString(text: string, maxStringLength?: number): string {
+  const redacted = redactSensitiveText(text);
+  if (maxStringLength !== undefined && maxStringLength > 0 && redacted.length > maxStringLength) {
+    return `${redacted.slice(0, Math.max(0, maxStringLength - 1))}…`;
+  }
+  return redacted;
+}
+
+export function redactSensitiveValue(
+  value: unknown,
+  depth = 0,
+  options?: RedactValueOptions,
+): unknown {
   if (depth > 6) return '[MAX_DEPTH]';
   if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactSensitiveText(value);
+  if (typeof value === 'string') return capRedactedString(value, options?.maxStringLength);
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (value instanceof Error) {
     return {
       name: value.name,
-      message: redactSensitiveText(value.message),
-      ...(value.stack ? { stack: redactSensitiveText(value.stack) } : {}),
+      message: capRedactedString(value.message, options?.maxStringLength),
+      ...(value.stack ? { stack: capRedactedString(value.stack, options?.maxStringLength) } : {}),
     };
   }
   if (Array.isArray(value)) {
-    return value.slice(0, 50).map((item) => redactSensitiveValue(item, depth + 1));
+    const sliced = value.slice(0, 50);
+    const out: unknown[] = [];
+    for (let i = 0; i < sliced.length; i += 1) {
+      const item = sliced[i];
+      const prev = i > 0 ? sliced[i - 1] : undefined;
+      if (typeof prev === 'string' && typeof item === 'string') {
+        const redactedFlagVal = redactSplitCliArgValue(prev, item, options?.maxStringLength);
+        if (redactedFlagVal !== undefined) {
+          out.push(redactedFlagVal);
+          continue;
+        }
+      }
+      out.push(redactSensitiveValue(item, depth + 1, options));
+    }
+    return out;
   }
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
+    const maxKeys = options?.maxObjectKeys ?? 50;
+    let count = 0;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (
-        /^(?:api[_-]?key|secret|password|passwd|token|authorization|private[_-]?key|access[_-]?token|refresh[_-]?token)$/iu.test(
-          k,
-        ) &&
-        typeof v === 'string' &&
-        v.trim().length > 0
-      ) {
+      if (count >= maxKeys) {
+        out['__truncatedKeys'] = true;
+        break;
+      }
+      count += 1;
+      if (SENSITIVE_OBJECT_KEY_RE.test(k) && typeof v === 'string' && v.trim().length > 0) {
         out[k] = '[REDACTED]';
       } else {
-        out[k] = redactSensitiveValue(v, depth + 1);
+        out[k] = redactSensitiveValue(v, depth + 1, options);
       }
     }
     return out;
   }
-  return redactSensitiveText(String(value));
+  return capRedactedString(String(value), options?.maxStringLength);
 }
 
 function clipText(raw: string, maxLen: number): string {
@@ -433,10 +692,13 @@ export function summarizeRunEventPayload(event: RunEventRecord): string {
   }
 }
 
-export class IssueLogService {
+export class IssueLogService implements RuntimeErrorLogger {
   private readonly orcHomeOverride?: string;
   private readonly maxRuntimeLogBytes: number;
   private readonly maxRuntimeLogBackups: number;
+  private readonly dedupeWindowMs: number;
+  private readonly recordedErrorObjects = new WeakSet<object>();
+  private readonly recentDedupeEntries = new Map<string, number>();
 
   constructor(
     private readonly store: SqliteStore,
@@ -454,6 +716,37 @@ export class IssueLogService {
       1,
       options?.maxRuntimeLogBackups ?? DEFAULT_MAX_RUNTIME_LOG_BACKUPS,
     );
+    this.dedupeWindowMs = Math.max(
+      0,
+      options?.dedupeWindowMs ?? DEFAULT_RUNTIME_ERROR_DEDUPE_WINDOW_MS,
+    );
+  }
+
+  /**
+   * Marks an Error/object instance as already persisted so outer catch layers do not duplicate it.
+   */
+  markErrorRecorded(error: unknown): void {
+    if (error && typeof error === 'object') {
+      this.recordedErrorObjects.add(error);
+    }
+  }
+
+  hasRecordedError(error: unknown): boolean {
+    return Boolean(error && typeof error === 'object' && this.recordedErrorObjects.has(error));
+  }
+
+  private pruneDedupeMap(nowMs: number, windowMs: number): void {
+    if (this.recentDedupeEntries.size < MAX_DEDUPE_ENTRIES) return;
+    for (const [k, ts] of this.recentDedupeEntries.entries()) {
+      if (nowMs - ts >= windowMs) {
+        this.recentDedupeEntries.delete(k);
+      }
+    }
+    while (this.recentDedupeEntries.size >= MAX_DEDUPE_ENTRIES) {
+      const oldest = this.recentDedupeEntries.keys().next().value;
+      if (oldest === undefined) break;
+      this.recentDedupeEntries.delete(oldest);
+    }
   }
 
   getLogPaths(): IssueLogPaths {
@@ -501,12 +794,21 @@ export class IssueLogService {
 
   /**
    * Appends a redacted runtime error/warning entry to `<orcHome>/logs/runtime-errors.jsonl`.
-   * Fail-safe: swallows all filesystem errors so runtime flows are never disrupted.
+   * Applies cross-layer Error-object WeakSet deduplication and 5s time-window deduplication,
+   * caps metadata string lengths, and is strictly fail-safe (never throws into callers).
    */
   recordRuntimeError(input: RecordRuntimeErrorInput): RuntimeErrorRecord | undefined {
     try {
-      const paths = this.ensureDirs();
+      const effectiveWindowMs = Math.max(0, input.dedupeWindowMs ?? this.dedupeWindowMs);
+      const errorObj = input.error && typeof input.error === 'object' ? input.error : undefined;
+
+      // Cross-layer Error-object deduplication (unless dedupe explicitly disabled via dedupeWindowMs=0)
+      if (errorObj && input.dedupeWindowMs !== 0 && this.recordedErrorObjects.has(errorObj)) {
+        return undefined;
+      }
+
       const now = new Date();
+      const nowMs = now.getTime();
       const rawMessage =
         input.message?.trim() ||
         (input.error instanceof Error
@@ -526,13 +828,46 @@ export class IssueLogService {
           ? (input.error as { code: string }).code
           : undefined);
 
+      const redactedCode = rawCode ? redactSensitiveText(rawCode) : undefined;
+      const redactedMessage = clipText(redactSensitiveText(rawMessage), 1000);
+
+      // Time-window deduplication for structured error codes, explicit dedupeKey, or explicit window
+      const explicitKey = input.dedupeKey?.trim();
+      const shouldTimeDedupe =
+        effectiveWindowMs > 0 &&
+        Boolean(explicitKey || redactedCode || input.dedupeWindowMs !== undefined);
+      if (shouldTimeDedupe) {
+        const dedupeKey =
+          explicitKey ||
+          [
+            input.source,
+            redactedCode ?? '',
+            input.sessionId ?? '',
+            input.workSessionId ?? '',
+            input.taskKey ?? '',
+            redactedMessage.replace(/\s+/gu, ' ').slice(0, 160).toLowerCase(),
+          ].join('|');
+        const prevMs = this.recentDedupeEntries.get(dedupeKey);
+        if (prevMs !== undefined && nowMs - prevMs < effectiveWindowMs) {
+          if (errorObj) this.recordedErrorObjects.add(errorObj);
+          return undefined;
+        }
+        this.pruneDedupeMap(nowMs, effectiveWindowMs);
+        this.recentDedupeEntries.set(dedupeKey, nowMs);
+      }
+
+      if (errorObj) {
+        this.recordedErrorObjects.add(errorObj);
+      }
+
+      const paths = this.ensureDirs();
       const record: RuntimeErrorRecord = {
         id: `err_${compactTimestampForFile(now)}_${crypto.randomBytes(3).toString('hex')}`,
         timestamp: now.toISOString(),
         level: input.level ?? 'error',
         source: input.source,
-        ...(rawCode ? { code: redactSensitiveText(rawCode) } : {}),
-        message: clipText(redactSensitiveText(rawMessage), 1000),
+        ...(redactedCode ? { code: redactedCode } : {}),
+        message: redactedMessage,
         ...(rawStack ? { stack: clipText(redactSensitiveText(rawStack), 3000) } : {}),
         ...(input.domainSlug ? { domainSlug: input.domainSlug } : {}),
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
@@ -542,7 +877,12 @@ export class IssueLogService {
         ...(input.agentRef ? { agentRef: input.agentRef } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.metadata
-          ? { metadata: redactSensitiveValue(input.metadata) as Record<string, unknown> }
+          ? {
+              metadata: redactSensitiveValue(input.metadata, 0, {
+                maxStringLength: DEFAULT_MAX_METADATA_STRING_LENGTH,
+                maxObjectKeys: DEFAULT_MAX_METADATA_OBJECT_KEYS,
+              }) as Record<string, unknown>,
+            }
           : {}),
       };
 
