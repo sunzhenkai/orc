@@ -2028,7 +2028,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             }));
           outcome = await app.decisions.decideMainRoute(
             { userInput: input, activeSessions, pendingHandoffs, cwd },
-            { domainId: domain.id, cwd, skipAudit: true },
+            { domainId: domain.id, cwd, skipAudit: true, forceLlm: true },
           );
         } else if (scenario === 'main_offload') {
           outcome = await app.decisions.decideMainOffload(

@@ -142,6 +142,7 @@ export interface ExecuteAgentRequest {
   readonly readonlyAllowedRoots?: readonly string[];
   readonly safeReadonlyScripts?: readonly string[] | (() => readonly string[] | undefined);
   readonly reasoningEffort?: ReasoningEffort;
+  readonly maxTokens?: number;
   readonly extraEnvPassthrough?: readonly string[];
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
@@ -984,6 +985,7 @@ export class HarnixBridge implements AgentExecutionPort {
           ...(effectiveEffort && effectiveEffort !== 'off'
             ? { reasoningEffort: effectiveEffort }
             : {}),
+          ...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
           tools,
         },
         {

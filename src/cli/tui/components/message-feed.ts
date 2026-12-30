@@ -356,6 +356,7 @@ interface CachedFeedItemRender {
   readonly durationMs?: number;
   readonly summary?: string;
   readonly summarizing?: boolean;
+  readonly userMetaSignature?: string;
   readonly livenessNote?: string;
   readonly suspectedStuck?: boolean;
   readonly body?: string;
@@ -363,6 +364,13 @@ interface CachedFeedItemRender {
   readonly running?: boolean;
   readonly exitCode?: number;
   readonly lines: string[];
+}
+
+function computeUserMetaSignature(item: UserFeedItem): string {
+  const tasks = item.tasks?.map((t) => `${t.code}\0${t.title ?? ''}`).join('\x1f') ?? '';
+  const files = item.attachedFiles?.join('\x1f') ?? '';
+  const skills = item.activatedSkills?.join('\x1f') ?? '';
+  return `${tasks}\x1e${files}\x1e${skills}`;
 }
 
 function summarizeAssistantToolsForCache(tools: readonly ToolCallItem[]): {
@@ -512,6 +520,61 @@ export class MessageFeedComponent implements Component {
     return item;
   }
 
+  updateUserMessageMetadata(
+    itemId: string,
+    update: {
+      readonly attachedFiles?: readonly string[];
+      readonly activatedSkills?: readonly string[];
+      readonly tasks?: readonly FeedTaskRef[];
+      readonly foreignTaskDispatch?: boolean;
+      readonly compactInFeed?: boolean;
+      readonly summary?: string;
+      readonly summarizing?: boolean;
+    },
+  ): UserFeedItem | undefined {
+    const idx = this.items.findIndex(
+      (i): i is UserFeedItem => i.kind === 'user' && i.id === itemId,
+    );
+    if (idx < 0) return undefined;
+    const prev = this.items[idx] as UserFeedItem;
+    const nextTasks =
+      update.tasks !== undefined ? normalizeFeedTaskRefs(update.tasks) : prev.tasks;
+    const nextAttachedFiles =
+      update.attachedFiles !== undefined ? [...update.attachedFiles] : prev.attachedFiles;
+    const nextActivatedSkills =
+      update.activatedSkills !== undefined ? [...update.activatedSkills] : prev.activatedSkills;
+    const nextSummary = update.summary !== undefined ? update.summary : prev.summary;
+    const nextSummarizing =
+      update.summarizing !== undefined ? update.summarizing : prev.summarizing;
+    const nextCompactInFeed =
+      update.compactInFeed !== undefined ? update.compactInFeed : prev.compactInFeed;
+    const nextForeignTaskDispatch =
+      update.foreignTaskDispatch !== undefined
+        ? update.foreignTaskDispatch
+        : prev.foreignTaskDispatch;
+
+    const next: UserFeedItem = {
+      kind: 'user',
+      id: prev.id,
+      text: prev.text,
+      mode: prev.mode,
+      ...(nextSummary ? { summary: nextSummary } : {}),
+      ...(nextSummarizing !== undefined ? { summarizing: nextSummarizing } : {}),
+      ...(nextCompactInFeed ? { compactInFeed: true } : {}),
+      ...(nextAttachedFiles && nextAttachedFiles.length > 0
+        ? { attachedFiles: nextAttachedFiles }
+        : {}),
+      ...(nextActivatedSkills && nextActivatedSkills.length > 0
+        ? { activatedSkills: nextActivatedSkills }
+        : {}),
+      ...(nextTasks && nextTasks.length > 0 ? { tasks: nextTasks } : {}),
+      ...(nextForeignTaskDispatch ? { foreignTaskDispatch: true } : {}),
+    };
+    this.items[idx] = next;
+    this.itemRenderCache.delete(itemId);
+    return next;
+  }
+
   updateUserMessageSummary(
     itemId: string,
     update: { readonly summary?: string; readonly summarizing?: boolean },
@@ -542,10 +605,18 @@ export class MessageFeedComponent implements Component {
     }
   }
 
-  pruneNoticesByDedupKey(dedupKey: string): void {
-    this.items = this.items.filter(
-      (item) => !(item.kind === 'notice' && item.dedupKey === dedupKey),
-    );
+  pruneNoticesByDedupKey(dedupKey: string): boolean {
+    const before = this.items.length;
+    const kept: FeedItem[] = [];
+    for (const item of this.items) {
+      if (item.kind === 'notice' && item.dedupKey === dedupKey) {
+        this.itemRenderCache.delete(item.id);
+        continue;
+      }
+      kept.push(item);
+    }
+    this.items = kept;
+    return kept.length !== before;
   }
 
   startAssistantMessage(agentLabel: string): AssistantFeedItem {
@@ -748,7 +819,11 @@ export class MessageFeedComponent implements Component {
       }
 
       const prev = blockEndExclusive > 0 ? this.items[blockEndExclusive - 1] : undefined;
+      const hasDistinctDedupKeys = Boolean(
+        options?.dedupKey && prev?.kind === 'notice' && prev.dedupKey && options.dedupKey !== prev.dedupKey,
+      );
       if (
+        !hasDistinctDedupKeys &&
         prev?.kind === 'notice' &&
         prev.tone === tone &&
         prev.title === title &&
@@ -1047,7 +1122,8 @@ export class MessageFeedComponent implements Component {
       return (
         cached.text === item.text &&
         cached.summary === item.summary &&
-        cached.summarizing === item.summarizing
+        cached.summarizing === item.summarizing &&
+        cached.userMetaSignature === computeUserMetaSignature(item)
       );
     }
     if (item.kind === 'shell') {
@@ -1108,6 +1184,7 @@ export class MessageFeedComponent implements Component {
         text: item.text,
         ...(item.summary !== undefined ? { summary: item.summary } : {}),
         ...(item.summarizing !== undefined ? { summarizing: item.summarizing } : {}),
+        userMetaSignature: computeUserMetaSignature(item),
       };
     }
     if (item.kind === 'shell') {

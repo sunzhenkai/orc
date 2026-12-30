@@ -277,7 +277,7 @@ describe('S-154 T5: WorkSession reasoningEffort precedence & Decision timeout/ci
     expect(captured.at(-1)?.reasoningEffort).toBe('xhigh');
   });
 
-  it('uses 20000ms default timeout for non-ACP handoff_distill and respects scenarioTimeouts / 4000ms default for main_route launch classification', async () => {
+  it('uses 20000ms default timeout for non-ACP handoff_distill and respects scenarioTimeouts / 2000ms default for main_route launch classification', async () => {
     vi.useFakeTimers();
     const dir = await makeTempDir('orc-s154-timeout-');
     const makeHangingBridge = () =>
@@ -329,19 +329,19 @@ describe('S-154 T5: WorkSession reasoningEffort precedence & Decision timeout/ci
     const distillExplicitOut = await distillExplicitP;
     expect(distillExplicitOut.fallbackReason).toBe('timeout_6000ms');
 
-    // 3. main_route launch classification: non-ACP default is 4000ms (NOT hard-capped at 1500ms)
+    // 3. main_route launch classification: non-ACP default is 2000ms (fast budget, NOT 4000ms)
     const launchDefaultP = app.decisions.classifyDefaultWorkSessionLaunch(
       { userInput: '把保存按钮文案改为提交并补测', cwd: dir },
       { cwd: dir },
     );
-    await vi.advanceTimersByTimeAsync(2_000);
-    // Still running past 1500ms; resolves at 4000ms
-    await vi.advanceTimersByTimeAsync(2_500);
+    await vi.advanceTimersByTimeAsync(1_500);
+    // Still running past 1500ms; resolves at 2000ms
+    await vi.advanceTimersByTimeAsync(600);
     const launchDefaultOut = await launchDefaultP;
     expect(launchDefaultOut.source).toBe('fallback');
-    expect(launchDefaultOut.fallbackReason).toBe('timeout_4000ms');
+    expect(launchDefaultOut.fallbackReason).toBe('timeout_2000ms');
 
-    // 4. main_route launch classification respects scenarioTimeouts.main_route (> 1500ms and > 4000ms)
+    // 4. main_route launch classification respects scenarioTimeouts.main_route (> 2000ms)
     app.decisions.updateConfig({ scenarioTimeouts: { main_route: 6_500 } });
     const launchScenarioP = app.decisions.classifyDefaultWorkSessionLaunch(
       { userInput: '把保存按钮文案改为提交并补测', cwd: dir },
@@ -352,7 +352,7 @@ describe('S-154 T5: WorkSession reasoningEffort precedence & Decision timeout/ci
     const launchScenarioOut = await launchScenarioP;
     expect(launchScenarioOut.fallbackReason).toBe('timeout_6500ms');
 
-    // 5. main_route launch classification respects ctx.timeoutMsOverride without 1500ms cap
+    // 5. main_route launch classification respects ctx.timeoutMsOverride without 2000ms cap
     const launchOverrideP = app.decisions.classifyDefaultWorkSessionLaunch(
       { userInput: '把保存按钮文案改为提交并补测', cwd: dir },
       { cwd: dir, timeoutMsOverride: 5_200 },
@@ -361,15 +361,15 @@ describe('S-154 T5: WorkSession reasoningEffort precedence & Decision timeout/ci
     const launchOverrideOut = await launchOverrideP;
     expect(launchOverrideOut.fallbackReason).toBe('timeout_5200ms');
 
-    // 6. When user lowers global config.timeoutMs below 4000 (and no scenarioTimeout), launch respects config.timeoutMs
-    app.decisions.updateConfig({ timeoutMs: 2_500, scenarioTimeouts: null });
+    // 6. When user lowers global config.timeoutMs below 2000 (and no scenarioTimeout), launch respects config.timeoutMs
+    app.decisions.updateConfig({ timeoutMs: 1_200, scenarioTimeouts: null });
     const launchLowerGlobalP = app.decisions.classifyDefaultWorkSessionLaunch(
       { userInput: '把保存按钮文案改为提交并补测', cwd: dir },
       { cwd: dir },
     );
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(1_500);
     const launchLowerGlobalOut = await launchLowerGlobalP;
-    expect(launchLowerGlobalOut.fallbackReason).toBe('timeout_2500ms');
+    expect(launchLowerGlobalOut.fallbackReason).toBe('timeout_1200ms');
   });
 
   it('opens a 5-minute target-scoped circuit breaker on 401/403/quota errors and auto-recovers on target switch or cooldown expiry', async () => {

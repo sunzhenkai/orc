@@ -1058,6 +1058,7 @@ export class OrcTuiController {
   private attachedTask: SessionTask | undefined;
   private activeFeedSessionId: string;
   private readonly feedCacheBySessionId = new Map<string, FeedCacheEntry>();
+  private optimisticDispatchSeq = 0;
   private bindingOverride: AgentBinding | undefined;
   private bindingOverrideFromPreset = false;
   private readonly sessionReasoningEffortOverrides = new Map<string, ReasoningEffort>();
@@ -1634,9 +1635,13 @@ export class OrcTuiController {
   private scheduleMainUserMessageSummary(
     sessionId: string,
     item: UserFeedItem,
-    options?: { readonly workSessionCode?: string },
+    options?: {
+      readonly workSessionCode?: string;
+      readonly domainId?: string;
+      readonly cwd?: string;
+    },
   ): void {
-    if (sessionId !== this.mainSession.id) return;
+    if (!options?.domainId && sessionId !== this.mainSession.id) return;
     if (!shouldSummarizeMainUserMessage(item.text)) return;
 
     const cached = this.app.userMessageSummarizer.getCachedSummary(item.text);
@@ -1672,8 +1677,8 @@ export class OrcTuiController {
     void this.app.userMessageSummarizer
       .summarize({
         text: item.text,
-        domainId: this.domain.id,
-        cwd: this.mainSession.cwd,
+        domainId: options?.domainId ?? this.domain.id,
+        cwd: options?.cwd ?? this.mainSession.cwd,
         ...(fallbackBinding ? { sessionBinding: fallbackBinding } : {}),
         ...(options?.workSessionCode ? { workSessionCode: options.workSessionCode } : {}),
       })
@@ -3869,6 +3874,20 @@ export class OrcTuiController {
     };
   }
 
+  private pruneNoticeInSessionFeed(sessionId: string, dedupKey: string): boolean {
+    if (sessionId === this.activeFeedSessionId) {
+      return this.feed.pruneNoticesByDedupKey(dedupKey);
+    }
+    const cached = this.feedCacheBySessionId.get(sessionId);
+    if (!cached) return false;
+    const nextItems = cached.items.filter(
+      (item) => !(item.kind === 'notice' && item.dedupKey === dedupKey),
+    );
+    if (nextItems.length === cached.items.length) return false;
+    this.feedCacheBySessionId.set(sessionId, { ...cached, items: nextItems });
+    return true;
+  }
+
   private appendToSessionFeed(
     sessionId: string,
     append: (feed: MessageFeedComponent, trackMode: TrackMode) => void,
@@ -3877,6 +3896,7 @@ export class OrcTuiController {
       readonly historyLabel?: string;
       readonly excludeSessionCode?: string;
       readonly scrollActiveToBottom?: boolean;
+      readonly compactLongUserMessages?: boolean;
     },
   ): void {
     const trackMode =
@@ -3896,7 +3916,7 @@ export class OrcTuiController {
     }
 
     const scratch = new MessageFeedComponent();
-    if (sessionId === this.mainSession.id) {
+    if (sessionId === this.mainSession.id || options?.compactLongUserMessages) {
       scratch.setCompactLongUserMessages(true);
     }
     const messages = this.app.chat.listMessages(sessionId);
@@ -3921,7 +3941,7 @@ export class OrcTuiController {
         (sessionId === this.mainSession.id ? this.mainSession.title : sessionId);
       scratch.loadHistory(messages, trackMode, label, { resolveUserTasks });
     }
-    if (sessionId === this.mainSession.id) {
+    if (sessionId === this.mainSession.id || options?.compactLongUserMessages) {
       scratch.hydrateUserSummaries((text) => this.app.userMessageSummarizer.getCachedSummary(text));
     }
 
@@ -11556,7 +11576,7 @@ export class OrcTuiController {
     const trimmed = rawText.trim();
     if (!trimmed) return;
     this.clearAutoSummaryTimer();
-    if (!options?.fromQueue) {
+    if (!options?.fromQueue && this.autoSummaryRunning) {
       await this.yieldAutoSummaryForUserInput();
     }
     try {
@@ -11691,41 +11711,136 @@ export class OrcTuiController {
     // never routes the request into a different workspace.
     const submittedDomain = this.domain;
     const submittedMainSession = this.mainSession;
+    const submittedTrackMode = this.currentTrackMode();
+    this.optimisticDispatchSeq += 1;
+    const pendingNoticeDedupKey = `pending:main-dispatch:${this.optimisticDispatchSeq}`;
+    let optimisticUserItem: UserFeedItem | undefined;
 
-    // Default Main input dispatches directly to a non-blocking background WorkSession
-    // with lightweight zero-blocking smart planning classification (fast-path + optional fast native LLM).
-    const launchPlan = await this.app.decisions
-      .classifyDefaultWorkSessionLaunch(
-        {
-          userInput: trimmed,
-          cwd: submittedMainSession.cwd,
-        },
-        {
-          domainId: submittedDomain.id,
-          domainSlug: submittedDomain.slug,
-          sessionId: submittedMainSession.id,
-          cwd: submittedMainSession.cwd,
-        },
-      )
-      .catch(() => undefined);
-    const plannedPreset = launchPlan?.result.preset;
-    const plannedComplexity = launchPlan?.result.complexity;
-    const plannedRouteReason = plannedPreset
-      ? `智能规划($${plannedPreset}): ${launchPlan.result.rationale}`
-      : undefined;
+    // Optimistically render user message + transient planning notice before awaiting classification
+    // so Main input feels instant even when launch classification takes network latency.
+    this.appendToSessionFeed(
+      submittedMainSession.id,
+      (feed, trackMode) => {
+        optimisticUserItem = feed.addUserMessage(
+          trimmed,
+          trackMode,
+          undefined,
+          undefined,
+          undefined,
+          {
+            foreignTaskDispatch: true,
+            compactInFeed: true,
+          },
+        );
+        feed.addNotice('info', '正在智能规划并派发…', undefined, {
+          dedupKey: pendingNoticeDedupKey,
+          transient: true,
+        });
+      },
+      {
+        trackMode: submittedTrackMode,
+        historyLabel: submittedMainSession.title,
+        compactLongUserMessages: true,
+        scrollActiveToBottom: true,
+      },
+    );
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
 
-    await this.dispatchWorkSessionInBackground(trimmed, {
-      domainSlug: submittedDomain.slug,
-      cwd: submittedMainSession.cwd,
-      originSessionId: submittedMainSession.id,
-      autoTitle: true,
-      goal: trimmed,
-      autoCreated: false,
-      ...(plannedPreset ? { preset: plannedPreset } : {}),
-      ...(plannedComplexity ? { complexity: plannedComplexity } : {}),
-      ...(plannedPreset && launchPlan?.result.requireWorktree ? { requireWorktree: true } : {}),
-      ...(plannedRouteReason ? { routeReason: plannedRouteReason } : {}),
-    });
+    let pendingNoticeCleaned = false;
+    const cleanupPendingNotice = (renderIfChanged: boolean): void => {
+      if (pendingNoticeCleaned) return;
+      pendingNoticeCleaned = true;
+      const removed = this.pruneNoticeInSessionFeed(
+        submittedMainSession.id,
+        pendingNoticeDedupKey,
+      );
+      if (
+        renderIfChanged &&
+        removed &&
+        !this.closed &&
+        this.activeFeedSessionId === submittedMainSession.id
+      ) {
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      }
+    };
+
+    try {
+      // Default Main input dispatches directly to a non-blocking background WorkSession
+      // with lightweight zero-blocking smart planning classification (fast-path + optional fast native LLM).
+      const launchPlan = await this.app.decisions
+        .classifyDefaultWorkSessionLaunch(
+          {
+            userInput: trimmed,
+            cwd: submittedMainSession.cwd,
+          },
+          {
+            domainId: submittedDomain.id,
+            domainSlug: submittedDomain.slug,
+            sessionId: submittedMainSession.id,
+            cwd: submittedMainSession.cwd,
+          },
+        )
+        .catch(() => undefined);
+      if (this.closed || this.app.isClosed()) {
+        return;
+      }
+      const plannedPreset = launchPlan?.result.preset;
+      const plannedComplexity = launchPlan?.result.complexity;
+      const plannedRouteReason = plannedPreset
+        ? `智能规划($${plannedPreset}): ${launchPlan.result.rationale}`
+        : undefined;
+
+      await this.dispatchWorkSessionInBackground(trimmed, {
+        domainSlug: submittedDomain.slug,
+        cwd: submittedMainSession.cwd,
+        originSessionId: submittedMainSession.id,
+        autoTitle: true,
+        goal: trimmed,
+        autoCreated: false,
+        ...(plannedPreset ? { preset: plannedPreset } : {}),
+        ...(plannedComplexity ? { complexity: plannedComplexity } : {}),
+        ...(plannedPreset && launchPlan?.result.requireWorktree ? { requireWorktree: true } : {}),
+        ...(plannedRouteReason ? { routeReason: plannedRouteReason } : {}),
+        ...(optimisticUserItem
+          ? {
+              optimisticMainFeed: {
+                sessionId: submittedMainSession.id,
+                domainId: submittedDomain.id,
+                sessionTitle: submittedMainSession.title,
+                trackMode: submittedTrackMode,
+                userItemId: optimisticUserItem.id,
+                pendingNoticeDedupKey,
+                onPendingNoticeCleaned: () => {
+                  pendingNoticeCleaned = true;
+                },
+              },
+            }
+          : {}),
+      });
+    } catch (err) {
+      cleanupPendingNotice(false);
+      if (!this.closed && !this.app.isClosed()) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.appendToSessionFeed(
+          submittedMainSession.id,
+          (feed) => {
+            feed.addNotice('err', '后台派发失败', message || undefined);
+          },
+          {
+            trackMode: submittedTrackMode,
+            historyLabel: submittedMainSession.title,
+            compactLongUserMessages: true,
+            scrollActiveToBottom: true,
+          },
+        );
+        if (this.activeFeedSessionId === submittedMainSession.id) {
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        }
+      }
+      throw err;
+    } finally {
+      cleanupPendingNotice(true);
+    }
   }
 
   private async dispatchWorkSessionInBackground(
@@ -11750,6 +11865,15 @@ export class OrcTuiController {
       readonly commandText?: string;
       readonly displayInput?: string;
       readonly autoWrapAfterComplete?: boolean;
+      readonly optimisticMainFeed?: {
+        readonly sessionId: string;
+        readonly domainId: string;
+        readonly sessionTitle: string;
+        readonly trackMode: TrackMode;
+        readonly userItemId: string;
+        readonly pendingNoticeDedupKey: string;
+        readonly onPendingNoticeCleaned?: () => void;
+      };
       readonly disposition?: {
         readonly actionId?: string;
         readonly actionLabel?: string;
@@ -11760,8 +11884,28 @@ export class OrcTuiController {
   ): Promise<void> {
     const effectiveCwd = opts.cwd ?? (opts.sessionRef ? this.currentCwd() : this.mainSession.cwd);
     const atRes = await this.app.workspace.resolveAtReferences(effectiveCwd, userInput);
-    for (const w of atRes.warnings) {
-      this.feed.addNotice('warn', w);
+    if (atRes.warnings.length > 0) {
+      if (opts.optimisticMainFeed) {
+        const optMain = opts.optimisticMainFeed;
+        this.appendToSessionFeed(
+          optMain.sessionId,
+          (feed) => {
+            for (const w of atRes.warnings) {
+              feed.addNotice('warn', w);
+            }
+          },
+          {
+            trackMode: optMain.trackMode,
+            historyLabel: optMain.sessionTitle,
+            compactLongUserMessages: true,
+            scrollActiveToBottom: false,
+          },
+        );
+      } else {
+        for (const w of atRes.warnings) {
+          this.feed.addNotice('warn', w);
+        }
+      }
     }
 
     let finalInput = atRes.augmentedInput;
@@ -11770,11 +11914,15 @@ export class OrcTuiController {
       this.pendingShellContext = undefined;
     }
 
-    const knownSkills =
-      this.workspaceSnapshot?.skills ??
-      (userInput.includes(SKILL_INVOKE_PREFIX)
+    const crossDomainDispatch = Boolean(opts.domainSlug && opts.domainSlug !== this.domain.slug);
+    const knownSkills = crossDomainDispatch
+      ? userInput.includes(SKILL_INVOKE_PREFIX)
         ? await this.app.workspace.listSkills(effectiveCwd)
-        : []);
+        : []
+      : (this.workspaceSnapshot?.skills ??
+        (userInput.includes(SKILL_INVOKE_PREFIX)
+          ? await this.app.workspace.listSkills(effectiveCwd)
+          : []));
     const mentionedSkills = extractSkillMentionNames(
       userInput,
       new Set(knownSkills.map((s) => s.name)),
@@ -11783,6 +11931,7 @@ export class OrcTuiController {
     const activeInfo = this.resolveActiveBindingInfo();
     if (this.closed || this.app.isClosed()) return;
     const processControl = this.buildProcessControlPort();
+    const targetDomain = crossDomainDispatch ? this.app.domains.resolve(opts.domainSlug) : this.domain;
 
     const dispChoiceLabel =
       opts.disposition?.actionId && opts.disposition?.actionLabel
@@ -11870,7 +12019,7 @@ export class OrcTuiController {
       activatedSkills: mentionedSkills,
       ...(wsOverrideBinding ? { overrideBinding: wsOverrideBinding } : {}),
       agentLabel: isQuickTarget
-        ? this.app.roles.getRoleView('helper', this.domain).effectiveLabel
+        ? this.app.roles.getRoleView('helper', targetDomain).effectiveLabel
         : activeInfo.label,
       permissionMode: this.permissionMode,
       ...(wsDispatchEffort.reasoningEffort
@@ -11889,6 +12038,60 @@ export class OrcTuiController {
           sessionTitle: ws.title,
         }),
     });
+
+    if (opts.optimisticMainFeed) {
+      const optMain = opts.optimisticMainFeed;
+      const cleanHandleTitle = sanitizeInlineText(handle.session.title);
+      const presetBadge = formatWorkSessionPresetBadge(
+        handle.session.policy,
+        handle.session.status,
+      );
+      const badgeStr = presetBadge
+        ? `${presetBadge} · ${handle.session.policy.style}`
+        : handle.session.policy.style;
+      const label = opts.preset
+        ? `Dispatched $${opts.preset} session ${handle.session.code} [${badgeStr}] (${formatWorkSessionPolicyCompact(handle.session.policy)}): ${cleanHandleTitle}`
+        : `Dispatched background session ${handle.session.code} [${badgeStr}] (${formatWorkSessionPolicyCompact(handle.session.policy)}): ${cleanHandleTitle}`;
+      const mainBodyParts = [
+        ...(handle.session.routeReason ? [handle.session.routeReason] : []),
+        ...(handle.queued
+          ? [`Queued follow-up for ${handle.session.code}.`]
+          : ['Running in background — Main stays ready; press Ctrl+R to view live output.']),
+      ];
+
+      this.appendToSessionFeed(
+        optMain.sessionId,
+        (feed) => {
+          feed.pruneNoticesByDedupKey(optMain.pendingNoticeDedupKey);
+          optMain.onPendingNoticeCleaned?.();
+          const updatedUserItem = feed.updateUserMessageMetadata(optMain.userItemId, {
+            attachedFiles,
+            activatedSkills: mentionedSkills,
+            tasks: [{ code: handle.session.code, title: cleanHandleTitle }],
+            foreignTaskDispatch: true,
+            compactInFeed: true,
+          });
+          if (updatedUserItem) {
+            this.scheduleMainUserMessageSummary(optMain.sessionId, updatedUserItem, {
+              workSessionCode: handle.session.code,
+              domainId: optMain.domainId,
+              cwd: effectiveCwd,
+            });
+          }
+          feed.addNotice('info', label, mainBodyParts.join('\n'));
+        },
+        {
+          trackMode: optMain.trackMode,
+          historyLabel: optMain.sessionTitle,
+          compactLongUserMessages: true,
+          scrollActiveToBottom: true,
+        },
+      );
+
+      this.syncWorkingIndicators();
+      this.refreshUi();
+      return;
+    }
 
     const mainId = this.mainSessionId();
     const viewingTargetSession = Boolean(

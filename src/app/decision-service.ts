@@ -51,6 +51,7 @@ import {
   type KnowledgeQueryDecision,
   type MainOffloadDecision,
   type MainRouteDecision,
+  type ReasoningEffort,
   type SessionTitleDecision,
   type TaskComplexity,
   type TaskHealthDecision,
@@ -187,6 +188,8 @@ interface DecisionSpec<TInput, TOutput> {
   readonly systemPrompt: (input: TInput) => string;
   readonly userPrompt: (input: TInput) => string;
   readonly schema: z.ZodType<TOutput, z.ZodTypeDef, unknown>;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly maxTokens?: number;
   readonly fastPath?: (input: TInput) => {
     readonly result: TOutput;
     readonly confidence: DecisionConfidence;
@@ -627,7 +630,9 @@ const DANGER_GUARD_CACHE_MAX_ENTRIES = 256;
 const DANGER_GUARD_CACHE_TTL_MS = 10 * 60_000;
 const DEFAULT_ACP_HANDOFF_DISTILL_TIMEOUT_MS = 35_000;
 const DEFAULT_NON_ACP_HANDOFF_DISTILL_TIMEOUT_MS = 20_000;
-const DEFAULT_NON_ACP_LAUNCH_CLASSIFY_TIMEOUT_MS = 4_000;
+const DEFAULT_NON_ACP_LAUNCH_CLASSIFY_TIMEOUT_MS = 2_000;
+const DEFAULT_LAUNCH_CLASSIFY_MAX_TOKENS = 256;
+const MAIN_ROUTE_TIMEOUT_CIRCUIT_THRESHOLD = 2;
 const DECISION_CIRCUIT_COOLDOWN_MS = 5 * 60_000;
 const DECISION_PROMPT_BODY_MAX_CHARS = 5_000;
 
@@ -737,6 +742,8 @@ export class DecisionService {
   private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot[]>();
   private readonly dangerGuardCache = new Map<string, DangerGuardCacheEntry>();
   private readonly circuitBreakers = new Map<string, DecisionCircuitEntry>();
+  private readonly mainRouteTimeoutStreaks = new Map<string, number>();
+  private readonly mainRouteTimeoutCircuits = new Map<string, DecisionCircuitEntry>();
   private warmAcpSeq = 0;
 
   constructor(
@@ -768,6 +775,8 @@ export class DecisionService {
 
   clearCircuitBreakers(): void {
     this.circuitBreakers.clear();
+    this.mainRouteTimeoutStreaks.clear();
+    this.mainRouteTimeoutCircuits.clear();
   }
 
   private buildCircuitTargetKey(target: ResolvedDecisionTarget): string {
@@ -813,6 +822,40 @@ export class DecisionService {
     return entry;
   }
 
+  private getOpenMainRouteTimeoutCircuit(targetKey: string): DecisionCircuitEntry | undefined {
+    const entry = this.mainRouteTimeoutCircuits.get(targetKey);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.openUntil) {
+      this.mainRouteTimeoutCircuits.delete(targetKey);
+      this.mainRouteTimeoutStreaks.delete(targetKey);
+      return undefined;
+    }
+    return entry;
+  }
+
+  private recordMainRouteTimeout(targetKey: string, timeoutMs: number): DecisionCircuitEntry | undefined {
+    const nextStreak = (this.mainRouteTimeoutStreaks.get(targetKey) ?? 0) + 1;
+    if (nextStreak < MAIN_ROUTE_TIMEOUT_CIRCUIT_THRESHOLD) {
+      this.mainRouteTimeoutStreaks.set(targetKey, nextStreak);
+      return undefined;
+    }
+    this.mainRouteTimeoutStreaks.delete(targetKey);
+    const now = Date.now();
+    const entry: DecisionCircuitEntry = {
+      errorKind: 'consecutive_timeout',
+      message: `main_route timed out ${nextStreak} times consecutively (${timeoutMs}ms)`,
+      openedAt: now,
+      openUntil: now + this.circuitCooldownMs,
+    };
+    this.mainRouteTimeoutCircuits.set(targetKey, entry);
+    return entry;
+  }
+
+  private resetMainRouteTimeoutState(targetKey: string): void {
+    this.mainRouteTimeoutStreaks.delete(targetKey);
+    this.mainRouteTimeoutCircuits.delete(targetKey);
+  }
+
   private getCachedDangerGuard(cacheKey: string): DangerGuardCacheEntry | undefined {
     const entry = this.dangerGuardCache.get(cacheKey);
     if (!entry) return undefined;
@@ -847,6 +890,8 @@ export class DecisionService {
     }
     this.warmAcpSlots.clear();
     this.circuitBreakers.clear();
+    this.mainRouteTimeoutStreaks.clear();
+    this.mainRouteTimeoutCircuits.clear();
     for (const slot of slots) {
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
     }
@@ -1027,6 +1072,15 @@ export class DecisionService {
       patch.enabled !== undefined
     ) {
       this.circuitBreakers.clear();
+      this.mainRouteTimeoutStreaks.clear();
+      this.mainRouteTimeoutCircuits.clear();
+    } else if (
+      patch.reasoningEffort !== undefined ||
+      patch.timeoutMs !== undefined ||
+      patch.scenarioTimeouts !== undefined
+    ) {
+      this.mainRouteTimeoutStreaks.clear();
+      this.mainRouteTimeoutCircuits.clear();
     }
     return next;
   }
@@ -1077,7 +1131,7 @@ export class DecisionService {
       try {
         const resolved = this.agents.resolveBinding({
           domain,
-          overrideBinding: { ...binding, permissionMode: 'readonly' },
+          overrideBinding: { ...stripBindingPermission(binding), permissionMode: 'readonly' },
           permissionModeOverride: 'readonly',
         });
         return {
@@ -1403,12 +1457,35 @@ export class DecisionService {
     }
 
     // 3b. Target-scoped circuit breaker for permanent auth/billing errors (401/403/quota)
+    // and consecutive main_route timeouts.
     // Bypassed when ctx.forceLlm is set (e.g. `$decision test`) so users can probe recovery.
     const circuitTargetKey = this.buildCircuitTargetKey(target);
     const openCircuit = ctx.forceLlm ? undefined : this.getOpenCircuit(circuitTargetKey);
     if (openCircuit) {
       const remainingSec = Math.max(1, Math.ceil((openCircuit.openUntil - Date.now()) / 1000));
       const reason = `decision_circuit_open:${openCircuit.errorKind}:${remainingSec}s`;
+      const fb = spec.fallback(input, reason);
+      return finish({
+        result: fb.result,
+        source: 'fallback',
+        confidence: fb.confidence,
+        rationale: fb.rationale,
+        ...(fb.signals ? { signals: fb.signals } : {}),
+        bindingLabel: target.bindingLabel,
+        ...(target.model ? { model: target.model } : {}),
+        fallbackReason: reason,
+      });
+    }
+    const openMainRouteTimeoutCircuit =
+      !ctx.forceLlm && spec.scenario === 'main_route'
+        ? this.getOpenMainRouteTimeoutCircuit(circuitTargetKey)
+        : undefined;
+    if (openMainRouteTimeoutCircuit) {
+      const remainingSec = Math.max(
+        1,
+        Math.ceil((openMainRouteTimeoutCircuit.openUntil - Date.now()) / 1000),
+      );
+      const reason = `main_route_timeout_circuit_open:${remainingSec}s`;
       const fb = spec.fallback(input, reason);
       return finish({
         result: fb.result,
@@ -1467,8 +1544,7 @@ export class DecisionService {
     const ephemeralSessionId =
       acpAcquired?.sessionId ??
       `dec_${spec.scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const effectiveEffort =
-      config.binding?.reasoningEffort ?? config.reasoningEffort;
+    const effectiveEffort = spec.reasoningEffort ?? config.reasoningEffort;
 
     const scenarioSystemPrompt = spec.systemPrompt(input);
     const scenarioUserPrompt = spec.userPrompt(input);
@@ -1498,6 +1574,7 @@ export class DecisionService {
         input: effectiveUserPrompt,
         systemPrompt: effectiveSystemPrompt,
         history: [],
+        tools: [],
         binding: {
           ...target.resolved.binding,
           permissionMode: 'readonly',
@@ -1505,12 +1582,16 @@ export class DecisionService {
         settings: target.resolved.settings,
         ...(target.resolved.provider ? { provider: target.resolved.provider } : {}),
         reasoningEffort: effectiveEffort,
+        ...(spec.maxTokens !== undefined ? { maxTokens: spec.maxTokens } : {}),
         signal: controller.signal,
       });
       // Prevent unhandled rejection if executePromise rejects after timeout wins the race
       executePromise.catch(() => {});
       const response = await Promise.race([executePromise, timeoutPromise]);
       this.circuitBreakers.delete(circuitTargetKey);
+      if (spec.scenario === 'main_route') {
+        this.resetMainRouteTimeoutState(circuitTargetKey);
+      }
 
       const rawText = response.result.text ?? '';
       const jsonObj = extractJsonObjectFromText(rawText);
@@ -1568,6 +1649,10 @@ export class DecisionService {
       if (permanentErrorKind) {
         this.openCircuit(circuitTargetKey, permanentErrorKind, errMessage);
       }
+      const openedTimeoutCircuit =
+        isTimeout && spec.scenario === 'main_route'
+          ? this.recordMainRouteTimeout(circuitTargetKey, timeoutMs)
+          : undefined;
       const reason = controller.signal.aborted
         ? ctx.signal?.aborted
           ? 'aborted_by_caller'
@@ -1598,6 +1683,12 @@ export class DecisionService {
             ...(permanentErrorKind
               ? {
                   permanentErrorKind,
+                  circuitCooldownMs: this.circuitCooldownMs,
+                }
+              : {}),
+            ...(openedTimeoutCircuit
+              ? {
+                  timeoutCircuitOpened: true,
                   circuitCooldownMs: this.circuitCooldownMs,
                 }
               : {}),
@@ -2053,6 +2144,8 @@ export class DecisionService {
         : defaultLaunchTimeoutMs);
     const spec: DecisionSpec<DefaultWorkSessionLaunchInput, DefaultWorkSessionLaunchDecision> = {
       scenario: 'main_route',
+      reasoningEffort: 'off',
+      maxTokens: DEFAULT_LAUNCH_CLASSIFY_MAX_TOKENS,
       systemPrompt() {
         return [
           ORC_DECISION_MARKER,
@@ -3188,7 +3281,7 @@ export async function executeDecisionSlashCommand(
         }));
       const out = await decisions.decideMainRoute(
         { userInput: sampleInput, activeSessions, pendingHandoffs, cwd: ctx.cwd },
-        { domainId: ctx.domainId, cwd: ctx.cwd, skipAudit: true },
+        { domainId: ctx.domainId, cwd: ctx.cwd, skipAudit: true, forceLlm: true },
       );
       return {
         ok: true,
