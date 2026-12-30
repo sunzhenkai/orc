@@ -1,4 +1,5 @@
 import {
+  isKeyRelease,
   isKeyRepeat,
   matchesKey,
   truncateToWidth,
@@ -23,6 +24,7 @@ import {
 } from '../../../domain/types.js';
 import { t, type MessageKey } from '../../../i18n/index.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
+import { parseMouseInput } from '../mouse.js';
 import {
   formatSessionTaskStatusIcon,
   formatWorkerStatusBadge,
@@ -124,6 +126,8 @@ export type FlattenedArchiveRow =
       readonly timeLabel: string;
       readonly isLastInGroup: boolean;
     };
+
+export const BOARD_WHEEL_SCROLL_ROWS = 1;
 
 const BOARD_TABS: readonly { readonly id: BoardTab; readonly key: string; readonly labelKey: MessageKey }[] = [
   { id: 'sessions', key: '1', labelKey: 'tui.board.tabSessions' },
@@ -244,6 +248,13 @@ function flattenTaskTree(
 export class BoardOverlayComponent implements Component, HeightAwareOverlay {
   private activeTab: BoardTab;
   private selectedByTab: Record<BoardTab, number> = { sessions: 0, tasks: 0, archive: 0 };
+  private windowStartByTab: Record<BoardTab, number> = { sessions: 0, tasks: 0, archive: 0 };
+  private manualWindowStartByTab: Record<BoardTab, number | undefined> = {
+    sessions: undefined,
+    tasks: undefined,
+    archive: undefined,
+  };
+  private lastViewportRowsByTab: Record<BoardTab, number> = { sessions: 0, tasks: 0, archive: 0 };
   private taskScopeIdx = 0;
   private readonly collapsedTaskIds = new Set<string>();
   private archiveSortOrder: ArchiveSortOrder = 'desc';
@@ -280,6 +291,37 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     return this.activeArchiveRows();
   }
 
+  getSelectedIndex(tab: BoardTab = this.activeTab): number {
+    return this.selectedByTab[tab];
+  }
+
+  getScrollOffset(tab: BoardTab = this.activeTab): number {
+    const totalRows = this.rowCountForTab(tab);
+    if (totalRows === 0) return 0;
+    const avail = this.resolveEstimatedViewportRows(tab);
+    const maxStart = Math.max(0, totalRows - avail);
+    if (this.manualWindowStartByTab[tab] !== undefined) {
+      return Math.max(0, Math.min(maxStart, this.manualWindowStartByTab[tab]!));
+    }
+    return Math.max(0, Math.min(this.selectedByTab[tab] - Math.floor(avail / 2), maxStart));
+  }
+
+  scrollBy(delta: number): boolean {
+    if (delta === 0) return false;
+    const tab = this.activeTab;
+    const totalRows = this.rowCountForTab(tab);
+    if (totalRows === 0) return false;
+    const avail = this.resolveEstimatedViewportRows(tab);
+    const maxStart = Math.max(0, totalRows - avail);
+    const current = this.getScrollOffset(tab);
+    const next = Math.max(0, Math.min(maxStart, current + delta));
+    if (next === current) return false;
+    this.manualWindowStartByTab[tab] = next;
+    this.windowStartByTab[tab] = next;
+    this.onChange();
+    return true;
+  }
+
   updateData(next: BoardData): void {
     this.data = next;
     if (
@@ -295,10 +337,16 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     ) {
       this.confirmDeleteArchivedCode = undefined;
     }
+    const prevScopeIdx = this.taskScopeIdx;
     if (this.taskScopeIdx >= this.data.taskScopes.length) {
       this.taskScopeIdx = Math.max(0, this.data.taskScopes.length - 1);
     }
+    if (this.taskScopeIdx !== prevScopeIdx) {
+      this.manualWindowStartByTab.tasks = undefined;
+      this.windowStartByTab.tasks = 0;
+    }
     this.clampSelection();
+    this.clampScrollForTab(this.activeTab);
   }
 
   getConfirmArchiveCode(): string | undefined {
@@ -373,10 +421,68 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     );
   }
 
-  private currentRowCount(): number {
-    if (this.activeTab === 'sessions') return this.data.sessions.length;
-    if (this.activeTab === 'tasks') return this.activeTaskAndWorkerRows().length;
+  private rowCountForTab(tab: BoardTab): number {
+    if (tab === 'sessions') return this.data.sessions.length;
+    if (tab === 'tasks') return this.activeTaskAndWorkerRows().length;
     return this.activeArchiveRows().length;
+  }
+
+  private currentRowCount(): number {
+    return this.rowCountForTab(this.activeTab);
+  }
+
+  private resolveEstimatedViewportRows(tab: BoardTab): number {
+    const recorded = this.lastViewportRowsByTab[tab];
+    if (recorded > 0) return recorded;
+    const maxTotalHeight = this.maxHeightProvider
+      ? Math.max(10, Math.floor(this.maxHeightProvider()))
+      : 26;
+    const bodyBudget = Math.max(4, maxTotalHeight - 6);
+    let headerRows = 0;
+    if (tab === 'sessions') {
+      if (this.confirmArchiveCode || this.deleteBlockedHintText) headerRows = 1;
+    } else if (tab === 'tasks') {
+      if (this.data.taskScopes.length > 0) headerRows = 1;
+    } else if (this.confirmDeleteArchivedCode) {
+      headerRows = 1;
+    }
+    return Math.max(3, bodyBudget - headerRows);
+  }
+
+  private resolveWindowStart(tab: BoardTab, totalRows: number, avail: number): number {
+    const maxStart = Math.max(0, totalRows - avail);
+    const manual = this.manualWindowStartByTab[tab];
+    let start: number;
+    if (manual !== undefined) {
+      start = Math.max(0, Math.min(maxStart, manual));
+      this.manualWindowStartByTab[tab] = start;
+    } else {
+      const sel = this.selectedByTab[tab];
+      start = Math.max(0, Math.min(sel - Math.floor(avail / 2), maxStart));
+    }
+    this.windowStartByTab[tab] = start;
+    this.lastViewportRowsByTab[tab] = avail;
+    return start;
+  }
+
+  private clampScrollForTab(tab: BoardTab): void {
+    const totalRows = this.rowCountForTab(tab);
+    if (totalRows === 0) {
+      this.windowStartByTab[tab] = 0;
+      this.manualWindowStartByTab[tab] = undefined;
+      return;
+    }
+    const avail = this.resolveEstimatedViewportRows(tab);
+    const maxStart = Math.max(0, totalRows - avail);
+    if (this.windowStartByTab[tab] > maxStart) {
+      this.windowStartByTab[tab] = maxStart;
+    }
+    if (
+      this.manualWindowStartByTab[tab] !== undefined &&
+      this.manualWindowStartByTab[tab]! > maxStart
+    ) {
+      this.manualWindowStartByTab[tab] = maxStart;
+    }
   }
 
   private clampSelection(): void {
@@ -397,11 +503,24 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     this.deleteBlockedHintText = undefined;
     this.activeTab = tab;
     this.clampSelection();
+    this.clampScrollForTab(tab);
     this.onAction({ type: 'tab_changed', tab });
     this.onChange();
   }
 
   handleInput(data: string): void {
+    if (isKeyRelease(data)) return;
+
+    const mouse = parseMouseInput(data);
+    if (mouse) {
+      if (mouse.kind === 'wheel_up') {
+        this.scrollBy(-BOARD_WHEEL_SCROLL_ROWS);
+      } else if (mouse.kind === 'wheel_down') {
+        this.scrollBy(BOARD_WHEEL_SCROLL_ROWS);
+      }
+      return;
+    }
+
     if (this.activeTab === 'sessions' && this.confirmArchiveCode) {
       if (isKeyRepeat(data) || matchesKey(data, 'ctrl+c')) return;
       const code = this.confirmArchiveCode;
@@ -451,6 +570,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     if (matchesKey(data, 'down') || data === 'j') {
       const count = this.currentRowCount();
       if (count > 0) {
+        this.manualWindowStartByTab[this.activeTab] = undefined;
         this.selectedByTab[this.activeTab] = (this.selectedByTab[this.activeTab] + 1) % count;
         this.onChange();
       }
@@ -459,6 +579,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     if (matchesKey(data, 'up') || data === 'k') {
       const count = this.currentRowCount();
       if (count > 0) {
+        this.manualWindowStartByTab[this.activeTab] = undefined;
         this.selectedByTab[this.activeTab] =
           (this.selectedByTab[this.activeTab] - 1 + count) % count;
         this.onChange();
@@ -498,6 +619,8 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           this.taskScopeIdx =
             (this.taskScopeIdx + dir + this.data.taskScopes.length) % this.data.taskScopes.length;
           this.selectedByTab.tasks = 0;
+          this.manualWindowStartByTab.tasks = undefined;
+          this.windowStartByTab.tasks = 0;
           this.onChange();
         }
         return;
@@ -510,6 +633,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           if (row.node.children.length > 0) {
             if (this.collapsedTaskIds.has(row.node.id)) this.collapsedTaskIds.delete(row.node.id);
             else this.collapsedTaskIds.add(row.node.id);
+            this.manualWindowStartByTab.tasks = undefined;
             this.clampSelection();
             this.onChange();
           } else if (row.scopeCode && row.node.key) {
@@ -553,6 +677,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     // Archive tab
     if (data === 's' || data === 'S') {
       this.archiveSortOrder = this.archiveSortOrder === 'desc' ? 'asc' : 'desc';
+      this.manualWindowStartByTab.archive = undefined;
       this.clampSelection();
       this.onChange();
       return;
@@ -571,6 +696,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       if (!allCollapsed) {
         for (const k of allDateKeys) this.collapsedArchiveDates.add(k);
       }
+      this.manualWindowStartByTab.archive = undefined;
       this.clampSelection();
       this.onChange();
       return;
@@ -585,6 +711,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         } else {
           this.collapsedArchiveDates.add(row.dateKey);
         }
+        this.manualWindowStartByTab.archive = undefined;
         this.clampSelection();
         this.onChange();
       }
@@ -628,6 +755,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     const bodyBudget = Math.max(4, maxTotalHeight - 6);
     const bodyLines: string[] = [];
     const sel = this.selectedByTab[this.activeTab];
+    let scrollRange: { readonly start: number; readonly end: number; readonly total: number } | undefined;
 
     if (this.activeTab === 'sessions') {
       if (this.confirmArchiveCode) {
@@ -658,14 +786,20 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         bodyLines.push(fitWidth(palette.warn(this.deleteBlockedHintText), innerWidth));
       }
       if (this.data.sessions.length === 0) {
+        this.windowStartByTab.sessions = 0;
+        this.manualWindowStartByTab.sessions = undefined;
         bodyLines.push(palette.subtle('  (No active work sessions in this domain)'));
       } else {
         const avail = Math.max(3, bodyBudget - bodyLines.length);
-        const start = Math.max(
-          0,
-          Math.min(sel - Math.floor(avail / 2), Math.max(0, this.data.sessions.length - avail)),
-        );
+        const start = this.resolveWindowStart('sessions', this.data.sessions.length, avail);
         const slice = this.data.sessions.slice(start, start + avail);
+        if (this.data.sessions.length > avail) {
+          scrollRange = {
+            start: start + 1,
+            end: Math.min(this.data.sessions.length, start + slice.length),
+            total: this.data.sessions.length,
+          };
+        }
         slice.forEach((row, i) => {
           const idx = start + i;
           const ws = row.session;
@@ -729,11 +863,20 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       }
       const rows = this.activeTaskAndWorkerRows();
       if (rows.length === 0) {
+        this.windowStartByTab.tasks = 0;
+        this.manualWindowStartByTab.tasks = undefined;
         bodyLines.push(palette.subtle('  (No session tasks or workers yet)'));
       } else {
         const avail = Math.max(3, bodyBudget - bodyLines.length);
-        const start = Math.max(0, Math.min(sel - Math.floor(avail / 2), Math.max(0, rows.length - avail)));
+        const start = this.resolveWindowStart('tasks', rows.length, avail);
         const slice = rows.slice(start, start + avail);
+        if (rows.length > avail) {
+          scrollRange = {
+            start: start + 1,
+            end: Math.min(rows.length, start + slice.length),
+            total: rows.length,
+          };
+        }
         slice.forEach((row, i) => {
           const idx = start + i;
           const marker = idx === sel ? palette.task('▸') : ' ';
@@ -839,11 +982,20 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         );
       }
       if (archiveRows.length === 0) {
+        this.windowStartByTab.archive = 0;
+        this.manualWindowStartByTab.archive = undefined;
         bodyLines.push(palette.subtle('  (No archived sessions)'));
       } else {
         const avail = Math.max(3, bodyBudget - bodyLines.length);
-        const start = Math.max(0, Math.min(sel - Math.floor(avail / 2), Math.max(0, archiveRows.length - avail)));
+        const start = this.resolveWindowStart('archive', archiveRows.length, avail);
         const slice = archiveRows.slice(start, start + avail);
+        if (archiveRows.length > avail) {
+          scrollRange = {
+            start: start + 1,
+            end: Math.min(archiveRows.length, start + slice.length),
+            total: archiveRows.length,
+          };
+        }
         slice.forEach((row, i) => {
           const idx = start + i;
           const marker = idx === sel ? palette.task('▸') : ' ';
@@ -903,11 +1055,15 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           ? '1-3/Tab tab · [/] scope · ↑↓ move · Enter attach/fold · w assign · r retry · Esc close'
           : `1-3/Tab tab · s sort(${this.archiveSortOrder}) · Enter inspect · u unarchive · r resume · d delete · Esc close`;
 
+    const rightTitle = scrollRange
+      ? palette.subtle(`${scrollRange.start}-${scrollRange.end}/${scrollRange.total} · Ctrl+B`)
+      : palette.subtle('Ctrl+B');
+
     return renderPanel({
       width: safeWidth,
       lines: panelLines,
       leftTitle: `${palette.bold(palette.task('◆ Mission Board'))} ${palette.subtle(`[${this.data.domainSlug}]`)}`,
-      rightTitle: palette.subtle('Ctrl+B'),
+      rightTitle,
       leftFooter: palette.subtle(footer),
       borderFn: palette.task,
       paddingX: padX,

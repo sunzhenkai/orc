@@ -1600,6 +1600,10 @@ export class OrcTuiController {
     return this.activeHistoryOverlay?.overlay;
   }
 
+  getBoardOverlay(): BoardOverlayComponent | undefined {
+    return this.activeBoardOverlay;
+  }
+
   isArchiveConfirmOpen(): boolean {
     return Boolean(this.activeArchiveConfirmDialog);
   }
@@ -4447,7 +4451,11 @@ export class OrcTuiController {
           this.clearSelection(true);
           if (overlayOpen) {
             this.taskSidebar.clearClickState();
-            if (this.activeInboxOverlay || this.activeHistoryOverlay) {
+            if (
+              this.activeInboxOverlay ||
+              this.activeHistoryOverlay ||
+              this.activeBoardOverlay
+            ) {
               return undefined;
             }
             return { consume: true };
