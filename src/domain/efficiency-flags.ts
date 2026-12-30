@@ -425,3 +425,18 @@ export function resolveShortTaskFastPathEnabled(options?: {
   const env = options?.env ?? process.env;
   return parseEnvBoolean(env['ORC_EXP_SHORT_TASK_FASTPATH']) ?? true;
 }
+
+/**
+ * Rollback/disable switch for explicit event-driven continuous DAG scheduling (`mode="continuous"`).
+ * Enabled by default (still requires explicit `mode: "continuous"` at call site);
+ * set `ORC_EXP_CONTINUOUS_DAG=0` (or `false`/`no`/`off`) to reject `mode="continuous"` cleanly
+ * while keeping atomic dynamic DAG transactions and execution protections active.
+ */
+export function resolveContinuousDagEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_CONTINUOUS_DAG']) ?? true;
+}

@@ -10,11 +10,21 @@ import {
   type SqliteStore,
 } from '../adapters/storage/sqlite-store.js';
 import {
+  buildContinuousTaskApprovalSnapshot,
+  collectDescendantTaskIds,
+  collectProtectedTaskAndAncestorIds,
   computeInsertTaskDependencyUpdates,
+  computeSessionTaskGraphVersion,
   computeSplitTaskDependencyUpdates,
+  DynamicDagError,
   getRunnableSessionTasks,
+  isApprovalSnapshotStillValid,
+  isDirectlyProtectedTask,
   isSessionTaskBlockedByFailure,
+  isSessionTaskReady,
+  validateCandidateSessionTaskGraph,
   validateSessionTaskDag,
+  type ContinuousTaskApprovalSnapshot,
 } from '../domain/dag.js';
 import {
   clipHeadTail,
@@ -51,6 +61,7 @@ import {
   resolveAsyncRetryEnabled,
   resolveCompactToolsEnabled,
   resolveContextBudgetEnabled,
+  resolveContinuousDagEnabled,
   resolveDynamicBackfillEnabled,
   resolvePromptSlimEnabled,
   resolveShortTaskFastPathEnabled,
@@ -74,6 +85,7 @@ import {
   buildSessionTaskTree,
   isPendingWorkerProposal,
   isTaskActivelyExecuting,
+  isTaskWaitingUserApproval,
   resolveTaskNodeDisplayStatus,
   summarizeSessionTasks,
   summarizeSessionTaskTree,
@@ -135,13 +147,21 @@ import {
   type StandardCheckSpec,
 } from './standard-check-executor.js';
 import {
+  ContinuousDispatchError,
+  DEFAULT_CONTINUOUS_CONCURRENCY,
+  MAX_CONTINUOUS_CONCURRENCY,
+  MAX_CONTINUOUS_TASKS_PER_RUN,
+  MIN_CONTINUOUS_CONCURRENCY,
   TaskDispatchManager,
   type CompactTaskCompletedDeltaItem,
   type CompactTaskWaitResult,
+  type ContinuousClaimTaskResult,
+  type ContinuousStopReason,
   type DynamicDispatchControls,
   type PendingYieldWait,
   type RegisterYieldWaitResult,
   type RetryIdempotencyRecord,
+  type TaskBlockedReasonItem,
   type TaskDispatchResult,
   type TaskRetryDispatchResult,
   type TaskWaitOptions,
@@ -158,6 +178,8 @@ import type { WorktreeService } from './worktree-service.js';
 
 export {
   compareContextReuseStrategies,
+  ContinuousDispatchError,
+  MAX_CONTINUOUS_TASKS_PER_RUN,
   PartialRerunSideEffectBlockedError,
   selectWorkerContextStrategy,
 };
@@ -170,6 +192,7 @@ export type {
   ContextReuseDecision,
   ContextReuseMode,
   ContextReuseStrategyComparison,
+  ContinuousStopReason,
   EvaluatedUpstreamHandoff,
   PartialRerunExecutionResult,
   PartialRerunPlan,
@@ -181,6 +204,7 @@ export type {
   StandardCheckProcessRunner,
   StandardCheckSpec,
   StructuredFailureEvidence,
+  TaskBlockedReasonItem,
   TaskDispatchResult,
   TaskRetryDispatchResult,
   TaskWaitOptions,
@@ -355,12 +379,20 @@ const SplitTaskItemSchema = z.object({
 
 const SplitPayloadSchema = z.array(SplitTaskItemSchema).min(1).max(16);
 
+export type GraphMutationCommitStage = 'after_first_write' | 'after_delete' | 'before_commit';
+
+export interface GraphMutationAuthorizationOptions {
+  readonly authorizeForRunId?: string;
+  readonly approveKeys?: readonly string[];
+}
+
 export interface SessionTaskTreeSnapshot {
   readonly scopeType: SessionTaskScopeType;
   readonly scopeId: string;
   readonly roots: readonly SessionTaskTreeNode[];
   readonly flat: readonly SessionTask[];
   readonly summary: SessionTaskSummary;
+  readonly graphVersion: string;
 }
 
 export interface UpsertSessionTaskInput {
@@ -382,6 +414,11 @@ export interface UpsertSessionTaskInput {
   readonly reuseWorkerFromTaskKey?: string | null;
   readonly status?: SessionTaskStatus;
   readonly note?: string | null;
+  readonly expectedGraphVersion?: string;
+  readonly authorizeForRunId?: string;
+  readonly approveKeys?: readonly string[];
+  /** When true (agent plugin tool calls), forbids forging execution statuses (`done`/`in_progress`/`waiting_approval`). */
+  readonly forbidStatusForgery?: boolean;
 }
 
 export interface ExecutableSessionTaskInput {
@@ -423,6 +460,9 @@ export interface InsertDynamicTaskInput {
   readonly reuseWorkerFromTaskKey?: string;
   readonly parentId?: string;
   readonly note?: string;
+  readonly expectedGraphVersion?: string;
+  readonly authorizeForRunId?: string;
+  readonly approveKeys?: readonly string[];
 }
 
 export interface ReplanRemainingTasksResult {
@@ -430,6 +470,8 @@ export interface ReplanRemainingTasksResult {
   readonly removedKeys: readonly string[];
   readonly createdTasks: readonly SessionTask[];
   readonly tree: SessionTaskTreeSnapshot;
+  readonly graphVersion: string;
+  readonly affectedKeys: readonly string[];
 }
 
 export type SessionTaskServiceEvent =
@@ -713,6 +755,7 @@ export interface SessionTaskServiceOptions {
   readonly incrementalVerifyEnabled?: boolean;
   readonly partialRerunEnabled?: boolean;
   readonly dynamicBackfillEnabled?: boolean;
+  readonly continuousDagEnabled?: boolean;
   readonly smartContextReuseEnabled?: boolean;
   readonly shortTaskFastPathEnabled?: boolean;
   readonly preflightTimeoutMs?: number;
@@ -963,6 +1006,7 @@ export class SessionTaskService {
   private readonly compactToolsEnabledOverride: boolean | undefined;
   private readonly artifactHandoffEnabledOverride: boolean | undefined;
   private readonly dynamicBackfillEnabledOverride: boolean | undefined;
+  private readonly continuousDagEnabledOverride: boolean | undefined;
   private readonly smartContextReuseEnabledOverride: boolean | undefined;
   private readonly shortTaskFastPathEnabledOverride: boolean | undefined;
   private readonly preflightTimeoutMs: number;
@@ -994,6 +1038,7 @@ export class SessionTaskService {
   private readonly taskFailureEvidenceByTaskId = new Map<string, StructuredFailureEvidence>();
   private readonly issueLog: RuntimeErrorLogger | undefined;
   private readonly standardCheckExecutor: StandardCheckExecutor;
+  private graphMutationCommitHook: ((stage: GraphMutationCommitStage) => void) | undefined;
   private readonly autoReuseStats = {
     checked: 0,
     skippedOverThreshold: 0,
@@ -1035,6 +1080,7 @@ export class SessionTaskService {
     this.compactToolsEnabledOverride = options.compactToolsEnabled;
     this.artifactHandoffEnabledOverride = options.artifactHandoffEnabled;
     this.dynamicBackfillEnabledOverride = options.dynamicBackfillEnabled;
+    this.continuousDagEnabledOverride = options.continuousDagEnabled;
     this.smartContextReuseEnabledOverride = options.smartContextReuseEnabled;
     this.shortTaskFastPathEnabledOverride = options.shortTaskFastPathEnabled;
     this.preflightTimeoutMs =
@@ -1157,6 +1203,23 @@ export class SessionTaskService {
         ? { override: this.dynamicBackfillEnabledOverride }
         : {}),
     });
+  }
+
+  isContinuousDagEnabled(): boolean {
+    return resolveContinuousDagEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.continuousDagEnabledOverride !== undefined
+        ? { override: this.continuousDagEnabledOverride }
+        : {}),
+    });
+  }
+
+  getActiveContinuousRunId(workSessionId: string): string | undefined {
+    return this.dispatchManager.getActiveContinuousRunId(workSessionId);
+  }
+
+  getActiveDispatchWorkSessionIds(): string[] {
+    return this.dispatchManager.getRunningWorkSessionIds();
   }
 
   isSmartContextReuseEnabled(): boolean {
@@ -1362,6 +1425,19 @@ export class SessionTaskService {
 
   setCheckpoints(checkpoints: CheckpointService): void {
     this.checkpoints = checkpoints;
+  }
+
+  /**
+   * Optional hook for deterministic fault-injection testing during atomic graph commits.
+   * Invoked strictly inside the SQLite write transaction at `'after_first_write'`,
+   * `'after_delete'`, and `'before_commit'` stages.
+   */
+  setGraphMutationCommitHook(hook?: (stage: GraphMutationCommitStage) => void): void {
+    this.graphMutationCommitHook = hook;
+  }
+
+  getGraphVersion(scopeType: SessionTaskScopeType, scopeId: string): string {
+    return computeSessionTaskGraphVersion(this.store.listSessionTasks(scopeType, scopeId));
   }
 
   getActiveTaskIdForWorkerSession(workerSessionId: string): string | undefined {
@@ -1851,6 +1927,7 @@ export class SessionTaskService {
     }
 
     this.emitTasksChanged('work_session', current.id);
+    this.dispatchManager.notifySessionPaused(session.id, pauseReason);
     this.cancelActiveDispatches(session.id);
 
     const domainSlug = this.store.getDomainById(current.domainId)?.slug;
@@ -1922,6 +1999,409 @@ export class SessionTaskService {
     return generated;
   }
 
+  private getClaimedTaskIdsForScope(scopeType: SessionTaskScopeType, scopeId: string): Set<string> {
+    const claimed = new Set<string>();
+    if (scopeType !== 'work_session') return claimed;
+    for (const taskId of this.dispatchManager.getRunningTaskIds(scopeId)) {
+      claimed.add(taskId);
+    }
+    for (const taskId of this.activeTaskLiveByTaskId.keys()) {
+      const t = this.store.getSessionTaskById(taskId);
+      if (t && t.scopeType === 'work_session' && t.scopeId === scopeId) {
+        claimed.add(taskId);
+      }
+    }
+    for (const taskId of this.activeTaskByWorkerSession.values()) {
+      const t = this.store.getSessionTaskById(taskId);
+      if (t && t.scopeType === 'work_session' && t.scopeId === scopeId) {
+        claimed.add(taskId);
+      }
+    }
+    return claimed;
+  }
+
+  private resolveTaskInSnapshot(
+    tasks: readonly SessionTask[],
+    scopeId: string,
+    idOrKey: string,
+  ): SessionTask | undefined {
+    const trimmed = idOrKey.trim();
+    if (!trimmed) return undefined;
+    const byId = tasks.find((t) => t.id === trimmed);
+    if (byId) return byId;
+    const lower = trimmed.toLowerCase();
+    const byKey = tasks.find((t) => t.key?.toLowerCase() === lower);
+    if (byKey) return byKey;
+    return tasks.find((t) => t.id === `${scopeId}:${trimmed}`);
+  }
+
+  private isWorkSessionLeaseValidForThisInstance(workSessionId: string): boolean {
+    const lease = this.store.getWorkSessionLease(workSessionId, this.staleLeaseTtlMs);
+    if (!lease.active || !lease.ownerToken) return true;
+    return (
+      lease.ownerToken === this.instanceToken ||
+      lease.ownerToken.startsWith(`${this.instanceToken}:`)
+    );
+  }
+
+  private permissionStrictnessRank(mode: PermissionMode | undefined): number {
+    if (mode === 'readonly') return 0;
+    if (mode === 'ask') return 1;
+    return 2;
+  }
+
+  private isTaskStrictlyReadOnly(task: SessionTask): boolean {
+    const effectiveRoleId =
+      task.roleId ??
+      (!task.binding
+        ? inferDefaultSpecialistRole({
+            title: task.title,
+            objective: task.objective,
+            ...(task.taskKind ? { taskKind: task.taskKind } : {}),
+            ...(task.stepId ? { stepId: task.stepId } : {}),
+          })
+        : undefined);
+    if (effectiveRoleId) {
+      return isReadOnlyRole(effectiveRoleId);
+    }
+    return task.binding?.permissionMode === 'readonly';
+  }
+
+  private assertTaskPermissionForContinuous(
+    session: WorkSession,
+    task: SessionTask,
+    effectivePermissionMode?: PermissionMode,
+  ): void {
+    const isReadOnly = this.isTaskStrictlyReadOnly(task);
+    const writeGated = isWorkSessionWriteGatedForStore(this.store, session.id);
+    const sessionReadOnly =
+      session.permissionMode === 'readonly' || effectivePermissionMode === 'readonly';
+    if ((writeGated || sessionReadOnly) && !isReadOnly) {
+      throw new ContinuousDispatchError(
+        'INVALID_CONTINUOUS_ARGS',
+        `Permission denied: cannot authorize or start write-capable task '${task.key ?? task.id}' while WorkSession '${session.code}' is read-only or write-gated.`,
+      );
+    }
+  }
+
+  private validatePreCommitAuthorizationInTx(
+    scopeType: SessionTaskScopeType,
+    scopeId: string,
+    session: WorkSession | undefined,
+    candidateTasks: readonly SessionTask[],
+    auth?: GraphMutationAuthorizationOptions,
+  ): { readonly runId: string; readonly approveKeys: readonly string[] } | undefined {
+    const hasRunId = auth?.authorizeForRunId !== undefined;
+    const hasApproveKeys = auth?.approveKeys !== undefined;
+    if (!hasRunId && !hasApproveKeys) return undefined;
+
+    if (scopeType !== 'work_session' || !session) {
+      throw new ContinuousDispatchError(
+        'INVALID_CONTINUOUS_ARGS',
+        'INVALID_CONTINUOUS_ARGS: authorizeForRunId/approveKeys requires a WorkSession scope.',
+      );
+    }
+    if (!hasRunId || !hasApproveKeys) {
+      throw new ContinuousDispatchError(
+        'INVALID_CONTINUOUS_ARGS',
+        'INVALID_CONTINUOUS_ARGS: authorizeForRunId and approveKeys must be provided together as a pair.',
+      );
+    }
+
+    const runId = auth.authorizeForRunId!.trim();
+    const approveKeys = Array.from(
+      new Set(auth.approveKeys!.map((k) => k.trim().toUpperCase()).filter(Boolean)),
+    );
+    if (!runId || approveKeys.length === 0) {
+      throw new ContinuousDispatchError(
+        'INVALID_CONTINUOUS_ARGS',
+        'INVALID_CONTINUOUS_ARGS: authorizeForRunId must be non-empty and approveKeys must list explicit task keys.',
+      );
+    }
+
+    const meta = this.dispatchManager.getDispatchMeta(runId);
+    if (!meta) {
+      throw new ContinuousDispatchError(
+        'RUN_CLOSED',
+        `RUN_CLOSED: Continuous dispatch run '${runId}' is not active or has already ended.`,
+        { runId },
+      );
+    }
+    if (meta.workSessionId !== scopeId) {
+      throw new ContinuousDispatchError(
+        'CROSS_SESSION_RUN',
+        `CROSS_SESSION_RUN: Dispatch run '${runId}' does not belong to WorkSession '${session.code}'.`,
+        { runId },
+      );
+    }
+    if (
+      meta.mode !== 'continuous' ||
+      meta.status !== 'running' ||
+      meta.stopDispatchingReason !== undefined
+    ) {
+      throw new ContinuousDispatchError(
+        'RUN_CLOSED',
+        `RUN_CLOSED: Dispatch run '${runId}' is not accepting new authorizations${meta.stopDispatchingReason ? ` (draining: ${meta.stopDispatchingReason})` : ''}.`,
+        { runId },
+      );
+    }
+
+    const candByUpperKey = new Map<string, SessionTask>();
+    for (const t of candidateTasks) {
+      if (t.key) {
+        candByUpperKey.set(t.key.trim().toUpperCase(), t);
+      }
+    }
+
+    const runPerm = meta.permissionMode as PermissionMode | undefined;
+    for (const key of approveKeys) {
+      const target = candByUpperKey.get(key);
+      if (!target) {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: approveKeys references unknown task key '${key}' in post-mutation graph.`,
+          { runId },
+        );
+      }
+      if (isPendingWorkerProposal(target) || target.taskKind === 'proposal') {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Cannot approve unadopted proposal '${key}'. Adopt it first.`,
+          { runId },
+        );
+      }
+      if (target.status === 'cancelled' || target.status === 'skipped') {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Cannot approve ${target.status} task '${key}'.`,
+          { runId },
+        );
+      }
+      this.assertTaskPermissionForContinuous(session, target, runPerm);
+    }
+
+    return { runId, approveKeys };
+  }
+
+  private applyPostCommitContinuousSync(
+    scopeType: SessionTaskScopeType,
+    scopeId: string,
+    sessionCode: string | undefined,
+    persistedTasks: readonly SessionTask[],
+    graphVersion: string,
+    validatedAuth?: { readonly runId: string; readonly approveKeys: readonly string[] },
+  ): TaskDispatchResult | undefined {
+    if (scopeType !== 'work_session') return undefined;
+    this.dispatchManager.onGraphCommittedForSession(scopeId, graphVersion, persistedTasks);
+    if (!validatedAuth) return undefined;
+
+    const byUpperKey = new Map<string, SessionTask>();
+    for (const t of persistedTasks) {
+      if (t.key && t.taskKind !== 'proposal') {
+        byUpperKey.set(t.key.trim().toUpperCase(), t);
+      }
+    }
+    const snapshots: ContinuousTaskApprovalSnapshot[] = [];
+    for (const key of validatedAuth.approveKeys) {
+      const task = byUpperKey.get(key);
+      if (!task) {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Approved task '${key}' missing after commit (graphVersion=${graphVersion}). Re-read task_list before continuing.`,
+          { runId: validatedAuth.runId, currentGraphVersion: graphVersion },
+        );
+      }
+      snapshots.push(buildContinuousTaskApprovalSnapshot(task, persistedTasks));
+    }
+
+    try {
+      return this.dispatchManager.authorizeContinuousRun(
+        scopeId,
+        sessionCode ?? scopeId,
+        validatedAuth.runId,
+        snapshots,
+        graphVersion,
+      );
+    } catch (err) {
+      this.dispatchManager.stopContinuousDispatching(validatedAuth.runId, 'paused');
+      if (err instanceof ContinuousDispatchError) {
+        throw new ContinuousDispatchError(
+          err.code,
+          `${err.message} (graph commit succeeded at graphVersion=${graphVersion}; re-read task_list before continuing).`,
+          {
+            runId: err.runId ?? validatedAuth.runId,
+            ...(err.activeRunId ? { activeRunId: err.activeRunId } : {}),
+            currentGraphVersion: graphVersion,
+          },
+        );
+      }
+      throw new ContinuousDispatchError(
+        'RUN_CLOSED',
+        `RUN_CLOSED: Post-commit continuous authorization failed after graph commit (graphVersion=${graphVersion}): ${err instanceof Error ? err.message : String(err)}`,
+        { runId: validatedAuth.runId, currentGraphVersion: graphVersion },
+      );
+    }
+  }
+
+  private assertWorkSessionWriteAccessInTx(
+    scopeType: SessionTaskScopeType,
+    scopeId: string,
+  ): WorkSession | undefined {
+    if (scopeType !== 'work_session') return undefined;
+    const ws = this.store.getWorkSessionById(scopeId);
+    if (!ws) {
+      throw new DynamicDagError('INVALID_DAG', `INVALID_DAG: WorkSession '${scopeId}' not found.`);
+    }
+    const lease = this.store.getWorkSessionLease(scopeId, this.staleLeaseTtlMs);
+    if (!this.isWorkSessionLeaseValidForThisInstance(scopeId)) {
+      throw new WorkSessionLeaseConflictError({
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        ...(lease.ownerPid !== undefined ? { holderPid: lease.ownerPid } : {}),
+        ...(lease.ownerToken ? { holderToken: lease.ownerToken } : {}),
+        ...(lease.heartbeatAt ? { heartbeatAt: lease.heartbeatAt } : {}),
+      });
+    }
+    return ws;
+  }
+
+  private assertExpectedGraphVersionInTx(
+    currentTasks: readonly SessionTask[],
+    expectedGraphVersion?: string,
+  ): string {
+    const currentGraphVersion = computeSessionTaskGraphVersion(currentTasks);
+    if (expectedGraphVersion !== undefined) {
+      const trimmedExpected = expectedGraphVersion.trim();
+      if (!trimmedExpected || trimmedExpected !== currentGraphVersion) {
+        throw new DynamicDagError(
+          'GRAPH_STALE',
+          `GRAPH_STALE: Task graph version mismatch (expected=${trimmedExpected || 'empty'}, current=${currentGraphVersion}). Re-read task_list before retrying.`,
+          {
+            expectedGraphVersion: trimmedExpected,
+            currentGraphVersion,
+          },
+        );
+      }
+    }
+    return currentGraphVersion;
+  }
+
+  private deleteTasksBottomUpInTx(
+    deleteIds: readonly string[],
+    currentTasks: readonly SessionTask[],
+  ): boolean {
+    if (deleteIds.length === 0) return false;
+    const byId = new Map(currentTasks.map((t) => [t.id, t]));
+    const depthOf = (id: string): number => {
+      let depth = 0;
+      let cursor = byId.get(id);
+      const seen = new Set<string>([id]);
+      while (cursor?.parentId && !seen.has(cursor.parentId)) {
+        seen.add(cursor.parentId);
+        cursor = byId.get(cursor.parentId);
+        depth += 1;
+      }
+      return depth;
+    };
+    const ordered = [...deleteIds].sort((a, b) => depthOf(b) - depthOf(a));
+    let deletedAny = false;
+    for (const id of ordered) {
+      if (this.store.deleteSessionTaskInternal(id)) {
+        deletedAny = true;
+      }
+    }
+    return deletedAny;
+  }
+
+  private verifyReadBackInTx(args: {
+    readonly scopeType: SessionTaskScopeType;
+    readonly scopeId: string;
+    readonly previousTasks: readonly SessionTask[];
+    readonly candidateTasks: readonly SessionTask[];
+    readonly protectedIds?: ReadonlySet<string>;
+    readonly ancestorIds?: ReadonlySet<string>;
+    readonly allowedStatusOnlyIds?: ReadonlySet<string>;
+    readonly allowedProposalTransitionIds?: ReadonlySet<string>;
+  }): SessionTask[] {
+    const persisted = this.store.listSessionTasks(args.scopeType, args.scopeId);
+    if (persisted.length !== args.candidateTasks.length) {
+      throw new DynamicDagError(
+        'INVALID_DAG',
+        `INVALID_DAG: Read-back verification count mismatch (expected=${args.candidateTasks.length}, persisted=${persisted.length}).`,
+      );
+    }
+    const persistedById = new Map(persisted.map((t) => [t.id, t]));
+    for (const cand of args.candidateTasks) {
+      const actual = persistedById.get(cand.id);
+      if (!actual) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Read-back verification missing task '${cand.key ?? cand.id}'.`,
+          { conflictKeys: [cand.key ?? cand.id] },
+        );
+      }
+      const candKey = cand.key?.trim().toUpperCase() ?? null;
+      const actualKey = actual.key?.trim().toUpperCase() ?? null;
+      const candDeps = cand.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean);
+      const actualDeps = actual.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean);
+      const depsMatch =
+        candDeps.length === actualDeps.length && candDeps.every((d, i) => d === actualDeps[i]);
+      if (
+        candKey !== actualKey ||
+        (cand.parentId ?? null) !== (actual.parentId ?? null) ||
+        cand.status !== actual.status ||
+        !depsMatch ||
+        cand.attempts !== actual.attempts ||
+        (cand.workerSessionId !== undefined &&
+          (cand.workerSessionId ?? null) !== (actual.workerSessionId ?? null))
+      ) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Read-back verification mismatch on task '${cand.key ?? cand.id}'.`,
+          { conflictKeys: [cand.key ?? cand.id] },
+        );
+      }
+    }
+
+    validateCandidateSessionTaskGraph({
+      scopeType: args.scopeType,
+      scopeId: args.scopeId,
+      previousTasks: args.previousTasks,
+      candidateTasks: persisted,
+      ...(args.protectedIds ? { protectedIds: args.protectedIds } : {}),
+      ...(args.ancestorIds ? { ancestorIds: args.ancestorIds } : {}),
+      ...(args.allowedStatusOnlyIds ? { allowedStatusOnlyIds: args.allowedStatusOnlyIds } : {}),
+      ...(args.allowedProposalTransitionIds
+        ? { allowedProposalTransitionIds: args.allowedProposalTransitionIds }
+        : {}),
+    });
+
+    return persisted;
+  }
+
+  private runGraphWriteTransaction<T>(fn: () => T): T {
+    try {
+      return this.store.runInWriteTransaction(fn);
+    } catch (err) {
+      if (
+        err instanceof DynamicDagError ||
+        err instanceof ContinuousDispatchError ||
+        err instanceof WorkSessionLeaseConflictError ||
+        err instanceof TaskRetryExhaustedError
+      ) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/SQLITE_BUSY|database is locked|database table is locked/iu.test(msg)) {
+        throw new DynamicDagError(
+          'STORAGE_BUSY',
+          'STORAGE_BUSY: SQLite database is busy; re-read task_list and retry.',
+        );
+      }
+      throw err;
+    }
+  }
+
   getTree(scopeType: SessionTaskScopeType, scopeId: string): SessionTaskTreeSnapshot {
     const flat = this.store.listSessionTasks(scopeType, scopeId);
     const roots = buildSessionTaskTree(flat, MAX_TASK_DEPTH);
@@ -1931,6 +2411,7 @@ export class SessionTaskService {
       roots,
       flat,
       summary: summarizeSessionTaskTree(roots),
+      graphVersion: computeSessionTaskGraphVersion(flat),
     };
   }
 
@@ -1938,87 +2419,386 @@ export class SessionTaskService {
     scopeType: SessionTaskScopeType,
     scopeId: string,
     nodes: readonly SessionTaskTreeInput[],
+    options?: {
+      readonly expectedGraphVersion?: string;
+      readonly forceReset?: boolean;
+      readonly forbidStatusForgery?: boolean;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
+    },
   ): SessionTaskTreeSnapshot {
-    const flattened: Array<{
-      readonly id: string;
-      readonly key?: string;
-      readonly parentId?: string;
-      readonly position: number;
-      readonly stepId?: string;
-      readonly origin?: SessionTaskOrigin;
-      readonly taskKind?: SessionTaskKind;
-      readonly priority?: number;
-      readonly proposedByTaskId?: string;
-      readonly title: string;
-      readonly objective?: string;
-      readonly acceptance?: string;
-      readonly dependsOn?: readonly string[];
-      readonly roleId?: SpecialistRoleId;
-      readonly binding?: AgentBinding;
-      readonly reuseWorkerFromTaskKey?: string;
-      readonly status: SessionTaskStatus;
-      readonly note?: string;
-    }> = [];
-    const usedIds = new Set<string>();
+    const committed = this.runGraphWriteTransaction(() => {
+      const ws = this.assertWorkSessionWriteAccessInTx(scopeType, scopeId);
+      const currentTasks = this.store.listSessionTasks(scopeType, scopeId);
+      this.assertExpectedGraphVersionInTx(currentTasks, options?.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope(scopeType, scopeId);
+      const currentById = new Map(currentTasks.map((t) => [t.id, t]));
 
-    const walk = (
-      list: readonly SessionTaskTreeInput[],
-      parentId: string | undefined,
-      depth: number,
-    ): void => {
-      if (depth > MAX_TASK_DEPTH) {
-        throw new Error(`Task tree exceeds maximum nesting depth of ${MAX_TASK_DEPTH}.`);
-      }
-      list.forEach((node, idx) => {
-        const title = node.title.trim();
-        if (!title) throw new Error('Every task must have a non-empty title.');
-        const status = node.status ? normalizeSessionTaskStatus(node.status) : 'pending';
-        const id = this.allocateTaskId(scopeType, scopeId, node.id, usedIds);
-        flattened.push({
-          id,
-          ...(node.key?.trim() ? { key: node.key.trim().toUpperCase() } : {}),
-          ...(parentId ? { parentId } : {}),
-          position: idx,
-          ...(node.stepId?.trim() ? { stepId: node.stepId.trim() } : {}),
-          ...(node.origin ? { origin: node.origin } : {}),
-          ...(node.taskKind ? { taskKind: node.taskKind } : {}),
-          ...(node.priority !== undefined ? { priority: node.priority } : {}),
-          ...(node.proposedByTaskId?.trim()
-            ? { proposedByTaskId: node.proposedByTaskId.trim() }
-            : {}),
-          title,
-          ...(node.objective?.trim() ? { objective: node.objective.trim() } : {}),
-          ...(node.acceptance?.trim() ? { acceptance: node.acceptance.trim() } : {}),
-          ...(node.dependsOn && node.dependsOn.length > 0
-            ? { dependsOn: node.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean) }
-            : {}),
-          ...(node.roleId ? { roleId: node.roleId } : {}),
-          ...(node.binding ? { binding: node.binding } : {}),
-          ...(node.reuseWorkerFromTaskKey?.trim()
-            ? { reuseWorkerFromTaskKey: node.reuseWorkerFromTaskKey.trim() }
-            : {}),
-          status,
-          ...(node.note?.trim() ? { note: node.note.trim() } : {}),
-        });
-        if (node.children && node.children.length > 0) {
-          walk(node.children, id, depth + 1);
-        }
+      const hasActiveExecution =
+        (scopeType === 'work_session' &&
+          this.dispatchManager.getRunningDispatchIds(scopeId).length > 0) ||
+        currentTasks.some(
+          (t) =>
+            t.status === 'in_progress' ||
+            isTaskWaitingUserApproval(t) ||
+            claimedTaskIds.has(t.id),
+        );
+
+      const protectedClosure = collectProtectedTaskAndAncestorIds(currentTasks, {
+        claimedTaskIds,
       });
-    };
 
-    walk(nodes, undefined, 0);
-    const keyed = flattened.filter((f) => Boolean(f.key) && f.taskKind !== 'proposal');
-    if (keyed.length > 0) {
-      const check = validateSessionTaskDag(
-        keyed.map((k) => ({ key: k.key!, dependsOn: k.dependsOn ?? [] })),
-      );
-      if (!check.valid) {
-        throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
+      if (options?.forceReset && hasActiveExecution) {
+        const activeKeys = currentTasks
+          .filter(
+            (t) =>
+              t.status === 'in_progress' ||
+              isTaskWaitingUserApproval(t) ||
+              claimedTaskIds.has(t.id),
+          )
+          .map((t) => t.key ?? t.id);
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot force-reset task tree while execution or approval is active (${activeKeys.join(', ') || 'active dispatch'}).`,
+          { conflictKeys: activeKeys },
+        );
       }
-    }
-    this.store.replaceSessionTasksForScope(scopeType, scopeId, flattened);
+
+      const flattened: Array<{
+        readonly id: string;
+        readonly key?: string;
+        readonly parentId?: string;
+        readonly position: number;
+        readonly stepId?: string;
+        readonly origin?: SessionTaskOrigin;
+        readonly taskKind?: SessionTaskKind;
+        readonly priority?: number;
+        readonly proposedByTaskId?: string;
+        readonly title: string;
+        readonly objective?: string;
+        readonly acceptance?: string;
+        readonly dependsOn?: readonly string[];
+        readonly roleId?: SpecialistRoleId;
+        readonly binding?: AgentBinding;
+        readonly reuseWorkerFromTaskKey?: string;
+        readonly status: SessionTaskStatus;
+        readonly note?: string;
+      }> = [];
+      const usedIds = new Set<string>();
+
+      const walk = (
+        list: readonly SessionTaskTreeInput[],
+        parentId: string | undefined,
+        depth: number,
+      ): void => {
+        if (depth > MAX_TASK_DEPTH) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            `INVALID_DAG: Task tree exceeds maximum nesting depth of ${MAX_TASK_DEPTH}.`,
+          );
+        }
+        list.forEach((node, idx) => {
+          const title = node.title.trim();
+          if (!title) {
+            throw new DynamicDagError(
+              'INVALID_DAG',
+              'INVALID_DAG: Every task must have a non-empty title.',
+            );
+          }
+          const status = node.status ? normalizeSessionTaskStatus(node.status) : 'pending';
+          const id = this.allocateTaskId(scopeType, scopeId, node.id, usedIds);
+          flattened.push({
+            id,
+            ...(node.key?.trim() ? { key: node.key.trim().toUpperCase() } : {}),
+            ...(parentId ? { parentId } : {}),
+            position: idx,
+            ...(node.stepId?.trim() ? { stepId: node.stepId.trim() } : {}),
+            ...(node.origin ? { origin: node.origin } : {}),
+            ...(node.taskKind ? { taskKind: node.taskKind } : {}),
+            ...(node.priority !== undefined ? { priority: node.priority } : {}),
+            ...(node.proposedByTaskId?.trim()
+              ? { proposedByTaskId: node.proposedByTaskId.trim() }
+              : {}),
+            title,
+            ...(node.objective?.trim() ? { objective: node.objective.trim() } : {}),
+            ...(node.acceptance?.trim() ? { acceptance: node.acceptance.trim() } : {}),
+            ...(node.dependsOn && node.dependsOn.length > 0
+              ? { dependsOn: node.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean) }
+              : {}),
+            ...(node.roleId ? { roleId: node.roleId } : {}),
+            ...(node.binding ? { binding: node.binding } : {}),
+            ...(node.reuseWorkerFromTaskKey?.trim()
+              ? { reuseWorkerFromTaskKey: node.reuseWorkerFromTaskKey.trim() }
+              : {}),
+            status,
+            ...(node.note?.trim() ? { note: node.note.trim() } : {}),
+          });
+          if (node.children && node.children.length > 0) {
+            walk(node.children, id, depth + 1);
+          }
+        });
+      };
+
+      walk(nodes, undefined, 0);
+
+      const now = new Date().toISOString();
+      const desiredById = new Map(flattened.map((f) => [f.id, f]));
+      const effectiveProtectedIds = options?.forceReset
+        ? new Set<string>()
+        : protectedClosure.directlyProtectedIds;
+      const effectiveAncestorIds = options?.forceReset
+        ? new Set<string>()
+        : protectedClosure.ancestorIds;
+
+      const candidateTasks: SessionTask[] = flattened.map((item) => {
+        const prev = currentById.get(item.id);
+        if (
+          options?.forbidStatusForgery &&
+          scopeType === 'work_session' &&
+          item.key &&
+          (item.status === 'done' ||
+            item.status === 'waiting_approval' ||
+            item.status === 'in_progress') &&
+          (Boolean(options?.forceReset) || !prev || prev.status !== item.status)
+        ) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `PROTECTED_TASK: Cannot forge execution status '${item.status}' on keyed task '${item.key}' via task_set_tree.`,
+            { conflictKeys: [item.key] },
+          );
+        }
+        return {
+          id: item.id,
+          scopeType,
+          scopeId,
+          ...(item.key ? { key: item.key } : {}),
+          ...(item.parentId ? { parentId: item.parentId } : {}),
+          position: item.position,
+          ...(item.stepId ? { stepId: item.stepId } : {}),
+          origin: item.origin ?? 'planned',
+          taskKind: item.taskKind ?? 'task',
+          ...(item.priority !== undefined && item.priority !== 0
+            ? { priority: item.priority }
+            : {}),
+          ...(item.proposedByTaskId ? { proposedByTaskId: item.proposedByTaskId } : {}),
+          title: item.title,
+          objective: item.objective ?? '',
+          acceptance: item.acceptance ?? '',
+          dependsOn: item.dependsOn ? [...item.dependsOn] : [],
+          ...(item.roleId ? { roleId: item.roleId } : {}),
+          ...(item.binding ? { binding: item.binding } : {}),
+          ...(item.reuseWorkerFromTaskKey
+            ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey }
+            : {}),
+          status: item.status,
+          ...(prev && !options?.forceReset && prev.workerSessionId
+            ? { workerSessionId: prev.workerSessionId }
+            : {}),
+          ...(item.note ? { note: item.note } : {}),
+          ...(prev && !options?.forceReset && prev.summary ? { summary: prev.summary } : {}),
+          artifacts: prev && !options?.forceReset ? [...prev.artifacts] : [],
+          ...(prev && !options?.forceReset && prev.error ? { error: prev.error } : {}),
+          attempts: prev && !options?.forceReset ? prev.attempts : 0,
+          ...(prev && !options?.forceReset && prev.startedAt ? { startedAt: prev.startedAt } : {}),
+          ...(prev && !options?.forceReset && prev.finishedAt
+            ? { finishedAt: prev.finishedAt }
+            : {}),
+          createdAt: prev?.createdAt ?? now,
+          updatedAt: now,
+        };
+      });
+
+      validateCandidateSessionTaskGraph({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
+        protectedIds: effectiveProtectedIds,
+        ancestorIds: effectiveAncestorIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        scopeType,
+        scopeId,
+        ws,
+        candidateTasks,
+        options,
+      );
+
+      const toDeleteIds = currentTasks
+        .filter((t) => options?.forceReset || !desiredById.has(t.id))
+        .map((t) => t.id);
+
+      if (!options?.forceReset && toDeleteIds.length > 0) {
+        const cascadeIds = collectDescendantTaskIds(toDeleteIds, currentTasks);
+        const protectedConflicts = currentTasks
+          .filter(
+            (t) =>
+              cascadeIds.has(t.id) &&
+              (effectiveProtectedIds.has(t.id) || effectiveAncestorIds.has(t.id)),
+          )
+          .map((t) => t.key ?? t.id);
+        if (protectedConflicts.length > 0) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `PROTECTED_TASK: Deleting tree nodes would remove protected task(s): ${protectedConflicts.join(', ')}.`,
+            { conflictKeys: protectedConflicts },
+          );
+        }
+      }
+
+      let firstWriteFired = false;
+      const markFirstWrite = (): void => {
+        if (firstWriteFired) return;
+        firstWriteFired = true;
+        this.graphMutationCommitHook?.('after_first_write');
+      };
+
+      if (toDeleteIds.length > 0) {
+        const deleted = this.deleteTasksBottomUpInTx(toDeleteIds, currentTasks);
+        if (deleted) {
+          markFirstWrite();
+          this.graphMutationCommitHook?.('after_delete');
+        }
+      }
+
+      if (options?.forceReset) {
+        for (const item of flattened) {
+          this.store.createSessionTask({
+            id: item.id,
+            scopeType,
+            scopeId,
+            ...(item.key ? { key: item.key } : {}),
+            ...(item.parentId ? { parentId: item.parentId } : {}),
+            position: item.position,
+            ...(item.stepId ? { stepId: item.stepId } : {}),
+            ...(item.origin ? { origin: item.origin } : {}),
+            ...(item.taskKind ? { taskKind: item.taskKind } : {}),
+            ...(item.priority !== undefined ? { priority: item.priority } : {}),
+            ...(item.proposedByTaskId ? { proposedByTaskId: item.proposedByTaskId } : {}),
+            title: item.title,
+            ...(item.objective ? { objective: item.objective } : {}),
+            ...(item.acceptance ? { acceptance: item.acceptance } : {}),
+            ...(item.dependsOn ? { dependsOn: item.dependsOn } : {}),
+            ...(item.roleId ? { roleId: item.roleId } : {}),
+            ...(item.binding ? { binding: item.binding } : {}),
+            ...(item.reuseWorkerFromTaskKey
+              ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey }
+              : {}),
+            status: item.status,
+            ...(item.note ? { note: item.note } : {}),
+          });
+          markFirstWrite();
+        }
+      } else {
+        // Pre-clear keys on non-protected surviving tasks whose key changes to avoid UNIQUE collisions
+        for (const item of flattened) {
+          const prev = currentById.get(item.id);
+          if (!prev) continue;
+          if (effectiveProtectedIds.has(prev.id) || effectiveAncestorIds.has(prev.id)) continue;
+          const prevKey = prev.key?.trim().toUpperCase();
+          const nextKey = item.key?.trim().toUpperCase();
+          if (prevKey && prevKey !== nextKey) {
+            this.store.updateSessionTask(prev.id, { key: null });
+            markFirstWrite();
+          }
+        }
+
+        for (const item of flattened) {
+          const prev = currentById.get(item.id);
+          if (prev) {
+            if (effectiveProtectedIds.has(prev.id) || effectiveAncestorIds.has(prev.id)) {
+              // Keep protected/ancestor rows untouched in place (preserving workerSessionId, runs, attempts)
+              if (prev.position !== item.position) {
+                this.store.updateSessionTask(prev.id, { position: item.position });
+                markFirstWrite();
+              }
+              continue;
+            }
+            this.store.updateSessionTask(prev.id, {
+              key: item.key ?? null,
+              parentId: item.parentId ?? null,
+              position: item.position,
+              stepId: item.stepId ?? null,
+              origin: item.origin ?? 'planned',
+              taskKind: item.taskKind ?? 'task',
+              priority: item.priority ?? 0,
+              proposedByTaskId: item.proposedByTaskId ?? null,
+              title: item.title,
+              objective: item.objective ?? '',
+              acceptance: item.acceptance ?? '',
+              dependsOn: item.dependsOn ?? [],
+              roleId: item.roleId ?? null,
+              binding: item.binding ?? null,
+              reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey ?? null,
+              status: item.status,
+              note: item.note ?? null,
+            });
+            markFirstWrite();
+          } else {
+            this.store.createSessionTask({
+              id: item.id,
+              scopeType,
+              scopeId,
+              ...(item.key ? { key: item.key } : {}),
+              ...(item.parentId ? { parentId: item.parentId } : {}),
+              position: item.position,
+              ...(item.stepId ? { stepId: item.stepId } : {}),
+              ...(item.origin ? { origin: item.origin } : {}),
+              ...(item.taskKind ? { taskKind: item.taskKind } : {}),
+              ...(item.priority !== undefined ? { priority: item.priority } : {}),
+              ...(item.proposedByTaskId ? { proposedByTaskId: item.proposedByTaskId } : {}),
+              title: item.title,
+              ...(item.objective ? { objective: item.objective } : {}),
+              ...(item.acceptance ? { acceptance: item.acceptance } : {}),
+              ...(item.dependsOn ? { dependsOn: item.dependsOn } : {}),
+              ...(item.roleId ? { roleId: item.roleId } : {}),
+              ...(item.binding ? { binding: item.binding } : {}),
+              ...(item.reuseWorkerFromTaskKey
+                ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey }
+                : {}),
+              status: item.status,
+              ...(item.note ? { note: item.note } : {}),
+            });
+            markFirstWrite();
+          }
+        }
+      }
+
+      const persisted = this.verifyReadBackInTx({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
+        protectedIds: effectiveProtectedIds,
+        ancestorIds: effectiveAncestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+      const roots = buildSessionTaskTree(persisted, MAX_TASK_DEPTH);
+      return {
+        wsCode: ws?.code,
+        validatedAuth,
+        snapshot: {
+          scopeType,
+          scopeId,
+          roots,
+          flat: persisted,
+          summary: summarizeSessionTaskTree(roots),
+          graphVersion: computeSessionTaskGraphVersion(persisted),
+        } satisfies SessionTaskTreeSnapshot,
+      };
+    });
+
     this.emitTasksChanged(scopeType, scopeId);
-    return this.getTree(scopeType, scopeId);
+    this.applyPostCommitContinuousSync(
+      scopeType,
+      scopeId,
+      committed.wsCode,
+      committed.snapshot.flat,
+      committed.snapshot.graphVersion,
+      committed.validatedAuth,
+    );
+    return committed.snapshot;
   }
 
   upsertTask(
@@ -2026,167 +2806,561 @@ export class SessionTaskService {
     scopeId: string,
     input: UpsertSessionTaskInput,
   ): SessionTask {
-    const existing = input.id
-      ? this.resolveScopedTask(scopeType, scopeId, input.id)
-      : input.key
-        ? this.resolveScopedTask(scopeType, scopeId, input.key)
-        : undefined;
-    const allInScope = this.store.listSessionTasks(scopeType, scopeId);
-    const byId = new Map(allInScope.map((t) => [t.id, t]));
+    const committed = this.runGraphWriteTransaction(() => {
+      const ws = this.assertWorkSessionWriteAccessInTx(scopeType, scopeId);
+      const currentTasks = this.store.listSessionTasks(scopeType, scopeId);
+      this.assertExpectedGraphVersionInTx(currentTasks, input.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope(scopeType, scopeId);
 
-    let resolvedParentId: string | null | undefined;
-    if (input.parentId === null) {
-      resolvedParentId = null;
-    } else if (input.parentId !== undefined) {
-      const parent = this.resolveScopedTask(scopeType, scopeId, input.parentId);
-      if (!parent) {
-        throw new Error(`Parent task '${input.parentId}' not found in current ${scopeType} scope.`);
-      }
-      if (existing && parent.id === existing.id) {
-        throw new Error(`Task '${existing.id}' cannot be its own parent.`);
-      }
-      let cursor: SessionTask | undefined = parent;
-      let depth = 1;
-      while (cursor?.parentId) {
-        if (existing && cursor.parentId === existing.id) {
-          throw new Error(`Reparenting task '${existing.id}' under '${parent.id}' creates a cycle.`);
+      const existing = input.id
+        ? this.resolveTaskInSnapshot(currentTasks, scopeId, input.id)
+        : input.key
+          ? this.resolveTaskInSnapshot(currentTasks, scopeId, input.key)
+          : undefined;
+      const byId = new Map(currentTasks.map((t) => [t.id, t]));
+
+      let resolvedParentId: string | null | undefined;
+      if (input.parentId === null) {
+        resolvedParentId = null;
+      } else if (input.parentId !== undefined) {
+        const parent = this.resolveTaskInSnapshot(currentTasks, scopeId, input.parentId);
+        if (!parent) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            `INVALID_DAG: Parent task '${input.parentId}' not found in current ${scopeType} scope.`,
+            { conflictKeys: [input.key ?? input.id ?? input.parentId] },
+          );
         }
-        cursor = byId.get(cursor.parentId);
-        depth += 1;
-        if (depth > MAX_TASK_DEPTH) {
-          throw new Error(`Task tree exceeds maximum nesting depth of ${MAX_TASK_DEPTH}.`);
+        if (existing && parent.id === existing.id) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            `INVALID_DAG: Task '${existing.id}' cannot be its own parent.`,
+            { conflictKeys: [existing.key ?? existing.id] },
+          );
         }
+        let cursor: SessionTask | undefined = parent;
+        let depth = 1;
+        while (cursor?.parentId) {
+          if (existing && cursor.parentId === existing.id) {
+            throw new DynamicDagError(
+              'INVALID_DAG',
+              `INVALID_DAG: Reparenting task '${existing.id}' under '${parent.id}' creates a cycle.`,
+              { conflictKeys: [existing.key ?? existing.id] },
+            );
+          }
+          cursor = byId.get(cursor.parentId);
+          depth += 1;
+          if (depth > MAX_TASK_DEPTH) {
+            throw new DynamicDagError(
+              'INVALID_DAG',
+              `INVALID_DAG: Task tree exceeds maximum nesting depth of ${MAX_TASK_DEPTH}.`,
+              { conflictKeys: [existing?.key ?? input.key ?? parent.id] },
+            );
+          }
+        }
+        resolvedParentId = parent.id;
       }
-      resolvedParentId = parent.id;
-    }
 
-    const status =
-      input.status !== undefined ? normalizeSessionTaskStatus(input.status) : undefined;
-    const normalizedDependsOn =
-      input.dependsOn !== undefined
-        ? input.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean)
-        : undefined;
-    const nextKey =
-      input.key !== undefined ? input.key.trim().toUpperCase() || undefined : existing?.key;
-    const nextTaskKind = input.taskKind ?? existing?.taskKind ?? 'task';
+      const status =
+        input.status !== undefined ? normalizeSessionTaskStatus(input.status) : undefined;
+      const normalizedDependsOn =
+        input.dependsOn !== undefined
+          ? input.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean)
+          : undefined;
+      const nextKey =
+        input.key !== undefined ? input.key.trim().toUpperCase() || undefined : existing?.key;
+      const effectiveKey = nextKey ?? existing?.key;
+      const nextTaskKind = input.taskKind ?? existing?.taskKind ?? 'task';
 
-    // Real-time DAG validation for keyed work_session tasks whenever key or dependsOn is specified
-    if (
-      scopeType === 'work_session' &&
-      nextKey &&
-      nextTaskKind !== 'proposal' &&
-      (input.key !== undefined || input.dependsOn !== undefined || !existing)
-    ) {
-      const candidateDeps = normalizedDependsOn ?? existing?.dependsOn ?? [];
-      const dagNodes = [
-        ...allInScope
-          .filter(
-            (t) =>
-              t.id !== existing?.id && Boolean(t.key) && t.taskKind !== 'proposal',
-          )
-          .map((t) => ({ key: t.key!.toUpperCase(), dependsOn: t.dependsOn })),
-        { key: nextKey, dependsOn: candidateDeps },
-      ];
-      const check = validateSessionTaskDag(dagNodes);
-      if (!check.valid) {
-        throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
-      }
-    }
-
-    if (existing) {
-      const updated = this.store.updateSessionTask(existing.id, {
-        ...(input.key !== undefined ? { key: input.key.trim().toUpperCase() || null } : {}),
-        ...(resolvedParentId !== undefined ? { parentId: resolvedParentId } : {}),
-        ...(input.position !== undefined ? { position: input.position } : {}),
-        ...(input.stepId !== undefined ? { stepId: input.stepId } : {}),
-        ...(input.origin !== undefined ? { origin: input.origin } : {}),
-        ...(input.taskKind !== undefined ? { taskKind: input.taskKind } : {}),
-        ...(input.priority !== undefined ? { priority: input.priority } : {}),
-        ...(input.proposedByTaskId !== undefined
-          ? { proposedByTaskId: input.proposedByTaskId }
-          : {}),
-        ...(input.title !== undefined ? { title: input.title.trim() || existing.title } : {}),
-        ...(input.objective !== undefined ? { objective: input.objective.trim() } : {}),
-        ...(input.acceptance !== undefined ? { acceptance: input.acceptance.trim() } : {}),
-        ...(normalizedDependsOn !== undefined ? { dependsOn: normalizedDependsOn } : {}),
-        ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
-        ...(input.binding !== undefined ? { binding: input.binding } : {}),
-        ...(input.reuseWorkerFromTaskKey !== undefined
-          ? {
-              reuseWorkerFromTaskKey:
-                input.reuseWorkerFromTaskKey === null
-                  ? null
-                  : input.reuseWorkerFromTaskKey.trim() || null,
-            }
-          : {}),
-        ...(status !== undefined ? { status } : {}),
-        ...(status === 'pending' ? { error: null, finishedAt: null } : {}),
-        ...(input.note !== undefined ? { note: input.note === null ? null : input.note.trim() } : {}),
+      const protectedClosure = collectProtectedTaskAndAncestorIds(currentTasks, {
+        claimedTaskIds,
       });
-      this.emitTasksChanged(scopeType, scopeId);
-      return updated;
-    }
 
-    const title = input.title?.trim();
-    if (!title) throw new Error('Creating a new task requires a non-empty title.');
-    const id = this.allocateTaskId(scopeType, scopeId, input.id, new Set<string>());
-    const created = this.store.createSessionTask({
-      id,
+      // Forbid stripping key on an existing keyed task with protection, active claim, failure, or execution history
+      if (
+        scopeType === 'work_session' &&
+        existing?.key &&
+        input.key !== undefined &&
+        !input.key.trim() &&
+        (protectedClosure.directlyProtectedIds.has(existing.id) ||
+          existing.attempts > 0 ||
+          existing.status === 'failed' ||
+          Boolean(existing.workerSessionId) ||
+          Boolean(existing.startedAt) ||
+          Boolean(existing.finishedAt))
+      ) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot clear key on protected or executed task '${existing.key}' via task_upsert.`,
+          { conflictKeys: [existing.key] },
+        );
+      }
+
+      // Agent-facing status forgery guard for executable keyed tasks in a WorkSession
+      if (input.forbidStatusForgery && scopeType === 'work_session' && effectiveKey && status) {
+        const isExecutableTaskInput = Boolean(
+          existing ||
+            input.roleId ||
+            input.binding ||
+            (input.objective && input.objective.trim().length > 0) ||
+            (normalizedDependsOn && normalizedDependsOn.length > 0) ||
+            input.reuseWorkerFromTaskKey ||
+            this.dispatchManager.getRunningDispatchIds(scopeId).length > 0,
+        );
+        if (
+          status === 'done' ||
+          status === 'waiting_approval' ||
+          (status === 'in_progress' && isExecutableTaskInput)
+        ) {
+          if (!existing || existing.status !== status) {
+            throw new DynamicDagError(
+              'PROTECTED_TASK',
+              `PROTECTED_TASK: Cannot forge execution status '${status}' on executable task '${effectiveKey}' via task_upsert.`,
+              { conflictKeys: [effectiveKey] },
+            );
+          }
+        }
+        if (
+          existing &&
+          status === 'pending' &&
+          (existing.attempts >= MAX_TASK_ATTEMPTS ||
+            (existing.status === 'failed' && ws?.status === 'paused'))
+        ) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `PROTECTED_TASK: Cannot reset exhausted failed task '${effectiveKey}' to pending via task_upsert.`,
+            { conflictKeys: [effectiveKey] },
+          );
+        }
+      }
+
+      const allowedStatusOnlyIds = new Set<string>();
+      if (existing && protectedClosure.directlyProtectedIds.has(existing.id) && status !== undefined && status !== existing.status) {
+        const hasRealExecutionEvidence =
+          existing.status === 'done' ||
+          existing.status === 'waiting_approval' ||
+          claimedTaskIds.has(existing.id) ||
+          existing.attempts > 0 ||
+          Boolean(existing.workerSessionId) ||
+          Boolean(existing.startedAt) ||
+          Boolean(existing.finishedAt);
+        if (!hasRealExecutionEvidence && !input.forbidStatusForgery) {
+          allowedStatusOnlyIds.add(existing.id);
+        }
+      }
+
+      const now = new Date().toISOString();
+      let targetId: string;
+      let candidateTasks: SessionTask[];
+
+      if (existing) {
+        targetId = existing.id;
+        const nextParentId =
+          resolvedParentId === null
+            ? undefined
+            : resolvedParentId !== undefined
+              ? resolvedParentId
+              : existing.parentId;
+        const nextRoleId =
+          input.roleId === null
+            ? undefined
+            : input.roleId !== undefined
+              ? input.roleId
+              : existing.roleId;
+        const nextBinding =
+          input.binding === null
+            ? undefined
+            : input.binding !== undefined
+              ? input.binding
+              : existing.binding;
+        const nextReuseKey =
+          input.reuseWorkerFromTaskKey === null
+            ? undefined
+            : input.reuseWorkerFromTaskKey !== undefined
+              ? input.reuseWorkerFromTaskKey.trim() || undefined
+              : existing.reuseWorkerFromTaskKey;
+        const nextNote =
+          input.note === null
+            ? undefined
+            : input.note !== undefined
+              ? input.note.trim() || undefined
+              : existing.note;
+
+        const updatedCandidate: SessionTask = {
+          ...existing,
+          ...(nextKey ? { key: nextKey } : {}),
+          ...(nextParentId !== undefined ? { parentId: nextParentId } : {}),
+          position: input.position ?? existing.position,
+          ...(input.stepId !== undefined
+            ? input.stepId
+              ? { stepId: input.stepId }
+              : {}
+            : existing.stepId
+              ? { stepId: existing.stepId }
+              : {}),
+          origin: input.origin ?? existing.origin ?? 'planned',
+          taskKind: nextTaskKind,
+          ...(input.priority !== undefined
+            ? input.priority !== 0
+              ? { priority: input.priority }
+              : {}
+            : existing.priority !== undefined
+              ? { priority: existing.priority }
+              : {}),
+          title:
+            input.title !== undefined ? input.title.trim() || existing.title : existing.title,
+          objective: input.objective !== undefined ? input.objective.trim() : existing.objective,
+          acceptance:
+            input.acceptance !== undefined ? input.acceptance.trim() : existing.acceptance,
+          dependsOn: normalizedDependsOn ?? existing.dependsOn,
+          ...(nextRoleId !== undefined ? { roleId: nextRoleId } : {}),
+          ...(nextBinding !== undefined ? { binding: nextBinding } : {}),
+          ...(nextReuseKey !== undefined ? { reuseWorkerFromTaskKey: nextReuseKey } : {}),
+          status: status ?? existing.status,
+          ...(nextNote !== undefined ? { note: nextNote } : {}),
+          updatedAt: now,
+        };
+        if (nextKey === undefined) delete (updatedCandidate as { key?: string }).key;
+        if (nextParentId === undefined) delete (updatedCandidate as { parentId?: string }).parentId;
+        if (nextRoleId === undefined) delete (updatedCandidate as { roleId?: SpecialistRoleId }).roleId;
+        if (nextBinding === undefined) delete (updatedCandidate as { binding?: AgentBinding }).binding;
+        if (nextReuseKey === undefined) {
+          delete (updatedCandidate as { reuseWorkerFromTaskKey?: string }).reuseWorkerFromTaskKey;
+        }
+        if (nextNote === undefined) delete (updatedCandidate as { note?: string }).note;
+
+        candidateTasks = currentTasks.map((t) => (t.id === existing.id ? updatedCandidate : t));
+      } else {
+        const title = input.title?.trim();
+        if (!title) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            'INVALID_DAG: Creating a new task requires a non-empty title.',
+          );
+        }
+        targetId = this.allocateTaskId(scopeType, scopeId, input.id, new Set<string>());
+        const newCandidate: SessionTask = {
+          id: targetId,
+          scopeType,
+          scopeId,
+          ...(nextKey ? { key: nextKey } : {}),
+          ...(typeof resolvedParentId === 'string' ? { parentId: resolvedParentId } : {}),
+          position: input.position ?? currentTasks.length,
+          ...(typeof input.stepId === 'string' && input.stepId.trim()
+            ? { stepId: input.stepId.trim() }
+            : {}),
+          origin: input.origin ?? 'planned',
+          taskKind: nextTaskKind,
+          ...(input.priority !== undefined && input.priority !== 0
+            ? { priority: input.priority }
+            : {}),
+          ...(typeof input.proposedByTaskId === 'string' && input.proposedByTaskId.trim()
+            ? { proposedByTaskId: input.proposedByTaskId.trim() }
+            : {}),
+          title,
+          objective: input.objective?.trim() ?? '',
+          acceptance: input.acceptance?.trim() ?? '',
+          dependsOn: normalizedDependsOn ?? [],
+          ...(input.roleId ? { roleId: input.roleId } : {}),
+          ...(input.binding ? { binding: input.binding } : {}),
+          ...(typeof input.reuseWorkerFromTaskKey === 'string' &&
+          input.reuseWorkerFromTaskKey.trim()
+            ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
+            : {}),
+          status: status ?? 'pending',
+          ...(input.note ? { note: input.note.trim() } : {}),
+          artifacts: [],
+          attempts: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+        candidateTasks = [...currentTasks, newCandidate];
+      }
+
+      validateCandidateSessionTaskGraph({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+        allowedStatusOnlyIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        scopeType,
+        scopeId,
+        ws,
+        candidateTasks,
+        input,
+      );
+
+      let persistedTarget: SessionTask;
+      if (existing) {
+        persistedTarget = this.store.updateSessionTask(existing.id, {
+          ...(input.key !== undefined ? { key: input.key.trim().toUpperCase() || null } : {}),
+          ...(resolvedParentId !== undefined ? { parentId: resolvedParentId } : {}),
+          ...(input.position !== undefined ? { position: input.position } : {}),
+          ...(input.stepId !== undefined ? { stepId: input.stepId } : {}),
+          ...(input.origin !== undefined ? { origin: input.origin } : {}),
+          ...(input.taskKind !== undefined ? { taskKind: input.taskKind } : {}),
+          ...(input.priority !== undefined ? { priority: input.priority } : {}),
+          ...(input.proposedByTaskId !== undefined
+            ? { proposedByTaskId: input.proposedByTaskId }
+            : {}),
+          ...(input.title !== undefined ? { title: input.title.trim() || existing.title } : {}),
+          ...(input.objective !== undefined ? { objective: input.objective.trim() } : {}),
+          ...(input.acceptance !== undefined ? { acceptance: input.acceptance.trim() } : {}),
+          ...(normalizedDependsOn !== undefined ? { dependsOn: normalizedDependsOn } : {}),
+          ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
+          ...(input.binding !== undefined ? { binding: input.binding } : {}),
+          ...(input.reuseWorkerFromTaskKey !== undefined
+            ? {
+                reuseWorkerFromTaskKey:
+                  input.reuseWorkerFromTaskKey === null
+                    ? null
+                    : input.reuseWorkerFromTaskKey.trim() || null,
+              }
+            : {}),
+          ...(status !== undefined ? { status } : {}),
+          ...(status === 'pending' ? { error: null, finishedAt: null } : {}),
+          ...(input.note !== undefined
+            ? { note: input.note === null ? null : input.note.trim() }
+            : {}),
+        });
+      } else {
+        persistedTarget = this.store.createSessionTask({
+          id: targetId,
+          scopeType,
+          scopeId,
+          ...(nextKey ? { key: nextKey } : {}),
+          ...(typeof resolvedParentId === 'string' ? { parentId: resolvedParentId } : {}),
+          ...(input.position !== undefined ? { position: input.position } : {}),
+          ...(typeof input.stepId === 'string' && input.stepId.trim()
+            ? { stepId: input.stepId.trim() }
+            : {}),
+          ...(input.origin ? { origin: input.origin } : {}),
+          ...(input.taskKind ? { taskKind: input.taskKind } : {}),
+          ...(input.priority !== undefined ? { priority: input.priority } : {}),
+          ...(typeof input.proposedByTaskId === 'string' && input.proposedByTaskId.trim()
+            ? { proposedByTaskId: input.proposedByTaskId.trim() }
+            : {}),
+          title: input.title!.trim(),
+          ...(input.objective?.trim() ? { objective: input.objective.trim() } : {}),
+          ...(input.acceptance?.trim() ? { acceptance: input.acceptance.trim() } : {}),
+          ...(normalizedDependsOn && normalizedDependsOn.length > 0
+            ? { dependsOn: normalizedDependsOn }
+            : {}),
+          ...(input.roleId ? { roleId: input.roleId } : {}),
+          ...(input.binding ? { binding: input.binding } : {}),
+          ...(typeof input.reuseWorkerFromTaskKey === 'string' &&
+          input.reuseWorkerFromTaskKey.trim()
+            ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
+            : {}),
+          status: status ?? 'pending',
+          ...(input.note ? { note: input.note.trim() } : {}),
+        });
+      }
+      this.graphMutationCommitHook?.('after_first_write');
+
+      const persisted = this.verifyReadBackInTx({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+        allowedStatusOnlyIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+      return {
+        task: persistedTarget,
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        wsCode: ws?.code,
+        validatedAuth,
+      };
+    });
+
+    this.emitTasksChanged(scopeType, scopeId);
+    this.applyPostCommitContinuousSync(
       scopeType,
       scopeId,
-      ...(nextKey ? { key: nextKey } : {}),
-      ...(typeof resolvedParentId === 'string' ? { parentId: resolvedParentId } : {}),
-      ...(input.position !== undefined ? { position: input.position } : {}),
-      ...(typeof input.stepId === 'string' && input.stepId.trim()
-        ? { stepId: input.stepId.trim() }
-        : {}),
-      ...(input.origin ? { origin: input.origin } : {}),
-      ...(input.taskKind ? { taskKind: input.taskKind } : {}),
-      ...(input.priority !== undefined ? { priority: input.priority } : {}),
-      ...(typeof input.proposedByTaskId === 'string' && input.proposedByTaskId.trim()
-        ? { proposedByTaskId: input.proposedByTaskId.trim() }
-        : {}),
-      title,
-      ...(input.objective?.trim() ? { objective: input.objective.trim() } : {}),
-      ...(input.acceptance?.trim() ? { acceptance: input.acceptance.trim() } : {}),
-      ...(normalizedDependsOn && normalizedDependsOn.length > 0
-        ? { dependsOn: normalizedDependsOn }
-        : {}),
-      ...(input.roleId ? { roleId: input.roleId } : {}),
-      ...(input.binding ? { binding: input.binding } : {}),
-      ...(typeof input.reuseWorkerFromTaskKey === 'string' && input.reuseWorkerFromTaskKey.trim()
-        ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
-        : {}),
-      status: status ?? 'pending',
-      ...(input.note ? { note: input.note.trim() } : {}),
-    });
-    this.emitTasksChanged(scopeType, scopeId);
-    return created;
+      committed.wsCode,
+      committed.persisted,
+      committed.graphVersion,
+      committed.validatedAuth,
+    );
+    return committed.task;
   }
 
-  removeTask(scopeType: SessionTaskScopeType, scopeId: string, idOrKey: string): boolean {
-    const existing = this.resolveScopedTask(scopeType, scopeId, idOrKey);
-    if (!existing) return false;
-    // Safely bridge or clear upstream dependencies on sibling tasks so removing a node never leaves dangling DAG refs
-    if (existing.key) {
-      const removedUpper = existing.key.toUpperCase();
-      const upstreamDeps = existing.dependsOn
-        .map((d) => d.trim().toUpperCase())
-        .filter((d) => d && d !== removedUpper);
-      const all = this.store.listSessionTasks(scopeType, scopeId);
-      for (const item of all) {
-        if (item.id === existing.id || !item.key) continue;
-        const upperDeps = item.dependsOn.map((d) => d.trim().toUpperCase());
-        if (!upperDeps.includes(removedUpper)) continue;
-        const nextDeps = [
-          ...new Set(upperDeps.flatMap((d) => (d === removedUpper ? upstreamDeps : [d]))),
-        ].filter((d) => d && d !== item.key!.toUpperCase());
-        this.store.updateSessionTask(item.id, { dependsOn: nextDeps });
+  removeTask(
+    scopeType: SessionTaskScopeType,
+    scopeId: string,
+    idOrKey: string,
+    options?: {
+      readonly expectedGraphVersion?: string;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
+    },
+  ): boolean {
+    const outcome = this.runGraphWriteTransaction(() => {
+      const ws = this.assertWorkSessionWriteAccessInTx(scopeType, scopeId);
+      const currentTasks = this.store.listSessionTasks(scopeType, scopeId);
+      this.assertExpectedGraphVersionInTx(currentTasks, options?.expectedGraphVersion);
+      const existing = this.resolveTaskInSnapshot(currentTasks, scopeId, idOrKey);
+      if (!existing) {
+        return {
+          deleted: false as const,
+          persisted: currentTasks,
+          graphVersion: computeSessionTaskGraphVersion(currentTasks),
+          wsCode: ws?.code,
+          validatedAuth: undefined,
+        };
       }
+
+      const claimedTaskIds = this.getClaimedTaskIdsForScope(scopeType, scopeId);
+      const protectedClosure = collectProtectedTaskAndAncestorIds(currentTasks, {
+        claimedTaskIds,
+      });
+
+      const toDeleteIds = collectDescendantTaskIds([existing.id], currentTasks);
+      const protectedToDelete = currentTasks
+        .filter(
+          (t) =>
+            toDeleteIds.has(t.id) &&
+            (protectedClosure.directlyProtectedIds.has(t.id) ||
+              protectedClosure.ancestorIds.has(t.id)),
+        )
+        .map((t) => t.key ?? t.id);
+      if (protectedToDelete.length > 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot remove task '${existing.key ?? existing.id}' because it or its descendants are protected: ${protectedToDelete.join(', ')}.`,
+          { conflictKeys: protectedToDelete },
+        );
+      }
+
+      // Build transitive upstream map for all deleted keyed nodes so removing a node preserves
+      // transitive dependencies (including any failed upstream) on surviving downstream tasks.
+      const deletedTasksByUpperKey = new Map<string, SessionTask>();
+      for (const t of currentTasks) {
+        if (toDeleteIds.has(t.id) && t.key) {
+          deletedTasksByUpperKey.set(t.key.trim().toUpperCase(), t);
+        }
+      }
+
+      const resolveSurvivingUpstreams = (key: string, visited = new Set<string>()): string[] => {
+        const upper = key.trim().toUpperCase();
+        if (!upper || visited.has(upper)) return [];
+        visited.add(upper);
+        const delNode = deletedTasksByUpperKey.get(upper);
+        if (!delNode) return [upper];
+        const out: string[] = [];
+        for (const up of delNode.dependsOn) {
+          out.push(...resolveSurvivingUpstreams(up, visited));
+        }
+        return out;
+      };
+
+      const downstreamUpdates: Array<{
+        readonly taskId: string;
+        readonly nextDeps: string[];
+      }> = [];
+      for (const item of currentTasks) {
+        if (toDeleteIds.has(item.id) || !item.key) continue;
+        const upperDeps = item.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean);
+        if (!upperDeps.some((d) => deletedTasksByUpperKey.has(d))) continue;
+        if (
+          protectedClosure.directlyProtectedIds.has(item.id) ||
+          protectedClosure.ancestorIds.has(item.id)
+        ) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `PROTECTED_TASK: Cannot remove '${existing.key ?? existing.id}' because protected downstream task '${item.key}' depends on it.`,
+            { conflictKeys: [existing.key ?? existing.id, item.key] },
+          );
+        }
+        const selfUpper = item.key.trim().toUpperCase();
+        const nextDeps = Array.from(
+          new Set(
+            upperDeps.flatMap((d) =>
+              deletedTasksByUpperKey.has(d) ? resolveSurvivingUpstreams(d) : [d],
+            ),
+          ),
+        ).filter((d) => d && d !== selfUpper);
+        downstreamUpdates.push({ taskId: item.id, nextDeps });
+      }
+
+      const updateMap = new Map(downstreamUpdates.map((u) => [u.taskId, u.nextDeps]));
+      const candidateTasks = currentTasks
+        .filter((t) => !toDeleteIds.has(t.id))
+        .map((t) => (updateMap.has(t.id) ? { ...t, dependsOn: updateMap.get(t.id)! } : t));
+
+      validateCandidateSessionTaskGraph({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        scopeType,
+        scopeId,
+        ws,
+        candidateTasks,
+        options,
+      );
+
+      let firstWriteFired = false;
+      const markFirstWrite = (): void => {
+        if (firstWriteFired) return;
+        firstWriteFired = true;
+        this.graphMutationCommitHook?.('after_first_write');
+      };
+
+      for (const upd of downstreamUpdates) {
+        this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDeps });
+        markFirstWrite();
+      }
+      const removedAny = this.deleteTasksBottomUpInTx(Array.from(toDeleteIds), currentTasks);
+      if (removedAny) {
+        markFirstWrite();
+        this.graphMutationCommitHook?.('after_delete');
+      }
+
+      const persisted = this.verifyReadBackInTx({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+      return {
+        deleted: removedAny,
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        wsCode: ws?.code,
+        validatedAuth,
+      };
+    });
+
+    if (outcome.deleted) {
+      this.emitTasksChanged(scopeType, scopeId);
+      this.applyPostCommitContinuousSync(
+        scopeType,
+        scopeId,
+        outcome.wsCode,
+        outcome.persisted,
+        outcome.graphVersion,
+        outcome.validatedAuth,
+      );
     }
-    const deleted = this.store.deleteSessionTask(existing.id);
-    if (deleted) this.emitTasksChanged(scopeType, scopeId);
-    return deleted;
+    return outcome.deleted;
   }
 
   rebindScope(
@@ -2273,78 +3447,316 @@ export class SessionTaskService {
   insertDynamicTask(
     sessionRef: string,
     input: InsertDynamicTaskInput,
-  ): { readonly task: SessionTask; readonly rewiredTasks: readonly SessionTask[] } {
+  ): {
+    readonly task: SessionTask;
+    readonly rewiredTasks: readonly SessionTask[];
+    readonly graphVersion: string;
+    readonly affectedKeys: readonly string[];
+  } {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const existing = this.store.listSessionTasks('work_session', session.id);
-    const nonProposals = existing.filter((t) => t.taskKind !== 'proposal');
-    const byUpperKey = new Map(
-      nonProposals
-        .filter((t): t is SessionTask & { readonly key: string } => Boolean(t.key))
-        .map((t) => [t.key.toUpperCase(), t]),
-    );
-    const key = (input.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
 
-    const rawAfter = (input.afterTaskKeys ?? [])
-      .map((k) => k.trim().toUpperCase())
-      .filter(Boolean);
-    const rawBefore = (input.beforeTaskKeys ?? [])
-      .map((k) => k.trim().toUpperCase())
-      .filter(Boolean);
-    const supersededSet = new Set(
-      (input.replacesFailedTaskKeys ?? [])
+    type RetryExhaustedSentinel = {
+      readonly __retryExhausted: true;
+      readonly session: WorkSession;
+      readonly lastSup: SessionTask;
+      readonly inheritedAttempts: number;
+    };
+
+      const outcome = this.runGraphWriteTransaction<
+      | RetryExhaustedSentinel
+      | {
+          readonly __retryExhausted: false;
+          readonly task: SessionTask;
+          readonly rewiredTasks: readonly SessionTask[];
+          readonly persisted: readonly SessionTask[];
+          readonly graphVersion: string;
+          readonly affectedKeys: readonly string[];
+          readonly validatedAuth?: { readonly runId: string; readonly approveKeys: readonly string[] };
+        }
+    >(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(existing, input.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+      const protectedClosure = collectProtectedTaskAndAncestorIds(existing, { claimedTaskIds });
+
+      const title = input.title.trim();
+      if (!title) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          'INVALID_DAG: Inserted task requires a non-empty title.',
+        );
+      }
+
+      let resolvedParentId: string | undefined;
+      if (input.parentId?.trim()) {
+        const parent = this.resolveTaskInSnapshot(existing, session.id, input.parentId.trim());
+        if (!parent) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            `INVALID_DAG: Parent task '${input.parentId.trim()}' not found in session '${liveSession.code}'.`,
+            { conflictKeys: [input.parentId.trim()] },
+          );
+        }
+        resolvedParentId = parent.id;
+      }
+
+      const nonProposals = existing.filter((t) => t.taskKind !== 'proposal');
+      const byUpperKey = new Map(
+        nonProposals
+          .filter((t): t is SessionTask & { readonly key: string } => Boolean(t.key))
+          .map((t) => [t.key.toUpperCase(), t]),
+      );
+      const key = (input.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
+
+      const rawAfter = (input.afterTaskKeys ?? [])
         .map((k) => k.trim().toUpperCase())
-        .filter(Boolean),
-    );
-    // When inserting a remediation task after a failed task, automatically supersede the failed node
-    // so the remediation task inherits its upstream prerequisites and unblocks downstream dependents.
-    if (input.taskKind === 'remediation') {
-      for (const afterKey of rawAfter) {
-        const node = byUpperKey.get(afterKey);
-        if (node && node.status === 'failed') {
-          supersededSet.add(afterKey);
+        .filter(Boolean);
+      const rawBefore = (input.beforeTaskKeys ?? [])
+        .map((k) => k.trim().toUpperCase())
+        .filter(Boolean);
+      const supersededSet = new Set(
+        (input.replacesFailedTaskKeys ?? [])
+          .map((k) => k.trim().toUpperCase())
+          .filter(Boolean),
+      );
+      if (input.taskKind === 'remediation') {
+        for (const afterKey of rawAfter) {
+          const node = byUpperKey.get(afterKey);
+          if (node && node.status === 'failed') {
+            supersededSet.add(afterKey);
+          }
         }
       }
-    }
 
-    const effectiveAfter = new Set<string>(rawAfter.filter((k) => !supersededSet.has(k)));
-    const effectiveBefore = new Set<string>(rawBefore);
-    const supersededTasks: SessionTask[] = [];
-    for (const supKey of supersededSet) {
-      const supTask = byUpperKey.get(supKey);
-      if (!supTask) {
-        throw new Error(`replacesFailedTaskKey '${supKey}' not found in session tasks.`);
-      }
-      supersededTasks.push(supTask);
-      for (const up of supTask.dependsOn) {
-        const upKey = up.trim().toUpperCase();
-        if (upKey && !supersededSet.has(upKey)) {
-          effectiveAfter.add(upKey);
+      const effectiveAfter = new Set<string>(rawAfter.filter((k) => !supersededSet.has(k)));
+      const effectiveBefore = new Set<string>(rawBefore);
+      const supersededTasks: SessionTask[] = [];
+      for (const supKey of supersededSet) {
+        const supTask = byUpperKey.get(supKey);
+        if (!supTask) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            `INVALID_DAG: replacesFailedTaskKey '${supKey}' not found in session tasks.`,
+            { conflictKeys: [supKey] },
+          );
+        }
+        if (supTask.status !== 'failed') {
+          const errCode = isDirectlyProtectedTask(supTask, { claimedTaskIds })
+            ? 'PROTECTED_TASK'
+            : 'INVALID_DAG';
+          throw new DynamicDagError(
+            errCode,
+            `${errCode}: Cannot supersede non-failed task '${supKey}' (status=${supTask.status}).`,
+            { conflictKeys: [supKey] },
+          );
+        }
+        supersededTasks.push(supTask);
+        for (const up of supTask.dependsOn) {
+          const upKey = up.trim().toUpperCase();
+          if (upKey && !supersededSet.has(upKey)) {
+            effectiveAfter.add(upKey);
+          }
+        }
+        for (const item of nonProposals) {
+          if (item.id === supTask.id || !item.key) continue;
+          if (item.dependsOn.some((d) => d.trim().toUpperCase() === supKey)) {
+            effectiveBefore.add(item.key.toUpperCase());
+          }
         }
       }
-      for (const item of nonProposals) {
-        if (item.id === supTask.id || !item.key) continue;
-        if (item.dependsOn.some((d) => d.trim().toUpperCase() === supKey)) {
-          effectiveBefore.add(item.key.toUpperCase());
-        }
-      }
-    }
 
-    const inheritedAttempts = supersededTasks.reduce(
-      (max, supTask) => Math.max(max, supTask.attempts),
-      0,
-    );
-    if (supersededTasks.length > 0 && (session.status === 'paused' || inheritedAttempts >= MAX_TASK_ATTEMPTS)) {
-      const lastSup = supersededTasks[supersededTasks.length - 1]!;
-      const paused = this.pauseSessionOnRetryExhausted(session, {
+      const inheritedAttempts = supersededTasks.reduce(
+        (max, supTask) => Math.max(max, supTask.attempts),
+        0,
+      );
+      if (
+        supersededTasks.length > 0 &&
+        (liveSession.status === 'paused' || inheritedAttempts >= MAX_TASK_ATTEMPTS)
+      ) {
+        return {
+          __retryExhausted: true,
+          session: liveSession,
+          lastSup: supersededTasks[supersededTasks.length - 1]!,
+          inheritedAttempts,
+        };
+      }
+
+      let dagPlan: ReturnType<typeof computeInsertTaskDependencyUpdates>;
+      try {
+        dagPlan = computeInsertTaskDependencyUpdates({
+          existing: nonProposals,
+          newKey: key,
+          ...(effectiveAfter.size > 0 ? { afterTaskKeys: [...effectiveAfter] } : {}),
+          ...(effectiveBefore.size > 0 ? { beforeTaskKeys: [...effectiveBefore] } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new DynamicDagError('INVALID_DAG', `INVALID_DAG: ${msg}`, { conflictKeys: [key] });
+      }
+
+      // Protect any downstream task whose dependsOn edge would be rewritten while done/in_progress/waiting_approval/claimed
+      const protectedRewireConflicts = dagPlan.downstreamUpdates
+        .filter((upd) => protectedClosure.directlyProtectedIds.has(upd.taskId))
+        .map((upd) => upd.key);
+      if (protectedRewireConflicts.length > 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot rewire dependencies of protected/in-flight task(s): ${protectedRewireConflicts.join(', ')}.`,
+          { conflictKeys: protectedRewireConflicts },
+        );
+      }
+
+      const activeStepId = input.stepId?.trim() || getActiveWorkflowStep(liveSession.workflowSteps)?.id;
+      const newId = this.allocateTaskId('work_session', session.id, undefined, new Set(existing.map((t) => t.id)));
+      const nowIso = new Date().toISOString();
+
+      const downstreamCleaned = new Map<string, string[]>();
+      for (const upd of dagPlan.downstreamUpdates) {
+        const cleanedDeps = Array.from(
+          new Set(upd.nextDependsOn.filter((d) => !supersededSet.has(d.toUpperCase()))),
+        );
+        downstreamCleaned.set(upd.taskId, cleanedDeps);
+      }
+      const supersededIdSet = new Set(supersededTasks.map((t) => t.id));
+
+      const createdCandidate: SessionTask = {
+        id: newId,
+        scopeType: 'work_session',
+        scopeId: session.id,
+        key,
+        ...(resolvedParentId ? { parentId: resolvedParentId } : {}),
+        position: existing.length,
+        ...(activeStepId ? { stepId: activeStepId } : {}),
+        origin: input.origin ?? 'dynamic',
+        taskKind: input.taskKind ?? 'task',
+        ...(input.priority !== undefined && input.priority !== 0 ? { priority: input.priority } : {}),
+        title,
+        objective: (input.objective ?? title).trim(),
+        acceptance: (input.acceptance ?? '').trim(),
+        dependsOn: [...dagPlan.dependsOn],
+        ...(input.roleId ? { roleId: input.roleId } : {}),
+        ...(input.binding ? { binding: input.binding } : {}),
+        ...(input.reuseWorkerFromTaskKey?.trim()
+          ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
+          : {}),
+        status: 'pending',
+        ...(input.note ? { note: input.note.trim() } : {}),
+        artifacts: [],
+        attempts: inheritedAttempts,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const candidateTasks: SessionTask[] = [
+        ...existing.map((t) => {
+          if (supersededIdSet.has(t.id)) {
+            return { ...t, status: 'skipped' as const, note: `Superseded by ${key}`, finishedAt: nowIso };
+          }
+          if (downstreamCleaned.has(t.id)) {
+            return { ...t, dependsOn: downstreamCleaned.get(t.id)! };
+          }
+          return t;
+        }),
+        createdCandidate,
+      ];
+
+      validateCandidateSessionTaskGraph({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        'work_session',
+        session.id,
+        liveSession,
+        candidateTasks,
+        input,
+      );
+
+      const created = this.store.createSessionTask({
+        id: newId,
+        scopeType: 'work_session',
+        scopeId: session.id,
+        key,
+        ...(resolvedParentId ? { parentId: resolvedParentId } : {}),
+        position: existing.length,
+        ...(activeStepId ? { stepId: activeStepId } : {}),
+        origin: input.origin ?? 'dynamic',
+        taskKind: input.taskKind ?? 'task',
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        title,
+        objective: (input.objective ?? title).trim(),
+        acceptance: (input.acceptance ?? '').trim(),
+        dependsOn: dagPlan.dependsOn,
+        ...(input.roleId ? { roleId: input.roleId } : {}),
+        ...(input.binding ? { binding: input.binding } : {}),
+        ...(input.reuseWorkerFromTaskKey?.trim()
+          ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
+          : {}),
+        ...(input.note ? { note: input.note.trim() } : {}),
+        ...(inheritedAttempts > 0 ? { attempts: inheritedAttempts } : {}),
+        status: 'pending',
+      });
+      this.graphMutationCommitHook?.('after_first_write');
+
+      const rewiredById = new Map<string, SessionTask>();
+      for (const supTask of supersededTasks) {
+        const updatedSup = this.store.updateSessionTask(supTask.id, {
+          status: 'skipped',
+          note: `Superseded by ${key}`,
+          finishedAt: nowIso,
+        });
+        rewiredById.set(updatedSup.id, updatedSup);
+      }
+
+      for (const [taskId, cleanedDeps] of downstreamCleaned.entries()) {
+        const updatedDownstream = this.store.updateSessionTask(taskId, {
+          dependsOn: cleanedDeps,
+        });
+        rewiredById.set(updatedDownstream.id, updatedDownstream);
+      }
+
+      const persisted = this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+
+      const affectedKeys = Array.from(
+        new Set([key, ...[...rewiredById.values()].map((t) => t.key ?? t.id)]),
+      );
+      return {
+        __retryExhausted: false,
+        task: created,
+        rewiredTasks: [...rewiredById.values()],
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        affectedKeys,
+        ...(validatedAuth ? { validatedAuth } : {}),
+      };
+    });
+
+    if (outcome.__retryExhausted) {
+      const { session: liveSession, lastSup, inheritedAttempts } = outcome;
+      const paused = this.pauseSessionOnRetryExhausted(liveSession, {
         ...(lastSup.key ? { taskKey: lastSup.key } : {}),
         taskTitle: lastSup.title,
         ...(lastSup.roleId ? { roleId: lastSup.roleId } : {}),
         attempts: Math.max(inheritedAttempts, MAX_TASK_ATTEMPTS),
         maxAttempts: MAX_TASK_ATTEMPTS,
-        error: lastSup.error || this.getLatestPauseReason(session.id) || '已达最大重试次数',
+        error: lastSup.error || this.getLatestPauseReason(liveSession.id) || '已达最大重试次数',
       });
       throw new TaskRetryExhaustedError({
-        sessionCode: session.code,
+        sessionCode: liveSession.code,
         ...(lastSup.key ? { taskKey: lastSup.key } : {}),
         ...(lastSup.roleId ? { roleId: lastSup.roleId } : {}),
         attempts: Math.max(inheritedAttempts, MAX_TASK_ATTEMPTS),
@@ -2355,103 +3767,328 @@ export class SessionTaskService {
       });
     }
 
-    const dagPlan = computeInsertTaskDependencyUpdates({
-      existing: nonProposals,
-      newKey: key,
-      ...(effectiveAfter.size > 0 ? { afterTaskKeys: [...effectiveAfter] } : {}),
-      ...(effectiveBefore.size > 0 ? { beforeTaskKeys: [...effectiveBefore] } : {}),
-    });
-    const activeStepId = input.stepId?.trim() || getActiveWorkflowStep(session.workflowSteps)?.id;
-
-    const created = this.store.createSessionTask({
-      scopeType: 'work_session',
-      scopeId: session.id,
-      key,
-      ...(input.parentId ? { parentId: input.parentId } : {}),
-      position: existing.length,
-      ...(activeStepId ? { stepId: activeStepId } : {}),
-      origin: input.origin ?? 'dynamic',
-      taskKind: input.taskKind ?? 'task',
-      ...(input.priority !== undefined ? { priority: input.priority } : {}),
-      title: input.title.trim(),
-      objective: (input.objective ?? input.title).trim(),
-      acceptance: (input.acceptance ?? '').trim(),
-      dependsOn: dagPlan.dependsOn,
-      ...(input.roleId ? { roleId: input.roleId } : {}),
-      ...(input.binding ? { binding: input.binding } : {}),
-      ...(input.reuseWorkerFromTaskKey?.trim()
-        ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
-        : {}),
-      ...(input.note ? { note: input.note.trim() } : {}),
-      ...(inheritedAttempts > 0 ? { attempts: inheritedAttempts } : {}),
-      status: 'pending',
-    });
-
-    const rewiredById = new Map<string, SessionTask>();
-    const nowIso = new Date().toISOString();
-    for (const supTask of supersededTasks) {
-      const updatedSup = this.store.updateSessionTask(supTask.id, {
-        status: 'skipped',
-        note: `Superseded by ${key}`,
-        finishedAt: nowIso,
-      });
-      rewiredById.set(updatedSup.id, updatedSup);
-    }
-
-    for (const upd of dagPlan.downstreamUpdates) {
-      const cleanedDeps = upd.nextDependsOn.filter((d) => !supersededSet.has(d.toUpperCase()));
-      const updatedDownstream = this.store.updateSessionTask(upd.taskId, {
-        dependsOn: [...new Set(cleanedDeps)],
-      });
-      rewiredById.set(updatedDownstream.id, updatedDownstream);
-    }
-
     this.emitTasksChanged('work_session', session.id);
-    return { task: created, rewiredTasks: [...rewiredById.values()] };
+    this.applyPostCommitContinuousSync(
+      'work_session',
+      session.id,
+      session.code,
+      outcome.persisted,
+      outcome.graphVersion,
+      outcome.validatedAuth,
+    );
+    return {
+      task: outcome.task,
+      rewiredTasks: outcome.rewiredTasks,
+      graphVersion: outcome.graphVersion,
+      affectedKeys: outcome.affectedKeys,
+    };
   }
 
   /**
    * Dynamically replans all remaining unfinished tasks in a WorkSession while preserving
-   * every completed (`done`), currently running (`in_progress`), or pending-approval task.
-   * New tasks may reference preserved task keys in `dependsOn`; full DAG validity is checked
-   * before mutating SQLite.
+   * every completed (`done`), currently running (`in_progress`), pending-approval, claimed,
+   * pending-proposal, keepFailed node, AND their full ancestor & upstream chains (keeping
+   * skipped split parents intact as `skipped` so SQLite `ON DELETE CASCADE` never wipes
+   * protected children).
    */
   replanRemainingTasks(
     sessionRef: string,
     nextTasks: readonly ExecutableSessionTaskInput[],
-    options?: { readonly keepFailed?: boolean },
+    options?: {
+      readonly keepFailed?: boolean;
+      readonly expectedGraphVersion?: string;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
+    },
   ): ReplanRemainingTasksResult {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const existing = this.store.listSessionTasks('work_session', session.id);
 
-    const isPreserved = (t: SessionTask): boolean => {
-      if (isPendingWorkerProposal(t)) return true;
-      if (t.status === 'done' || t.status === 'in_progress' || t.status === 'waiting_approval') {
-        return true;
-      }
-      if (options?.keepFailed && t.status === 'failed') return true;
-      return false;
+    type RetryExhaustedSentinel = {
+      readonly __retryExhausted: true;
+      readonly session: WorkSession;
+      readonly lastFailed: SessionTask;
+      readonly maxDiscardedAttempts: number;
     };
 
-    const preserved = existing.filter(isPreserved);
-    const toRemove = existing.filter((t) => !isPreserved(t));
-    const discardedFailed = toRemove.filter((t) => t.status === 'failed' || t.attempts > 0);
-    const maxDiscardedAttempts = discardedFailed.reduce((max, t) => Math.max(max, t.attempts), 0);
-    if (
-      discardedFailed.length > 0 &&
-      (session.status === 'paused' || maxDiscardedAttempts >= MAX_TASK_ATTEMPTS)
-    ) {
-      const lastFailed = discardedFailed[discardedFailed.length - 1]!;
-      const paused = this.pauseSessionOnRetryExhausted(session, {
+    const outcome = this.runGraphWriteTransaction<
+      | RetryExhaustedSentinel
+      | ({
+          readonly __retryExhausted: false;
+          readonly validatedAuth?: { readonly runId: string; readonly approveKeys: readonly string[] };
+        } & ReplanRemainingTasksResult)
+    >(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(existing, options?.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+
+      const protectedClosure = collectProtectedTaskAndAncestorIds(existing, {
+        claimedTaskIds,
+        ...(options?.keepFailed ? { keepFailed: true } : {}),
+      });
+
+      const preserved = existing.filter((t) => protectedClosure.allPreservedIds.has(t.id));
+      const toRemove = existing.filter((t) => !protectedClosure.allPreservedIds.has(t.id));
+
+      const discardedFailed = toRemove.filter((t) => t.status === 'failed' || t.attempts > 0);
+      const maxDiscardedAttempts = discardedFailed.reduce(
+        (max, t) => Math.max(max, t.attempts),
+        0,
+      );
+      if (
+        discardedFailed.length > 0 &&
+        (liveSession.status === 'paused' || maxDiscardedAttempts >= MAX_TASK_ATTEMPTS)
+      ) {
+        return {
+          __retryExhausted: true,
+          session: liveSession,
+          lastFailed: discardedFailed[discardedFailed.length - 1]!,
+          maxDiscardedAttempts,
+        };
+      }
+
+      const preservedKeyed = preserved.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+      const usedKeys = new Set(preservedKeyed.map((t) => t.key!.toUpperCase()));
+
+      let autoNum = 1;
+      for (const item of preserved) {
+        const m = /^T(\d+)$/iu.exec(item.key ?? '');
+        if (m?.[1]) {
+          const n = Number.parseInt(m[1], 10);
+          if (!Number.isNaN(n) && n >= autoNum) autoNum = n + 1;
+        }
+      }
+
+      const activeStepId = getActiveWorkflowStep(liveSession.workflowSteps)?.id;
+      const usedIds = new Set(preserved.map((t) => t.id));
+      const basePos = preserved.reduce((max, t) => Math.max(max, t.position), -1) + 1;
+      const nowIso = new Date().toISOString();
+
+      const normalizedNew = nextTasks.map((item, idx) => {
+        const title = item.title.trim();
+        if (!title) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            'INVALID_DAG: Every replanned task requires a non-empty title.',
+          );
+        }
+        let key = item.key?.trim().toUpperCase();
+        if (!key) {
+          while (usedKeys.has(`T${autoNum}`)) autoNum += 1;
+          key = `T${autoNum++}`;
+        } else if (usedKeys.has(key)) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `PROTECTED_TASK: Replanned task key '${key}' collides with a preserved or duplicate task key.`,
+            { conflictKeys: [key] },
+          );
+        }
+        usedKeys.add(key);
+
+        let resolvedParentId: string | undefined;
+        if (item.parentId?.trim()) {
+          const parent = this.resolveTaskInSnapshot(preserved, session.id, item.parentId.trim());
+          if (!parent) {
+            throw new DynamicDagError(
+              'INVALID_DAG',
+              `INVALID_DAG: Parent task '${item.parentId.trim()}' not found among preserved tasks in session '${liveSession.code}'.`,
+              { conflictKeys: [key, item.parentId.trim()] },
+            );
+          }
+          resolvedParentId = parent.id;
+        }
+
+        const dependsOn = (item.dependsOn ?? [])
+          .map((d) => d.trim().toUpperCase())
+          .filter(Boolean);
+        const id = this.allocateTaskId('work_session', session.id, undefined, usedIds);
+        return {
+          ...item,
+          id,
+          key,
+          ...(resolvedParentId ? { resolvedParentId } : {}),
+          position: basePos + idx,
+          title,
+          objective: (item.objective ?? title).trim(),
+          acceptance: (item.acceptance ?? '').trim(),
+          dependsOn,
+        };
+      });
+
+      const newKeySet = new Set(normalizedNew.map((n) => n.key));
+      const candidateTasks: SessionTask[] = [
+        ...preserved,
+        ...normalizedNew.map((item) => {
+          const isEntryReplanned =
+            maxDiscardedAttempts > 0 && !item.dependsOn.some((dep) => newKeySet.has(dep));
+          return {
+            id: item.id,
+            scopeType: 'work_session' as const,
+            scopeId: session.id,
+            key: item.key,
+            ...(item.resolvedParentId ? { parentId: item.resolvedParentId } : {}),
+            position: item.position,
+            ...(item.stepId?.trim() || activeStepId
+              ? { stepId: item.stepId?.trim() || activeStepId! }
+              : {}),
+            origin: item.origin ?? 'dynamic',
+            taskKind: item.taskKind ?? 'task',
+            ...(item.priority !== undefined && item.priority !== 0
+              ? { priority: item.priority }
+              : {}),
+            title: item.title,
+            objective: item.objective,
+            acceptance: item.acceptance,
+            dependsOn: item.dependsOn,
+            ...(item.roleId ? { roleId: item.roleId } : {}),
+            ...(item.binding ? { binding: item.binding } : {}),
+            ...(item.reuseWorkerFromTaskKey?.trim()
+              ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey.trim() }
+              : {}),
+            status: 'pending' as const,
+            ...(item.note ? { note: item.note.trim() } : {}),
+            artifacts: [],
+            attempts: isEntryReplanned ? maxDiscardedAttempts : 0,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          } satisfies SessionTask;
+        }),
+      ];
+
+      // Validate full candidate graph (parent同域/无环/depth, unique keys, executable DAG, protected nodes & ancestors)
+      validateCandidateSessionTaskGraph({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        'work_session',
+        session.id,
+        liveSession,
+        candidateTasks,
+        options,
+      );
+
+      // Verify delete cascade closure never touches any preserved task or ancestor
+      const toRemoveIds = toRemove.map((t) => t.id);
+      if (toRemoveIds.length > 0) {
+        const cascadeIds = collectDescendantTaskIds(toRemoveIds, existing);
+        const cascadeConflicts = existing
+          .filter((t) => cascadeIds.has(t.id) && protectedClosure.allPreservedIds.has(t.id))
+          .map((t) => t.key ?? t.id);
+        if (cascadeConflicts.length > 0) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `PROTECTED_TASK: Replan deletion cascade would affect protected task(s): ${cascadeConflicts.join(', ')}.`,
+            { conflictKeys: cascadeConflicts },
+          );
+        }
+      }
+
+      let firstWriteFired = false;
+      const markFirstWrite = (): void => {
+        if (firstWriteFired) return;
+        firstWriteFired = true;
+        this.graphMutationCommitHook?.('after_first_write');
+      };
+
+      const removedKeys = toRemove.filter((item) => Boolean(item.key)).map((item) => item.key!);
+      if (toRemoveIds.length > 0) {
+        const deletedAny = this.deleteTasksBottomUpInTx(toRemoveIds, existing);
+        if (deletedAny) {
+          markFirstWrite();
+          this.graphMutationCommitHook?.('after_delete');
+        }
+      }
+
+      const createdTasks: SessionTask[] = [];
+      for (const item of normalizedNew) {
+        const isEntryReplanned =
+          maxDiscardedAttempts > 0 && !item.dependsOn.some((dep) => newKeySet.has(dep));
+        createdTasks.push(
+          this.store.createSessionTask({
+            id: item.id,
+            scopeType: 'work_session',
+            scopeId: session.id,
+            key: item.key,
+            ...(item.resolvedParentId ? { parentId: item.resolvedParentId } : {}),
+            position: item.position,
+            ...(item.stepId?.trim() || activeStepId
+              ? { stepId: item.stepId?.trim() || activeStepId! }
+              : {}),
+            origin: item.origin ?? 'dynamic',
+            taskKind: item.taskKind ?? 'task',
+            ...(item.priority !== undefined ? { priority: item.priority } : {}),
+            title: item.title,
+            objective: item.objective,
+            acceptance: item.acceptance,
+            dependsOn: item.dependsOn,
+            ...(item.roleId ? { roleId: item.roleId } : {}),
+            ...(item.binding ? { binding: item.binding } : {}),
+            ...(item.reuseWorkerFromTaskKey?.trim()
+              ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey.trim() }
+              : {}),
+            ...(item.note ? { note: item.note.trim() } : {}),
+            ...(isEntryReplanned ? { attempts: maxDiscardedAttempts } : {}),
+            status: 'pending',
+          }),
+        );
+        markFirstWrite();
+      }
+
+      const persisted = this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+
+      const graphVersion = computeSessionTaskGraphVersion(persisted);
+      const roots = buildSessionTaskTree(persisted, MAX_TASK_DEPTH);
+      const tree: SessionTaskTreeSnapshot = {
+        scopeType: 'work_session',
+        scopeId: session.id,
+        roots,
+        flat: persisted,
+        summary: summarizeSessionTaskTree(roots),
+        graphVersion,
+      };
+      const keptKeys = preservedKeyed.map((t) => t.key!);
+      const affectedKeys = Array.from(
+        new Set([...removedKeys, ...createdTasks.map((t) => t.key ?? t.id)]),
+      );
+
+      return {
+        __retryExhausted: false,
+        keptKeys,
+        removedKeys,
+        createdTasks,
+        tree,
+        graphVersion,
+        affectedKeys,
+        ...(validatedAuth ? { validatedAuth } : {}),
+      };
+    });
+
+    if (outcome.__retryExhausted) {
+      const { session: liveSession, lastFailed, maxDiscardedAttempts } = outcome;
+      const paused = this.pauseSessionOnRetryExhausted(liveSession, {
         ...(lastFailed.key ? { taskKey: lastFailed.key } : {}),
         taskTitle: lastFailed.title,
         ...(lastFailed.roleId ? { roleId: lastFailed.roleId } : {}),
         attempts: Math.max(maxDiscardedAttempts, MAX_TASK_ATTEMPTS),
         maxAttempts: MAX_TASK_ATTEMPTS,
-        error: lastFailed.error || this.getLatestPauseReason(session.id) || '已达最大重试次数',
+        error: lastFailed.error || this.getLatestPauseReason(liveSession.id) || '已达最大重试次数',
       });
       throw new TaskRetryExhaustedError({
-        sessionCode: session.code,
+        sessionCode: liveSession.code,
         ...(lastFailed.key ? { taskKey: lastFailed.key } : {}),
         ...(lastFailed.roleId ? { roleId: lastFailed.roleId } : {}),
         attempts: Math.max(maxDiscardedAttempts, MAX_TASK_ATTEMPTS),
@@ -2461,102 +4098,23 @@ export class SessionTaskService {
         ...(lastFailed.error ? { lastError: lastFailed.error } : {}),
       });
     }
-    const preservedKeyed = preserved.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
-    const usedKeys = new Set(preservedKeyed.map((t) => t.key!.toUpperCase()));
-
-    let autoNum = 1;
-    for (const item of preserved) {
-      const m = /^T(\d+)$/iu.exec(item.key ?? '');
-      if (m?.[1]) {
-        const n = Number.parseInt(m[1], 10);
-        if (!Number.isNaN(n) && n >= autoNum) autoNum = n + 1;
-      }
-    }
-
-    const activeStepId = getActiveWorkflowStep(session.workflowSteps)?.id;
-    const normalizedNew = nextTasks.map((item) => {
-      const title = item.title.trim();
-      if (!title) throw new Error('Every replanned task requires a non-empty title.');
-      let key = item.key?.trim().toUpperCase();
-      if (!key) {
-        while (usedKeys.has(`T${autoNum}`)) autoNum += 1;
-        key = `T${autoNum++}`;
-      } else if (usedKeys.has(key)) {
-        throw new Error(`Replanned task key '${key}' collides with a preserved or duplicate task key.`);
-      }
-      usedKeys.add(key);
-      const dependsOn = (item.dependsOn ?? [])
-        .map((d) => d.trim().toUpperCase())
-        .filter(Boolean);
-      return {
-        ...item,
-        key,
-        title,
-        objective: (item.objective ?? title).trim(),
-        acceptance: (item.acceptance ?? '').trim(),
-        dependsOn,
-      };
-    });
-
-    const combinedDag = [
-      ...preservedKeyed.map((t) => ({
-        key: t.key!.toUpperCase(),
-        dependsOn: t.dependsOn.map((d) => d.toUpperCase()),
-      })),
-      ...normalizedNew.map((n) => ({ key: n.key, dependsOn: n.dependsOn })),
-    ];
-    const check = validateSessionTaskDag(combinedDag);
-    if (!check.valid) {
-      throw new Error(`Invalid task DAG after replan: ${check.errors.join('; ')}`);
-    }
-
-    const removedKeys: string[] = [];
-    for (const item of toRemove) {
-      if (item.key) removedKeys.push(item.key);
-      this.store.deleteSessionTask(item.id);
-    }
-
-    const basePos =
-      preserved.reduce((max, t) => Math.max(max, t.position), -1) + 1;
-    const newKeySet = new Set(normalizedNew.map((n) => n.key));
-    const createdTasks: SessionTask[] = [];
-    normalizedNew.forEach((item, idx) => {
-      const isEntryReplanned =
-        maxDiscardedAttempts > 0 && !item.dependsOn.some((dep) => newKeySet.has(dep));
-      createdTasks.push(
-        this.store.createSessionTask({
-          scopeType: 'work_session',
-          scopeId: session.id,
-          key: item.key,
-          position: basePos + idx,
-          ...(item.stepId?.trim() || activeStepId
-            ? { stepId: item.stepId?.trim() || activeStepId! }
-            : {}),
-          origin: item.origin ?? 'dynamic',
-          taskKind: item.taskKind ?? 'task',
-          ...(item.priority !== undefined ? { priority: item.priority } : {}),
-          title: item.title,
-          objective: item.objective,
-          acceptance: item.acceptance,
-          dependsOn: item.dependsOn,
-          ...(item.roleId ? { roleId: item.roleId } : {}),
-          ...(item.binding ? { binding: item.binding } : {}),
-          ...(item.reuseWorkerFromTaskKey?.trim()
-            ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey.trim() }
-            : {}),
-          ...(item.note ? { note: item.note.trim() } : {}),
-          ...(isEntryReplanned ? { attempts: maxDiscardedAttempts } : {}),
-          status: 'pending',
-        }),
-      );
-    });
 
     this.emitTasksChanged('work_session', session.id);
+    this.applyPostCommitContinuousSync(
+      'work_session',
+      session.id,
+      session.code,
+      outcome.tree.flat,
+      outcome.graphVersion,
+      outcome.validatedAuth,
+    );
     return {
-      keptKeys: preservedKeyed.map((t) => t.key!),
-      removedKeys,
-      createdTasks,
-      tree: this.getTree('work_session', session.id),
+      keptKeys: outcome.keptKeys,
+      removedKeys: outcome.removedKeys,
+      createdTasks: outcome.createdTasks,
+      tree: outcome.tree,
+      graphVersion: outcome.graphVersion,
+      affectedKeys: outcome.affectedKeys,
     };
   }
 
@@ -2564,36 +4122,306 @@ export class SessionTaskService {
     sessionRef: string,
     targetTaskRef: string,
     subTasks: readonly SplitDynamicSubTaskInput[],
-    options?: { readonly chain?: boolean },
+    options?: {
+      readonly chain?: boolean;
+      readonly expectedGraphVersion?: string;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
+    },
   ): {
     readonly originalTask: SessionTask;
     readonly subTasks: readonly SessionTask[];
     readonly rewiredTasks: readonly SessionTask[];
+    readonly graphVersion: string;
+    readonly affectedKeys: readonly string[];
   } {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const existing = this.store.listSessionTasks('work_session', session.id);
-    const target = this.resolveScopedTask('work_session', session.id, targetTaskRef);
-    if (!target) {
-      throw new Error(`Task '${targetTaskRef}' not found in session '${session.code}'.`);
-    }
-    if (!target.key) {
-      throw new Error(`Task '${targetTaskRef}' must have a key before splitting.`);
-    }
-    if (
-      target.attempts >= MAX_TASK_ATTEMPTS ||
-      (target.status === 'failed' && session.status === 'paused')
-    ) {
-      const paused = this.pauseSessionOnRetryExhausted(session, {
-        taskKey: target.key,
+
+    type RetryExhaustedSentinel = {
+      readonly __retryExhausted: true;
+      readonly session: WorkSession;
+      readonly target: SessionTask;
+    };
+
+    const outcome = this.runGraphWriteTransaction<
+      | RetryExhaustedSentinel
+      | {
+          readonly __retryExhausted: false;
+          readonly originalTask: SessionTask;
+          readonly subTasks: readonly SessionTask[];
+          readonly rewiredTasks: readonly SessionTask[];
+          readonly persisted: readonly SessionTask[];
+          readonly graphVersion: string;
+          readonly affectedKeys: readonly string[];
+          readonly validatedAuth?: { readonly runId: string; readonly approveKeys: readonly string[] };
+        }
+    >(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(existing, options?.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+      const protectedClosure = collectProtectedTaskAndAncestorIds(existing, { claimedTaskIds });
+
+      const target = this.resolveTaskInSnapshot(existing, session.id, targetTaskRef);
+      if (!target) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Task '${targetTaskRef}' not found in session '${liveSession.code}'.`,
+          { conflictKeys: [targetTaskRef] },
+        );
+      }
+      if (!target.key) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Task '${targetTaskRef}' must have a key before splitting.`,
+          { conflictKeys: [targetTaskRef] },
+        );
+      }
+      if (isDirectlyProtectedTask(target, { claimedTaskIds })) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot split protected task '${target.key}' (status=${target.status}).`,
+          { conflictKeys: [target.key] },
+        );
+      }
+      const descendantIds = collectDescendantTaskIds([target.id], existing);
+      const protectedDesc = existing
+        .filter((t) => t.id !== target.id && descendantIds.has(t.id) && protectedClosure.directlyProtectedIds.has(t.id))
+        .map((t) => t.key ?? t.id);
+      if (protectedDesc.length > 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot split task '${target.key}' because it has protected descendant(s): ${protectedDesc.join(', ')}.`,
+          { conflictKeys: [target.key, ...protectedDesc] },
+        );
+      }
+
+      if (
+        target.attempts >= MAX_TASK_ATTEMPTS ||
+        (target.status === 'failed' && liveSession.status === 'paused')
+      ) {
+        return { __retryExhausted: true, session: liveSession, target };
+      }
+
+      const usedKeys = new Set(existing.map((t) => t.key?.toUpperCase()).filter(Boolean) as string[]);
+      const usedIds = new Set(existing.map((t) => t.id));
+      const normalizedSubs = subTasks.map((sub, idx) => {
+        const title = sub.title.trim();
+        if (!title) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            'INVALID_DAG: Every split sub-task requires a non-empty title.',
+          );
+        }
+        let key = sub.key?.trim().toUpperCase();
+        if (!key) {
+          let suffixCode = 65 + idx; // A, B, C...
+          let candidate = `${target.key!.toUpperCase()}${String.fromCharCode(suffixCode)}`;
+          while (usedKeys.has(candidate)) {
+            suffixCode += 1;
+            candidate = `${target.key!.toUpperCase()}${suffixCode - 64}`;
+          }
+          key = candidate;
+        }
+        usedKeys.add(key);
+        const id = this.allocateTaskId('work_session', session.id, undefined, usedIds);
+        return { ...sub, id, key, title };
+      });
+
+      let dagPlan: ReturnType<typeof computeSplitTaskDependencyUpdates>;
+      try {
+        dagPlan = computeSplitTaskDependencyUpdates({
+          existing: existing.filter((t) => t.taskKind !== 'proposal'),
+          targetTask: target,
+          subTasks: normalizedSubs.map((s) => ({
+            key: s.key,
+            ...(s.dependsOn ? { dependsOn: s.dependsOn } : {}),
+          })),
+          ...(options?.chain !== undefined ? { chain: options.chain } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new DynamicDagError('INVALID_DAG', `INVALID_DAG: ${msg}`, {
+          conflictKeys: [target.key],
+        });
+      }
+
+      const protectedDownstream = dagPlan.downstreamUpdates
+        .filter((upd) => protectedClosure.directlyProtectedIds.has(upd.taskId))
+        .map((upd) => upd.key);
+      if (protectedDownstream.length > 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot split '${target.key}' because protected downstream task(s) depend on it: ${protectedDownstream.join(', ')}.`,
+          { conflictKeys: [target.key, ...protectedDownstream] },
+        );
+      }
+
+      const now = new Date().toISOString();
+      const splitNote = `Split into: ${normalizedSubs.map((s) => s.key).join(', ')}`;
+      const downstreamMap = new Map(dagPlan.downstreamUpdates.map((u) => [u.taskId, [...u.nextDependsOn]]));
+
+      const candidateTasks: SessionTask[] = [
+        ...existing.map((t) => {
+          if (t.id === target.id) {
+            return { ...t, status: 'skipped' as const, note: splitNote, finishedAt: now };
+          }
+          if (downstreamMap.has(t.id)) {
+            return { ...t, dependsOn: downstreamMap.get(t.id)! };
+          }
+          return t;
+        }),
+        ...normalizedSubs.map((sub, idx) => {
+          const planEntry = dagPlan.subTasks[idx]!;
+          const effectiveRole = sub.roleId ?? target.roleId;
+          const effectiveBinding = sub.binding ?? target.binding;
+          const effectiveStep = sub.stepId?.trim() || target.stepId;
+          const effectivePriority =
+            sub.priority !== undefined ? sub.priority : target.priority;
+          return {
+            id: sub.id,
+            scopeType: 'work_session' as const,
+            scopeId: session.id,
+            key: sub.key,
+            parentId: target.id,
+            position: idx,
+            ...(effectiveStep ? { stepId: effectiveStep } : {}),
+            origin: 'dynamic' as const,
+            taskKind: 'subtask' as const,
+            ...(effectivePriority !== undefined && effectivePriority !== 0
+              ? { priority: effectivePriority }
+              : {}),
+            title: sub.title,
+            objective: (sub.objective ?? sub.title).trim(),
+            acceptance: (sub.acceptance ?? target.acceptance ?? '').trim(),
+            dependsOn: [...planEntry.dependsOn],
+            ...(effectiveRole ? { roleId: effectiveRole } : {}),
+            ...(effectiveBinding ? { binding: effectiveBinding } : {}),
+            ...(sub.reuseWorkerFromTaskKey?.trim()
+              ? { reuseWorkerFromTaskKey: sub.reuseWorkerFromTaskKey.trim() }
+              : {}),
+            status: 'pending' as const,
+            ...(sub.note ? { note: sub.note.trim() } : {}),
+            artifacts: [],
+            attempts: 0,
+            createdAt: now,
+            updatedAt: now,
+          } satisfies SessionTask;
+        }),
+      ];
+
+      validateCandidateSessionTaskGraph({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        'work_session',
+        session.id,
+        liveSession,
+        candidateTasks,
+        options,
+      );
+
+      const originalUpdated = this.store.updateSessionTask(target.id, {
+        status: 'skipped',
+        note: splitNote,
+        finishedAt: now,
+      });
+      this.graphMutationCommitHook?.('after_first_write');
+
+      const createdSubs: SessionTask[] = [];
+      normalizedSubs.forEach((sub, idx) => {
+        const planEntry = dagPlan.subTasks[idx]!;
+        createdSubs.push(
+          this.store.createSessionTask({
+            id: sub.id,
+            scopeType: 'work_session',
+            scopeId: session.id,
+            key: sub.key,
+            parentId: target.id,
+            position: idx,
+            ...(sub.stepId?.trim() || target.stepId
+              ? { stepId: sub.stepId?.trim() || target.stepId! }
+              : {}),
+            origin: 'dynamic',
+            taskKind: 'subtask',
+            ...(sub.priority !== undefined
+              ? { priority: sub.priority }
+              : target.priority
+                ? { priority: target.priority }
+                : {}),
+            title: sub.title,
+            objective: (sub.objective ?? sub.title).trim(),
+            acceptance: (sub.acceptance ?? target.acceptance ?? '').trim(),
+            dependsOn: planEntry.dependsOn,
+            ...(sub.roleId ?? target.roleId ? { roleId: (sub.roleId ?? target.roleId)! } : {}),
+            ...(sub.binding ?? target.binding
+              ? { binding: (sub.binding ?? target.binding)! }
+              : {}),
+            ...(sub.reuseWorkerFromTaskKey?.trim()
+              ? { reuseWorkerFromTaskKey: sub.reuseWorkerFromTaskKey.trim() }
+              : {}),
+            ...(sub.note ? { note: sub.note.trim() } : {}),
+            status: 'pending',
+          }),
+        );
+      });
+
+      const rewiredTasks: SessionTask[] = [];
+      for (const upd of dagPlan.downstreamUpdates) {
+        rewiredTasks.push(
+          this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
+        );
+      }
+
+      const persisted = this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+
+      const affectedKeys = Array.from(
+        new Set([
+          target.key,
+          ...createdSubs.map((s) => s.key ?? s.id),
+          ...rewiredTasks.map((r) => r.key ?? r.id),
+        ]),
+      );
+
+      return {
+        __retryExhausted: false,
+        originalTask: originalUpdated,
+        subTasks: createdSubs,
+        rewiredTasks,
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        affectedKeys,
+        ...(validatedAuth ? { validatedAuth } : {}),
+      };
+    });
+
+    if (outcome.__retryExhausted) {
+      const { session: liveSession, target } = outcome;
+      const paused = this.pauseSessionOnRetryExhausted(liveSession, {
+        taskKey: target.key!,
         taskTitle: target.title,
         ...(target.roleId ? { roleId: target.roleId } : {}),
         attempts: Math.max(target.attempts, MAX_TASK_ATTEMPTS),
         maxAttempts: MAX_TASK_ATTEMPTS,
-        error: target.error || this.getLatestPauseReason(session.id) || '已达最大重试次数',
+        error: target.error || this.getLatestPauseReason(liveSession.id) || '已达最大重试次数',
       });
       throw new TaskRetryExhaustedError({
-        sessionCode: session.code,
-        taskKey: target.key,
+        sessionCode: liveSession.code,
+        taskKey: target.key!,
         ...(target.roleId ? { roleId: target.roleId } : {}),
         attempts: Math.max(target.attempts, MAX_TASK_ATTEMPTS),
         maxAttempts: MAX_TASK_ATTEMPTS,
@@ -2603,86 +4431,21 @@ export class SessionTaskService {
       });
     }
 
-    const usedKeys = new Set(existing.map((t) => t.key?.toUpperCase()).filter(Boolean) as string[]);
-    const normalizedSubs = subTasks.map((sub, idx) => {
-      let key = sub.key?.trim().toUpperCase();
-      if (!key) {
-        let suffixCode = 65 + idx; // A, B, C...
-        let candidate = `${target.key!.toUpperCase()}${String.fromCharCode(suffixCode)}`;
-        while (usedKeys.has(candidate)) {
-          suffixCode += 1;
-          candidate = `${target.key!.toUpperCase()}${suffixCode - 64}`;
-        }
-        key = candidate;
-      }
-      usedKeys.add(key);
-      return { ...sub, key };
-    });
-
-    const dagPlan = computeSplitTaskDependencyUpdates({
-      existing: existing.filter((t) => t.taskKind !== 'proposal'),
-      targetTask: target,
-      subTasks: normalizedSubs.map((s) => ({
-        key: s.key,
-        ...(s.dependsOn ? { dependsOn: s.dependsOn } : {}),
-      })),
-      ...(options?.chain !== undefined ? { chain: options.chain } : {}),
-    });
-
-    const now = new Date().toISOString();
-    const originalUpdated = this.store.updateSessionTask(target.id, {
-      status: 'skipped',
-      note: `Split into: ${normalizedSubs.map((s) => s.key).join(', ')}`,
-      finishedAt: now,
-    });
-
-    const createdSubs: SessionTask[] = [];
-    normalizedSubs.forEach((sub, idx) => {
-      const planEntry = dagPlan.subTasks[idx]!;
-      createdSubs.push(
-        this.store.createSessionTask({
-          scopeType: 'work_session',
-          scopeId: session.id,
-          key: sub.key,
-          parentId: target.id,
-          position: idx,
-          ...(sub.stepId?.trim() || target.stepId
-            ? { stepId: sub.stepId?.trim() || target.stepId! }
-            : {}),
-          origin: 'dynamic',
-          taskKind: 'subtask',
-          ...(sub.priority !== undefined
-            ? { priority: sub.priority }
-            : target.priority
-              ? { priority: target.priority }
-              : {}),
-          title: sub.title.trim(),
-          objective: (sub.objective ?? sub.title).trim(),
-          acceptance: (sub.acceptance ?? target.acceptance ?? '').trim(),
-          dependsOn: planEntry.dependsOn,
-          ...(sub.roleId ?? target.roleId ? { roleId: (sub.roleId ?? target.roleId)! } : {}),
-          ...(sub.binding ?? target.binding ? { binding: (sub.binding ?? target.binding)! } : {}),
-          ...(sub.reuseWorkerFromTaskKey?.trim()
-            ? { reuseWorkerFromTaskKey: sub.reuseWorkerFromTaskKey.trim() }
-            : {}),
-          ...(sub.note ? { note: sub.note.trim() } : {}),
-          status: 'pending',
-        }),
-      );
-    });
-
-    const rewiredTasks: SessionTask[] = [];
-    for (const upd of dagPlan.downstreamUpdates) {
-      rewiredTasks.push(
-        this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
-      );
-    }
-
     this.emitTasksChanged('work_session', session.id);
+    this.applyPostCommitContinuousSync(
+      'work_session',
+      session.id,
+      session.code,
+      outcome.persisted,
+      outcome.graphVersion,
+      outcome.validatedAuth,
+    );
     return {
-      originalTask: originalUpdated,
-      subTasks: createdSubs,
-      rewiredTasks,
+      originalTask: outcome.originalTask,
+      subTasks: outcome.subTasks,
+      rewiredTasks: outcome.rewiredTasks,
+      graphVersion: outcome.graphVersion,
+      affectedKeys: outcome.affectedKeys,
     };
   }
 
@@ -2690,67 +4453,194 @@ export class SessionTaskService {
     sessionRef: string,
     taskRef: string,
     reason?: string,
-    options?: { readonly cascade?: boolean },
-  ): { readonly task: SessionTask; readonly cascadedKeys: readonly string[] } {
+    options?: {
+      readonly cascade?: boolean;
+      readonly expectedGraphVersion?: string;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
+    },
+  ): {
+    readonly task: SessionTask;
+    readonly cascadedKeys: readonly string[];
+    readonly graphVersion: string;
+    readonly affectedKeys: readonly string[];
+  } {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const task = this.resolveScopedTask('work_session', session.id, taskRef);
-    if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
-    const now = new Date().toISOString();
-    const skipped = this.store.updateSessionTask(task.id, {
-      status: 'skipped',
-      note: reason?.trim() || task.note || 'Skipped dynamically',
-      finishedAt: now,
-    });
 
-    const cascadedKeys: string[] = [];
-    if (options?.cascade && skipped.key) {
+    const committed = this.runGraphWriteTransaction(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
       const all = this.store.listSessionTasks('work_session', session.id);
-      const skippedKeys = new Set<string>([skipped.key.toUpperCase()]);
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const item of all) {
-          if (
-            !item.key ||
-            skippedKeys.has(item.key.toUpperCase()) ||
-            item.status === 'done' ||
-            item.status === 'skipped'
-          ) {
-            continue;
-          }
-          if (item.dependsOn.some((d) => skippedKeys.has(d.toUpperCase()))) {
-            this.store.updateSessionTask(item.id, {
-              status: 'skipped',
-              note: `Cascaded skip from ${skipped.key}`,
-              finishedAt: now,
-            });
-            skippedKeys.add(item.key.toUpperCase());
-            cascadedKeys.push(item.key);
-            changed = true;
+      this.assertExpectedGraphVersionInTx(all, options?.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+      const protectedClosure = collectProtectedTaskAndAncestorIds(all, { claimedTaskIds });
+
+      const task = this.resolveTaskInSnapshot(all, session.id, taskRef);
+      if (!task) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Task '${taskRef}' not found in session '${liveSession.code}'.`,
+          { conflictKeys: [taskRef] },
+        );
+      }
+      if (isDirectlyProtectedTask(task, { claimedTaskIds })) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot skip protected task '${task.key ?? task.id}' (status=${task.status}).`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+
+      const now = new Date().toISOString();
+      const skipNote = reason?.trim() || task.note || 'Skipped dynamically';
+      const cascadedIds = new Set<string>();
+      const cascadedKeys: string[] = [];
+      const downstreamDepUpdates = new Map<string, string[]>();
+
+      if (options?.cascade && task.key) {
+        const skippedKeys = new Set<string>([task.key.toUpperCase()]);
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (const item of all) {
+            if (
+              item.id === task.id ||
+              !item.key ||
+              skippedKeys.has(item.key.toUpperCase()) ||
+              item.status === 'skipped'
+            ) {
+              continue;
+            }
+            if (item.dependsOn.some((d) => skippedKeys.has(d.trim().toUpperCase()))) {
+              if (protectedClosure.directlyProtectedIds.has(item.id)) {
+                throw new DynamicDagError(
+                  'PROTECTED_TASK',
+                  `PROTECTED_TASK: Cascade skip from '${task.key}' cannot skip protected downstream task '${item.key}' (status=${item.status}).`,
+                  { conflictKeys: [task.key, item.key] },
+                );
+              }
+              skippedKeys.add(item.key.toUpperCase());
+              cascadedIds.add(item.id);
+              cascadedKeys.push(item.key);
+              changed = true;
+            }
           }
         }
+      } else if (task.key && task.dependsOn.length > 0) {
+        // Preserve transitive upstream prerequisites when splicing out a skipped middle node
+        const skippedUpper = task.key.toUpperCase();
+        const upstreamDeps = task.dependsOn.map((u) => u.trim().toUpperCase()).filter(Boolean);
+        for (const item of all) {
+          if (item.id === task.id || !item.key) continue;
+          const upperDeps = item.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean);
+          if (!upperDeps.includes(skippedUpper)) continue;
+          if (protectedClosure.directlyProtectedIds.has(item.id)) {
+            throw new DynamicDagError(
+              'PROTECTED_TASK',
+              `PROTECTED_TASK: Cannot skip '${task.key}' because protected downstream task '${item.key}' depends on it.`,
+              { conflictKeys: [task.key, item.key] },
+            );
+          }
+          const nextDeps = [
+            ...new Set(upperDeps.flatMap((d) => (d === skippedUpper ? upstreamDeps : [d]))),
+          ].filter((d) => d && d !== item.key!.toUpperCase());
+          downstreamDepUpdates.set(item.id, nextDeps);
+        }
       }
-    } else if (skipped.key && skipped.dependsOn.length > 0) {
-      // Preserve transitive upstream prerequisites when splicing out a skipped middle node
-      const skippedUpper = skipped.key.toUpperCase();
-      const all = this.store.listSessionTasks('work_session', session.id);
-      for (const item of all) {
-        if (item.id === skipped.id || !item.key) continue;
-        const upperDeps = item.dependsOn.map((d) => d.trim().toUpperCase());
-        if (!upperDeps.includes(skippedUpper)) continue;
-        const nextDeps = [
-          ...new Set(
-            upperDeps.flatMap((d) =>
-              d === skippedUpper ? skipped.dependsOn.map((u) => u.trim().toUpperCase()) : [d],
-            ),
-          ),
-        ].filter((d) => d && d !== item.key!.toUpperCase());
-        this.store.updateSessionTask(item.id, { dependsOn: nextDeps });
+
+      const candidateTasks: SessionTask[] = all.map((item) => {
+        if (item.id === task.id) {
+          return { ...item, status: 'skipped' as const, note: skipNote, finishedAt: now };
+        }
+        if (cascadedIds.has(item.id)) {
+          return {
+            ...item,
+            status: 'skipped' as const,
+            note: `Cascaded skip from ${task.key}`,
+            finishedAt: now,
+          };
+        }
+        if (downstreamDepUpdates.has(item.id)) {
+          return { ...item, dependsOn: downstreamDepUpdates.get(item.id)! };
+        }
+        return item;
+      });
+
+      validateCandidateSessionTaskGraph({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: all,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        'work_session',
+        session.id,
+        liveSession,
+        candidateTasks,
+        options,
+      );
+
+      const skipped = this.store.updateSessionTask(task.id, {
+        status: 'skipped',
+        note: skipNote,
+        finishedAt: now,
+      });
+      this.graphMutationCommitHook?.('after_first_write');
+
+      for (const id of cascadedIds) {
+        this.store.updateSessionTask(id, {
+          status: 'skipped',
+          note: `Cascaded skip from ${skipped.key}`,
+          finishedAt: now,
+        });
       }
-    }
+      for (const [id, nextDeps] of downstreamDepUpdates.entries()) {
+        this.store.updateSessionTask(id, { dependsOn: nextDeps });
+      }
+
+      const persisted = this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: all,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+
+      const rewiredKeys = all
+        .filter((t) => downstreamDepUpdates.has(t.id))
+        .map((t) => t.key ?? t.id);
+      const affectedKeys = Array.from(
+        new Set([skipped.key ?? skipped.id, ...cascadedKeys, ...rewiredKeys]),
+      );
+      return {
+        task: skipped,
+        cascadedKeys,
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        affectedKeys,
+        ...(validatedAuth ? { validatedAuth } : {}),
+      };
+    });
 
     this.emitTasksChanged('work_session', session.id);
-    return { task: skipped, cascadedKeys };
+    this.applyPostCommitContinuousSync(
+      'work_session',
+      session.id,
+      session.code,
+      committed.persisted,
+      committed.graphVersion,
+      committed.validatedAuth,
+    );
+    return {
+      task: committed.task,
+      cascadedKeys: committed.cascadedKeys,
+      graphVersion: committed.graphVersion,
+      affectedKeys: committed.affectedKeys,
+    };
   }
 
   proposeDynamicTask(
@@ -2768,40 +4658,46 @@ export class SessionTaskService {
     const session = this.workSessions.getWorkSession(sessionRef);
     const title = input.title.trim();
     if (!title) throw new Error('Proposed task requires a non-empty title.');
-    const existing = this.store.listSessionTasks('work_session', session.id);
-    const proposer = input.proposedByTaskRef
-      ? this.resolveScopedTask('work_session', session.id, input.proposedByTaskRef)
-      : undefined;
-    const proposerKey = proposer?.key ?? proposer?.id ?? input.proposedByTaskRef;
 
-    if (proposerKey) {
-      const pendingByWorker = existing.filter(
-        (t) => isPendingWorkerProposal(t) && t.proposedByTaskId === proposerKey,
-      );
-      if (pendingByWorker.length >= MAX_PENDING_PROPOSALS_PER_WORKER) {
-        throw new Error(
-          `Worker '${proposerKey}' reached the limit of ${MAX_PENDING_PROPOSALS_PER_WORKER} pending task proposals. Wait for the WorkSession Sage to review existing proposals.`,
+    const created = this.runGraphWriteTransaction(() => {
+      const ws = this.assertWorkSessionWriteAccessInTx('work_session', session.id);
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      const proposer = input.proposedByTaskRef
+        ? this.resolveTaskInSnapshot(existing, session.id, input.proposedByTaskRef)
+        : undefined;
+      const proposerKey = proposer?.key ?? proposer?.id ?? input.proposedByTaskRef;
+
+      if (proposerKey) {
+        const pendingByWorker = existing.filter(
+          (t) => isPendingWorkerProposal(t) && t.proposedByTaskId === proposerKey,
         );
+        if (pendingByWorker.length >= MAX_PENDING_PROPOSALS_PER_WORKER) {
+          throw new Error(
+            `Worker '${proposerKey}' reached the limit of ${MAX_PENDING_PROPOSALS_PER_WORKER} pending task proposals. Wait for the WorkSession Sage to review existing proposals.`,
+          );
+        }
       }
-    }
 
-    const stepId = proposer?.stepId ?? getActiveWorkflowStep(session.workflowSteps)?.id;
-    const created = this.store.createSessionTask({
-      scopeType: 'work_session',
-      scopeId: session.id,
-      ...(proposer ? { parentId: proposer.id } : {}),
-      ...(stepId ? { stepId } : {}),
-      origin: 'worker_proposed',
-      taskKind: 'proposal',
-      ...(input.priority !== undefined ? { priority: input.priority } : {}),
-      ...(proposerKey ? { proposedByTaskId: proposerKey } : {}),
-      title,
-      objective: (input.objective ?? title).trim(),
-      acceptance: (input.acceptance ?? '').trim(),
-      ...(input.roleId ? { roleId: input.roleId } : {}),
-      status: 'waiting_approval',
-      ...(input.rationale?.trim() ? { note: input.rationale.trim() } : {}),
+      const stepId =
+        proposer?.stepId ?? getActiveWorkflowStep((ws ?? session).workflowSteps)?.id;
+      return this.store.createSessionTask({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        ...(proposer ? { parentId: proposer.id } : {}),
+        ...(stepId ? { stepId } : {}),
+        origin: 'worker_proposed',
+        taskKind: 'proposal',
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        ...(proposerKey ? { proposedByTaskId: proposerKey } : {}),
+        title,
+        objective: (input.objective ?? title).trim(),
+        acceptance: (input.acceptance ?? '').trim(),
+        ...(input.roleId ? { roleId: input.roleId } : {}),
+        status: 'waiting_approval',
+        ...(input.rationale?.trim() ? { note: input.rationale.trim() } : {}),
+      });
     });
+
     this.emitTasksChanged('work_session', session.id);
     return created;
   }
@@ -2817,172 +4713,521 @@ export class SessionTaskService {
       readonly roleId?: SpecialistRoleId;
       readonly priority?: number;
       readonly note?: string;
+      readonly expectedGraphVersion?: string;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
     },
-  ): { readonly task: SessionTask; readonly rewiredTasks: readonly SessionTask[] } {
+  ): {
+    readonly task: SessionTask;
+    readonly rewiredTasks: readonly SessionTask[];
+    readonly graphVersion: string;
+    readonly affectedKeys: readonly string[];
+  } {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const proposal = this.resolveScopedTask('work_session', session.id, proposalRef);
-    if (!proposal) {
-      throw new Error(`Proposal '${proposalRef}' not found in session '${session.code}'.`);
-    }
-    if (proposal.taskKind !== 'proposal' && proposal.status !== 'waiting_approval') {
-      throw new Error(
-        `Task '${proposalRef}' is not a pending proposal (kind=${proposal.taskKind ?? 'task'}, status=${proposal.status}).`,
-      );
-    }
 
-    if (decision.action === 'reject') {
-      const rejected = this.store.updateSessionTask(proposal.id, {
-        status: 'cancelled',
-        note: decision.note?.trim() || 'Rejected by WorkSession Sage',
-        finishedAt: new Date().toISOString(),
-      });
-      this.emitTasksChanged('work_session', session.id);
-      return { task: rejected, rewiredTasks: [] };
-    }
+    const committed = this.runGraphWriteTransaction(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(existing, decision.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+      const protectedClosure = collectProtectedTaskAndAncestorIds(existing, { claimedTaskIds });
 
-    const existing = this.store.listSessionTasks('work_session', session.id);
-    const key = (decision.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
-    const dagPlan = computeInsertTaskDependencyUpdates({
-      existing: existing.filter((t) => t.id !== proposal.id && t.taskKind !== 'proposal'),
-      newKey: key,
-      ...(decision.afterTaskKeys ? { afterTaskKeys: decision.afterTaskKeys } : {}),
-      ...(decision.beforeTaskKeys ? { beforeTaskKeys: decision.beforeTaskKeys } : {}),
-    });
-
-    const adopted = this.store.updateSessionTask(proposal.id, {
-      key,
-      taskKind: 'task',
-      status: 'pending',
-      dependsOn: dagPlan.dependsOn,
-      ...(decision.roleId !== undefined ? { roleId: decision.roleId } : {}),
-      ...(decision.priority !== undefined ? { priority: decision.priority } : {}),
-      ...(decision.note?.trim() ? { note: decision.note.trim() } : {}),
-    });
-
-    const rewiredTasks: SessionTask[] = [];
-    for (const upd of dagPlan.downstreamUpdates) {
-      rewiredTasks.push(
-        this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
-      );
-    }
-    this.emitTasksChanged('work_session', session.id);
-    return { task: adopted, rewiredTasks };
-  }
-
-  addExecutableTask(sessionRef: string, input: ExecutableSessionTaskInput): SessionTask {
-    const session = this.workSessions.getWorkSession(sessionRef);
-    const existing = this.store.listSessionTasks('work_session', session.id);
-    const byId = new Map(existing.map((t) => [t.id, t]));
-    const key = (input.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
-    const dependsOn = (input.dependsOn ?? []).map((d) => d.trim().toUpperCase()).filter(Boolean);
-
-    let resolvedParentId: string | undefined;
-    if (input.parentId?.trim()) {
-      const parent = this.resolveScopedTask('work_session', session.id, input.parentId.trim());
-      if (!parent) {
-        throw new Error(
-          `Parent task '${input.parentId.trim()}' not found in session '${session.code}'.`,
+      const proposal = this.resolveTaskInSnapshot(existing, session.id, proposalRef);
+      if (!proposal) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Proposal '${proposalRef}' not found in session '${liveSession.code}'.`,
+          { conflictKeys: [proposalRef] },
         );
       }
-      let cursor: SessionTask | undefined = parent;
-      let depth = 1;
-      while (cursor?.parentId) {
-        cursor = byId.get(cursor.parentId);
-        depth += 1;
-        if (depth > MAX_TASK_DEPTH) {
-          throw new Error(`Task tree exceeds maximum nesting depth of ${MAX_TASK_DEPTH}.`);
-        }
+      // Strictly require a pending worker proposal (taskKind='proposal' & status='waiting_approval');
+      // normal worker tasks paused on human permission approval can NEVER be adopted/rejected as proposals.
+      if (!isPendingWorkerProposal(proposal)) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Task '${proposalRef}' is not a pending proposal (kind=${proposal.taskKind ?? 'task'}, status=${proposal.status}).`,
+          { conflictKeys: [proposal.key ?? proposal.id] },
+        );
       }
-      resolvedParentId = parent.id;
-    }
 
-    const candidate = [
-      ...existing
-        .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal')
-        .map((t) => ({ key: t.key!, dependsOn: t.dependsOn })),
-      { key, dependsOn },
-    ];
-    const check = validateSessionTaskDag(candidate);
-    if (!check.valid) {
-      throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
-    }
+      const allowedProposalTransitionIds = new Set<string>([proposal.id]);
 
-    const activeStepId = input.stepId?.trim() || getActiveWorkflowStep(session.workflowSteps)?.id;
-    const created = this.store.createSessionTask({
-      scopeType: 'work_session',
-      scopeId: session.id,
-      key,
-      ...(resolvedParentId ? { parentId: resolvedParentId } : {}),
-      position: existing.length,
-      ...(activeStepId ? { stepId: activeStepId } : {}),
-      ...(input.origin ? { origin: input.origin } : {}),
-      taskKind: input.taskKind ?? (resolvedParentId ? 'subtask' : 'task'),
-      ...(input.priority !== undefined ? { priority: input.priority } : {}),
-      title: input.title.trim(),
-      objective: (input.objective ?? input.title).trim(),
-      acceptance: (input.acceptance ?? '').trim(),
-      dependsOn,
-      ...(input.roleId ? { roleId: input.roleId } : {}),
-      ...(input.binding ? { binding: input.binding } : {}),
-      ...(input.note ? { note: input.note.trim() } : {}),
-      status: 'pending',
+      if (decision.action === 'reject') {
+        const now = new Date().toISOString();
+        const rejectNote = decision.note?.trim() || 'Rejected by WorkSession Sage';
+        const candidateTasks = existing.map((t) =>
+          t.id === proposal.id
+            ? { ...t, status: 'cancelled' as const, note: rejectNote, finishedAt: now }
+            : t,
+        );
+        validateCandidateSessionTaskGraph({
+          scopeType: 'work_session',
+          scopeId: session.id,
+          previousTasks: existing,
+          candidateTasks,
+          protectedIds: protectedClosure.directlyProtectedIds,
+          ancestorIds: protectedClosure.ancestorIds,
+          allowedProposalTransitionIds,
+        });
+        const validatedAuth = this.validatePreCommitAuthorizationInTx(
+          'work_session',
+          session.id,
+          liveSession,
+          candidateTasks,
+          decision,
+        );
+        const rejected = this.store.updateSessionTask(proposal.id, {
+          status: 'cancelled',
+          note: rejectNote,
+          finishedAt: now,
+        });
+        this.graphMutationCommitHook?.('after_first_write');
+        const persisted = this.verifyReadBackInTx({
+          scopeType: 'work_session',
+          scopeId: session.id,
+          previousTasks: existing,
+          candidateTasks,
+          protectedIds: protectedClosure.directlyProtectedIds,
+          ancestorIds: protectedClosure.ancestorIds,
+          allowedProposalTransitionIds,
+        });
+        this.graphMutationCommitHook?.('before_commit');
+        return {
+          task: rejected,
+          rewiredTasks: [],
+          persisted,
+          graphVersion: computeSessionTaskGraphVersion(persisted),
+          affectedKeys: [rejected.key ?? rejected.id],
+          ...(validatedAuth ? { validatedAuth } : {}),
+        };
+      }
+
+      const key = (decision.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
+      let dagPlan: ReturnType<typeof computeInsertTaskDependencyUpdates>;
+      try {
+        dagPlan = computeInsertTaskDependencyUpdates({
+          existing: existing.filter((t) => t.id !== proposal.id && t.taskKind !== 'proposal'),
+          newKey: key,
+          ...(decision.afterTaskKeys ? { afterTaskKeys: decision.afterTaskKeys } : {}),
+          ...(decision.beforeTaskKeys ? { beforeTaskKeys: decision.beforeTaskKeys } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new DynamicDagError('INVALID_DAG', `INVALID_DAG: ${msg}`, { conflictKeys: [key] });
+      }
+
+      const protectedDownstream = dagPlan.downstreamUpdates
+        .filter((upd) => protectedClosure.directlyProtectedIds.has(upd.taskId))
+        .map((upd) => upd.key);
+      if (protectedDownstream.length > 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot adopt proposal before protected/in-flight task(s): ${protectedDownstream.join(', ')}.`,
+          { conflictKeys: protectedDownstream },
+        );
+      }
+
+      const downstreamMap = new Map(
+        dagPlan.downstreamUpdates.map((u) => [u.taskId, [...u.nextDependsOn]]),
+      );
+      const candidateTasks = existing.map((t) => {
+        if (t.id === proposal.id) {
+          return {
+            ...t,
+            key,
+            taskKind: 'task' as const,
+            status: 'pending' as const,
+            dependsOn: [...dagPlan.dependsOn],
+            ...(decision.roleId !== undefined ? { roleId: decision.roleId } : {}),
+            ...(decision.priority !== undefined ? { priority: decision.priority } : {}),
+            ...(decision.note?.trim() ? { note: decision.note.trim() } : {}),
+          };
+        }
+        if (downstreamMap.has(t.id)) {
+          return { ...t, dependsOn: downstreamMap.get(t.id)! };
+        }
+        return t;
+      });
+
+      validateCandidateSessionTaskGraph({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+        allowedProposalTransitionIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        'work_session',
+        session.id,
+        liveSession,
+        candidateTasks,
+        decision,
+      );
+
+      const adopted = this.store.updateSessionTask(proposal.id, {
+        key,
+        taskKind: 'task',
+        status: 'pending',
+        dependsOn: dagPlan.dependsOn,
+        ...(decision.roleId !== undefined ? { roleId: decision.roleId } : {}),
+        ...(decision.priority !== undefined ? { priority: decision.priority } : {}),
+        ...(decision.note?.trim() ? { note: decision.note.trim() } : {}),
+      });
+      this.graphMutationCommitHook?.('after_first_write');
+
+      const rewiredTasks: SessionTask[] = [];
+      for (const upd of dagPlan.downstreamUpdates) {
+        rewiredTasks.push(
+          this.store.updateSessionTask(upd.taskId, { dependsOn: upd.nextDependsOn }),
+        );
+      }
+
+      const persisted = this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+        allowedProposalTransitionIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+
+      const affectedKeys = Array.from(
+        new Set([key, ...rewiredTasks.map((t) => t.key ?? t.id)]),
+      );
+      return {
+        task: adopted,
+        rewiredTasks,
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        affectedKeys,
+        ...(validatedAuth ? { validatedAuth } : {}),
+      };
     });
-    const ensured = this.ensureWorkerSession(session, created).task;
+
     this.emitTasksChanged('work_session', session.id);
-    return ensured;
+    this.applyPostCommitContinuousSync(
+      'work_session',
+      session.id,
+      session.code,
+      committed.persisted,
+      committed.graphVersion,
+      committed.validatedAuth,
+    );
+    return {
+      task: committed.task,
+      rewiredTasks: committed.rewiredTasks,
+      graphVersion: committed.graphVersion,
+      affectedKeys: committed.affectedKeys,
+    };
+  }
+
+  addExecutableTask(
+    sessionRef: string,
+    input: ExecutableSessionTaskInput & {
+      readonly expectedGraphVersion?: string;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
+    },
+  ): SessionTask {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const committed = this.runGraphWriteTransaction(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(existing, input.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+      const protectedClosure = collectProtectedTaskAndAncestorIds(existing, { claimedTaskIds });
+
+      const title = input.title.trim();
+      if (!title) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          'INVALID_DAG: Executable task requires a non-empty title.',
+        );
+      }
+      const key = (input.key?.trim() || this.allocateNextTaskKey(existing)).toUpperCase();
+      const dependsOn = (input.dependsOn ?? []).map((d) => d.trim().toUpperCase()).filter(Boolean);
+
+      let resolvedParentId: string | undefined;
+      if (input.parentId?.trim()) {
+        const parent = this.resolveTaskInSnapshot(existing, session.id, input.parentId.trim());
+        if (!parent) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            `INVALID_DAG: Parent task '${input.parentId.trim()}' not found in session '${liveSession.code}'.`,
+            { conflictKeys: [key, input.parentId.trim()] },
+          );
+        }
+        resolvedParentId = parent.id;
+      }
+
+      const activeStepId = input.stepId?.trim() || getActiveWorkflowStep(liveSession.workflowSteps)?.id;
+      const newId = this.allocateTaskId(
+        'work_session',
+        session.id,
+        undefined,
+        new Set(existing.map((t) => t.id)),
+      );
+      const now = new Date().toISOString();
+      const newCandidate: SessionTask = {
+        id: newId,
+        scopeType: 'work_session',
+        scopeId: session.id,
+        key,
+        ...(resolvedParentId ? { parentId: resolvedParentId } : {}),
+        position: existing.length,
+        ...(activeStepId ? { stepId: activeStepId } : {}),
+        origin: input.origin ?? 'planned',
+        taskKind: input.taskKind ?? (resolvedParentId ? 'subtask' : 'task'),
+        ...(input.priority !== undefined && input.priority !== 0 ? { priority: input.priority } : {}),
+        title,
+        objective: (input.objective ?? title).trim(),
+        acceptance: (input.acceptance ?? '').trim(),
+        dependsOn,
+        ...(input.roleId ? { roleId: input.roleId } : {}),
+        ...(input.binding ? { binding: input.binding } : {}),
+        ...(input.reuseWorkerFromTaskKey?.trim()
+          ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
+          : {}),
+        status: 'pending',
+        ...(input.note ? { note: input.note.trim() } : {}),
+        artifacts: [],
+        attempts: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const candidateTasks = [...existing, newCandidate];
+
+      validateCandidateSessionTaskGraph({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        'work_session',
+        session.id,
+        liveSession,
+        candidateTasks,
+        input,
+      );
+
+      const created = this.store.createSessionTask({
+        id: newId,
+        scopeType: 'work_session',
+        scopeId: session.id,
+        key,
+        ...(resolvedParentId ? { parentId: resolvedParentId } : {}),
+        position: existing.length,
+        ...(activeStepId ? { stepId: activeStepId } : {}),
+        ...(input.origin ? { origin: input.origin } : {}),
+        taskKind: input.taskKind ?? (resolvedParentId ? 'subtask' : 'task'),
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        title,
+        objective: (input.objective ?? title).trim(),
+        acceptance: (input.acceptance ?? '').trim(),
+        dependsOn,
+        ...(input.roleId ? { roleId: input.roleId } : {}),
+        ...(input.binding ? { binding: input.binding } : {}),
+        ...(input.reuseWorkerFromTaskKey?.trim()
+          ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
+          : {}),
+        ...(input.note ? { note: input.note.trim() } : {}),
+        status: 'pending',
+      });
+      this.graphMutationCommitHook?.('after_first_write');
+
+      const ensured = this.ensureWorkerSession(liveSession, created).task;
+      const finalCandidateTasks = candidateTasks.map((t) =>
+        t.id === ensured.id ? ensured : t,
+      );
+      const persisted = this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks: finalCandidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+      return {
+        task: ensured,
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        ...(validatedAuth ? { validatedAuth } : {}),
+      };
+    });
+
+    this.emitTasksChanged('work_session', session.id);
+    this.applyPostCommitContinuousSync(
+      'work_session',
+      session.id,
+      session.code,
+      committed.persisted,
+      committed.graphVersion,
+      committed.validatedAuth,
+    );
+    return committed.task;
   }
 
   replaceExecutableTasks(
     sessionRef: string,
     inputs: readonly ExecutableSessionTaskInput[],
-    options?: { readonly force?: boolean },
+    options?: { readonly force?: boolean; readonly expectedGraphVersion?: string },
   ): SessionTask[] {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const existing = this.store.listSessionTasks('work_session', session.id);
-    if (!options?.force && existing.some((t) => t.status === 'done')) {
-      throw new Error(
-        `Session '${session.code}' already has completed tasks. Pass force=true to replace them.`,
-      );
-    }
-    const normalized = inputs.map((item, idx) => ({
-      key: (item.key?.trim() || `T${idx + 1}`).toUpperCase(),
-      title: item.title.trim(),
-      objective: (item.objective ?? item.title).trim(),
-      acceptance: (item.acceptance ?? '').trim(),
-      dependsOn: (item.dependsOn ?? []).map((d) => d.trim().toUpperCase()).filter(Boolean),
-      ...(item.roleId ? { roleId: item.roleId } : {}),
-      ...(item.binding ? { binding: item.binding } : {}),
-      ...(item.note ? { note: item.note.trim() } : {}),
-    }));
-    const check = validateSessionTaskDag(
-      normalized.map((n) => ({ key: n.key, dependsOn: n.dependsOn })),
-    );
-    if (!check.valid) {
-      throw new Error(`Invalid task DAG: ${check.errors.join('; ')}`);
-    }
+    const committed = this.runGraphWriteTransaction(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(existing, options?.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
 
-    this.store.deleteSessionTasksForScope('work_session', session.id);
-    const created: SessionTask[] = [];
-    normalized.forEach((item, idx) => {
-      created.push(
-        this.store.createSessionTask({
-          scopeType: 'work_session',
-          scopeId: session.id,
-          key: item.key,
-          position: idx,
-          title: item.title,
-          objective: item.objective,
-          acceptance: item.acceptance,
-          dependsOn: item.dependsOn,
+      const hasActiveExecution =
+        this.dispatchManager.getRunningDispatchIds(session.id).length > 0 ||
+        existing.some(
+          (t) =>
+            t.status === 'in_progress' ||
+            isTaskWaitingUserApproval(t) ||
+            claimedTaskIds.has(t.id),
+        );
+      if (hasActiveExecution) {
+        const activeKeys = existing
+          .filter(
+            (t) =>
+              t.status === 'in_progress' ||
+              isTaskWaitingUserApproval(t) ||
+              claimedTaskIds.has(t.id),
+          )
+          .map((t) => t.key ?? t.id);
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot replace tasks in session '${liveSession.code}' while execution or approval is active (${activeKeys.join(', ') || 'active dispatch'}).`,
+          { conflictKeys: activeKeys },
+        );
+      }
+
+      if (
+        !options?.force &&
+        existing.some((t) => t.status === 'done' || isPendingWorkerProposal(t))
+      ) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Session '${liveSession.code}' already has completed or pending-proposal tasks. Pass force=true to replace them.`,
+          {
+            conflictKeys: existing
+              .filter((t) => t.status === 'done' || isPendingWorkerProposal(t))
+              .map((t) => t.key ?? t.id),
+          },
+        );
+      }
+
+      const usedIds = new Set<string>();
+      const now = new Date().toISOString();
+      const normalized = inputs.map((item, idx) => {
+        const title = item.title.trim();
+        if (!title) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            'INVALID_DAG: Every task requires a non-empty title.',
+          );
+        }
+        return {
+          id: this.allocateTaskId('work_session', session.id, undefined, usedIds),
+          key: (item.key?.trim() || `T${idx + 1}`).toUpperCase(),
+          title,
+          objective: (item.objective ?? title).trim(),
+          acceptance: (item.acceptance ?? '').trim(),
+          dependsOn: (item.dependsOn ?? []).map((d) => d.trim().toUpperCase()).filter(Boolean),
           ...(item.roleId ? { roleId: item.roleId } : {}),
           ...(item.binding ? { binding: item.binding } : {}),
-          ...(item.note ? { note: item.note } : {}),
-          status: 'pending',
-        }),
-      );
+          ...(item.note ? { note: item.note.trim() } : {}),
+          position: idx,
+        };
+      });
+
+      const candidateTasks: SessionTask[] = normalized.map((item) => ({
+        id: item.id,
+        scopeType: 'work_session',
+        scopeId: session.id,
+        key: item.key,
+        position: item.position,
+        origin: 'planned',
+        taskKind: 'task',
+        title: item.title,
+        objective: item.objective,
+        acceptance: item.acceptance,
+        dependsOn: item.dependsOn,
+        ...(item.roleId ? { roleId: item.roleId } : {}),
+        ...(item.binding ? { binding: item.binding } : {}),
+        status: 'pending',
+        ...(item.note ? { note: item.note } : {}),
+        artifacts: [],
+        attempts: 0,
+        createdAt: now,
+        updatedAt: now,
+      }));
+
+      validateCandidateSessionTaskGraph({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+      });
+
+      let firstWriteFired = false;
+      const markFirstWrite = (): void => {
+        if (firstWriteFired) return;
+        firstWriteFired = true;
+        this.graphMutationCommitHook?.('after_first_write');
+      };
+
+      if (existing.length > 0) {
+        this.store.deleteSessionTasksForScopeInternal('work_session', session.id);
+        markFirstWrite();
+        this.graphMutationCommitHook?.('after_delete');
+      }
+
+      const created: SessionTask[] = [];
+      for (const item of normalized) {
+        created.push(
+          this.store.createSessionTask({
+            id: item.id,
+            scopeType: 'work_session',
+            scopeId: session.id,
+            key: item.key,
+            position: item.position,
+            title: item.title,
+            objective: item.objective,
+            acceptance: item.acceptance,
+            dependsOn: item.dependsOn,
+            ...(item.roleId ? { roleId: item.roleId } : {}),
+            ...(item.binding ? { binding: item.binding } : {}),
+            ...(item.note ? { note: item.note } : {}),
+            status: 'pending',
+          }),
+        );
+        markFirstWrite();
+      }
+
+      this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+      return created;
     });
+
     this.emitTasksChanged('work_session', session.id);
-    return created;
+    return committed;
   }
 
   async splitSessionWithAgent(
@@ -3076,34 +5321,103 @@ export class SessionTaskService {
     sessionRef: string,
     taskRef: string,
     binding: AgentBinding | null,
-    options?: { readonly roleId?: SpecialistRoleId | null },
+    options?: {
+      readonly roleId?: SpecialistRoleId | null;
+      readonly expectedGraphVersion?: string;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
+    },
   ): SessionTask {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const task = this.resolveScopedTask('work_session', session.id, taskRef);
-    if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
     const domain = this.store.getDomainById(session.domainId);
     if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
 
     if (binding) {
       this.agents.resolveBinding({ domain, subtaskBinding: binding });
     }
-    const updated = this.store.updateSessionTask(task.id, {
-      binding,
-      ...(options?.roleId !== undefined ? { roleId: options.roleId } : {}),
+
+    const outcome = this.runGraphWriteTransaction(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(existing, options?.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+      const task = this.resolveTaskInSnapshot(existing, session.id, taskRef);
+      if (!task) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Task '${taskRef}' not found in session '${liveSession.code}'.`,
+          { conflictKeys: [taskRef] },
+        );
+      }
+      if (isDirectlyProtectedTask(task, { claimedTaskIds })) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot change worker binding of protected task '${task.key ?? task.id}' (status=${task.status}).`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      const nextPreview: SessionTask = {
+        ...task,
+        ...(binding ? { binding } : {}),
+        ...(options?.roleId !== undefined ? (options.roleId ? { roleId: options.roleId } : {}) : {}),
+      };
+      if (binding === null) delete (nextPreview as { binding?: AgentBinding }).binding;
+      if (options?.roleId === null) delete (nextPreview as { roleId?: SpecialistRoleId }).roleId;
+      const previewTasks = existing.map((t) => (t.id === task.id ? nextPreview : t));
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        'work_session',
+        session.id,
+        liveSession,
+        previewTasks,
+        options,
+      );
+      const next = this.store.updateSessionTask(task.id, {
+        binding,
+        ...(options?.roleId !== undefined ? { roleId: options.roleId } : {}),
+      });
+      this.graphMutationCommitHook?.('after_first_write');
+      const candidateTasks = existing.map((t) => (t.id === next.id ? next : t));
+      const protectedClosure = collectProtectedTaskAndAncestorIds(existing, { claimedTaskIds });
+      const persisted = this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+      return {
+        task: next,
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        ...(validatedAuth ? { validatedAuth } : {}),
+      };
     });
     this.emitTasksChanged('work_session', session.id);
-    return updated;
+    this.applyPostCommitContinuousSync(
+      'work_session',
+      session.id,
+      session.code,
+      outcome.persisted,
+      outcome.graphVersion,
+      outcome.validatedAuth,
+    );
+    return outcome.task;
   }
 
   assignTaskRole(
     sessionRef: string,
     taskRef: string,
     roleId: SpecialistRoleId | null,
-    options?: { readonly clearBinding?: boolean },
+    options?: {
+      readonly clearBinding?: boolean;
+      readonly expectedGraphVersion?: string;
+      readonly authorizeForRunId?: string;
+      readonly approveKeys?: readonly string[];
+    },
   ): SessionTask {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const task = this.resolveScopedTask('work_session', session.id, taskRef);
-    if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
     const domain = this.store.getDomainById(session.domainId);
     if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
 
@@ -3113,12 +5427,74 @@ export class SessionTaskService {
         callerPermissionMode: session.permissionMode ?? 'ask',
       });
     }
-    const updated = this.store.updateSessionTask(task.id, {
-      roleId,
-      ...(options?.clearBinding ? { binding: null } : {}),
+
+    const outcome = this.runGraphWriteTransaction(() => {
+      const liveSession = this.assertWorkSessionWriteAccessInTx('work_session', session.id)!;
+      const existing = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(existing, options?.expectedGraphVersion);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+      const task = this.resolveTaskInSnapshot(existing, session.id, taskRef);
+      if (!task) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Task '${taskRef}' not found in session '${liveSession.code}'.`,
+          { conflictKeys: [taskRef] },
+        );
+      }
+      if (isDirectlyProtectedTask(task, { claimedTaskIds })) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot change role of protected task '${task.key ?? task.id}' (status=${task.status}).`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      const nextPreview: SessionTask = {
+        ...task,
+        ...(roleId ? { roleId } : {}),
+      };
+      if (roleId === null) delete (nextPreview as { roleId?: SpecialistRoleId }).roleId;
+      if (options?.clearBinding) delete (nextPreview as { binding?: AgentBinding }).binding;
+      const previewTasks = existing.map((t) => (t.id === task.id ? nextPreview : t));
+      const validatedAuth = this.validatePreCommitAuthorizationInTx(
+        'work_session',
+        session.id,
+        liveSession,
+        previewTasks,
+        options,
+      );
+      const next = this.store.updateSessionTask(task.id, {
+        roleId,
+        ...(options?.clearBinding ? { binding: null } : {}),
+      });
+      this.graphMutationCommitHook?.('after_first_write');
+      const candidateTasks = existing.map((t) => (t.id === next.id ? next : t));
+      const protectedClosure = collectProtectedTaskAndAncestorIds(existing, { claimedTaskIds });
+      const persisted = this.verifyReadBackInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+        protectedIds: protectedClosure.directlyProtectedIds,
+        ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.graphMutationCommitHook?.('before_commit');
+      return {
+        task: next,
+        persisted,
+        graphVersion: computeSessionTaskGraphVersion(persisted),
+        ...(validatedAuth ? { validatedAuth } : {}),
+      };
     });
     this.emitTasksChanged('work_session', session.id);
-    return updated;
+    this.applyPostCommitContinuousSync(
+      'work_session',
+      session.id,
+      session.code,
+      outcome.persisted,
+      outcome.graphVersion,
+      outcome.validatedAuth,
+    );
+    return outcome.task;
   }
 
   private canReuseWorkerSession(
@@ -4039,6 +6415,17 @@ export class SessionTaskService {
       readonly priorFailureEvidence?: StructuredFailureEvidence;
       /** Phase 3 B5: explicit user opt-in to replay an operation flagged with external side effects. */
       readonly allowSideEffectReplay?: boolean;
+      /** Internal continuous-scheduler pre-claimed state (combines pending->in_progress + attempts++ into one atomic short tx). */
+      readonly preClaimed?: {
+        readonly startedTask: SessionTask;
+        readonly priorAttempts: number;
+        readonly reusedFromKeys: readonly string[];
+        readonly contextReuseDecision?: ContextReuseDecision;
+        readonly runId?: string;
+      };
+      /** Optional continuous-scheduler compute slot yield/resume hooks invoked around any human approval prompt (TUI provider or callback). */
+      readonly onApprovalYield?: () => void;
+      readonly onApprovalResume?: () => Promise<unknown> | unknown;
     } = {},
   ): Promise<{
     readonly task: SessionTask;
@@ -4243,15 +6630,17 @@ export class SessionTaskService {
         }
 
         const checkStartedAtMs = Date.now();
-        const priorAttempts = found.attempts;
-        const startedCheck = this.store.updateSessionTask(found.id, {
-          status: 'in_progress',
-          attempts: priorAttempts + 1,
-          error: null,
-          startedAt: new Date(checkStartedAtMs).toISOString(),
-          finishedAt: null,
-          ...(!found.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
-        });
+        const priorAttempts = options.preClaimed ? options.preClaimed.priorAttempts : found.attempts;
+        const startedCheck = options.preClaimed
+          ? options.preClaimed.startedTask
+          : this.store.updateSessionTask(found.id, {
+              status: 'in_progress',
+              attempts: priorAttempts + 1,
+              error: null,
+              startedAt: new Date(checkStartedAtMs).toISOString(),
+              finishedAt: null,
+              ...(!found.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+            });
         this.taskHandoffEvidenceByTaskId.delete(startedCheck.id);
         this.emit({
           kind: 'task_started',
@@ -4487,23 +6876,40 @@ export class SessionTaskService {
       }
     }
 
-    const { task, reusedFromKeys, contextReuseDecision } = this.ensureWorkerSession(session, found, {
-      ...(effectiveRoleId ? { effectiveRoleId } : {}),
-      binding: resolved.binding,
-      allTasks,
-      ...(options.stickyWorker !== undefined ? { stickyWorker: options.stickyWorker } : {}),
-    });
+    const ensuredInfo = options.preClaimed
+      ? {
+          task: options.preClaimed.startedTask,
+          reusedFromKeys: options.preClaimed.reusedFromKeys,
+          contextReuseDecision: options.preClaimed.contextReuseDecision,
+        }
+      : this.ensureWorkerSession(session, found, {
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          binding: resolved.binding,
+          allTasks,
+          ...(options.stickyWorker !== undefined ? { stickyWorker: options.stickyWorker } : {}),
+        });
+    const { task, reusedFromKeys, contextReuseDecision } = ensuredInfo;
 
     const startedAtMs = Date.now();
-    const priorAttempts = task.attempts;
-    const started = this.store.updateSessionTask(task.id, {
-      status: 'in_progress',
-      attempts: priorAttempts + 1,
-      error: null,
-      startedAt: new Date(startedAtMs).toISOString(),
-      finishedAt: null,
-      ...(!task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
-    });
+    const priorAttempts = options.preClaimed ? options.preClaimed.priorAttempts : task.attempts;
+    const started = options.preClaimed
+      ? options.preClaimed.startedTask
+      : this.store.updateSessionTask(task.id, {
+          status: 'in_progress',
+          attempts: priorAttempts + 1,
+          error: null,
+          startedAt: new Date(startedAtMs).toISOString(),
+          finishedAt: null,
+          ...(!task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+        });
+    const isCurrentAttemptOwner = (): boolean => {
+      const cur = this.store.getSessionTaskById(started.id);
+      if (!cur) return false;
+      if (cur.attempts !== started.attempts) return false;
+      if (cur.status !== 'in_progress' && cur.status !== 'waiting_approval') return false;
+      if (!this.isWorkSessionLeaseValidForThisInstance(session.id)) return false;
+      return true;
+    };
     const sid = started.workerSessionId!;
     this.activeWorkerSessionIds.add(sid);
     this.activeTaskByWorkerSession.set(sid, started.id);
@@ -4683,6 +7089,7 @@ export class SessionTaskService {
                 }
                 this.store.updateSessionTask(started.id, { status: 'waiting_approval' });
                 this.emitTasksChanged('work_session', session.id);
+                options.onApprovalYield?.();
                 try {
                   return await effectiveOnAskPermission(req, kind, meta);
                 } finally {
@@ -4692,10 +7099,14 @@ export class SessionTaskService {
                     liveAfter.view.waitingApproval = false;
                     liveAfter.view.lastActivityAt = Date.now();
                   }
-                  const cur = this.store.getSessionTaskById(started.id);
-                  if (cur && cur.status === 'waiting_approval') {
-                    this.store.updateSessionTask(started.id, { status: 'in_progress' });
-                    this.emitTasksChanged('work_session', session.id);
+                  try {
+                    await options.onApprovalResume?.();
+                  } finally {
+                    const cur = this.store.getSessionTaskById(started.id);
+                    if (cur && cur.status === 'waiting_approval') {
+                      this.store.updateSessionTask(started.id, { status: 'in_progress' });
+                      this.emitTasksChanged('work_session', session.id);
+                    }
                   }
                 }
               },
@@ -4903,6 +7314,21 @@ export class SessionTaskService {
         summary = summary ? `${summary}\n${compactHint}` : compactHint;
       }
 
+      if (!isCurrentAttemptOwner()) {
+        // Late callback or lost lease: never overwrite a newer retry attempt or foreign owner's state
+        this.finalizeTaskLiveView(started.id, 'cancelled');
+        const currentRow = this.store.getSessionTaskById(started.id) ?? started;
+        return {
+          task: currentRow,
+          warnings: allWarnings,
+          rawOutput: finalOutput,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          agentRef: resolved.agentRef,
+          bindingLabel,
+          ...(contextReuseDecision ? { contextReuseDecision } : {}),
+        };
+      }
+
       const completed = this.store.updateSessionTask(started.id, {
         status: 'done',
         summary,
@@ -4954,8 +7380,7 @@ export class SessionTaskService {
       };
     } catch (err) {
       if (isAbortError(err, options.signal)) {
-        const cur = this.store.getSessionTaskById(started.id);
-        if (cur && (cur.status === 'in_progress' || cur.status === 'waiting_approval')) {
+        if (isCurrentAttemptOwner()) {
           this.store.updateSessionTask(started.id, {
             status: 'pending',
             attempts: priorAttempts,
@@ -5007,7 +7432,7 @@ export class SessionTaskService {
         }),
       );
       let failedTask = this.store.getSessionTaskById(started.id) ?? started;
-      if (failedTask.status !== 'failed') {
+      if (isCurrentAttemptOwner() && failedTask.status !== 'failed') {
         failedTask = this.store.updateSessionTask(started.id, {
           status: 'failed',
           error: message,
@@ -5026,6 +7451,9 @@ export class SessionTaskService {
         options.callbacks?.onTaskError?.(failedTask, message);
       } else {
         this.finalizeTaskLiveView(started.id, 'error', { errorMessage: message });
+        if (!isCurrentAttemptOwner()) {
+          throw err;
+        }
       }
 
       const nextStreak = (this.consecutiveFailuresBySession.get(session.id) ?? 0) + 1;
@@ -5650,14 +8078,14 @@ export class SessionTaskService {
           if (shouldStopBackfill()) return;
           if (activeComputeCount >= concurrency) return;
 
-          // 2. Recompute ready tasks strictly within the approved batch `targets`
+          // 2. Recompute ready tasks strictly within the approved batch `targets` using unified DAG readiness
           const freshAll = this.store.listSessionTasks('work_session', session.id);
           const freshKeyed = freshAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
           const freshById = new Map(freshAll.map((t) => [t.id, t]));
-          const doneOrSkippedKeys = new Set(
-            freshKeyed
-              .filter((t) => t.status === 'done' || t.status === 'skipped')
-              .map((t) => t.key!),
+          const readyIdSet = new Set(
+            getRunnableSessionTasks(freshKeyed)
+              .filter((t) => !isSessionTaskBlockedByFailure(t, freshKeyed))
+              .map((t) => t.id),
           );
 
           while (activeComputeCount < concurrency && !shouldStopBackfill()) {
@@ -5667,10 +8095,7 @@ export class SessionTaskService {
             for (const orig of targets) {
               if (startedIds.has(orig.id)) continue;
               const cur = freshById.get(orig.id);
-              if (!cur || cur.status !== 'pending' || isPendingWorkerProposal(cur)) continue;
-              // Unsatisfied or failed dependencies cannot run
-              if (cur.dependsOn.some((dep) => !doneOrSkippedKeys.has(dep))) continue;
-              if (isSessionTaskBlockedByFailure(cur, freshKeyed)) continue;
+              if (!cur || !readyIdSet.has(cur.id)) continue;
 
               const profile = classifyTaskForDynamicBackfill(cur);
               // Serialize tasks with shared write paths or unclear scope
@@ -5814,10 +8239,13 @@ export class SessionTaskService {
   async dispatchWave(
     sessionRef: string,
     options: {
-      readonly mode: 'next_wave' | 'single' | 'batch' | 'all';
+      readonly mode: 'next_wave' | 'single' | 'batch' | 'all' | 'continuous';
       readonly taskRef?: string;
       readonly taskKeys?: readonly string[];
+      readonly runId?: string;
+      readonly expectedGraphVersion?: string;
       readonly concurrency?: number;
+      readonly maxTasksBudget?: number;
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
       readonly stickyWorker?: boolean;
@@ -5825,7 +8253,20 @@ export class SessionTaskService {
       readonly callbacks?: TaskRunCallbacks;
     },
   ): Promise<TaskDispatchResult> {
+    if (options.mode === 'continuous') {
+      return this.dispatchContinuousWave(sessionRef, options);
+    }
+
     const session = this.workSessions.getWorkSession(sessionRef);
+    const activeContinuousRunId = this.dispatchManager.getActiveContinuousRunId(session.id);
+    if (activeContinuousRunId) {
+      throw new ContinuousDispatchError(
+        'CONCURRENT_RUN_ACTIVE',
+        `CONCURRENT_RUN_ACTIVE: WorkSession '${session.code}' has an active continuous dispatch (${activeContinuousRunId}). Expand it via mode="continuous" with runId or wait for it to finish.`,
+        { activeRunId: activeContinuousRunId },
+      );
+    }
+
     const allTasks = this.store.listSessionTasks('work_session', session.id);
     const nonProposalKeyed = allTasks.filter(
       (t) => Boolean(t.key) && t.taskKind !== 'proposal',
@@ -5981,6 +8422,556 @@ export class SessionTaskService {
           signal: sessionSignal,
           callbacks: wrappedCallbacks,
         });
+      },
+    });
+  }
+
+  private async dispatchContinuousWave(
+    sessionRef: string,
+    options: {
+      readonly taskRef?: string;
+      readonly taskKeys?: readonly string[];
+      readonly runId?: string;
+      readonly expectedGraphVersion?: string;
+      readonly concurrency?: number;
+      readonly maxTasksBudget?: number;
+      readonly permissionMode?: PermissionMode;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly stickyWorker?: boolean;
+      readonly callbacks?: TaskRunCallbacks;
+    },
+  ): Promise<TaskDispatchResult> {
+    if (!this.isContinuousDagEnabled()) {
+      throw new ContinuousDispatchError(
+        'CONTINUOUS_DISABLED',
+        'CONTINUOUS_DISABLED: Continuous DAG scheduling is disabled (ORC_EXP_CONTINUOUS_DAG=0). Use next_wave, batch, single, or all mode instead.',
+      );
+    }
+    if (!this.isDynamicBackfillEnabled()) {
+      throw new ContinuousDispatchError(
+        'CONTINUOUS_DISABLED',
+        'CONTINUOUS_DISABLED: Continuous DAG scheduling requires dynamic backfill (ORC_EXP_DYNAMIC_BACKFILL=0 disables continuous backfill).',
+      );
+    }
+    if (options.taskRef && options.taskRef.trim()) {
+      throw new ContinuousDispatchError(
+        'INVALID_CONTINUOUS_ARGS',
+        'INVALID_CONTINUOUS_ARGS: mode="continuous" cannot be combined with taskRef; pass explicit taskKeys instead.',
+      );
+    }
+
+    const expectedGraphVersion = options.expectedGraphVersion?.trim();
+    if (!expectedGraphVersion) {
+      throw new ContinuousDispatchError(
+        'INVALID_CONTINUOUS_ARGS',
+        'INVALID_CONTINUOUS_ARGS: mode="continuous" requires expectedGraphVersion from task_list.',
+      );
+    }
+
+    const rawTaskKeys = Array.from(
+      new Set((options.taskKeys ?? []).map((k) => k.trim()).filter(Boolean)),
+    );
+    if (rawTaskKeys.length === 0) {
+      throw new ContinuousDispatchError(
+        'INVALID_CONTINUOUS_ARGS',
+        'INVALID_CONTINUOUS_ARGS: mode="continuous" requires non-empty explicit taskKeys.',
+      );
+    }
+
+    let concurrency = DEFAULT_CONTINUOUS_CONCURRENCY;
+    if (options.concurrency !== undefined) {
+      if (
+        !Number.isInteger(options.concurrency) ||
+        options.concurrency < MIN_CONTINUOUS_CONCURRENCY ||
+        options.concurrency > MAX_CONTINUOUS_CONCURRENCY
+      ) {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: mode="continuous" concurrency must be an integer between ${MIN_CONTINUOUS_CONCURRENCY} and ${MAX_CONTINUOUS_CONCURRENCY}.`,
+        );
+      }
+      concurrency = options.concurrency;
+    }
+
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const domain = this.store.getDomainById(session.domainId);
+    if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
+
+    if (!this.isWorkSessionLeaseValidForThisInstance(session.id)) {
+      throw new ContinuousDispatchError(
+        'LEASE_LOST',
+        `LEASE_LOST: WorkSession '${session.code}' lease is held by another active process.`,
+      );
+    }
+
+    if (session.status === 'paused' || session.status === 'cancelled') {
+      throw new ContinuousDispatchError(
+        'INVALID_CONTINUOUS_ARGS',
+        `INVALID_CONTINUOUS_ARGS: WorkSession '${session.code}' is ${session.status} and cannot start or expand continuous dispatch.`,
+      );
+    }
+
+    const allTasks = this.store.listSessionTasks('work_session', session.id);
+    const currentGraphVersion = computeSessionTaskGraphVersion(allTasks);
+    if (expectedGraphVersion !== currentGraphVersion) {
+      throw new DynamicDagError(
+        'GRAPH_STALE',
+        `GRAPH_STALE: Task graph version mismatch (expected=${expectedGraphVersion}, current=${currentGraphVersion}). Re-read task_list before dispatching.`,
+        { expectedGraphVersion, currentGraphVersion },
+      );
+    }
+
+    const nonProposalKeyed = allTasks.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+    if (nonProposalKeyed.length > 0) {
+      const check = validateSessionTaskDag(
+        nonProposalKeyed.map((t) => ({ key: t.key!, dependsOn: t.dependsOn })),
+      );
+      if (!check.valid) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `INVALID_DAG: Invalid task DAG: ${check.errors.join('; ')}`,
+        );
+      }
+    }
+
+    const effectivePermissionMode = this.workSessions.resolvePermissionMode(
+      session.id,
+      options.permissionMode,
+    );
+
+    const resolvedTargets: SessionTask[] = [];
+    const seenIds = new Set<string>();
+    for (const ref of rawTaskKeys) {
+      const found = this.resolveTaskInSnapshot(allTasks, session.id, ref);
+      if (!found) {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Task '${ref}' not found in session '${session.code}'.`,
+        );
+      }
+      if (isPendingWorkerProposal(found) || found.taskKind === 'proposal') {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Task '${ref}' is an unadopted proposal. Call task_adopt_proposal first.`,
+        );
+      }
+      if (!found.key) {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Lightweight unkeyed task '${ref}' cannot enter continuous worker scheduling.`,
+        );
+      }
+      if (found.status === 'cancelled' || found.status === 'skipped') {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Cannot approve ${found.status} task '${found.key}'.`,
+        );
+      }
+      if (seenIds.has(found.id)) continue;
+      seenIds.add(found.id);
+      this.assertTaskPermissionForContinuous(session, found, effectivePermissionMode);
+      resolvedTargets.push(found);
+    }
+
+    const approvals = resolvedTargets.map((t) => buildContinuousTaskApprovalSnapshot(t, allTasks));
+
+    // Expansion path: attach approvals to an already-active continuous runId in the same WorkSession
+    const requestedRunId = options.runId?.trim();
+    if (requestedRunId) {
+      const meta = this.dispatchManager.getDispatchMeta(requestedRunId);
+      if (!meta) {
+        throw new ContinuousDispatchError(
+          'RUN_CLOSED',
+          `RUN_CLOSED: Continuous dispatch run '${requestedRunId}' is not active or has already ended.`,
+          { runId: requestedRunId, currentGraphVersion },
+        );
+      }
+      if (meta.workSessionId !== session.id) {
+        throw new ContinuousDispatchError(
+          'CROSS_SESSION_RUN',
+          `CROSS_SESSION_RUN: Dispatch run '${requestedRunId}' does not belong to WorkSession '${session.code}'.`,
+          { runId: requestedRunId, currentGraphVersion },
+        );
+      }
+      if (
+        meta.mode !== 'continuous' ||
+        meta.status !== 'running' ||
+        meta.stopDispatchingReason !== undefined
+      ) {
+        const reason = meta.stopReason ?? meta.stopDispatchingReason;
+        throw new ContinuousDispatchError(
+          'RUN_CLOSED',
+          `RUN_CLOSED: Dispatch run '${requestedRunId}' has already ended or stopped accepting new work${reason ? ` (stopReason=${reason})` : ''}.`,
+          { runId: requestedRunId, currentGraphVersion },
+        );
+      }
+      if (
+        options.concurrency !== undefined &&
+        meta.concurrency !== undefined &&
+        options.concurrency > meta.concurrency
+      ) {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Cannot raise concurrency from ${meta.concurrency} to ${options.concurrency} on an active continuous run.`,
+          { runId: requestedRunId, currentGraphVersion },
+        );
+      }
+      if (
+        options.permissionMode !== undefined &&
+        meta.permissionMode !== undefined &&
+        this.permissionStrictnessRank(options.permissionMode) >
+          this.permissionStrictnessRank(meta.permissionMode as PermissionMode)
+      ) {
+        throw new ContinuousDispatchError(
+          'INVALID_CONTINUOUS_ARGS',
+          `INVALID_CONTINUOUS_ARGS: Cannot loosen permissionMode from '${meta.permissionMode}' to '${options.permissionMode}' on an active continuous run.`,
+          { runId: requestedRunId, currentGraphVersion },
+        );
+      }
+      return this.dispatchManager.authorizeContinuousRun(
+        session.id,
+        session.code,
+        requestedRunId,
+        approvals,
+        currentGraphVersion,
+      );
+    }
+
+    // New continuous run path: forbid concurrent active single tasks / dispatches on this session
+    const activeRunIds = this.dispatchManager.getRunningDispatchIds(session.id);
+    if (activeRunIds.length > 0) {
+      throw new ContinuousDispatchError(
+        'CONCURRENT_RUN_ACTIVE',
+        `CONCURRENT_RUN_ACTIVE: WorkSession '${session.code}' already has an active dispatch (${activeRunIds[0]}).`,
+        { activeRunId: activeRunIds[0]!, currentGraphVersion },
+      );
+    }
+    const activeWorkerTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+    if (activeWorkerTaskIds.size > 0) {
+      throw new ContinuousDispatchError(
+        'CONCURRENT_RUN_ACTIVE',
+        `CONCURRENT_RUN_ACTIVE: WorkSession '${session.code}' already has active task execution(s) in flight.`,
+        { currentGraphVersion },
+      );
+    }
+
+    const effectiveStickyWorker = options.stickyWorker ?? true;
+
+    return this.dispatchManager.startContinuousDispatch({
+      workSessionId: session.id,
+      sessionCode: session.code,
+      concurrency,
+      permissionMode: effectivePermissionMode,
+      ...(options.maxTasksBudget !== undefined ? { maxTasksBudget: options.maxTasksBudget } : {}),
+      initialGraphVersion: currentGraphVersion,
+      initialApprovals: approvals,
+      inspectState: () => {
+        const liveWs = this.store.getWorkSessionById(session.id);
+        const freshTasks = this.store.listSessionTasks('work_session', session.id);
+        const leaseValid = this.isWorkSessionLeaseValidForThisInstance(session.id);
+        const status = liveWs?.status ?? 'cancelled';
+        const pauseReason =
+          status === 'paused' ? this.getLatestPauseReason(session.id) : undefined;
+        return {
+          sessionStatus: status,
+          leaseValid,
+          allTasks: freshTasks,
+          graphVersion: computeSessionTaskGraphVersion(freshTasks),
+          ...(pauseReason ? { pauseReason } : {}),
+        };
+      },
+      classifyTask: (task) => classifyTaskForDynamicBackfill(task),
+      hasConflict: (candidate, activeProfiles) =>
+        hasConcurrencyConflictWithActive(candidate, activeProfiles),
+      claimTaskInStore: (task, approval, expectedGv, _runId): ContinuousClaimTaskResult => {
+        return this.runGraphWriteTransaction<ContinuousClaimTaskResult>(() => {
+          if (!this.isWorkSessionLeaseValidForThisInstance(session.id)) {
+            return { claimed: false, reason: 'lease_lost' };
+          }
+          const liveWs = this.store.getWorkSessionById(session.id);
+          if (!liveWs || liveWs.status === 'paused' || liveWs.status === 'cancelled') {
+            const reason = liveWs ? this.getLatestPauseReason(liveWs.id) : undefined;
+            return {
+              claimed: false,
+              reason: 'session_paused',
+              ...(reason ? { detail: reason } : {}),
+            };
+          }
+          const freshAll = this.store.listSessionTasks('work_session', session.id);
+          const freshGv = computeSessionTaskGraphVersion(freshAll);
+          if (expectedGv && freshGv !== expectedGv) {
+            return { claimed: false, reason: 'snapshot_stale' };
+          }
+          const freshTask = freshAll.find((t) => t.id === task.id);
+          if (!freshTask || freshTask.status !== 'pending') {
+            return { claimed: false, reason: 'already_started' };
+          }
+          if (!isApprovalSnapshotStillValid(approval, freshTask, freshAll)) {
+            return { claimed: false, reason: 'snapshot_stale' };
+          }
+          const freshKeyed = freshAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+          if (
+            !isSessionTaskReady(freshTask, freshKeyed) ||
+            isSessionTaskBlockedByFailure(freshTask, freshKeyed)
+          ) {
+            return { claimed: false, reason: 'not_ready' };
+          }
+
+          // Re-verify tighten-only permission policy against live WorkSession before claiming
+          const liveResolvedPerm = this.workSessions.resolvePermissionMode(
+            liveWs.id,
+            effectivePermissionMode,
+          );
+          const tightenedPerm: PermissionMode =
+            this.permissionStrictnessRank(liveResolvedPerm) <=
+            this.permissionStrictnessRank(effectivePermissionMode)
+              ? liveResolvedPerm
+              : effectivePermissionMode;
+          try {
+            this.assertTaskPermissionForContinuous(liveWs, freshTask, tightenedPerm);
+          } catch (err) {
+            return {
+              claimed: false,
+              reason: 'permission_denied',
+              detail: err instanceof Error ? err.message : String(err),
+            };
+          }
+
+          const effectiveRoleId: SpecialistRoleId | undefined =
+            freshTask.roleId ??
+            (!freshTask.binding
+              ? inferDefaultSpecialistRole({
+                  title: freshTask.title,
+                  objective: freshTask.objective,
+                  ...(freshTask.taskKind ? { taskKind: freshTask.taskKind } : {}),
+                  ...(freshTask.stepId ? { stepId: freshTask.stepId } : {}),
+                })
+              : undefined);
+          const roleResolution =
+            effectiveRoleId && this.roles
+              ? this.roles.resolveRoleExecution(effectiveRoleId, {
+                  domain,
+                  callerPermissionMode: tightenedPerm,
+                  ...(options.reasoningEffort
+                    ? { callerReasoningEffort: options.reasoningEffort }
+                    : {}),
+                  ...(freshTask.binding ? { overrideBinding: freshTask.binding } : {}),
+                })
+              : undefined;
+          const resolvedBinding =
+            roleResolution ??
+            this.agents.resolveBinding({
+              domain,
+              ...(freshTask.binding ? { subtaskBinding: freshTask.binding } : {}),
+              permissionModeOverride: tightenedPerm,
+            });
+
+          const ensured = this.ensureWorkerSession(liveWs, freshTask, {
+            ...(effectiveRoleId ? { effectiveRoleId } : {}),
+            binding: resolvedBinding.binding,
+            allTasks: freshAll,
+            stickyWorker: effectiveStickyWorker,
+          });
+          const priorAttempts = ensured.task.attempts;
+          const startedTask = this.store.updateSessionTask(ensured.task.id, {
+            status: 'in_progress',
+            attempts: priorAttempts + 1,
+            error: null,
+            startedAt: new Date().toISOString(),
+            finishedAt: null,
+            ...(!ensured.task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          });
+
+          return {
+            claimed: true,
+            task: startedTask,
+            priorAttempts,
+            attemptNumber: startedTask.attempts,
+            reusedFromKeys: ensured.reusedFromKeys,
+            ...(ensured.contextReuseDecision
+              ? { contextReuseDecision: ensured.contextReuseDecision }
+              : {}),
+          };
+        });
+      },
+      executeClaimedTask: async ({
+        runId,
+        task,
+        priorAttempts,
+        reusedFromKeys,
+        contextReuseDecision,
+        signal,
+        onApprovalYield,
+        onApprovalResume,
+      }) => {
+        const startedAtMs = Date.now();
+        const taskKey = task.key ?? task.id;
+
+        try {
+          const val = await this.runTask(session.id, taskKey, {
+            permissionMode: effectivePermissionMode,
+            enforceRetryLimit: true,
+            maxRetries: MAX_TASK_RETRIES,
+            ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+            stickyWorker: effectiveStickyWorker,
+            signal,
+            ...(options.callbacks ? { callbacks: options.callbacks } : {}),
+            onApprovalYield,
+            onApprovalResume,
+            preClaimed: {
+              startedTask: task,
+              priorAttempts,
+              reusedFromKeys,
+              ...(contextReuseDecision
+                ? { contextReuseDecision: contextReuseDecision as ContextReuseDecision }
+                : {}),
+              runId,
+            },
+          });
+
+          const fresh = this.store.getSessionTaskById(task.id) ?? val.task;
+          const durationMs =
+            fresh.startedAt && fresh.finishedAt
+              ? Math.max(0, Date.parse(fresh.finishedAt) - Date.parse(fresh.startedAt))
+              : Math.max(0, Date.now() - startedAtMs);
+          const rawOutput = val.rawOutput?.trim();
+          const outputExcerpt =
+            rawOutput && rawOutput.length > 0
+              ? rawOutput.length <= 2400
+                ? rawOutput
+                : `${rawOutput.slice(0, 2397).trimEnd()}...`
+              : undefined;
+          const taskTokenUsage = this.store.getSessionTaskTokenUsage(fresh.id);
+          const leaseLost = !this.isWorkSessionLeaseValidForThisInstance(session.id);
+
+          return {
+            outcome: leaseLost ? 'cancelled' : 'done',
+            ...(leaseLost ? { leaseLost: true } : {}),
+            report: {
+              id: fresh.id,
+              ...(fresh.key ? { key: fresh.key } : {}),
+              title: fresh.title,
+              status: fresh.status,
+              ...(fresh.stepId ? { stepId: fresh.stepId } : {}),
+              ...(fresh.origin ? { origin: fresh.origin } : {}),
+              ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
+              ...(val.effectiveRoleId ? { effectiveRoleId: val.effectiveRoleId } : {}),
+              agentRef: val.agentRef,
+              bindingLabel: val.bindingLabel,
+              attempts: fresh.attempts,
+              maxAttempts: MAX_TASK_ATTEMPTS,
+              remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts),
+              ...(fresh.summary ? { summary: fresh.summary } : {}),
+              ...(outputExcerpt ? { outputExcerpt } : {}),
+              artifacts: sanitizeArtifacts(fresh.artifacts),
+              ...(val.preflightWarnings && val.preflightWarnings.length > 0
+                ? { preflightWarnings: val.preflightWarnings }
+                : {}),
+              ...(val.prematureProgressWarning
+                ? { prematureProgressWarning: val.prematureProgressWarning }
+                : {}),
+              durationMs,
+              ...(taskTokenUsage.totalTokens > 0 ? { tokenUsage: taskTokenUsage } : {}),
+            },
+          };
+        } catch (err) {
+          const fresh = this.store.getSessionTaskById(task.id) ?? task;
+          const durationMs = Math.max(0, Date.now() - startedAtMs);
+          if (isAbortError(err, signal)) {
+            return { outcome: 'cancelled' };
+          }
+          const exhausted = err instanceof TaskRetryExhaustedError;
+          const sessionPaused =
+            (exhausted && err.sessionPaused) ||
+            this.store.getWorkSessionById(session.id)?.status === 'paused';
+          const pauseReason = exhausted
+            ? err.pauseReason
+            : sessionPaused
+              ? this.getLatestPauseReason(session.id)
+              : undefined;
+          const leaseLost = !this.isWorkSessionLeaseValidForThisInstance(session.id);
+
+          return {
+            outcome: 'failed',
+            ...(sessionPaused ? { sessionPaused: true } : {}),
+            ...(pauseReason ? { pauseReason } : {}),
+            ...(leaseLost ? { leaseLost: true } : {}),
+            report: {
+              id: fresh.id,
+              ...(fresh.key ? { key: fresh.key } : {}),
+              title: fresh.title,
+              status: fresh.status,
+              ...(fresh.stepId ? { stepId: fresh.stepId } : {}),
+              ...(fresh.origin ? { origin: fresh.origin } : {}),
+              ...(fresh.roleId ? { roleId: fresh.roleId } : {}),
+              attempts: fresh.attempts,
+              maxAttempts: MAX_TASK_ATTEMPTS,
+              remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - fresh.attempts),
+              ...(exhausted ? { retryBudgetExhausted: true } : {}),
+              artifacts: sanitizeArtifacts(fresh.artifacts),
+              error: fresh.error ?? (err instanceof Error ? err.message : String(err)),
+              durationMs,
+            },
+          };
+        }
+      },
+      buildWaveResult: ({ executed, failedKeys, stopReason, sessionPaused, pauseReason }) => {
+        const latestAll = this.store.listSessionTasks('work_session', session.id);
+        const latestKeyed = latestAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+        const blockedKeys = latestKeyed
+          .filter((t) => t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed))
+          .map((t) => t.key!);
+        const nextRunnableKeys = sessionPaused
+          ? []
+          : getRunnableSessionTasks(latestKeyed)
+              .filter((t) => !isSessionTaskBlockedByFailure(t, latestKeyed))
+              .map((t) => t.key!);
+        const remainingTasks: TaskWaveRemainingTaskSummary[] = latestKeyed
+          .filter(
+            (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
+          )
+          .map((t) => {
+            const pendingApproval =
+              t.status === 'waiting_approval' ? this.getPendingApprovalForTask(t.id) : undefined;
+            return {
+              id: t.id,
+              key: t.key!,
+              title: t.title,
+              status: t.status,
+              ...(t.roleId ? { roleId: t.roleId } : {}),
+              dependsOn: t.dependsOn,
+              blockedByFailure:
+                t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
+              ...(pendingApproval ? { pendingApproval } : {}),
+            };
+          });
+        const pendingProposals: TaskWaveProposalSummary[] = latestAll
+          .filter((t) => isPendingWorkerProposal(t))
+          .map((p) => ({
+            id: p.id,
+            title: p.title,
+            objective: p.objective,
+            ...(p.stepId ? { stepId: p.stepId } : {}),
+            ...(p.proposedByTaskId ? { proposedByTaskId: p.proposedByTaskId } : {}),
+            ...(p.note ? { note: p.note } : {}),
+          }));
+        const allDone =
+          latestKeyed.length > 0 && remainingTasks.length === 0 && pendingProposals.length === 0;
+        return {
+          mode: 'batch',
+          executed: [...executed],
+          failedKeys: [...failedKeys],
+          blockedKeys,
+          ...(sessionPaused ? { sessionPaused: true } : {}),
+          ...(pauseReason ? { pauseReason } : {}),
+          pendingProposals,
+          nextRunnableKeys,
+          remainingTasks,
+          remainingCount: remainingTasks.length,
+          allDone,
+          adaptationGuidance: `Continuous dispatch settled (stopReason=${stopReason}).`,
+          dynamicBackfillUsed: true,
+        };
       },
     });
   }
@@ -6296,6 +9287,15 @@ export class SessionTaskService {
       ...(sessionPaused ? { sessionPaused: true } : {}),
       ...(pauseReason ? { pauseReason } : {}),
       ...(pendingProposals.length > 0 ? { pendingProposals } : {}),
+      ...(result.graphVersion ? { graphVersion: result.graphVersion } : {}),
+      ...(result.approvedKeys ? { approvedKeys: result.approvedKeys } : {}),
+      ...(result.awaitingAuthorizationKeys
+        ? { awaitingAuthorizationKeys: result.awaitingAuthorizationKeys }
+        : {}),
+      ...(result.stopReason ? { stopReason: result.stopReason } : {}),
+      ...(result.blockedReasons && result.blockedReasons.length > 0
+        ? { blockedReasons: result.blockedReasons }
+        : {}),
       ...(result.hint ? { hint: result.hint } : {}),
     };
   }
@@ -6386,6 +9386,7 @@ export class SessionTaskService {
       timedOut: false,
       snapshotMissing: true,
       authoritativeFallback: true,
+      graphVersion: computeSessionTaskGraphVersion(allTasks),
       ...(runningKeys.length > 0 ? { runningKeys } : {}),
       failedKeys,
       blockedKeys,
@@ -6988,6 +9989,14 @@ export class SessionTaskService {
     }
 
     const session = this.workSessions.getWorkSession(sessionRef);
+    const activeContinuousRunId = this.dispatchManager.getActiveContinuousRunId(session.id);
+    if (activeContinuousRunId) {
+      throw new ContinuousDispatchError(
+        'CONCURRENT_RUN_ACTIVE',
+        `CONCURRENT_RUN_ACTIVE: Cannot dispatch retry while continuous run '${activeContinuousRunId}' is active on WorkSession '${session.code}'.`,
+        { activeRunId: activeContinuousRunId },
+      );
+    }
     const domain = this.store.getDomainById(session.domainId);
     if (!domain) throw new Error(`Domain '${session.domainId}' not found`);
 
@@ -7361,6 +10370,14 @@ export class SessionTaskService {
     readonly partialRerunResult?: PartialRerunExecutionResult;
   }> {
     const session = this.workSessions.getWorkSession(sessionRef);
+    const activeContinuousRunId = this.dispatchManager.getActiveContinuousRunId(session.id);
+    if (activeContinuousRunId) {
+      throw new ContinuousDispatchError(
+        'CONCURRENT_RUN_ACTIVE',
+        `CONCURRENT_RUN_ACTIVE: Cannot retry task while continuous run '${activeContinuousRunId}' is active on WorkSession '${session.code}'.`,
+        { activeRunId: activeContinuousRunId },
+      );
+    }
     const task = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
 
@@ -7588,18 +10605,65 @@ export class SessionTaskService {
     }
   }
 
-  completeTask(sessionRef: string, taskRef: string, summary?: string): SessionTask {
+  completeTask(
+    sessionRef: string,
+    taskRef: string,
+    summary?: string,
+    options?: { readonly expectedGraphVersion?: string },
+  ): SessionTask {
     const session = this.workSessions.getWorkSession(sessionRef);
-    const task = this.resolveScopedTask('work_session', session.id, taskRef);
-    if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
-    const updated = this.store.updateSessionTask(task.id, {
-      status: 'done',
-      ...(summary?.trim() ? { summary: summary.trim() } : {}),
-      error: null,
-      finishedAt: new Date().toISOString(),
+    const committed = this.runGraphWriteTransaction(() => {
+      this.assertWorkSessionWriteAccessInTx('work_session', session.id);
+      const currentTasks = this.store.listSessionTasks('work_session', session.id);
+      this.assertExpectedGraphVersionInTx(currentTasks, options?.expectedGraphVersion);
+      const task = this.resolveTaskInSnapshot(currentTasks, session.id, taskRef);
+      if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
+      const claimedTaskIds = this.getClaimedTaskIdsForScope('work_session', session.id);
+      if (isPendingWorkerProposal(task) || task.taskKind === 'proposal') {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot complete unadopted proposal '${task.key ?? task.id}' directly; adopt or reject it first.`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      if (
+        task.status === 'in_progress' ||
+        isTaskWaitingUserApproval(task) ||
+        claimedTaskIds.has(task.id)
+      ) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot complete active or claimed task '${task.key ?? task.id}' (status=${task.status}) while worker execution is in flight.`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      if (task.status === 'failed') {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `PROTECTED_TASK: Cannot mark failed task '${task.key ?? task.id}' as done directly via completeTask (use task_retry, task_insert remediation, or task_skip).`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      const updated = this.store.updateSessionTask(task.id, {
+        status: 'done',
+        ...(summary?.trim() ? { summary: summary.trim() } : {}),
+        error: null,
+        finishedAt: new Date().toISOString(),
+      });
+      const persistedTasks = this.store.listSessionTasks('work_session', session.id);
+      return {
+        updated,
+        persistedTasks,
+        graphVersion: computeSessionTaskGraphVersion(persistedTasks),
+      };
     });
     this.emitTasksChanged('work_session', session.id);
-    return updated;
+    this.dispatchManager.onGraphCommittedForSession(
+      session.id,
+      committed.graphVersion,
+      committed.persistedTasks,
+    );
+    return committed.updated;
   }
 
   pauseSession(sessionRef: string, reason?: string): WorkSession {
@@ -7608,6 +10672,7 @@ export class SessionTaskService {
       reason: reason?.trim() || 'Paused by user',
       actor: 'user',
     }).session;
+    this.dispatchManager.notifySessionPaused(session.id, reason?.trim() || 'Paused by user');
     this.clearYieldWait(session.id);
     if (this.checkpoints) {
       const latest = this.store.getLatestSessionCheckpoint(session.id);

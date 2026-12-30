@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { isSessionTaskBlockedByFailure } from '../domain/dag.js';
+import { DynamicDagError, isSessionTaskBlockedByFailure } from '../domain/dag.js';
 import { isPendingWorkerProposal } from '../domain/session-task-tree.js';
 import {
   normalizeSessionTaskKind,
@@ -14,6 +14,7 @@ import {
   type SpecialistRoleId,
 } from '../domain/types.js';
 import {
+  ContinuousDispatchError,
   formatSessionTaskTreeLines,
   MAX_TASK_ATTEMPTS,
   MAX_TASK_RETRIES,
@@ -60,6 +61,9 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     description: 'Replace/initialize hierarchical keyed Task DAG for this session.',
     paramDescriptions: {
       sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
       tasks: 'Task nodes [{ key, title, objective, acceptance?, dependsOn?, roleId?, reuseWorkerFromTaskKey? }]',
       replace: null,
       compact: 'Compact JSON',
@@ -69,6 +73,9 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     description: 'Create or update a single task (objective/role/deps/status/reuseWorkerFromTaskKey).',
     paramDescriptions: {
       sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
       id: null,
       key: null,
       parentId: null,
@@ -90,12 +97,22 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
   },
   task_remove: {
     description: 'Remove a pending/unneeded task.',
-    paramDescriptions: { sessionRef: 'Session code/id', taskRef: 'Task key/id', compact: 'Compact JSON' },
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
+      taskRef: 'Task key/id',
+      compact: 'Compact JSON',
+    },
   },
   task_assign_worker: {
     description: 'Assign a specialist roleId to a task (strictly uses role configured model).',
     paramDescriptions: {
       sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
       taskRef: 'Task key/id',
       roleId: null,
       bindingSpec: null,
@@ -116,6 +133,9 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     description: 'Rebuild remaining unfinished tasks while preserving completed tasks.',
     paramDescriptions: {
       sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
       tasks: 'Replacement unfinished tasks',
       reason: null,
       compact: 'Compact JSON',
@@ -125,6 +145,9 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     description: 'Splice a new or remediation task into the DAG.',
     paramDescriptions: {
       sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
       key: null,
       title: null,
       objective: null,
@@ -145,6 +168,9 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     description: 'Split a pending task into multiple subtasks.',
     paramDescriptions: {
       sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
       taskRef: 'Task key/id',
       subtasks: 'Replacement subtasks',
       compact: 'Compact JSON',
@@ -152,12 +178,23 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
   },
   task_skip: {
     description: 'Mark an unneeded task skipped.',
-    paramDescriptions: { sessionRef: 'Session code/id', taskRef: 'Task key/id', reason: null, compact: 'Compact JSON' },
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
+      taskRef: 'Task key/id',
+      reason: null,
+      compact: 'Compact JSON',
+    },
   },
   task_adopt_proposal: {
     description: 'Adopt or reject a worker-proposed follow-up task.',
     paramDescriptions: {
       sessionRef: 'Session code/id',
+      expectedGraphVersion: null,
+      authorizeForRunId: null,
+      approveKeys: null,
       proposalId: null,
       decision: null,
       key: null,
@@ -186,27 +223,29 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     },
   },
   task_dispatch: {
-    description: 'Start a task wave asynchronously; wait with task_wait(runId).',
+    description: 'Dispatch async task wave or continuous run; wait with task_wait(runId).',
     paramDescriptions: {
       sessionRef: 'Session code/id',
       mode: null,
-      taskRef: 'Task key/id (for single)',
-      taskKeys: 'Task keys (for batch)',
+      runId: null,
+      expectedGraphVersion: null,
+      taskRef: 'Task key/id',
+      taskKeys: 'Task keys',
       concurrency: null,
       stickyWorker: null,
       dynamicBackfill: null,
-      compact: 'Compact JSON',
+      compact: null,
     },
   },
   task_wait: {
-    description: 'Wait for dispatched task wave(s) to settle or make progress.',
+    description: 'Wait for dispatched tasks and return progress/stopReason.',
     paramDescriptions: {
       sessionRef: 'Session code/id',
       runId: 'Dispatch runId',
-      maxWaitMs: 'Timeout ms (default 120000)',
-      waitFor: '"all" or "any"',
-      yieldToRunner: 'Yield turn to runner until settled',
-      compact: 'Compact JSON',
+      maxWaitMs: 'Timeout ms',
+      waitFor: '"all"|"any"',
+      yieldToRunner: 'Yield turn until settled',
+      compact: null,
     },
   },
   task_retry: {
@@ -241,6 +280,81 @@ export const DEFAULT_TASK_RUN_MAX_WAIT_MS = 120_000;
 const TASK_LIST_SUMMARY_DEFAULT_LIMIT = 50;
 const TASK_LIST_MAX_LIMIT = 200;
 const TASK_LIST_SUMMARY_ERROR_MAX_CHARS = 160;
+
+function formatGraphToolError(err: unknown): string {
+  if (err instanceof DynamicDagError) {
+    return JSON.stringify({
+      ok: false,
+      code: err.code,
+      error: err.message,
+      ...(err.currentGraphVersion !== undefined
+        ? { currentGraphVersion: err.currentGraphVersion }
+        : {}),
+      ...(err.expectedGraphVersion !== undefined
+        ? { expectedGraphVersion: err.expectedGraphVersion }
+        : {}),
+      ...(err.conflictKeys && err.conflictKeys.length > 0
+        ? { conflictKeys: err.conflictKeys }
+        : {}),
+    });
+  }
+  if (err instanceof ContinuousDispatchError) {
+    return JSON.stringify({
+      ok: false,
+      code: err.code,
+      error: err.message,
+      ...(err.activeRunId !== undefined ? { activeRunId: err.activeRunId } : {}),
+      ...(err.runId !== undefined ? { runId: err.runId } : {}),
+      ...(err.currentGraphVersion !== undefined
+        ? { currentGraphVersion: err.currentGraphVersion }
+        : {}),
+    });
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+function parseExpectedGraphVersion(args: Record<string, unknown>): string | undefined {
+  return typeof args['expectedGraphVersion'] === 'string'
+    ? args['expectedGraphVersion']
+    : undefined;
+}
+
+function parseAuthorizationArgs(
+  args: Record<string, unknown>,
+  ctx: AgentPluginContext,
+  scope: { readonly scopeType: SessionTaskScopeType; readonly scopeId: string },
+): {
+  readonly authorizeForRunId?: string;
+  readonly approveKeys?: readonly string[];
+} {
+  const hasRunId = args['authorizeForRunId'] !== undefined;
+  const hasApproveKeys = args['approveKeys'] !== undefined;
+  if (!hasRunId && !hasApproveKeys) return {};
+
+  const callerWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+  if (ctx.mode !== 'work_session') {
+    throw new ContinuousDispatchError(
+      'CROSS_SESSION_RUN',
+      `CROSS_SESSION_RUN: Only the active WorkSession orchestrator may authorize continuous runs (mode=${ctx.mode}).`,
+    );
+  }
+  if (callerWsId && scope.scopeId !== callerWsId) {
+    throw new ContinuousDispatchError(
+      'CROSS_SESSION_RUN',
+      `CROSS_SESSION_RUN: Cross-session continuous authorization is disallowed (target='${scope.scopeId}', caller='${callerWsId}').`,
+    );
+  }
+
+  const authorizeForRunId =
+    typeof args['authorizeForRunId'] === 'string' ? args['authorizeForRunId'] : undefined;
+  const approveKeys = Array.isArray(args['approveKeys'])
+    ? args['approveKeys'].filter((k): k is string => typeof k === 'string')
+    : undefined;
+  return {
+    ...(hasRunId ? { authorizeForRunId: authorizeForRunId ?? '' } : {}),
+    ...(hasApproveKeys ? { approveKeys: approveKeys ?? [] } : {}),
+  };
+}
 
 function computeTaskListVersion(tasks: readonly SessionTask[]): string {
   const hash = crypto.createHash('sha256');
@@ -614,6 +728,7 @@ export function createSessionTasksPlugin(
                     scopeType: tree.scopeType,
                     scopeId: tree.scopeId,
                     listVersion,
+                    graphVersion: tree.graphVersion,
                     pendingProposalsCount,
                     task: {
                       ...found,
@@ -645,6 +760,7 @@ export function createSessionTasksPlugin(
                         scopeId: tree.scopeId,
                         summary: tree.summary,
                         listVersion,
+                        graphVersion: tree.graphVersion,
                         staleCursor: true,
                         refreshHint:
                           'Invalid pagination cursor. Re-query task_list({ view: "summary" }) without cursor to refresh.',
@@ -662,6 +778,7 @@ export function createSessionTasksPlugin(
                         scopeId: tree.scopeId,
                         summary: tree.summary,
                         listVersion,
+                        graphVersion: tree.graphVersion,
                         staleCursor: true,
                         expectedListVersion: decoded.version,
                         refreshHint:
@@ -687,6 +804,7 @@ export function createSessionTasksPlugin(
                     scopeId: tree.scopeId,
                     summary: tree.summary,
                     listVersion,
+                    graphVersion: tree.graphVersion,
                     pendingProposalsCount,
                     hasMore,
                     ...(nextCursor ? { nextCursor } : {}),
@@ -723,6 +841,7 @@ export function createSessionTasksPlugin(
                           scopeId: tree.scopeId,
                           summary: tree.summary,
                           listVersion,
+                          graphVersion: tree.graphVersion,
                           staleCursor: true,
                           ...(decoded.valid ? { expectedListVersion: decoded.version } : {}),
                           refreshHint:
@@ -752,6 +871,7 @@ export function createSessionTasksPlugin(
                       summary: tree.summary,
                       ...(sessionTokenUsage ? { sessionTokenUsage } : {}),
                       listVersion,
+                      graphVersion: tree.graphVersion,
                       hasMore,
                       ...(nextCursor ? { nextCursor } : {}),
                       formatted: formatSessionTaskTreeLines(tree.roots, { showIds: true }),
@@ -770,6 +890,7 @@ export function createSessionTasksPlugin(
                     scopeType: tree.scopeType,
                     scopeId: tree.scopeId,
                     summary: tree.summary,
+                    graphVersion: tree.graphVersion,
                     ...(sessionTokenUsage ? { sessionTokenUsage } : {}),
                     formatted: formatSessionTaskTreeLines(tree.roots, { showIds: true }),
                     tasks: tasksWithUsage,
@@ -855,75 +976,101 @@ export function createSessionTasksPlugin(
             name: 'task_set_tree',
           description:
             'Initialize or replace the hierarchical task tree (up to 8 levels deep) for the current or specified WorkSession. Assign a specialist roleId ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper") to each executable task. To dynamically adjust remaining tasks after some tasks are already done, prefer `task_replan` / `task_insert` / `task_split` / `task_upsert` / `task_skip`.',
-          parameters: {
-            type: 'object',
-            properties: {
-              sessionRef: { type: 'string', description: 'Optional WorkSession code/id' },
-              replaceCompleted: {
-                type: 'boolean',
-                description:
-                  'Set true only if you intentionally want to overwrite already-completed tasks (default false; use task_replan instead to preserve completed work)',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string', description: 'Optional WorkSession code/id' },
+                expectedGraphVersion: {
+                  type: 'string',
+                  description:
+                    'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+                },
+                authorizeForRunId: {
+                  type: 'string',
+                  description:
+                    'Optional active continuous runId in this WorkSession to authorize immediately after commit (must pair with approveKeys).',
+                },
+                approveKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Explicit post-mutation task keys to approve for authorizeForRunId.',
+                },
+                replaceCompleted: {
+                  type: 'boolean',
+                  description:
+                    'Set true only if you intentionally want to overwrite already-completed tasks (default false; use task_replan instead to preserve completed work)',
+                },
+                compact: {
+                  type: 'boolean',
+                  description:
+                    'When true, return compact changed fields, validation result, and next step instead of verbose formatted tree.',
+                },
+                tasks: {
+                  type: 'array',
+                  description:
+                    'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), reuseWorkerFromTaskKey?, status?, note?, children? }',
+                },
               },
-              compact: {
-                type: 'boolean',
-                description:
-                  'When true, return compact changed fields, validation result, and next step instead of verbose formatted tree.',
-              },
-              tasks: {
-                type: 'array',
-                description:
-                  'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), reuseWorkerFromTaskKey?, status?, note?, children? }',
-              },
+              required: ['tasks'],
             },
-            required: ['tasks'],
-          },
-          execute(args) {
-            try {
-              const scope = resolveScope(ctx, workSessions, args);
-              if (scope.scopeType === 'work_session' && args['replaceCompleted'] !== true) {
-                const existing = sessionTasks.getTree(scope.scopeType, scope.scopeId).flat;
-                const doneTasks = existing.filter((t) => t.status === 'done');
-                if (doneTasks.length > 0) {
-                  const doneKeys = doneTasks.map((t) => t.key ?? t.id).join(', ');
+            execute(args) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                const expectedGraphVersion = parseExpectedGraphVersion(args);
+                const replaceCompleted = args['replaceCompleted'] === true;
+                if (scope.scopeType === 'work_session' && !replaceCompleted) {
+                  const existing = sessionTasks.getTree(scope.scopeType, scope.scopeId).flat;
+                  const doneTasks = existing.filter((t) => t.status === 'done');
+                  if (doneTasks.length > 0) {
+                    const doneKeys = doneTasks.map((t) => t.key ?? t.id).join(', ');
+                    return {
+                      content: `Session already has ${doneTasks.length} completed task(s) (${doneKeys}). Use task_replan to rebuild remaining tasks while preserving completed work, or task_insert / task_split / task_upsert / task_skip for targeted adjustments (pass replaceCompleted: true only to overwrite the entire tree).`,
+                      isError: true,
+                    };
+                  }
+                }
+                const nodes = parseTreeNodes(args['tasks']);
+                const auth = parseAuthorizationArgs(args, ctx, scope);
+                const tree = sessionTasks.setTree(scope.scopeType, scope.scopeId, nodes, {
+                  ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                  ...(replaceCompleted ? { forceReset: true } : {}),
+                  forbidStatusForgery: true,
+                  ...auth,
+                });
+                notify(scope.scopeType, scope.scopeId);
+                if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
                   return {
-                    content: `Session already has ${doneTasks.length} completed task(s) (${doneKeys}). Use task_replan to rebuild remaining tasks while preserving completed work, or task_insert / task_split / task_upsert / task_skip for targeted adjustments (pass replaceCompleted: true only to overwrite the entire tree).`,
-                    isError: true,
+                    content: JSON.stringify({
+                      ok: true,
+                      changed: ['tasks'],
+                      taskCount: tree.flat.length,
+                      keys: tree.flat.map((t) => t.key ?? t.id),
+                      summary: tree.summary,
+                      listVersion: computeTaskListVersion(tree.flat),
+                      graphVersion: tree.graphVersion,
+                      validation: { valid: true },
+                      nextStep: 'Dispatch ready tasks with task_dispatch({ mode: "next_wave" }).',
+                    }),
+                    isError: false,
                   };
                 }
-              }
-              const nodes = parseTreeNodes(args['tasks']);
-              const tree = sessionTasks.setTree(scope.scopeType, scope.scopeId, nodes);
-              notify(scope.scopeType, scope.scopeId);
-              if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
                 return {
-                  content: JSON.stringify({
-                    ok: true,
-                    changed: ['tasks'],
-                    taskCount: tree.flat.length,
-                    keys: tree.flat.map((t) => t.key ?? t.id),
-                    summary: tree.summary,
-                    listVersion: computeTaskListVersion(tree.flat),
-                    validation: { valid: true },
-                    nextStep: 'Dispatch ready tasks with task_dispatch({ mode: "next_wave" }).',
-                  }),
+                  content: JSON.stringify(
+                    {
+                      summary: tree.summary,
+                      graphVersion: tree.graphVersion,
+                      formatted: formatSessionTaskTreeLines(tree.roots, { showIds: true }),
+                    },
+                    null,
+                    2,
+                  ),
                   isError: false,
                 };
+              } catch (err) {
+                return { content: formatGraphToolError(err), isError: true };
               }
-              return {
-                content: JSON.stringify(
-                  {
-                    summary: tree.summary,
-                    formatted: formatSessionTaskTreeLines(tree.roots, { showIds: true }),
-                  },
-                  null,
-                  2,
-                ),
-                isError: false,
-              };
-            } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
-            }
-          },
+            },
         },
         {
           pluginId: 'session-tasks',
@@ -935,6 +1082,21 @@ export function createSessionTasksPlugin(
             type: 'object',
             properties: {
               sessionRef: { type: 'string' },
+              expectedGraphVersion: {
+                type: 'string',
+                description:
+                  'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+              },
+              authorizeForRunId: {
+                type: 'string',
+                description:
+                  'Optional active continuous runId in this WorkSession to authorize immediately after commit (must pair with approveKeys).',
+              },
+              approveKeys: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Explicit post-mutation task keys to approve for authorizeForRunId.',
+              },
               id: { type: 'string' },
               key: { type: 'string', description: 'Optional short DAG key like T1, T2' },
               parentId: { type: ['string', 'null'] },
@@ -1035,6 +1197,8 @@ export function createSessionTasksPlugin(
                   : normalizeSpecialistRoleId(args['roleId']);
               const origin = normalizeSessionTaskOrigin(args['origin']);
               const taskKind = normalizeSessionTaskKind(args['taskKind']);
+              const expectedGraphVersion = parseExpectedGraphVersion(args);
+              const auth = parseAuthorizationArgs(args, ctx, scope);
               const item = sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
                 ...(typeof args['id'] === 'string' ? { id: args['id'] } : {}),
                 ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
@@ -1076,7 +1240,11 @@ export function createSessionTasksPlugin(
                 ...(args['note'] === null || typeof args['note'] === 'string'
                   ? { note: args['note'] as string | null }
                   : {}),
+                ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                ...auth,
+                forbidStatusForgery: true,
               });
+              const graphVersion = sessionTasks.getGraphVersion(scope.scopeType, scope.scopeId);
               notify(scope.scopeType, scope.scopeId);
               if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
                 const changedFields = [
@@ -1102,6 +1270,8 @@ export function createSessionTasksPlugin(
                     ...(item.roleId ? { roleId: item.roleId } : {}),
                     attempts: item.attempts,
                     remainingRetries,
+                    graphVersion,
+                    affectedKeys: [item.key ?? item.id],
                     changed: changedFields,
                     validation: { valid: true },
                     nextStep:
@@ -1112,9 +1282,12 @@ export function createSessionTasksPlugin(
                   isError: false,
                 };
               }
-              return { content: JSON.stringify(item, null, 2), isError: false };
+              return {
+                content: JSON.stringify({ ...item, graphVersion }, null, 2),
+                isError: false,
+              };
             } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
+              return { content: formatGraphToolError(err), isError: true };
             }
           },
         },
@@ -1127,6 +1300,21 @@ export function createSessionTasksPlugin(
             type: 'object',
             properties: {
               sessionRef: { type: 'string' },
+              expectedGraphVersion: {
+                type: 'string',
+                description:
+                  'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+              },
+              authorizeForRunId: {
+                type: 'string',
+                description:
+                  'Optional active continuous runId in this WorkSession to authorize immediately after commit (must pair with approveKeys).',
+              },
+              approveKeys: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Explicit post-mutation task keys to approve for authorizeForRunId.',
+              },
               taskRef: { type: 'string', description: 'Task id or key (e.g. T1)' },
               compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
             },
@@ -1135,6 +1323,7 @@ export function createSessionTasksPlugin(
           execute(args) {
             try {
               const scope = resolveScope(ctx, workSessions, args);
+              const expectedGraphVersion = parseExpectedGraphVersion(args);
               const taskRef = String(args['taskRef'] ?? '').trim();
               if (!taskRef) return { content: 'Missing taskRef.', isError: true };
               if (scope.scopeType === 'work_session') {
@@ -1157,7 +1346,12 @@ export function createSessionTasksPlugin(
                   };
                 }
               }
-              const removed = sessionTasks.removeTask(scope.scopeType, scope.scopeId, taskRef);
+              const auth = parseAuthorizationArgs(args, ctx, scope);
+              const removed = sessionTasks.removeTask(scope.scopeType, scope.scopeId, taskRef, {
+                ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                ...auth,
+              });
+              const graphVersion = sessionTasks.getGraphVersion(scope.scopeType, scope.scopeId);
               if (removed) notify(scope.scopeType, scope.scopeId);
               if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
                 return {
@@ -1165,15 +1359,17 @@ export function createSessionTasksPlugin(
                     ok: true,
                     removed,
                     taskRef,
+                    graphVersion,
+                    affectedKeys: removed ? [taskRef] : [],
                     changed: removed ? ['removed'] : [],
                     validation: { valid: true },
                   }),
                   isError: false,
                 };
               }
-              return { content: JSON.stringify({ removed, taskRef }), isError: false };
+              return { content: JSON.stringify({ removed, taskRef, graphVersion }), isError: false };
             } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
+              return { content: formatGraphToolError(err), isError: true };
             }
           },
         },
@@ -1187,6 +1383,21 @@ export function createSessionTasksPlugin(
             type: 'object',
             properties: {
               sessionRef: { type: 'string' },
+              expectedGraphVersion: {
+                type: 'string',
+                description:
+                  'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+              },
+              authorizeForRunId: {
+                type: 'string',
+                description:
+                  'Optional active continuous runId in this WorkSession to authorize immediately after commit (must pair with approveKeys).',
+              },
+              approveKeys: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Explicit post-mutation task keys to approve for authorizeForRunId.',
+              },
               taskRef: { type: 'string', description: 'Task key or id' },
               spec: {
                 type: 'string',
@@ -1206,21 +1417,27 @@ export function createSessionTasksPlugin(
                   isError: true,
                 };
               }
+              const expectedGraphVersion = parseExpectedGraphVersion(args);
               const taskRef = String(args['taskRef'] ?? '').trim();
               const spec = String(args['spec'] ?? '').trim();
               if (!taskRef || !spec) {
                 return { content: 'taskRef and spec are required.', isError: true };
               }
               const roleRef = parseRoleAssignReference(spec);
+              const auth = parseAuthorizationArgs(args, ctx, scope);
               const lowerSpec = spec.toLowerCase();
               let updated;
               if (roleRef !== undefined) {
                 updated = sessionTasks.assignTaskRole(scope.scopeId, taskRef, roleRef, {
                   clearBinding: true,
+                  ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                  ...auth,
                 });
               } else if (lowerSpec === 'default' || lowerSpec === 'none') {
                 updated = sessionTasks.assignTaskWorker(scope.scopeId, taskRef, null, {
                   roleId: null,
+                  ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                  ...auth,
                 });
               } else {
                 return {
@@ -1228,6 +1445,7 @@ export function createSessionTasksPlugin(
                   isError: true,
                 };
               }
+              const graphVersion = sessionTasks.getGraphVersion(scope.scopeType, scope.scopeId);
               notify(scope.scopeType, scope.scopeId);
               if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
                 return {
@@ -1236,15 +1454,20 @@ export function createSessionTasksPlugin(
                     id: updated.id,
                     ...(updated.key ? { key: updated.key } : {}),
                     roleId: updated.roleId ?? null,
+                    graphVersion,
+                    affectedKeys: [updated.key ?? updated.id],
                     changed: ['roleId', 'binding'],
                     validation: { valid: true },
                   }),
                   isError: false,
                 };
               }
-              return { content: JSON.stringify(updated, null, 2), isError: false };
+              return {
+                content: JSON.stringify({ ...updated, graphVersion }, null, 2),
+                isError: false,
+              };
             } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
+              return { content: formatGraphToolError(err), isError: true };
             }
           },
         },
@@ -1299,7 +1522,7 @@ export function createSessionTasksPlugin(
               }
               return { content: JSON.stringify(updated, null, 2), isError: false };
             } catch (err) {
-              return { content: err instanceof Error ? err.message : String(err), isError: true };
+              return { content: formatGraphToolError(err), isError: true };
             }
           },
         },
@@ -1388,6 +1611,22 @@ export function createSessionTasksPlugin(
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
+                expectedGraphVersion: {
+                  type: 'string',
+                  description:
+                    'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+                },
+                authorizeForRunId: {
+                  type: 'string',
+                  description:
+                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                },
+                approveKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                },
                 keepFailed: {
                   type: 'boolean',
                   description: 'Preserve failed tasks instead of replacing them (default false)',
@@ -1413,6 +1652,8 @@ export function createSessionTasksPlugin(
                 if (!Array.isArray(args['tasks'])) {
                   return { content: 'Argument "tasks" must be an array of tasks.', isError: true };
                 }
+                const expectedGraphVersion = parseExpectedGraphVersion(args);
+                const auth = parseAuthorizationArgs(args, ctx, scope);
                 const nextTasks: ExecutableSessionTaskInput[] = args['tasks'].map((entry) => {
                   if (!entry || typeof entry !== 'object') {
                     throw new Error('Each replanned task must be an object.');
@@ -1462,6 +1703,8 @@ export function createSessionTasksPlugin(
                   ...(typeof args['keepFailed'] === 'boolean'
                     ? { keepFailed: args['keepFailed'] }
                     : {}),
+                  ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                  ...(auth ?? {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
                 if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
@@ -1471,8 +1714,10 @@ export function createSessionTasksPlugin(
                       keptKeys: res.keptKeys,
                       removedKeys: res.removedKeys,
                       createdKeys: res.createdTasks.map((t) => t.key ?? t.id),
+                      affectedKeys: res.affectedKeys,
                       summary: res.tree.summary,
                       listVersion: computeTaskListVersion(res.tree.flat),
+                      graphVersion: res.graphVersion,
                       changed: ['replanned'],
                       validation: { valid: true },
                       nextStep: 'Dispatch ready tasks with task_dispatch({ mode: "next_wave" }).',
@@ -1486,6 +1731,8 @@ export function createSessionTasksPlugin(
                       keptKeys: res.keptKeys,
                       removedKeys: res.removedKeys,
                       createdKeys: res.createdTasks.map((t) => t.key ?? t.id),
+                      affectedKeys: res.affectedKeys,
+                      graphVersion: res.graphVersion,
                       summary: res.tree.summary,
                       formatted: formatSessionTaskTreeLines(res.tree.roots, { showIds: true }),
                     },
@@ -1495,7 +1742,7 @@ export function createSessionTasksPlugin(
                   isError: false,
                 };
               } catch (err) {
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },
@@ -1509,6 +1756,11 @@ export function createSessionTasksPlugin(
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
+                expectedGraphVersion: {
+                  type: 'string',
+                  description:
+                    'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+                },
                 key: { type: 'string', description: 'Optional explicit DAG key (auto-allocated if omitted)' },
                 title: { type: 'string' },
                 objective: { type: 'string' },
@@ -1545,6 +1797,17 @@ export function createSessionTasksPlugin(
                     'Optional prior task key whose worker session/context should be reused in the same worktree',
                 },
                 note: { type: 'string' },
+                authorizeForRunId: {
+                  type: 'string',
+                  description:
+                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                },
+                approveKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                },
                 compact: { type: 'boolean', description: 'Return compact changed fields and validation result.' },
               },
               required: ['title'],
@@ -1555,6 +1818,8 @@ export function createSessionTasksPlugin(
                 if (scope.scopeType !== 'work_session') {
                   return { content: 'task_insert requires a WorkSession scope.', isError: true };
                 }
+                const expectedGraphVersion = parseExpectedGraphVersion(args);
+                const auth = parseAuthorizationArgs(args, ctx, scope);
                 const roleId: SpecialistRoleId | undefined = normalizeSpecialistRoleId(
                   args['roleId'],
                 );
@@ -1600,6 +1865,8 @@ export function createSessionTasksPlugin(
                     ? { reuseWorkerFromTaskKey: args['reuseWorkerFromTaskKey'].trim() }
                     : {}),
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
+                  ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                  ...(auth ?? {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
                 if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
@@ -1613,6 +1880,8 @@ export function createSessionTasksPlugin(
                       attempts: res.task.attempts,
                       remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - res.task.attempts),
                       rewiredKeys: res.rewiredTasks.map((t) => t.key ?? t.id),
+                      affectedKeys: res.affectedKeys,
+                      graphVersion: res.graphVersion,
                       changed: ['inserted'],
                       validation: { valid: true },
                       nextStep: 'Dispatch ready tasks with task_dispatch({ mode: "next_wave" }).',
@@ -1622,7 +1891,7 @@ export function createSessionTasksPlugin(
                 }
                 return { content: JSON.stringify(res, null, 2), isError: false };
               } catch (err) {
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },
@@ -1636,10 +1905,26 @@ export function createSessionTasksPlugin(
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
+                expectedGraphVersion: {
+                  type: 'string',
+                  description:
+                    'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+                },
                 taskRef: { type: 'string', description: 'Target unfinished task key or id to split' },
                 chain: {
                   type: 'boolean',
                   description: 'Chain sub-tasks sequentially by default (false for parallel)',
+                },
+                authorizeForRunId: {
+                  type: 'string',
+                  description:
+                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                },
+                approveKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
                 },
                 compact: { type: 'boolean', description: 'Return compact changed keys and validation result.' },
                 subTasks: {
@@ -1656,6 +1941,8 @@ export function createSessionTasksPlugin(
                 if (scope.scopeType !== 'work_session') {
                   return { content: 'task_split requires a WorkSession scope.', isError: true };
                 }
+                const expectedGraphVersion = parseExpectedGraphVersion(args);
+                const auth = parseAuthorizationArgs(args, ctx, scope);
                 const taskRef = String(args['taskRef'] ?? '').trim();
                 if (!taskRef) return { content: 'Missing taskRef.', isError: true };
                 if (!Array.isArray(args['subTasks'])) {
@@ -1691,6 +1978,8 @@ export function createSessionTasksPlugin(
                 });
                 const res = sessionTasks.splitDynamicTask(scope.scopeId, taskRef, subTasks, {
                   ...(typeof args['chain'] === 'boolean' ? { chain: args['chain'] } : {}),
+                  ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                  ...(auth ?? {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
                 if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
@@ -1701,6 +1990,8 @@ export function createSessionTasksPlugin(
                       originalStatus: res.originalTask.status,
                       subTaskKeys: res.subTasks.map((t) => t.key ?? t.id),
                       rewiredKeys: res.rewiredTasks.map((t) => t.key ?? t.id),
+                      affectedKeys: res.affectedKeys,
+                      graphVersion: res.graphVersion,
                       changed: ['split'],
                       validation: { valid: true },
                       nextStep: 'Dispatch split subtasks with task_dispatch({ mode: "next_wave" }).',
@@ -1710,7 +2001,7 @@ export function createSessionTasksPlugin(
                 }
                 return { content: JSON.stringify(res, null, 2), isError: false };
               } catch (err) {
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },
@@ -1724,9 +2015,25 @@ export function createSessionTasksPlugin(
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
+                expectedGraphVersion: {
+                  type: 'string',
+                  description:
+                    'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+                },
                 taskRef: { type: 'string' },
                 reason: { type: 'string' },
                 cascade: { type: 'boolean' },
+                authorizeForRunId: {
+                  type: 'string',
+                  description:
+                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                },
+                approveKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                },
                 compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
               },
               required: ['taskRef'],
@@ -1737,13 +2044,19 @@ export function createSessionTasksPlugin(
                 if (scope.scopeType !== 'work_session') {
                   return { content: 'task_skip requires a WorkSession scope.', isError: true };
                 }
+                const expectedGraphVersion = parseExpectedGraphVersion(args);
+                const auth = parseAuthorizationArgs(args, ctx, scope);
                 const taskRef = String(args['taskRef'] ?? '').trim();
                 if (!taskRef) return { content: 'Missing taskRef.', isError: true };
                 const res = sessionTasks.skipTask(
                   scope.scopeId,
                   taskRef,
                   typeof args['reason'] === 'string' ? args['reason'] : undefined,
-                  { ...(typeof args['cascade'] === 'boolean' ? { cascade: args['cascade'] } : {}) },
+                  {
+                    ...(typeof args['cascade'] === 'boolean' ? { cascade: args['cascade'] } : {}),
+                    ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                    ...(auth ?? {}),
+                  },
                 );
                 notify(scope.scopeType, scope.scopeId);
                 if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
@@ -1753,6 +2066,8 @@ export function createSessionTasksPlugin(
                       key: res.task.key ?? res.task.id,
                       status: res.task.status,
                       cascadedKeys: res.cascadedKeys,
+                      affectedKeys: res.affectedKeys,
+                      graphVersion: res.graphVersion,
                       changed: ['status'],
                       validation: { valid: true },
                     }),
@@ -1761,7 +2076,7 @@ export function createSessionTasksPlugin(
                 }
                 return { content: JSON.stringify(res, null, 2), isError: false };
               } catch (err) {
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },
@@ -1775,6 +2090,11 @@ export function createSessionTasksPlugin(
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
+                expectedGraphVersion: {
+                  type: 'string',
+                  description:
+                    'Optional optimistic-concurrency graphVersion from task_list; rejects with GRAPH_STALE if graph changed.',
+                },
                 proposalRef: { type: 'string', description: 'Proposal task id' },
                 action: { type: 'string', enum: ['adopt', 'reject'] },
                 key: { type: 'string' },
@@ -1786,6 +2106,17 @@ export function createSessionTasksPlugin(
                 },
                 priority: { type: 'number' },
                 note: { type: 'string' },
+                authorizeForRunId: {
+                  type: 'string',
+                  description:
+                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                },
+                approveKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                },
                 compact: { type: 'boolean', description: 'Return compact confirmation and pending approvals count.' },
               },
               required: ['proposalRef', 'action'],
@@ -1799,6 +2130,8 @@ export function createSessionTasksPlugin(
                     isError: true,
                   };
                 }
+                const expectedGraphVersion = parseExpectedGraphVersion(args);
+                const auth = parseAuthorizationArgs(args, ctx, scope);
                 const proposalRef = String(args['proposalRef'] ?? '').trim();
                 const action = args['action'] === 'reject' ? 'reject' : 'adopt';
                 if (!proposalRef) return { content: 'Missing proposalRef.', isError: true };
@@ -1825,6 +2158,8 @@ export function createSessionTasksPlugin(
                     ? { priority: Math.floor(args['priority']) }
                     : {}),
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
+                  ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                  ...(auth ?? {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
                 if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
@@ -1839,6 +2174,8 @@ export function createSessionTasksPlugin(
                       ...(res.task.key ? { key: res.task.key } : {}),
                       status: res.task.status,
                       rewiredKeys: res.rewiredTasks.map((t) => t.key ?? t.id),
+                      affectedKeys: res.affectedKeys,
+                      graphVersion: res.graphVersion,
                       pendingProposalsCount,
                       changed: [`proposal_${action}`],
                       validation: { valid: true },
@@ -1854,7 +2191,7 @@ export function createSessionTasksPlugin(
                 }
                 return { content: JSON.stringify(res, null, 2), isError: false };
               } catch (err) {
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },
@@ -1979,6 +2316,17 @@ export function createSessionTasksPlugin(
                   : undefined;
                 const rawMode =
                   typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : undefined;
+                if (rawMode === 'continuous') {
+                  return {
+                    content: formatGraphToolError(
+                      new ContinuousDispatchError(
+                        'INVALID_CONTINUOUS_ARGS',
+                        'INVALID_CONTINUOUS_ARGS: mode="continuous" is only supported on task_dispatch (pair with task_wait).',
+                      ),
+                    ),
+                    isError: true,
+                  };
+                }
                 const concurrency =
                   typeof args['concurrency'] === 'number' ? args['concurrency'] : 2;
                 const effectiveMaxWaitMs =
@@ -2302,7 +2650,7 @@ export function createSessionTasksPlugin(
                     !waited.timedOut && !waited.cancelledWait && waited.failedKeys.length > 0,
                 };
               } catch (err) {
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },
@@ -2311,28 +2659,42 @@ export function createSessionTasksPlugin(
             tier: 'side_effect',
             name: 'task_dispatch',
             description:
-              'Asynchronously dispatch Layer 3 role task worker(s) in background and return immediately with runId and dispatchedKeys. Pair with task_wait to collect results without risking MCP call timeouts.',
+              'Asynchronously dispatch Layer 3 role task worker(s) in background and return immediately with runId and dispatchedKeys. Pair with task_wait to collect results without risking MCP call timeouts. Supports explicit mode="continuous" (with taskKeys, optional runId expansion, and expectedGraphVersion) for event-driven DAG scheduling.',
             parameters: {
               type: 'object',
               properties: {
                 sessionRef: { type: 'string' },
                 mode: {
                   type: 'string',
-                  enum: ['next_wave', 'single', 'batch', 'all'],
+                  enum: ['next_wave', 'single', 'batch', 'all', 'continuous'],
                   description:
-                    'Default "next_wave": dispatches up to concurrency ready tasks; "single" dispatches taskRef; "batch" dispatches taskKeys; "all" dispatches all currently runnable tasks',
+                    'Default "next_wave": dispatches up to concurrency ready tasks; "single" dispatches taskRef; "batch" dispatches taskKeys; "all" dispatches all currently runnable tasks; "continuous" starts or expands an event-driven continuous run covering explicitly authorized taskKeys',
+                },
+                runId: {
+                  type: 'string',
+                  description:
+                    'Optional active continuous runId (mode="continuous" only) to expand authorized taskKeys on the existing run without starting a new run.',
+                },
+                expectedGraphVersion: {
+                  type: 'string',
+                  description:
+                    'Optional optimistic-concurrency graphVersion from task_list (mode="continuous"); rejects with GRAPH_STALE if graph changed.',
                 },
                 taskRef: { type: 'string', description: 'Optional single task key/id to dispatch' },
                 taskKeys: {
                   type: 'array',
                   items: { type: 'string' },
-                  description: 'Optional list of task keys/ids to dispatch in parallel (mode="batch")',
+                  description: 'Optional list of task keys/ids to dispatch (mode="batch" or required for mode="continuous")',
                 },
-                concurrency: { type: 'number', description: 'Parallel worker concurrency (default 2)' },
+                concurrency: { type: 'number', description: 'Parallel worker concurrency (default 2; continuous 1..8)' },
                 stickyWorker: {
                   type: 'boolean',
                   description:
                     'Optional flag to prefer reusing a warm worker session on the same worktree/role when eligible.',
+                },
+                compact: {
+                  type: 'boolean',
+                  description: 'Optional compact JSON response flag.',
                 },
               },
             },
@@ -2372,16 +2734,38 @@ export function createSessionTasksPlugin(
                   : undefined;
                 const rawMode =
                   typeof args['mode'] === 'string' ? args['mode'].trim().toLowerCase() : undefined;
-                const concurrency =
-                  typeof args['concurrency'] === 'number' && Number.isFinite(args['concurrency'])
-                    ? args['concurrency']
-                    : 2;
+                const hasExplicitConcurrency =
+                  typeof args['concurrency'] === 'number' && Number.isFinite(args['concurrency']);
+                const explicitConcurrency = hasExplicitConcurrency
+                  ? (args['concurrency'] as number)
+                  : undefined;
                 const stickyWorker =
                   typeof args['stickyWorker'] === 'boolean' ? args['stickyWorker'] : undefined;
+                const expectedGraphVersion = parseExpectedGraphVersion(args);
+                const runId =
+                  typeof args['runId'] === 'string' && args['runId'].trim()
+                    ? args['runId'].trim()
+                    : undefined;
                 const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
 
-                let effectiveMode: 'next_wave' | 'single' | 'batch' | 'all';
-                if (rawMode === 'all') {
+                let effectiveMode: 'next_wave' | 'single' | 'batch' | 'all' | 'continuous';
+                if (rawMode === 'continuous') {
+                  if (ctx.mode !== 'work_session') {
+                    throw new ContinuousDispatchError(
+                      'INVALID_CONTINUOUS_ARGS',
+                      'INVALID_CONTINUOUS_ARGS: mode="continuous" is only allowed for a WorkSession orchestrator.',
+                    );
+                  }
+                  const callerWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+                  if (callerWsId && callerWsId !== scope.scopeId) {
+                    throw new ContinuousDispatchError(
+                      'CROSS_SESSION_RUN',
+                      `CROSS_SESSION_RUN: Cannot start or expand a continuous run for WorkSession '${scope.scopeId}' from '${callerWsId}'.`,
+                      ...(runId ? [{ runId }] : []),
+                    );
+                  }
+                  effectiveMode = 'continuous';
+                } else if (rawMode === 'all') {
                   effectiveMode = 'all';
                 } else if (taskRef || rawMode === 'single') {
                   if (!taskRef) {
@@ -2398,18 +2782,26 @@ export function createSessionTasksPlugin(
                   mode: effectiveMode,
                   ...(taskRef ? { taskRef } : {}),
                   ...(taskKeys ? { taskKeys } : {}),
-                  concurrency: effectiveMode === 'single' ? 1 : concurrency,
+                  ...(runId ? { runId } : {}),
+                  ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
+                  ...(effectiveMode === 'single'
+                    ? { concurrency: 1 }
+                    : effectiveMode === 'continuous'
+                      ? explicitConcurrency !== undefined
+                        ? { concurrency: explicitConcurrency }
+                        : {}
+                      : { concurrency: explicitConcurrency ?? 2 }),
                   permissionMode: ctx.permissionMode,
                   ...(stickyWorker !== undefined ? { stickyWorker } : {}),
                   callbacks,
                 });
                 notify(scope.scopeType, scope.scopeId);
                 return {
-                  content: JSON.stringify(res, null, 2),
+                  content: args['compact'] === true ? JSON.stringify(res) : JSON.stringify(res, null, 2),
                   isError: false,
                 };
               } catch (err) {
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },
@@ -2443,6 +2835,11 @@ export function createSessionTasksPlugin(
                   type: 'boolean',
                   description:
                     'Optional opt-in flag (active only when waitYield experiment flag is ON, explicit runId, waitFor="all", single active batch): hand waiting off to WorkSessionRunner outside the model turn and return immediately with yieldAccepted: true',
+                },
+                compact: {
+                  type: 'boolean',
+                  description:
+                    'Return compact delta payload including graphVersion, approvedKeys, awaitingAuthorizationKeys, stopReason, and blockedReasons.',
                 },
               },
             },
@@ -2505,7 +2902,7 @@ export function createSessionTasksPlugin(
                   ...(execCtx?.signal ? { signal: execCtx.signal } : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
-                if (flags.waitCompactResult) {
+                if (args['compact'] === true || flags.waitCompactResult) {
                   const compact = sessionTasks.formatCompactWaitResult(scope.scopeId, res);
                   return {
                     content: JSON.stringify(compact),
@@ -2517,7 +2914,7 @@ export function createSessionTasksPlugin(
                   isError: false,
                 };
               } catch (err) {
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },
@@ -2711,7 +3108,7 @@ export function createSessionTasksPlugin(
                     };
                   }
                 }
-                return { content: err instanceof Error ? err.message : String(err), isError: true };
+                return { content: formatGraphToolError(err), isError: true };
               }
             },
           },

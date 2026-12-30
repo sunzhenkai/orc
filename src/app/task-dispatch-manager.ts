@@ -1,12 +1,85 @@
 import crypto from 'node:crypto';
+import {
+  getRunnableSessionTasks,
+  isApprovalSnapshotStillValid,
+  isSessionTaskBlockedByFailure,
+  type ContinuousTaskApprovalSnapshot,
+} from '../domain/dag.js';
+import { isPendingWorkerProposal } from '../domain/session-task-tree.js';
+import type { SessionTask } from '../domain/types.js';
 import type {
+  TaskConcurrencyProfile,
   TaskPendingApprovalInfo,
   TaskWaveRemainingTaskSummary,
   TaskWaveResult,
+  TaskWaveTaskReport,
 } from './session-task-service.js';
 
 export type TaskWaveRunResult = TaskWaveResult;
-export type TaskDispatchMode = 'next_wave' | 'single' | 'batch' | 'all';
+export type TaskDispatchMode = 'next_wave' | 'single' | 'batch' | 'all' | 'continuous';
+
+export type ContinuousStopReason =
+  | 'completed'
+  | 'needs_authorization'
+  | 'blocked'
+  | 'failed'
+  | 'paused'
+  | 'cancelled'
+  | 'lease_lost'
+  | 'budget_exhausted';
+
+export type ContinuousDispatchErrorCode =
+  | 'RUN_CLOSED'
+  | 'CONCURRENT_RUN_ACTIVE'
+  | 'CONTINUOUS_DISABLED'
+  | 'INVALID_CONTINUOUS_ARGS'
+  | 'CROSS_SESSION_RUN'
+  | 'LEASE_LOST';
+
+export class ContinuousDispatchError extends Error {
+  readonly code: ContinuousDispatchErrorCode;
+  readonly activeRunId?: string;
+  readonly runId?: string;
+  readonly currentGraphVersion?: string;
+
+  constructor(
+    code: ContinuousDispatchErrorCode,
+    message: string,
+    details?: {
+      readonly activeRunId?: string;
+      readonly runId?: string;
+      readonly currentGraphVersion?: string;
+    },
+  ) {
+    super(message);
+    this.name = 'ContinuousDispatchError';
+    this.code = code;
+    if (details?.activeRunId !== undefined) this.activeRunId = details.activeRunId;
+    if (details?.runId !== undefined) this.runId = details.runId;
+    if (details?.currentGraphVersion !== undefined) {
+      this.currentGraphVersion = details.currentGraphVersion;
+    }
+  }
+}
+
+export const DEFAULT_CONTINUOUS_CONCURRENCY = 2;
+export const MIN_CONTINUOUS_CONCURRENCY = 1;
+export const MAX_CONTINUOUS_CONCURRENCY = 8;
+export const MAX_CONTINUOUS_TASKS_PER_RUN = 128;
+
+export interface TaskBlockedReasonItem {
+  readonly key: string;
+  readonly reason:
+    | 'awaiting_authorization'
+    | 'waiting_dependencies'
+    | 'blocked_by_failure'
+    | 'concurrency_conflict'
+    | 'waiting_approval'
+    | 'budget_exhausted'
+    | 'session_paused'
+    | 'pending_proposal';
+  readonly detail?: string;
+}
 
 export interface TaskDispatchResult {
   readonly runId: string;
@@ -19,6 +92,13 @@ export interface TaskDispatchResult {
   readonly remainingCount: number;
   readonly nextRunnableKeys: readonly string[];
   readonly dynamicBackfill?: boolean;
+  readonly graphVersion?: string;
+  readonly approvedKeys?: readonly string[];
+  readonly awaitingAuthorizationKeys?: readonly string[];
+  readonly stopReason?: ContinuousStopReason;
+  readonly blockedReasons?: readonly TaskBlockedReasonItem[];
+  readonly waitingReason?: string;
+  readonly expanded?: boolean;
 }
 
 export interface RetryIdempotencyRecord {
@@ -75,6 +155,11 @@ export interface CompactTaskWaitResult {
   readonly pauseReason?: string;
   readonly pendingProposals?: readonly { readonly id: string; readonly title: string }[];
   readonly hint?: string;
+  readonly graphVersion?: string;
+  readonly approvedKeys?: readonly string[];
+  readonly awaitingAuthorizationKeys?: readonly string[];
+  readonly stopReason?: ContinuousStopReason;
+  readonly blockedReasons?: readonly TaskBlockedReasonItem[];
 }
 
 export interface YieldWaitAcceptedResult {
@@ -128,6 +213,11 @@ export interface TaskWaitResult {
   readonly remainingTasks: readonly TaskWaveRemainingTaskSummary[];
   readonly nextRunnableKeys: readonly string[];
   readonly hint?: string;
+  readonly graphVersion?: string;
+  readonly approvedKeys?: readonly string[];
+  readonly awaitingAuthorizationKeys?: readonly string[];
+  readonly stopReason?: ContinuousStopReason;
+  readonly blockedReasons?: readonly TaskBlockedReasonItem[];
 }
 
 export type TaskSettledCallback = (
@@ -194,6 +284,114 @@ export interface WaitForDispatchInput {
   readonly buildSnapshot: (ctx: ManagedDispatchSnapshotContext) => DispatchWaitSnapshot;
 }
 
+export interface ContinuousSchedulerInspectResult {
+  readonly sessionStatus: string;
+  readonly leaseValid: boolean;
+  readonly allTasks: readonly SessionTask[];
+  readonly graphVersion: string;
+  readonly pauseReason?: string;
+}
+
+export type ContinuousClaimTaskResult =
+  | {
+      readonly claimed: true;
+      readonly task: SessionTask;
+      readonly priorAttempts: number;
+      readonly attemptNumber: number;
+      readonly reusedFromKeys: readonly string[];
+      readonly contextReuseDecision?: unknown;
+    }
+  | {
+      readonly claimed: false;
+      readonly reason:
+        | 'lease_lost'
+        | 'session_paused'
+        | 'not_ready'
+        | 'already_started'
+        | 'permission_denied'
+        | 'snapshot_stale';
+      readonly detail?: string;
+    };
+
+export interface ContinuousTaskExecutionResult {
+  readonly outcome: 'done' | 'failed' | 'cancelled';
+  readonly report?: TaskWaveTaskReport;
+  readonly sessionPaused?: boolean;
+  readonly pauseReason?: string;
+  readonly leaseLost?: boolean;
+}
+
+export interface StartContinuousDispatchInput {
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly concurrency: number;
+  readonly permissionMode?: string;
+  readonly maxTasksBudget?: number;
+  readonly initialGraphVersion: string;
+  readonly initialApprovals: readonly ContinuousTaskApprovalSnapshot[];
+  readonly inspectState: () => ContinuousSchedulerInspectResult;
+  readonly classifyTask: (task: SessionTask) => TaskConcurrencyProfile;
+  readonly hasConflict: (
+    candidate: TaskConcurrencyProfile,
+    activeProfiles: readonly TaskConcurrencyProfile[],
+  ) => boolean;
+  readonly claimTaskInStore: (
+    task: SessionTask,
+    approval: ContinuousTaskApprovalSnapshot,
+    expectedGraphVersion: string,
+    runId: string,
+  ) => ContinuousClaimTaskResult;
+  readonly executeClaimedTask: (args: {
+    readonly runId: string;
+    readonly task: SessionTask;
+    readonly priorAttempts: number;
+    readonly attemptNumber: number;
+    readonly reusedFromKeys: readonly string[];
+    readonly contextReuseDecision?: unknown;
+    readonly signal: AbortSignal;
+    readonly onApprovalYield: () => void;
+    readonly onApprovalResume: () => Promise<boolean>;
+  }) => Promise<ContinuousTaskExecutionResult>;
+  readonly buildWaveResult?: (ctx: {
+    readonly runId: string;
+    readonly executed: readonly TaskWaveTaskReport[];
+    readonly failedKeys: readonly string[];
+    readonly stopReason: ContinuousStopReason;
+    readonly sessionPaused?: boolean;
+    readonly pauseReason?: string;
+  }) => TaskWaveRunResult;
+}
+
+interface ContinuousRunState {
+  readonly concurrency: number;
+  readonly permissionMode?: string;
+  readonly maxTasksBudget: number;
+  readonly approvedByTaskId: Map<string, ContinuousTaskApprovalSnapshot>;
+  readonly claimedTaskIds: Set<string>;
+  readonly claimedKeysById: Map<string, string>;
+  readonly runningTaskIds: Set<string>;
+  readonly settledTaskIds: Set<string>;
+  readonly activeProfilesByTaskId: Map<string, TaskConcurrencyProfile>;
+  readonly resumePermitWaiters: Array<(granted: boolean) => void>;
+  readonly executedReports: TaskWaveTaskReport[];
+  activeComputeCount: number;
+  pumpRunning: boolean;
+  pumpPending: boolean;
+  stopDispatchingReason?: 'failed' | 'paused' | 'cancelled' | 'lease_lost' | 'budget_exhausted';
+  stopReason?: ContinuousStopReason;
+  sessionPaused?: boolean;
+  pauseReason?: string;
+  lastGraphVersion: string;
+  awaitingAuthorizationKeys: string[];
+  blockedReasons: TaskBlockedReasonItem[];
+  readonly inspectState: StartContinuousDispatchInput['inspectState'];
+  readonly classifyTask: StartContinuousDispatchInput['classifyTask'];
+  readonly hasConflict: StartContinuousDispatchInput['hasConflict'];
+  readonly claimTaskInStore: StartContinuousDispatchInput['claimTaskInStore'];
+  readonly executeClaimedTask: StartContinuousDispatchInput['executeClaimedTask'];
+  readonly buildWaveResult: StartContinuousDispatchInput['buildWaveResult'];
+}
+
 interface ManagedDispatch {
   readonly runId: string;
   readonly workSessionId: string;
@@ -218,6 +416,7 @@ interface ManagedDispatch {
   readonly anyWaiters: Set<() => void>;
   readonly completionListeners: Set<() => void>;
   readonly reportedCompletedKeys: Set<string>;
+  readonly continuous?: ContinuousRunState;
 }
 
 interface InternalYieldWaitEntry {
@@ -260,7 +459,8 @@ function clampWaitMs(value: number | undefined): number {
 
 export class TaskDispatchManager {
   private readonly dispatches = new Map<string, ManagedDispatch>();
-  private readonly runningTaskIds = new Set<string>();
+  /** Maps actively claimed/running taskId -> owning runId so stale callbacks can never clear a newer run's claim. */
+  private readonly runningTaskOwnerById = new Map<string, string>();
   private readonly sessionControllers = new Map<string, AbortController>();
   private readonly latestRunBySession = new Map<string, string>();
   private readonly activeRunnerTurnBySession = new Map<string, number>();
@@ -268,7 +468,785 @@ export class TaskDispatchManager {
   private readonly consumedYieldWakeupKeys = new Set<string>();
   private readonly retryIdempotency = new Map<string, RetryIdempotencyRecord>();
 
+  private claimTaskOwner(taskId: string, runId: string): boolean {
+    const existing = this.runningTaskOwnerById.get(taskId);
+    if (existing !== undefined && existing !== runId) {
+      return false;
+    }
+    this.runningTaskOwnerById.set(taskId, runId);
+    return true;
+  }
+
+  private releaseTaskOwner(taskId: string, runId: string): void {
+    if (this.runningTaskOwnerById.get(taskId) === runId) {
+      this.runningTaskOwnerById.delete(taskId);
+    }
+  }
+
+  getActiveContinuousRunId(workSessionId: string): string | undefined {
+    for (const entry of this.dispatches.values()) {
+      if (
+        entry.workSessionId === workSessionId &&
+        entry.mode === 'continuous' &&
+        entry.status === 'running'
+      ) {
+        return entry.runId;
+      }
+    }
+    return undefined;
+  }
+
+  getDispatchMeta(runId: string):
+    | {
+        readonly runId: string;
+        readonly workSessionId: string;
+        readonly sessionCode: string;
+        readonly mode: TaskDispatchMode;
+        readonly status: 'running' | 'completed';
+        readonly concurrency?: number;
+        readonly permissionMode?: string;
+        readonly stopReason?: ContinuousStopReason;
+        readonly stopDispatchingReason?: ContinuousStopReason;
+      }
+    | undefined {
+    const entry = this.dispatches.get(runId);
+    if (!entry) return undefined;
+    return {
+      runId: entry.runId,
+      workSessionId: entry.workSessionId,
+      sessionCode: entry.sessionCode,
+      mode: entry.mode,
+      status: entry.status,
+      ...(entry.continuous ? { concurrency: entry.continuous.concurrency } : {}),
+      ...(entry.continuous?.permissionMode
+        ? { permissionMode: entry.continuous.permissionMode }
+        : {}),
+      ...(entry.continuous?.stopReason ? { stopReason: entry.continuous.stopReason } : {}),
+      ...(entry.continuous?.stopDispatchingReason
+        ? { stopDispatchingReason: entry.continuous.stopDispatchingReason }
+        : {}),
+    };
+  }
+
+  startContinuousDispatch(input: StartContinuousDispatchInput): TaskDispatchResult {
+    const activeRunIds = this.getRunningDispatchIds(input.workSessionId);
+    if (activeRunIds.length > 0) {
+      throw new ContinuousDispatchError(
+        'CONCURRENT_RUN_ACTIVE',
+        `CONCURRENT_RUN_ACTIVE: WorkSession '${input.sessionCode}' already has an active dispatch (${activeRunIds[0]}). Expand it via runId or wait for completion before starting a new continuous run.`,
+        { activeRunId: activeRunIds[0]! },
+      );
+    }
+
+    const runId = createRunId();
+    let controller = this.sessionControllers.get(input.workSessionId);
+    if (!controller || controller.signal.aborted) {
+      controller = new AbortController();
+      this.sessionControllers.set(input.workSessionId, controller);
+    }
+
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const approvedByTaskId = new Map<string, ContinuousTaskApprovalSnapshot>();
+    for (const snap of input.initialApprovals) {
+      approvedByTaskId.set(snap.taskId, snap);
+    }
+
+    const continuous: ContinuousRunState = {
+      concurrency: Math.min(
+        MAX_CONTINUOUS_CONCURRENCY,
+        Math.max(MIN_CONTINUOUS_CONCURRENCY, Math.trunc(input.concurrency)),
+      ),
+      ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+      maxTasksBudget:
+        input.maxTasksBudget !== undefined && input.maxTasksBudget > 0
+          ? Math.trunc(input.maxTasksBudget)
+          : MAX_CONTINUOUS_TASKS_PER_RUN,
+      approvedByTaskId,
+      claimedTaskIds: new Set<string>(),
+      claimedKeysById: new Map<string, string>(),
+      runningTaskIds: new Set<string>(),
+      settledTaskIds: new Set<string>(),
+      activeProfilesByTaskId: new Map<string, TaskConcurrencyProfile>(),
+      resumePermitWaiters: [],
+      executedReports: [],
+      activeComputeCount: 0,
+      pumpRunning: false,
+      pumpPending: false,
+      lastGraphVersion: input.initialGraphVersion,
+      awaitingAuthorizationKeys: [],
+      blockedReasons: [],
+      inspectState: input.inspectState,
+      classifyTask: input.classifyTask,
+      hasConflict: input.hasConflict,
+      claimTaskInStore: input.claimTaskInStore,
+      executeClaimedTask: input.executeClaimedTask,
+      buildWaveResult: input.buildWaveResult,
+    };
+
+    const entry: ManagedDispatch = {
+      runId,
+      workSessionId: input.workSessionId,
+      sessionCode: input.sessionCode,
+      mode: 'continuous',
+      targetTaskIds: [],
+      targetKeys: [],
+      startedTaskIds: new Set<string>(),
+      backfilledKeys: new Set<string>(),
+      approvalYieldedTaskIds: new Set<string>(),
+      dynamicBackfill: true,
+      controller,
+      status: 'running',
+      settledCompletedKeys: new Set<string>(),
+      settledFailedKeys: new Set<string>(),
+      startedAt: Date.now(),
+      donePromise,
+      resolveDone,
+      anyWaiters: new Set<() => void>(),
+      completionListeners: new Set<() => void>(),
+      reportedCompletedKeys: new Set<string>(),
+      continuous,
+    };
+
+    this.dispatches.set(runId, entry);
+    this.latestRunBySession.set(input.workSessionId, runId);
+
+    // Run initial serialized pump synchronously so immediately ready approved tasks are claimed before returning
+    this.pumpContinuous(entry);
+
+    return this.buildContinuousDispatchResult(entry, false);
+  }
+
+  authorizeContinuousRun(
+    workSessionId: string,
+    sessionCode: string,
+    runId: string,
+    snapshots: readonly ContinuousTaskApprovalSnapshot[],
+    graphVersion: string,
+  ): TaskDispatchResult {
+    const entry = this.dispatches.get(runId);
+    if (!entry) {
+      throw new ContinuousDispatchError(
+        'RUN_CLOSED',
+        `RUN_CLOSED: Continuous dispatch run '${runId}' is not active or has already ended. Re-read task_list and start a new continuous dispatch.`,
+        { runId, currentGraphVersion: graphVersion },
+      );
+    }
+    if (entry.workSessionId !== workSessionId) {
+      throw new ContinuousDispatchError(
+        'CROSS_SESSION_RUN',
+        `CROSS_SESSION_RUN: Dispatch run '${runId}' does not belong to WorkSession '${sessionCode}'.`,
+        { runId, currentGraphVersion: graphVersion },
+      );
+    }
+    if (
+      entry.mode !== 'continuous' ||
+      !entry.continuous ||
+      entry.status !== 'running' ||
+      entry.continuous.stopDispatchingReason !== undefined
+    ) {
+      throw new ContinuousDispatchError(
+        'RUN_CLOSED',
+        `RUN_CLOSED: Continuous dispatch run '${runId}' has already ended or stopped accepting new work${entry.continuous?.stopReason ? ` (stopReason=${entry.continuous.stopReason})` : ''}. Re-read task_list and start a new run.`,
+        { runId, currentGraphVersion: graphVersion },
+      );
+    }
+
+    const cont = entry.continuous;
+    cont.lastGraphVersion = graphVersion;
+    for (const snap of snapshots) {
+      // Idempotent for already-claimed or identical snapshots: never re-queue an already claimed task
+      if (cont.claimedTaskIds.has(snap.taskId)) continue;
+      cont.approvedByTaskId.set(snap.taskId, snap);
+    }
+
+    this.pumpContinuous(entry);
+    return this.buildContinuousDispatchResult(entry, true);
+  }
+
+  onGraphCommittedForSession(
+    workSessionId: string,
+    graphVersion: string,
+    allTasks: readonly SessionTask[],
+  ): void {
+    const runId = this.getActiveContinuousRunId(workSessionId);
+    if (!runId) return;
+    const entry = this.dispatches.get(runId);
+    if (!entry || !entry.continuous || entry.status !== 'running') return;
+    const cont = entry.continuous;
+    cont.lastGraphVersion = graphVersion;
+    this.invalidateStaleContinuousApprovals(cont, allTasks);
+    this.pumpContinuous(entry);
+  }
+
+  stopContinuousDispatching(
+    runId: string,
+    reason: 'failed' | 'paused' | 'cancelled' | 'lease_lost' | 'budget_exhausted',
+  ): void {
+    const entry = this.dispatches.get(runId);
+    if (!entry || !entry.continuous || entry.status !== 'running') return;
+    entry.continuous.stopDispatchingReason = entry.continuous.stopDispatchingReason ?? reason;
+    this.pumpContinuous(entry);
+  }
+
+  notifySessionPaused(workSessionId: string, reason?: string): void {
+    const runId = this.getActiveContinuousRunId(workSessionId);
+    if (!runId) return;
+    const entry = this.dispatches.get(runId);
+    if (!entry || !entry.continuous || entry.status !== 'running') return;
+    entry.continuous.stopDispatchingReason = entry.continuous.stopDispatchingReason ?? 'paused';
+    entry.continuous.sessionPaused = true;
+    if (reason) entry.continuous.pauseReason = reason;
+    this.pumpContinuous(entry);
+  }
+
+  private invalidateStaleContinuousApprovals(
+    cont: ContinuousRunState,
+    allTasks: readonly SessionTask[],
+  ): void {
+    const byId = new Map(allTasks.map((t) => [t.id, t]));
+    for (const [taskId, snap] of Array.from(cont.approvedByTaskId.entries())) {
+      if (cont.claimedTaskIds.has(taskId)) continue;
+      if (!isApprovalSnapshotStillValid(snap, byId.get(taskId), allTasks)) {
+        cont.approvedByTaskId.delete(taskId);
+      }
+    }
+  }
+
+  private getContinuousApprovedKeys(cont: ContinuousRunState, allTasks?: readonly SessionTask[]): string[] {
+    const keys = new Set<string>();
+    const byId = allTasks ? new Map(allTasks.map((t) => [t.id, t])) : undefined;
+    for (const [taskId, snap] of cont.approvedByTaskId.entries()) {
+      const liveKey = byId?.get(taskId)?.key ?? snap.taskKey;
+      keys.add(liveKey);
+    }
+    for (const [taskId, key] of cont.claimedKeysById.entries()) {
+      keys.add(byId?.get(taskId)?.key ?? key);
+    }
+    return Array.from(keys);
+  }
+
+  private computeContinuousDiagnostics(
+    entry: ManagedDispatch,
+    state: ContinuousSchedulerInspectResult,
+  ): {
+    readonly awaitingAuthorizationKeys: string[];
+    readonly blockedReasons: TaskBlockedReasonItem[];
+    readonly nextRunnableKeys: string[];
+    readonly remainingCount: number;
+  } {
+    const cont = entry.continuous!;
+    const keyed = state.allTasks.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+    const pendingProposals = state.allTasks.filter((t) => isPendingWorkerProposal(t));
+    const readyList = getRunnableSessionTasks(keyed).filter(
+      (t) => !isSessionTaskBlockedByFailure(t, keyed),
+    );
+    const readyIds = new Set(readyList.map((t) => t.id));
+    const awaitingAuthorizationKeys: string[] = [];
+    const blockedReasons: TaskBlockedReasonItem[] = [];
+
+    for (const task of readyList) {
+      if (cont.claimedTaskIds.has(task.id) || this.runningTaskOwnerById.has(task.id)) continue;
+      if (!cont.approvedByTaskId.has(task.id)) {
+        awaitingAuthorizationKeys.push(task.key!);
+        blockedReasons.push({
+          key: task.key!,
+          reason: 'awaiting_authorization',
+          detail: 'Task is ready but not explicitly approved for this continuous run.',
+        });
+      } else if (cont.stopDispatchingReason === 'budget_exhausted') {
+        blockedReasons.push({
+          key: task.key!,
+          reason: 'budget_exhausted',
+          detail: `Continuous run reached the ${cont.maxTasksBudget}-task budget limit.`,
+        });
+      } else if (cont.runningTaskIds.size > 0) {
+        blockedReasons.push({
+          key: task.key!,
+          reason: 'concurrency_conflict',
+          detail: 'Waiting for compute slot or write/scope conflict to clear.',
+        });
+      }
+    }
+
+    for (const task of keyed) {
+      if (task.status === 'waiting_approval') {
+        blockedReasons.push({
+          key: task.key!,
+          reason: 'waiting_approval',
+          detail: 'Awaiting human permission approval.',
+        });
+      } else if (task.status === 'pending' && !readyIds.has(task.id)) {
+        if (isSessionTaskBlockedByFailure(task, keyed)) {
+          blockedReasons.push({
+            key: task.key!,
+            reason: 'blocked_by_failure',
+            detail: 'Upstream dependency failed.',
+          });
+        } else {
+          blockedReasons.push({
+            key: task.key!,
+            reason: 'waiting_dependencies',
+            detail: `Waiting on dependencies: ${task.dependsOn.join(', ')}`,
+          });
+        }
+      }
+    }
+
+    for (const prop of pendingProposals) {
+      blockedReasons.push({
+        key: prop.key ?? prop.id,
+        reason: 'pending_proposal',
+        detail: `Worker proposal awaits Sage review: ${prop.title}`,
+      });
+    }
+
+    if (state.sessionStatus === 'paused') {
+      blockedReasons.push({
+        key: entry.sessionCode,
+        reason: 'session_paused',
+        ...(state.pauseReason ? { detail: state.pauseReason } : {}),
+      });
+    }
+
+    const remainingCount = keyed.filter(
+      (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
+    ).length;
+    const nextRunnableKeys = readyList
+      .filter((t) => !this.runningTaskOwnerById.has(t.id))
+      .map((t) => t.key!);
+
+    return {
+      awaitingAuthorizationKeys,
+      blockedReasons,
+      nextRunnableKeys,
+      remainingCount,
+    };
+  }
+
+  private pumpContinuous(entry: ManagedDispatch): void {
+    const cont = entry.continuous;
+    if (!cont || entry.status !== 'running') return;
+    if (cont.pumpRunning) {
+      cont.pumpPending = true;
+      return;
+    }
+    cont.pumpRunning = true;
+    try {
+      do {
+        cont.pumpPending = false;
+        this.runContinuousPumpPass(entry);
+      } while (entry.status === 'running' && cont.pumpPending);
+    } finally {
+      cont.pumpRunning = false;
+    }
+  }
+
+  private runContinuousPumpPass(entry: ManagedDispatch): void {
+    const cont = entry.continuous!;
+    if (entry.status !== 'running') return;
+
+    // 1. Prioritize approval-resuming tasks so their execution identity resumes before new launches
+    while (
+      cont.activeComputeCount < cont.concurrency &&
+      cont.resumePermitWaiters.length > 0 &&
+      !entry.controller.signal.aborted
+    ) {
+      const resolveResume = cont.resumePermitWaiters.shift()!;
+      cont.activeComputeCount += 1;
+      resolveResume(true);
+    }
+
+    const state = cont.inspectState();
+    cont.lastGraphVersion = state.graphVersion;
+
+    if (entry.controller.signal.aborted) {
+      cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'cancelled';
+    } else if (!state.leaseValid) {
+      cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'lease_lost';
+    } else if (state.sessionStatus === 'paused') {
+      cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'paused';
+      cont.sessionPaused = true;
+      if (state.pauseReason) cont.pauseReason = state.pauseReason;
+    } else if (state.sessionStatus === 'cancelled') {
+      cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'cancelled';
+    }
+
+    // 2. Prune stale/invalidated unstarted approvals against latest snapshot
+    this.invalidateStaleContinuousApprovals(cont, state.allTasks);
+
+    let launchedInPass = false;
+
+    // 3. Dispatch eligible intersection of (approved, ready, unclaimed, conflict-free)
+    if (!cont.stopDispatchingReason) {
+      const keyed = state.allTasks.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
+      const readyTasks = getRunnableSessionTasks(keyed)
+        .filter((t) => !isSessionTaskBlockedByFailure(t, keyed))
+        .sort(
+          (a, b) =>
+            (b.priority ?? 0) - (a.priority ?? 0) ||
+            a.position - b.position ||
+            a.id.localeCompare(b.id),
+        );
+
+      while (cont.activeComputeCount < cont.concurrency && !cont.stopDispatchingReason) {
+        const activeProfiles = Array.from(cont.activeProfilesByTaskId.values());
+        let picked:
+          | {
+              readonly task: SessionTask;
+              readonly approval: ContinuousTaskApprovalSnapshot;
+              readonly profile: TaskConcurrencyProfile;
+            }
+          | undefined;
+
+        for (const task of readyTasks) {
+          if (cont.claimedTaskIds.has(task.id)) continue;
+          if (this.runningTaskOwnerById.has(task.id)) continue;
+          const approval = cont.approvedByTaskId.get(task.id);
+          if (!approval) continue;
+
+          if (cont.claimedTaskIds.size >= cont.maxTasksBudget) {
+            cont.stopDispatchingReason = 'budget_exhausted';
+            break;
+          }
+
+          const profile = cont.classifyTask(task);
+          // Write tasks and unclear-scope tasks execute exclusively; independent read-only tasks may backfill
+          if (!profile.isReadOnly && activeProfiles.length > 0) continue;
+          if (cont.hasConflict(profile, activeProfiles)) continue;
+
+          picked = { task, approval, profile };
+          break;
+        }
+
+        if (!picked || cont.stopDispatchingReason) break;
+
+        const claimRes = cont.claimTaskInStore(
+          picked.task,
+          picked.approval,
+          state.graphVersion,
+          entry.runId,
+        );
+        if (!claimRes.claimed) {
+          if (claimRes.reason === 'lease_lost') {
+            cont.stopDispatchingReason = 'lease_lost';
+            break;
+          }
+          if (claimRes.reason === 'session_paused') {
+            cont.stopDispatchingReason = 'paused';
+            cont.sessionPaused = true;
+            if (claimRes.detail) cont.pauseReason = claimRes.detail;
+            break;
+          }
+          if (claimRes.reason === 'snapshot_stale') {
+            // Re-read fresh snapshot on next coalesced pass
+            cont.pumpPending = true;
+            break;
+          }
+          if (claimRes.reason === 'permission_denied') {
+            cont.approvedByTaskId.delete(picked.task.id);
+            continue;
+          }
+          // already_started / not_ready -> skip this candidate and re-evaluate
+          cont.pumpPending = true;
+          break;
+        }
+
+        if (!this.claimTaskOwner(claimRes.task.id, entry.runId)) {
+          continue;
+        }
+
+        const taskKey = claimRes.task.key ?? claimRes.task.id;
+        cont.claimedTaskIds.add(claimRes.task.id);
+        cont.claimedKeysById.set(claimRes.task.id, taskKey);
+        cont.runningTaskIds.add(claimRes.task.id);
+        cont.activeProfilesByTaskId.set(claimRes.task.id, picked.profile);
+        cont.activeComputeCount += 1;
+        entry.targetTaskIds.push(claimRes.task.id);
+        entry.targetKeys.push(taskKey);
+        entry.startedTaskIds.add(claimRes.task.id);
+        launchedInPass = true;
+
+        this.launchContinuousTaskExecution(entry, claimRes);
+      }
+    }
+
+    // 4. Refresh diagnostics
+    const latestState = launchedInPass ? cont.inspectState() : state;
+    cont.lastGraphVersion = latestState.graphVersion;
+    const diag = this.computeContinuousDiagnostics(entry, latestState);
+    cont.awaitingAuthorizationKeys = diag.awaitingAuthorizationKeys;
+    cont.blockedReasons = diag.blockedReasons;
+
+    // 5. Finalize when idle (zero active / approval-yielding workers) and no pending events
+    if (cont.runningTaskIds.size === 0 && !launchedInPass && !cont.pumpPending) {
+      const finalCheck = cont.inspectState();
+      cont.lastGraphVersion = finalCheck.graphVersion;
+      this.invalidateStaleContinuousApprovals(cont, finalCheck.allTasks);
+
+      // Re-check once inside the same serialized section in case an approved task just became ready
+      const finalKeyed = finalCheck.allTasks.filter(
+        (t) => Boolean(t.key) && t.taskKind !== 'proposal',
+      );
+      const hasApprovedReady =
+        !cont.stopDispatchingReason &&
+        !entry.controller.signal.aborted &&
+        finalCheck.leaseValid &&
+        finalCheck.sessionStatus !== 'paused' &&
+        finalCheck.sessionStatus !== 'cancelled' &&
+        getRunnableSessionTasks(finalKeyed).some(
+          (t) =>
+            !isSessionTaskBlockedByFailure(t, finalKeyed) &&
+            cont.approvedByTaskId.has(t.id) &&
+            !cont.claimedTaskIds.has(t.id) &&
+            !this.runningTaskOwnerById.has(t.id),
+        );
+
+      if (hasApprovedReady) {
+        cont.pumpPending = true;
+        return;
+      }
+
+      const finalDiag = this.computeContinuousDiagnostics(entry, finalCheck);
+      cont.awaitingAuthorizationKeys = finalDiag.awaitingAuthorizationKeys;
+      cont.blockedReasons = finalDiag.blockedReasons;
+
+      const pendingProposalsCount = finalCheck.allTasks.filter((t) =>
+        isPendingWorkerProposal(t),
+      ).length;
+      const stopReason = this.resolveContinuousStopReason(
+        entry,
+        finalCheck,
+        finalDiag.awaitingAuthorizationKeys,
+        finalDiag.remainingCount,
+        pendingProposalsCount,
+      );
+      this.finalizeContinuousEntry(entry, stopReason);
+    }
+  }
+
+  private launchContinuousTaskExecution(
+    entry: ManagedDispatch,
+    claimed: Extract<ContinuousClaimTaskResult, { readonly claimed: true }>,
+  ): void {
+    const cont = entry.continuous!;
+    const taskId = claimed.task.id;
+    const taskKey = claimed.task.key ?? taskId;
+    const myRunId = entry.runId;
+    let holdingComputePermit = true;
+
+    const onApprovalYield = (): void => {
+      if (entry.status !== 'running' || !holdingComputePermit) return;
+      holdingComputePermit = false;
+      cont.activeComputeCount = Math.max(0, cont.activeComputeCount - 1);
+      entry.approvalYieldedTaskIds.add(taskId);
+      // Retain runningTaskIds, claimedTaskIds, runningTaskOwnerById, and activeProfilesByTaskId
+      // while allowing independent read-only backfill into the freed compute slot.
+      queueMicrotask(() => this.pumpContinuous(entry));
+    };
+
+    const onApprovalResume = async (): Promise<boolean> => {
+      const granted = await new Promise<boolean>((resolve) => {
+        if (entry.controller.signal.aborted || entry.status !== 'running') {
+          resolve(false);
+          return;
+        }
+        if (cont.activeComputeCount < cont.concurrency) {
+          cont.activeComputeCount += 1;
+          resolve(true);
+          return;
+        }
+        cont.resumePermitWaiters.push(resolve);
+      });
+      entry.approvalYieldedTaskIds.delete(taskId);
+      if (granted) {
+        holdingComputePermit = true;
+      }
+      return granted;
+    };
+
+    void Promise.resolve()
+      .then(() =>
+        cont.executeClaimedTask({
+          runId: myRunId,
+          task: claimed.task,
+          priorAttempts: claimed.priorAttempts,
+          attemptNumber: claimed.attemptNumber,
+          reusedFromKeys: claimed.reusedFromKeys,
+          ...(claimed.contextReuseDecision !== undefined
+            ? { contextReuseDecision: claimed.contextReuseDecision }
+            : {}),
+          signal: entry.controller.signal,
+          onApprovalYield,
+          onApprovalResume,
+        }),
+      )
+      .then(
+        (res) => {
+          if (res.report) {
+            cont.executedReports.push(res.report);
+          }
+          if (res.leaseLost) {
+            cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'lease_lost';
+          }
+          if (res.outcome === 'done') {
+            entry.settledCompletedKeys.add(taskKey);
+          } else if (res.outcome === 'failed') {
+            entry.settledFailedKeys.add(taskKey);
+            cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'failed';
+          } else if (res.outcome === 'cancelled') {
+            cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'cancelled';
+          }
+          if (res.sessionPaused) {
+            cont.sessionPaused = true;
+            if (res.pauseReason) cont.pauseReason = res.pauseReason;
+            cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'paused';
+          }
+        },
+        (err: unknown) => {
+          entry.settledFailedKeys.add(taskKey);
+          cont.stopDispatchingReason = cont.stopDispatchingReason ?? 'failed';
+          entry.error = entry.error ?? (err instanceof Error ? err.message : String(err));
+        },
+      )
+      .finally(() => {
+        // Ownership-verified release: never clear another run's claim!
+        this.releaseTaskOwner(taskId, myRunId);
+        cont.runningTaskIds.delete(taskId);
+        cont.settledTaskIds.add(taskId);
+        cont.activeProfilesByTaskId.delete(taskId);
+        entry.approvalYieldedTaskIds.delete(taskId);
+        if (holdingComputePermit) {
+          holdingComputePermit = false;
+          cont.activeComputeCount = Math.max(0, cont.activeComputeCount - 1);
+        }
+        this.notifyAnyWaiters(entry);
+        this.pumpContinuous(entry);
+      });
+  }
+
+  private resolveContinuousStopReason(
+    entry: ManagedDispatch,
+    state: ContinuousSchedulerInspectResult,
+    awaitingAuthorizationKeys: readonly string[],
+    remainingCount: number,
+    pendingProposalsCount: number,
+  ): ContinuousStopReason {
+    const cont = entry.continuous!;
+    if (cont.stopDispatchingReason === 'cancelled' || entry.controller.signal.aborted) {
+      return 'cancelled';
+    }
+    if (cont.stopDispatchingReason === 'lease_lost' || !state.leaseValid) {
+      return 'lease_lost';
+    }
+    if (cont.stopDispatchingReason === 'paused' || state.sessionStatus === 'paused') {
+      return 'paused';
+    }
+    if (cont.stopDispatchingReason === 'failed' || entry.settledFailedKeys.size > 0) {
+      return 'failed';
+    }
+    if (cont.stopDispatchingReason === 'budget_exhausted') {
+      return 'budget_exhausted';
+    }
+    if (awaitingAuthorizationKeys.length > 0) {
+      return 'needs_authorization';
+    }
+    if (remainingCount > 0 || pendingProposalsCount > 0) {
+      return 'blocked';
+    }
+    return 'completed';
+  }
+
+  private finalizeContinuousEntry(
+    entry: ManagedDispatch,
+    stopReason: ContinuousStopReason,
+  ): void {
+    const cont = entry.continuous!;
+    if (entry.status === 'completed') return;
+    cont.stopReason = stopReason;
+
+    while (cont.resumePermitWaiters.length > 0) {
+      cont.resumePermitWaiters.shift()!(false);
+    }
+    for (const taskId of cont.runningTaskIds) {
+      this.releaseTaskOwner(taskId, entry.runId);
+    }
+    cont.runningTaskIds.clear();
+    cont.activeProfilesByTaskId.clear();
+    entry.approvalYieldedTaskIds.clear();
+
+    if (cont.buildWaveResult) {
+      entry.waveResult = cont.buildWaveResult({
+        runId: entry.runId,
+        executed: cont.executedReports,
+        failedKeys: Array.from(entry.settledFailedKeys),
+        stopReason,
+        ...(cont.sessionPaused ? { sessionPaused: true } : {}),
+        ...(cont.pauseReason ? { pauseReason: cont.pauseReason } : {}),
+      });
+    }
+
+    entry.status = 'completed';
+    entry.finishedAt = Date.now();
+    this.cleanupSessionControllerIfIdle(entry.workSessionId);
+    this.notifyAnyWaiters(entry);
+    this.notifyCompletionListeners(entry);
+    entry.resolveDone();
+    this.pruneCompletedHistory();
+  }
+
+  private buildContinuousDispatchResult(
+    entry: ManagedDispatch,
+    expanded: boolean,
+  ): TaskDispatchResult {
+    const cont = entry.continuous!;
+    const state = cont.inspectState();
+    const diag = this.computeContinuousDiagnostics(entry, state);
+    const inProgressKeys = this.getRunningKeysForEntry(entry);
+    const approvedKeys = this.getContinuousApprovedKeys(cont, state.allTasks);
+    const waitingReason =
+      entry.status === 'completed' && cont.stopReason
+        ? cont.stopReason
+        : diag.awaitingAuthorizationKeys.length > 0
+          ? 'needs_authorization'
+          : diag.blockedReasons[0]?.reason;
+
+    return {
+      runId: entry.runId,
+      sessionCode: entry.sessionCode,
+      mode: 'continuous',
+      status: entry.status,
+      dispatchedKeys: [...entry.targetKeys],
+      alreadyRunningKeys: [],
+      inProgressKeys,
+      remainingCount: diag.remainingCount,
+      nextRunnableKeys: diag.nextRunnableKeys,
+      dynamicBackfill: true,
+      graphVersion: state.graphVersion,
+      approvedKeys,
+      ...(diag.awaitingAuthorizationKeys.length > 0
+        ? { awaitingAuthorizationKeys: diag.awaitingAuthorizationKeys }
+        : {}),
+      ...(cont.stopReason ? { stopReason: cont.stopReason } : {}),
+      ...(diag.blockedReasons.length > 0 ? { blockedReasons: diag.blockedReasons } : {}),
+      ...(waitingReason ? { waitingReason } : {}),
+      ...(expanded ? { expanded: true } : {}),
+    };
+  }
+
   startDispatch(input: StartDispatchInput): TaskDispatchResult {
+    const activeContinuousRunId = this.getActiveContinuousRunId(input.workSessionId);
+    if (activeContinuousRunId) {
+      throw new ContinuousDispatchError(
+        'CONCURRENT_RUN_ACTIVE',
+        `CONCURRENT_RUN_ACTIVE: WorkSession '${input.sessionCode}' has an active continuous dispatch (${activeContinuousRunId}). Expand it via task_dispatch({ mode: "continuous", runId: "${activeContinuousRunId}", ... }) or wait for it to finish.`,
+        { activeRunId: activeContinuousRunId },
+      );
+    }
+
     if (input.targetTaskIds.length === 0) {
       const existingRunId = this.latestRunBySession.get(input.workSessionId);
       const hasRunning = input.alreadyRunningKeys.length > 0;
@@ -287,7 +1265,7 @@ export class TaskDispatchManager {
 
     const runId = createRunId();
     for (const taskId of input.targetTaskIds) {
-      this.runningTaskIds.add(taskId);
+      this.claimTaskOwner(taskId, runId);
     }
 
     // Session-level AbortController is strictly decoupled from caller MCP request signals.
@@ -338,12 +1316,11 @@ export class TaskDispatchManager {
         }
         const alreadyOwnedByThisRun = entry.targetTaskIds.includes(taskId);
         if (!alreadyOwnedByThisRun) {
-          if (this.runningTaskIds.has(taskId)) {
+          if (!this.claimTaskOwner(taskId, runId)) {
             return false;
           }
           entry.targetTaskIds.push(taskId);
           entry.targetKeys.push(taskKey);
-          this.runningTaskIds.add(taskId);
         }
         entry.startedTaskIds.add(taskId);
         if (claimOpts?.isBackfill) {
@@ -362,7 +1339,7 @@ export class TaskDispatchManager {
     };
 
     const onTaskSettled: TaskSettledCallback = (taskId, taskKey, outcome) => {
-      this.runningTaskIds.delete(taskId);
+      this.releaseTaskOwner(taskId, runId);
       entry.approvalYieldedTaskIds.delete(taskId);
       if (outcome === 'done') {
         entry.settledCompletedKeys.add(taskKey);
@@ -392,7 +1369,7 @@ export class TaskDispatchManager {
       )
       .finally(() => {
         for (const taskId of entry.targetTaskIds) {
-          this.runningTaskIds.delete(taskId);
+          this.releaseTaskOwner(taskId, runId);
         }
         entry.approvalYieldedTaskIds.clear();
         entry.status = 'completed';
@@ -468,6 +1445,19 @@ export class TaskDispatchManager {
         runningTaskIds: this.getRunningTaskIdSet(entry.workSessionId),
       });
       const isRunning = entry.status === 'running';
+      let continuousFields: Partial<TaskWaitResult> = {};
+      if (entry.continuous) {
+        const state = entry.continuous.inspectState();
+        const diag = this.computeContinuousDiagnostics(entry, state);
+        const approvedKeys = this.getContinuousApprovedKeys(entry.continuous, state.allTasks);
+        continuousFields = {
+          graphVersion: state.graphVersion,
+          approvedKeys,
+          awaitingAuthorizationKeys: diag.awaitingAuthorizationKeys,
+          ...(entry.continuous.stopReason ? { stopReason: entry.continuous.stopReason } : {}),
+          ...(diag.blockedReasons.length > 0 ? { blockedReasons: diag.blockedReasons } : {}),
+        };
+      }
       return {
         runId: entry.runId,
         sessionCode: input.sessionCode,
@@ -480,6 +1470,7 @@ export class TaskDispatchManager {
         ...(entry.waveResult ? { waveResult: entry.waveResult } : {}),
         remainingTasks: snapshot.remainingTasks,
         nextRunnableKeys: snapshot.nextRunnableKeys,
+        ...continuousFields,
         ...(isRunning ? { hint: STILL_RUNNING_HINT } : {}),
       };
     };
@@ -554,11 +1545,21 @@ export class TaskDispatchManager {
     }
     for (const entry of this.dispatches.values()) {
       if (entry.workSessionId !== workSessionId) continue;
+      if (entry.continuous && entry.status === 'running') {
+        entry.continuous.stopDispatchingReason =
+          entry.continuous.stopDispatchingReason ?? 'cancelled';
+        while (entry.continuous.resumePermitWaiters.length > 0) {
+          entry.continuous.resumePermitWaiters.shift()!(false);
+        }
+      }
       if (entry.status === 'running' && !entry.controller.signal.aborted) {
         entry.controller.abort(new Error(`Session ${workSessionId} dispatch cancelled`));
       }
       for (const taskId of entry.targetTaskIds) {
-        this.runningTaskIds.delete(taskId);
+        this.releaseTaskOwner(taskId, entry.runId);
+      }
+      if (entry.continuous && entry.status === 'running' && entry.continuous.runningTaskIds.size === 0) {
+        this.finalizeContinuousEntry(entry, 'cancelled');
       }
     }
   }
@@ -576,6 +1577,16 @@ export class TaskDispatchManager {
     this.sessionControllers.clear();
     for (const entry of this.dispatches.values()) {
       if (entry.status === 'running') {
+        if (entry.continuous) {
+          entry.continuous.stopDispatchingReason =
+            entry.continuous.stopDispatchingReason ?? 'cancelled';
+          entry.continuous.stopReason = entry.continuous.stopReason ?? 'cancelled';
+          while (entry.continuous.resumePermitWaiters.length > 0) {
+            entry.continuous.resumePermitWaiters.shift()!(false);
+          }
+          entry.continuous.runningTaskIds.clear();
+          entry.continuous.activeProfilesByTaskId.clear();
+        }
         if (!entry.controller.signal.aborted) {
           entry.controller.abort(new Error('TaskDispatchManager closed'));
         }
@@ -586,7 +1597,7 @@ export class TaskDispatchManager {
         entry.resolveDone();
       }
     }
-    this.runningTaskIds.clear();
+    this.runningTaskOwnerById.clear();
     this.dispatches.clear();
     this.latestRunBySession.clear();
     this.retryIdempotency.clear();
@@ -594,10 +1605,18 @@ export class TaskDispatchManager {
   }
 
   getActiveRunIdForTask(workSessionId: string, taskId: string): string | undefined {
+    const ownerRunId = this.runningTaskOwnerById.get(taskId);
+    if (ownerRunId) {
+      const owner = this.dispatches.get(ownerRunId);
+      if (owner && owner.workSessionId === workSessionId && owner.status === 'running') {
+        return ownerRunId;
+      }
+    }
     for (const entry of this.dispatches.values()) {
       if (
         entry.workSessionId === workSessionId &&
         entry.status === 'running' &&
+        !entry.continuous &&
         entry.targetTaskIds.includes(taskId)
       ) {
         return entry.runId;
@@ -665,6 +1684,16 @@ export class TaskDispatchManager {
       }
     }
     return ids;
+  }
+
+  getRunningWorkSessionIds(): string[] {
+    const ids = new Set<string>();
+    for (const entry of this.dispatches.values()) {
+      if (entry.status === 'running') {
+        ids.add(entry.workSessionId);
+      }
+    }
+    return Array.from(ids);
   }
 
   /**
@@ -881,7 +1910,7 @@ export class TaskDispatchManager {
     for (let i = 0; i < entry.targetTaskIds.length; i += 1) {
       const id = entry.targetTaskIds[i]!;
       const key = entry.targetKeys[i] ?? id;
-      if (this.runningTaskIds.has(id)) {
+      if (this.runningTaskOwnerById.get(id) === entry.runId) {
         keys.push(key);
       }
     }
@@ -902,7 +1931,7 @@ export class TaskDispatchManager {
   }
 
   isTaskRunning(taskId: string): boolean {
-    return this.runningTaskIds.has(taskId);
+    return this.runningTaskOwnerById.has(taskId);
   }
 
   getRunningTaskIds(workSessionId: string): string[] {
@@ -914,7 +1943,7 @@ export class TaskDispatchManager {
     for (const entry of this.dispatches.values()) {
       if (entry.workSessionId !== workSessionId || entry.status !== 'running') continue;
       for (const taskId of entry.targetTaskIds) {
-        if (this.runningTaskIds.has(taskId)) {
+        if (this.runningTaskOwnerById.get(taskId) === entry.runId) {
           ids.add(taskId);
         }
       }

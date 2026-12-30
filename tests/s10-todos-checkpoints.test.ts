@@ -194,9 +194,27 @@ describe('Slice 1: SQLite v1→v12 migration, multi-level SessionTasks, Checkpoi
       expect(collapsedLines).toHaveLength(2);
       expect(collapsedLines[0]).toContain('[+2]');
 
-      // Cascading delete removes subtree
-      expect(app.sessionTasks.removeTask('work_session', ws1.id, '1')).toBe(true);
-      expect(app.sessionTasks.getTree('work_session', ws1.id).summary.total).toBe(1);
+      // Protected done/in_progress subtree cannot be removed silently
+      expect(() => app.sessionTasks.removeTask('work_session', ws1.id, '1')).toThrow(
+        /PROTECTED_TASK/i,
+      );
+
+      // Cascading delete removes unprotected pending subtree
+      const pendingChild = app.sessionTasks.upsertTask('work_session', ws1.id, {
+        id: '2.1',
+        parentId: '2',
+        title: 'Prepare test fixtures',
+        status: 'pending',
+      });
+      app.sessionTasks.upsertTask('work_session', ws1.id, {
+        id: '2.1.1',
+        parentId: pendingChild.id,
+        title: 'Seed mock rows',
+        status: 'pending',
+      });
+      expect(app.sessionTasks.getTree('work_session', ws1.id).summary.total).toBe(7);
+      expect(app.sessionTasks.removeTask('work_session', ws1.id, '2')).toBe(true);
+      expect(app.sessionTasks.getTree('work_session', ws1.id).summary.total).toBe(4);
     } finally {
       await app.close();
     }
