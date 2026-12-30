@@ -624,8 +624,12 @@ export class OrcApp {
       staleTtlMs: this.staleLeaseTtlMs,
     });
 
+    const activeWorkSessionIds = new Set<string>([
+      ...this.workSessionRunner.getActiveSessionIds(),
+      ...this.sessionTasks.getActiveDispatchWorkSessionIds(),
+    ]);
     const staleSessions = this.store.listStaleInFlightWorkSessions({
-      activeWorkSessionIds: new Set(this.workSessionRunner.getActiveSessionIds()),
+      activeWorkSessionIds,
       selfOwnerToken: this.instanceToken,
       staleTtlMs: this.staleLeaseTtlMs,
     });

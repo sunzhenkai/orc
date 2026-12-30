@@ -1132,15 +1132,29 @@ export function createPermissionPolicyHandler(
 
     const externalServerId = meta?.externalServerId;
     const destructive = Boolean(meta?.destructive);
-    // Fail-closed external tier: destructive tools are NEVER readonly.
+    const lowerTool = resolved.toolName.toLowerCase();
+    const baseName = lowerTool.replace(/^.*__/u, '');
+    const normalizedBaseName = baseName.replace(/^orc_/u, '');
+    const carriesRunAuthorization =
+      !externalServerId &&
+      (normalizedBaseName === 'task_set_tree' ||
+        normalizedBaseName === 'task_upsert' ||
+        normalizedBaseName === 'task_remove' ||
+        normalizedBaseName === 'task_replan' ||
+        normalizedBaseName === 'task_insert' ||
+        normalizedBaseName === 'task_split' ||
+        normalizedBaseName === 'task_skip' ||
+        normalizedBaseName === 'task_assign_worker' ||
+        normalizedBaseName === 'task_adopt_proposal') &&
+      (resolved.inputArgs?.['authorizeForRunId'] !== undefined ||
+        resolved.inputArgs?.['approveKeys'] !== undefined);
+    // Fail-closed external tier: destructive tools and continuous-run authorizations are NEVER readonly/tracking.
     const tier: PluginToolTier =
-      externalServerId && destructive ? 'side_effect' : rawTier;
+      (externalServerId && destructive) || carriesRunAuthorization ? 'side_effect' : rawTier;
     const approvalKind =
       meta?.approvalKind ??
       (externalServerId ? `mcp:${externalServerId}:${tier}` : undefined);
 
-    const lowerTool = resolved.toolName.toLowerCase();
-    const baseName = lowerTool.replace(/^.*__/u, '');
     const isReadOnlyOrcCmd =
       !externalServerId &&
       ((lowerTool.endsWith('orc_exec_command') &&

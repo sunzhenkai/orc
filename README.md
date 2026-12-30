@@ -398,6 +398,53 @@ orc session rm S-1 --yes     # permanently delete an archived session by exact c
 orc session prune            # remove archived done & cancelled sessions (--all / --failed includes failed)
 ```
 
+## Dynamic DAG & Continuous Scheduling
+
+WorkSession task graphs use atomic SQLite transactions, optimistic concurrency (`graphVersion` / `expectedGraphVersion`), and execution protection (preserving `done`, `in_progress`, `waiting_approval`, claimed tasks, pending proposals, and their full ancestor chains during dynamic mutations).
+
+To let an active run automatically continue into downstream or newly-inserted nodes under the same `runId` (explicitly opt-in via `mode: "continuous"`):
+
+```json
+// 1. Read current snapshot graphVersion
+task_list({ "view": "summary" })
+
+// 2. Start an explicitly approved continuous run (concurrency 1-8, default 2; max 128 distinct tasks/runId)
+task_dispatch({
+  "mode": "continuous",
+  "taskKeys": ["A", "B"],
+  "expectedGraphVersion": "gv_...",
+  "concurrency": 2
+})
+
+// 3. While A is running, splice X between A and B and explicitly authorize X + rewired B
+task_insert({
+  "key": "X",
+  "title": "Check interface contract",
+  "afterTaskKeys": ["A"],
+  "beforeTaskKeys": ["B"],
+  "roleId": "explorer",
+  "expectedGraphVersion": "gv_...",
+  "authorizeForRunId": "run_...",
+  "approveKeys": ["X", "B"]
+})
+
+// 4. Or expand an active runId with newly-approved keys
+task_dispatch({
+  "mode": "continuous",
+  "runId": "run_...",
+  "taskKeys": ["X", "B"],
+  "expectedGraphVersion": "gv_..."
+})
+
+// 5. Wait for completion or progress (returns graphVersion, approvedKeys, awaitingAuthorizationKeys, stopReason, blockedReasons)
+task_wait({ "runId": "run_...", "waitFor": "all", "maxWaitMs": 120000 })
+```
+
+### Rollback / Kill-Switches
+
+- `ORC_EXP_CONTINUOUS_DAG=0`: disables `mode: "continuous"` (explicitly rejects continuous dispatches with `CONTINUOUS_DISABLED` instead of silently falling back to `all`), while keeping atomic dynamic DAG transactions and execution protections active.
+- `ORC_EXP_DYNAMIC_BACKFILL=0`: disables dynamic backfill and continuous scheduling, reverting legacy `batch`/`next_wave` runs to whole-chunk barrier execution.
+
 ## Security & Data Isolation
 
 - State is persisted locally at `~/.orc/orc.db` (override with `ORC_HOME` for isolated runs or tests). Existing pre-v12 databases migrate losslessly to v12 on first launch after creating an automatic `VACUUM INTO` backup (`~/.orc/orc.db.bak-v<from>-to-v12`).
