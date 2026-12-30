@@ -770,6 +770,8 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
 
     const quickActions = overlay.getSelectedQuickActions();
     expect(quickActions.map((a) => a.id)).toEqual(['1', '2', 'done', 'open', 'ack', 'cancel']);
+    // Virtual `c:自定义输入` slot is appended after real actions when multi-select actions exist
+    const totalSlots = quickActions.length + 1;
     expect(overlay.getFocusArea()).toBe('composer');
 
     // 1. Recommended option 2 (index 1) is pre-selected on open; empty composer Tab enters Quick Action Bar
@@ -780,29 +782,34 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(overlay.getSelectedActionIndex()).toBe(1);
     expect(overlay.getComposerEditor().focused).toBe(false);
 
-    // Move left to option 1 and check it via Space, then Tab all the way to the last disposition
+    // Move left to option 1 and check it via Space, then Tab all the way to the last slot (virtual custom input)
     overlay.handleInput('\x1b[D');
     expect(overlay.getSelectedActionIndex()).toBe(0);
     overlay.handleInput(' ');
     expect(overlay.getSelectedReplyIds()).toEqual(['2', '1']);
 
-    for (let idx = 1; idx < quickActions.length; idx += 1) {
+    for (let idx = 1; idx < totalSlots; idx += 1) {
       overlay.handleInput('\t');
       expect(overlay.getFocusArea()).toBe('actions');
       expect(overlay.getSelectedActionIndex()).toBe(idx);
     }
 
-    // 2. Pressing Tab on the last disposition cancels quick disposition mode & returns to composer
+    // 2. Pressing Tab on the last slot cancels quick disposition mode & returns to composer
     overlay.handleInput('\t');
     expect(overlay.getFocusArea()).toBe('composer');
     expect(overlay.getSelectedReplyIds()).toEqual([]);
     expect(overlay.getComposerEditor().focused).toBe(true);
     expect(actions).toEqual([]);
 
-    // 3. Pressing Tab again re-enters at recommended index 1; Enter immediately executes action 2
+    // 3. Pressing Tab again re-enters at recommended index 1 (unselected -> Enter pauses safely);
+    //    selecting option 2 via Space and pressing Enter executes action 2
     overlay.handleInput('\t');
     expect(overlay.getFocusArea()).toBe('actions');
     expect(overlay.getSelectedActionIndex()).toBe(1);
+    overlay.handleInput('\r');
+    expect(actions).toHaveLength(0);
+    expect(overlay.getFeedback()?.level).toBe('warn');
+    overlay.handleInput(' ');
     overlay.handleInput('\r');
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({
@@ -812,7 +819,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     });
 
     // 4. With composer draft text: Shift+Tab still lands on recommended (index 1),
-    //    Tab rotates to last action and exits back to composer preserving draft text.
+    //    Tab rotates to last slot and exits back to composer preserving draft text.
     overlay.handleInput('i'); // back to composer
     expect(overlay.getFocusArea()).toBe('composer');
     overlay.handleInput('保留草稿');
@@ -823,7 +830,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     overlay.handleInput('\x1b[Z'); // Shift+Tab -> recommended index 1
     expect(overlay.getFocusArea()).toBe('actions');
     expect(overlay.getSelectedActionIndex()).toBe(1);
-    for (let idx = 2; idx < quickActions.length; idx += 1) {
+    for (let idx = 2; idx < totalSlots; idx += 1) {
       overlay.handleInput('\t');
       expect(overlay.getSelectedActionIndex()).toBe(idx);
     }
@@ -841,11 +848,11 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(overlay.getSelectedActionIndex()).toBe(1);
     overlay.handleInput(' '); // check option 2
     expect(overlay.getSelectedReplyIds()).toEqual(['2']);
-    for (let idx = 2; idx < quickActions.length; idx += 1) {
+    for (let idx = 2; idx < totalSlots; idx += 1) {
       overlay.handleInput('\t');
       expect(overlay.getSelectedActionIndex()).toBe(idx);
     }
-    for (let idx = quickActions.length - 2; idx >= 0; idx -= 1) {
+    for (let idx = totalSlots - 2; idx >= 0; idx -= 1) {
       overlay.handleInput('\x1b[Z');
       expect(overlay.getFocusArea()).toBe('actions');
       expect(overlay.getSelectedActionIndex()).toBe(idx);

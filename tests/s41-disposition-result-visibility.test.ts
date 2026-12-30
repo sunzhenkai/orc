@@ -205,13 +205,14 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         term.sendInput('\r');
         expect(app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-2')).toBe(false);
 
-        // 4. Complete S-3 via 'd' + Enter
+        // 4. Complete S-3 via 'd' + Enter (clear default recommended 'done' first, then press 'd' to select)
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-3') {
           term.sendInput('\x1b[1;5B');
         }
         if (overlay.getFocusArea() !== 'actions') {
           term.sendInput('\x1b[Z');
         }
+        term.sendInput('\x1b'); // clear default selection
         term.sendInput('d'); // select complete_session
         expect(app.workSessions.getWorkSession('S-3').status).toBe('waiting');
         term.sendInput('\r');
@@ -219,7 +220,7 @@ describe('Disposition selection results visibility in Main Session and Task Wind
 
         // Close overlay if S-1's second turn handoff is still open
         if (ctrl.isInboxOverlayOpen()) {
-          term.sendInput('\x1b');
+          term.sendInput('\x0e');
         }
 
         // Verify ALL disposition choices are printed in Main Session!

@@ -800,7 +800,8 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(app.workSessions.getWorkSession(targetCodeBeforeDone).status).toBe('done');
 
         // 10. Non-blocking multi-session: while Main Session is running, `$open` inside Inbox switches straight into the work session without interrupting the running session!
-        term.sendInput('\x1b'); // Close overlay momentarily to start busy Main turn
+        term.sendInput('\x0e'); // Close overlay momentarily to start busy Main turn
+        expect(ctrl.isInboxOverlayOpen()).toBe(false);
         const busyPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
         term.sendInput('\x0e');
@@ -1367,7 +1368,8 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(inbox.getFeedback()?.level).toBe('ok');
         expect(inbox.getFeedback()?.message).toContain(s1.code);
 
-        // Close Inbox and verify Main Session `$do S-2 a` opens confirm dialog and archives failed S-2 with ZERO Main LLM calls even while busy!
+        // Close Inbox (first Esc clears default selection on next handoff in actions focus; second Esc closes) and verify Main Session `$do S-2 a` opens confirm dialog and archives failed S-2 with ZERO Main LLM calls even while busy!
+        term.sendInput('\x1b');
         term.sendInput('\x1b');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
         const callsBefore = mainTurnCalls.length;

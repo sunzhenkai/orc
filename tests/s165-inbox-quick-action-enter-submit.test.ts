@@ -89,6 +89,9 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     const { overlay, emitted } = makeOverlay(handoff);
     overlay.handleInput('\x1b[Z'); // Shift+Tab -> Quick Action Bar
     expect(overlay.getFocusArea()).toBe('actions');
+    // Clear default pre-selected recommended '1' so each digit 1..5 cleanly selects on press
+    overlay.handleInput('\x1b');
+    expect(overlay.getSelectedReplyIds()).toEqual([]);
 
     // Every available digit 1..5 only selects; Enter submits the corresponding reply_session
     for (let n = 1; n <= 5; n += 1) {
@@ -312,10 +315,10 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
       'dismiss',
     );
 
-    // Unavailable keys on waiting handoff are complete no-ops
+    // Unavailable keys on waiting handoff are complete no-ops (note: `c` is available for custom input when multi-select exists)
     const idxBeforeNoOp = overlay.getSelectedActionIndex();
     const changesBeforeNoOp = getChangeCount();
-    for (const key of ['p', 'P', 'a', 'A', 'r', 'R', 'w', 'W', 's', 'S', 'b', 'B', '3', '9', 'c', 'z']) {
+    for (const key of ['p', 'P', 'a', 'A', 'r', 'R', 'w', 'W', 's', 'S', 'b', 'B', '3', '9', 'z']) {
       overlay.handleInput(key);
     }
     expect(emitted).toHaveLength(0);
@@ -360,7 +363,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     doneHarness.overlay.handleInput('\x1b[Z');
     const doneIdxBefore = doneHarness.overlay.getSelectedActionIndex();
     const doneChangesBefore = doneHarness.getChangeCount();
-    for (const key of ['d', 'D', 'r', 'R', 'x', 'X', 'p', 'P', '1', 'c']) {
+    for (const key of ['d', 'D', 'r', 'R', 'x', 'X', 'p', 'P', '1']) {
       doneHarness.overlay.handleInput(key);
     }
     expect(doneHarness.emitted).toHaveLength(0);
@@ -420,7 +423,6 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     // Re-enter reply multi-select and submit merged reply on Enter
     waitingHarness.emitted.length = 0;
     waitingHarness.overlay.handleInput('1');
-    waitingHarness.overlay.handleInput(' ');
     waitingHarness.overlay.handleInput('3');
     expect(waitingHarness.overlay.getSelectedReplyIds()).toEqual(['1', '3']);
     expect(waitingHarness.emitted).toHaveLength(0);
@@ -456,11 +458,10 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     expect(doneHarness.overlay.getFeedback()?.level).toBe('info');
     expect(doneHarness.emitted).toHaveLength(0);
 
-    // Clear with Esc, then select 'w' + Space -> checks unified wrap without submitting
+    // Clear with Esc, then press 'w' -> checks unified wrap without submitting
     doneHarness.overlay.handleInput('\x1b');
     expect(doneHarness.overlay.getSelectedReplyIds()).toEqual([]);
     doneHarness.overlay.handleInput('w');
-    doneHarness.overlay.handleInput(' ');
     expect(doneHarness.overlay.getSelectedReplyIds()).toEqual(['wrap']);
     expect(doneHarness.emitted).toHaveLength(0);
 

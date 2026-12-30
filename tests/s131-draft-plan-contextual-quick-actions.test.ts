@@ -386,8 +386,13 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     );
     const rendered = stripAnsi(overlay.render(132).join('\n'));
     expect(rendered).toContain('p:批准方案并执行');
+    // Recommended `approve_plan` (`p`) is pre-selected; clear with Esc, then press `p` to re-select without submitting until Enter
     overlay.handleInput('\t');
+    expect(overlay.getSelectedSystemActionId()).toBe('approve');
+    overlay.handleInput('\x1b');
+    expect(overlay.getSelectedSystemActionId()).toBeUndefined();
     overlay.handleInput('p');
+    expect(overlay.getSelectedSystemActionId()).toBe('approve');
     expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe(
       'approve_plan',
     );

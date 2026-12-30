@@ -257,9 +257,10 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         expect(regularMainCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Work Session Reports');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-        // Explicit Shift+Tab -> `d` selects complete without submitting until Enter, which completes S-1 and clears pending count to 0
+        // Explicit Shift+Tab -> clear default selection via Esc, then `d` selects complete without submitting until Enter, which completes S-1 and clears pending count to 0
         term.sendInput('\x0e');
         term.sendInput('\x1b[Z');
+        term.sendInput('\x1b');
         term.sendInput('d');
         expect(app.workSessions.getWorkSession('S-1').status).toBe('waiting');
         expect(ctrl.getPendingHandoffCount()).toBe(1);

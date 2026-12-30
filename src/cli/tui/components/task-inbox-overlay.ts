@@ -313,8 +313,7 @@ function formatActionChip(
   checked = false,
 ): string {
   const key = actionKeyHint(action);
-  const canMultiSelect = Boolean(getQuickActionMultiSelectGroup(action));
-  const icon = checked && canMultiSelect ? '☑' : actionIcon(action);
+  const icon = checked ? '☑' : actionIcon(action);
   const rawLabel = sanitizeInlineText(action.label);
   const compactLabel =
     action.kind === 'reply' && visibleWidth(rawLabel) > 18
@@ -324,7 +323,7 @@ function formatActionChip(
   if (barFocused && selected) {
     return palette.amberPill(` ${text} `);
   }
-  if (checked && canMultiSelect) {
+  if (checked) {
     return palette.subtle(`[`) + palette.bold(palette.ok(text)) + palette.subtle(`]`);
   }
   if (action.kind === 'cancel') {
@@ -346,6 +345,22 @@ function formatActionChip(
     return palette.subtle(`[`) + palette.info(text) + palette.subtle(`]`);
   }
   return palette.subtle(`[`) + palette.ink(text) + palette.subtle(`]`);
+}
+
+function formatCustomInputChip(
+  selected: boolean,
+  barFocused: boolean,
+  checked: boolean,
+): string {
+  const icon = checked ? '☑' : '✎';
+  const text = `${icon} c:${t('tui.inbox.customInputLabel')}`;
+  if (barFocused && selected) {
+    return palette.amberPill(` ${text} `);
+  }
+  if (checked) {
+    return palette.subtle(`[`) + palette.bold(palette.ok(text)) + palette.subtle(`]`);
+  }
+  return palette.subtle(`[`) + palette.info(text) + palette.subtle(`]`);
 }
 
 function normalizeForSummaryComparison(text: string): string {
@@ -406,6 +421,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private focusArea: TaskInboxFocusArea = 'composer';
   private selectedActionIdx = 0;
   private readonly selectedReplyIds = new Set<string>();
+  private selectedSystemActionId: string | undefined;
+  private customInputSelected = false;
   private mdCache: { readonly key: string; readonly component: Markdown } | undefined;
   private summaryLinesCache: { readonly key: string; readonly lines: readonly string[] } | undefined;
   private maxHeightProvider: (() => number) | undefined;
@@ -480,6 +497,27 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.draftByWorkSessionId.delete(selected.workSessionId);
       this.editor.setText('');
       this.feedback = undefined;
+
+      if (this.customInputSelected) {
+        if (this.isReadOnlyViewSwitchCommand(trimmed)) {
+          this.dispatchComposerSubmission(selected, trimmed);
+          return;
+        }
+        const actions = this.getSelectedQuickActions();
+        this.pruneSelections(actions);
+        const submitWithReplies =
+          this.selectedReplyIds.size > 0 &&
+          !trimmed.startsWith('!') &&
+          !trimmed.startsWith(COMMAND_INVOKE_PREFIX);
+        this.customInputSelected = false;
+        if (submitWithReplies) {
+          this.submitSelectedReplies(selected, actions, trimmed);
+          return;
+        }
+        this.dispatchComposerSubmission(selected, trimmed);
+        return;
+      }
+
       this.dispatchComposerSubmission(selected, trimmed);
     };
 
@@ -583,6 +621,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     return [...this.selectedReplyIds];
   }
 
+  getSelectedSystemActionId(): string | undefined {
+    return this.selectedSystemActionId;
+  }
+
+  isCustomInputSelected(): boolean {
+    return this.customInputSelected;
+  }
+
   getDetailScrollOffset(): number {
     return this.detailScrollOffset;
   }
@@ -603,6 +649,60 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this._focused && this.focusArea === 'composer' && this.data.handoffs.length > 0;
   }
 
+  private hasCustomInputSlot(actions: readonly SessionQuickAction[]): boolean {
+    return actions.some((a) => getQuickActionMultiSelectGroup(a) !== undefined);
+  }
+
+  private getQuickBarSlotCount(actions: readonly SessionQuickAction[]): number {
+    return actions.length + (this.hasCustomInputSlot(actions) ? 1 : 0);
+  }
+
+  private isCustomInputSlotIndex(actions: readonly SessionQuickAction[], index: number): boolean {
+    return this.hasCustomInputSlot(actions) && index === actions.length;
+  }
+
+  private isReadOnlyViewSwitchCommand(trimmed: string): boolean {
+    if (!trimmed.startsWith(COMMAND_INVOKE_PREFIX)) return false;
+    const spaceIdx = trimmed.indexOf(' ');
+    const cmd = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
+    const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
+    if (
+      cmd === 'view' ||
+      cmd === 'summary' ||
+      cmd === 'brief' ||
+      cmd === '简报' ||
+      cmd === 'full' ||
+      cmd === 'reply' ||
+      cmd === '完整回复' ||
+      cmd === 'ctx' ||
+      cmd === '任务上下文'
+    ) {
+      return true;
+    }
+    return cmd === 'context' && !rest;
+  }
+
+  private getExpandedEditorText(): string {
+    return (
+      (this.editor as { getExpandedText?: () => string }).getExpandedText?.() ??
+      this.editor.getText()
+    );
+  }
+
+  private clearAllSelections(): void {
+    this.selectedReplyIds.clear();
+    this.selectedSystemActionId = undefined;
+    this.customInputSelected = false;
+  }
+
+  private hasAnySelection(): boolean {
+    return (
+      this.selectedReplyIds.size > 0 ||
+      this.selectedSystemActionId !== undefined ||
+      this.customInputSelected
+    );
+  }
+
   private setFocusArea(
     next: TaskInboxFocusArea,
     options?: { readonly initialActionIndex?: number },
@@ -616,10 +716,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (next === 'actions') {
       if (options?.initialActionIndex !== undefined) {
         const actions = this.getSelectedQuickActions();
+        const slotCount = this.getQuickBarSlotCount(actions);
         this.selectedActionIdx =
-          actions.length > 0
-            ? Math.max(0, Math.min(options.initialActionIndex, actions.length - 1))
-            : 0;
+          slotCount > 0 ? Math.max(0, Math.min(options.initialActionIndex, slotCount - 1)) : 0;
       } else {
         this.resetSelectedActionToRecommended();
       }
@@ -629,12 +728,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   }
 
   private applyDefaultRecommendedSelection(): void {
-    this.selectedReplyIds.clear();
+    this.clearAllSelections();
     const actions = this.getSelectedQuickActions();
     const { focusIndex, checkedActionIds } = resolveDefaultRecommendedSelection(actions);
     this.selectedActionIdx = focusIndex;
-    for (const id of checkedActionIds) {
-      this.selectedReplyIds.add(id);
+    if (checkedActionIds.length > 0) {
+      for (const id of checkedActionIds) {
+        this.selectedReplyIds.add(id);
+      }
+      return;
+    }
+    const focused = actions[focusIndex];
+    if (focused?.recommended && getQuickActionMultiSelectGroup(focused) === undefined) {
+      this.selectedSystemActionId = focused.id;
     }
   }
 
@@ -651,19 +757,77 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
     }
+    if (this.customInputSelected && this.hasCustomInputSlot(actions)) {
+      this.selectedActionIdx = actions.length;
+      return;
+    }
+    if (this.selectedSystemActionId !== undefined) {
+      const sysIdx = actions.findIndex((a) => a.id === this.selectedSystemActionId);
+      if (sysIdx >= 0) {
+        this.selectedActionIdx = sysIdx;
+        return;
+      }
+    }
     const recIdx = actions.findIndex((a) => a.recommended);
     this.selectedActionIdx = recIdx >= 0 ? recIdx : 0;
   }
 
-  private pruneSelectedReplies(actions: readonly SessionQuickAction[]): void {
-    if (this.selectedReplyIds.size === 0) return;
-    const validIds = new Set(
-      actions.filter((a) => getQuickActionMultiSelectGroup(a) !== undefined).map((a) => a.id),
-    );
-    for (const id of [...this.selectedReplyIds]) {
-      if (!validIds.has(id)) {
-        this.selectedReplyIds.delete(id);
+  private pruneSelections(actions: readonly SessionQuickAction[]): void {
+    if (this.selectedReplyIds.size > 0) {
+      const validIds = new Set(
+        actions.filter((a) => getQuickActionMultiSelectGroup(a) !== undefined).map((a) => a.id),
+      );
+      for (const id of [...this.selectedReplyIds]) {
+        if (!validIds.has(id)) {
+          this.selectedReplyIds.delete(id);
+        }
       }
+    }
+    if (this.selectedSystemActionId !== undefined) {
+      const validSystem = actions.some(
+        (a) =>
+          a.id === this.selectedSystemActionId &&
+          getQuickActionMultiSelectGroup(a) === undefined,
+      );
+      if (!validSystem) {
+        this.selectedSystemActionId = undefined;
+      }
+    }
+    if (this.customInputSelected && !this.hasCustomInputSlot(actions)) {
+      this.customInputSelected = false;
+    }
+    const slotCount = this.getQuickBarSlotCount(actions);
+    if (slotCount === 0) {
+      this.selectedActionIdx = 0;
+    } else if (this.selectedActionIdx >= slotCount) {
+      this.selectedActionIdx = slotCount - 1;
+    }
+  }
+
+  private toggleSystemActionSelection(action: SessionQuickAction): void {
+    if (this.selectedSystemActionId === action.id) {
+      this.selectedSystemActionId = undefined;
+    } else {
+      this.selectedReplyIds.clear();
+      this.customInputSelected = false;
+      this.selectedSystemActionId = action.id;
+    }
+    this.feedback = undefined;
+    this.onChange();
+  }
+
+  private toggleCustomInputSelection(actions: readonly SessionQuickAction[]): void {
+    if (!this.hasCustomInputSlot(actions)) return;
+    this.selectedActionIdx = actions.length;
+    if (!this.customInputSelected) {
+      this.customInputSelected = true;
+      this.selectedSystemActionId = undefined;
+      this.feedback = undefined;
+      this.setFocusArea('composer');
+    } else {
+      this.customInputSelected = false;
+      this.feedback = undefined;
+      this.onChange();
     }
   }
 
@@ -673,14 +837,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   ): void {
     const group = getQuickActionMultiSelectGroup(action);
     if (!group) {
-      this.feedback = {
-        level: 'info',
-        message:
-          this.selectedReplyIds.size > 0
-            ? `多选仅支持业务回复选项或收尾动作（w/s/b），按 Enter 合并提交已选 ${this.selectedReplyIds.size} 项或按 Esc 清空。`
-            : `系统动作「${action.label}」不支持多选，按 Enter 可直接执行。`,
-      };
-      this.onChange();
+      this.toggleSystemActionSelection(action);
       return;
     }
     if (this.selectedReplyIds.size > 0 && !this.selectedReplyIds.has(action.id)) {
@@ -698,6 +855,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
     }
+    this.selectedSystemActionId = undefined;
     if (this.selectedReplyIds.has(action.id)) {
       this.selectedReplyIds.delete(action.id);
     } else {
@@ -718,7 +876,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (pickedReplies.length > 0) {
       const composed = composeQuickReplySubmission(pickedReplies, extraNote);
       if (!composed) return false;
-      this.selectedReplyIds.clear();
+      this.clearAllSelections();
       this.feedback = undefined;
       this.draftByWorkSessionId.delete(selected.workSessionId);
       this.editor.setText('');
@@ -743,7 +901,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         pickedPost.map((a) => (a.id === 'wrap' && pickedPost.length === 1 ? 'unified' : a.kind)),
       );
       const note = extraNote?.trim();
-      this.selectedReplyIds.clear();
+      this.clearAllSelections();
       this.feedback = undefined;
       this.draftByWorkSessionId.delete(selected.workSessionId);
       this.editor.setText('');
@@ -782,7 +940,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.detailScrollOffset = 0;
       this.viewMode = 'summary';
       this.focusArea = 'composer';
-      this.selectedReplyIds.clear();
+      this.clearAllSelections();
       this.editor.setText('');
       selectionChanged = prevSelectedId !== undefined;
     } else if (prevSelectedId) {
@@ -816,8 +974,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       prevSelectedId && nextSelected && nextSelected.id !== prevSelectedId,
     );
     if (nextSelected && nextSelected.workSessionId !== prevWorkSessionId) {
-      this.editor.setText(this.draftByWorkSessionId.get(nextSelected.workSessionId) ?? '');
-      this.applyDefaultRecommendedSelection();
+      const restoredDraft = this.draftByWorkSessionId.get(nextSelected.workSessionId) ?? '';
+      this.editor.setText(restoredDraft);
+      if (restoredDraft.length > 0) {
+        this.clearAllSelections();
+        this.resetSelectedActionToRecommended();
+      } else {
+        this.applyDefaultRecommendedSelection();
+      }
       selectionChanged = true;
     } else if (nextSelected && nextSelected.workSessionId === prevWorkSessionId && handoffReplaced) {
       this.detailScrollOffset = 0;
@@ -827,10 +991,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       selectionChanged = true;
     } else {
       const actions = this.getSelectedQuickActions();
-      this.pruneSelectedReplies(actions);
-      if (this.selectedActionIdx >= actions.length) {
-        this.selectedActionIdx = Math.max(0, actions.length - 1);
-      }
+      this.pruneSelections(actions);
     }
 
     this.syncEditorFocus();
@@ -859,8 +1020,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.viewMode = 'summary';
     this.feedback = undefined;
     const next = this.getSelectedHandoff();
-    this.editor.setText(next ? (this.draftByWorkSessionId.get(next.workSessionId) ?? '') : '');
-    this.applyDefaultRecommendedSelection();
+    const restoredDraft = next ? (this.draftByWorkSessionId.get(next.workSessionId) ?? '') : '';
+    this.editor.setText(restoredDraft);
+    if (restoredDraft.length > 0) {
+      this.clearAllSelections();
+      this.resetSelectedActionToRecommended();
+    } else {
+      this.applyDefaultRecommendedSelection();
+    }
     this.onSelectionChanged?.(next);
     this.onChange();
   }
@@ -944,7 +1111,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           parsed.sessionQuery.toLowerCase() !== selected.sessionCode.toLowerCase()
             ? parsed.sessionQuery
             : undefined);
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         this.onAction({
           type: 'post_completion',
           handoffId: selected.id,
@@ -969,7 +1136,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     action: SessionQuickAction,
     extraNote?: string,
   ): void {
-    this.selectedReplyIds.clear();
+    this.clearAllSelections();
     this.feedback = undefined;
     switch (action.kind) {
       case 'reply': {
@@ -1095,7 +1262,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (parsedQuick.kind === 'multi_reply') {
         const composed = composeQuickReplySubmission(parsedQuick.actions, parsedQuick.extraNote);
         if (composed) {
-          this.selectedReplyIds.clear();
+          this.clearAllSelections();
           this.feedback = undefined;
           this.draftByWorkSessionId.delete(selected.workSessionId);
           this.editor.setText('');
@@ -1113,7 +1280,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
       if (parsedQuick.kind === 'multi_post_completion') {
         const note = parsedQuick.extraNote.trim();
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         this.feedback = undefined;
         this.draftByWorkSessionId.delete(selected.workSessionId);
         this.editor.setText('');
@@ -1131,7 +1298,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         const matchedQuick = parsedQuick.action;
         const quickRest = parsedQuick.rest;
         if (matchedQuick.kind === 'complete' && quickRest) {
-          this.selectedReplyIds.clear();
+          this.clearAllSelections();
           const summary = stripOptionalLeadingSeparator(quickRest);
           this.onAction({
             type: 'complete_session',
@@ -1142,7 +1309,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           return;
         }
         if (matchedQuick.kind === 'archive' && quickRest) {
-          this.selectedReplyIds.clear();
+          this.clearAllSelections();
           this.onAction({
             type: 'archive_session',
             handoffId: selected.id,
@@ -1152,7 +1319,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           return;
         }
         if (matchedQuick.kind === 'cancel' && quickRest) {
-          this.selectedReplyIds.clear();
+          this.clearAllSelections();
           this.onAction({
             type: 'cancel_session',
             handoffId: selected.id,
@@ -1162,7 +1329,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           return;
         }
         if (matchedQuick.kind === 'resume' && quickRest) {
-          this.selectedReplyIds.clear();
+          this.clearAllSelections();
           const parsed = parseSessionContextResumeArgs(quickRest);
           this.onAction({
             type: 'resume_session',
@@ -1182,7 +1349,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
 
       if (cmd === 'approve' || cmd === '批准') {
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         const note = stripOptionalLeadingSeparator(rest);
         this.onAction({
           type: 'approve_plan',
@@ -1193,7 +1360,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (cmd === 'done' || cmd === 'complete') {
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         const summary = stripOptionalLeadingSeparator(rest);
         this.onAction({
           type: 'complete_session',
@@ -1235,7 +1402,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (cmd === 'open' || cmd === 'inspect') {
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         this.onAction({
           type: 'inspect_session',
           handoffId: selected.id,
@@ -1244,7 +1411,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (cmd === 'retry' || cmd === 'resume') {
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         const parsed = parseSessionContextResumeArgs(rest);
         this.onAction({
           type: 'resume_session',
@@ -1256,7 +1423,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (cmd === 'ack' || cmd === 'read' || cmd === 'dismiss') {
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         this.onAction({
           type: 'dismiss_one',
           handoffId: selected.id,
@@ -1265,7 +1432,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (cmd === 'cancel') {
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         this.onAction({
           type: 'cancel_session',
           handoffId: selected.id,
@@ -1275,7 +1442,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (cmd === 'archive') {
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         this.onAction({
           type: 'archive_session',
           handoffId: selected.id,
@@ -1301,7 +1468,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       ) {
         const mappedActions = parsePostCompletionActions(cmd);
         if (mappedActions && mappedActions.length > 0) {
-          this.selectedReplyIds.clear();
+          this.clearAllSelections();
           const note = stripOptionalLeadingSeparator(rest);
           this.onAction({
             type: 'post_completion',
@@ -1315,7 +1482,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         }
       }
       if (cmd === 'digest') {
-        this.selectedReplyIds.clear();
+        this.clearAllSelections();
         if (rest.toLowerCase() === 'all') {
           this.onAction({ type: 'digest_all' });
         } else {
@@ -1337,7 +1504,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       return;
     }
 
-    this.selectedReplyIds.clear();
+    this.clearAllSelections();
     this.onAction({
       type: 'reply_session',
       handoffId: selected.id,
@@ -1501,8 +1668,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (this.focusArea === 'actions') {
       if (matchesKey(data, 'escape')) {
         if (isKeyRepeat(data)) return;
-        if (this.selectedReplyIds.size > 0) {
-          this.selectedReplyIds.clear();
+        if (this.hasAnySelection()) {
+          this.clearAllSelections();
           this.feedback = undefined;
           this.onChange();
           return;
@@ -1525,10 +1692,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const actions = resolveEffectiveQuickActions(selected, {
         includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
       });
-      this.pruneSelectedReplies(actions);
+      this.pruneSelections(actions);
+      const slotCount = this.getQuickBarSlotCount(actions);
       if (matchesKey(data, 'tab')) {
-        if (actions.length === 0 || this.selectedActionIdx >= actions.length - 1) {
-          this.selectedReplyIds.clear();
+        if (slotCount === 0 || this.selectedActionIdx >= slotCount - 1) {
+          this.clearAllSelections();
           this.setFocusArea('composer');
         } else {
           this.selectedActionIdx += 1;
@@ -1537,8 +1705,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (matchesKey(data, 'shift+tab')) {
-        if (actions.length === 0 || this.selectedActionIdx <= 0) {
-          this.selectedReplyIds.clear();
+        if (slotCount === 0 || this.selectedActionIdx <= 0) {
+          this.clearAllSelections();
           this.setFocusArea('composer');
         } else {
           this.selectedActionIdx -= 1;
@@ -1547,20 +1715,24 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (matchesKey(data, 'left') || data === 'h') {
-        if (actions.length > 0) {
-          this.selectedActionIdx = (this.selectedActionIdx - 1 + actions.length) % actions.length;
+        if (slotCount > 0) {
+          this.selectedActionIdx = (this.selectedActionIdx - 1 + slotCount) % slotCount;
           this.onChange();
         }
         return;
       }
       if (matchesKey(data, 'right') || data === 'l') {
-        if (actions.length > 0) {
-          this.selectedActionIdx = (this.selectedActionIdx + 1) % actions.length;
+        if (slotCount > 0) {
+          this.selectedActionIdx = (this.selectedActionIdx + 1) % slotCount;
           this.onChange();
         }
         return;
       }
       if (data === ' ') {
+        if (this.isCustomInputSlotIndex(actions, this.selectedActionIdx)) {
+          this.toggleCustomInputSelection(actions);
+          return;
+        }
         const picked = actions[this.selectedActionIdx];
         if (picked) {
           this.toggleReplySelection(picked, actions);
@@ -1568,14 +1740,57 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (matchesKey(data, 'enter')) {
+        if (this.selectedSystemActionId !== undefined) {
+          const sysAction = actions.find(
+            (a) =>
+              a.id === this.selectedSystemActionId &&
+              getQuickActionMultiSelectGroup(a) === undefined,
+          );
+          if (sysAction) {
+            this.executeQuickAction(selected, sysAction);
+            return;
+          }
+          this.selectedSystemActionId = undefined;
+        }
+        if (this.customInputSelected) {
+          const note = this.getExpandedEditorText().trim();
+          if (!note) {
+            this.feedback = {
+              level: 'info',
+              message: t('tui.inbox.customInputEmptyPrompt'),
+            };
+            this.setFocusArea('composer');
+            return;
+          }
+          this.editor.addToHistory(note);
+          this.draftByWorkSessionId.delete(selected.workSessionId);
+          this.editor.setText('');
+          this.feedback = undefined;
+          if (this.isReadOnlyViewSwitchCommand(note)) {
+            this.dispatchComposerSubmission(selected, note);
+            return;
+          }
+          this.customInputSelected = false;
+          if (
+            this.selectedReplyIds.size > 0 &&
+            !note.startsWith('!') &&
+            !note.startsWith(COMMAND_INVOKE_PREFIX)
+          ) {
+            this.submitSelectedReplies(selected, actions, note);
+            return;
+          }
+          this.dispatchComposerSubmission(selected, note);
+          return;
+        }
         if (this.selectedReplyIds.size > 0) {
           this.submitSelectedReplies(selected, actions);
           return;
         }
-        const picked = actions[this.selectedActionIdx];
-        if (picked) {
-          this.executeQuickAction(selected, picked);
-        }
+        this.feedback = {
+          level: 'warn',
+          message: t('tui.inbox.noSelectionPaused'),
+        };
+        this.onChange();
         return;
       }
       if (matchesKey(data, 'up') || data === 'k') {
@@ -1600,23 +1815,20 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
       if (data.length === 1) {
         const lower = data.toLowerCase();
+        if (lower === 'c' && this.hasCustomInputSlot(actions)) {
+          this.toggleCustomInputSelection(actions);
+          return;
+        }
         const matchedIdx = actions.findIndex(
           (act) => actionKeyHint(act).toLowerCase() === lower,
         );
         if (matchedIdx >= 0) {
           const matched = actions[matchedIdx]!;
           this.selectedActionIdx = matchedIdx;
-          if (this.selectedReplyIds.size > 0) {
-            if (getQuickActionMultiSelectGroup(matched) !== undefined) {
-              this.toggleReplySelection(matched, actions);
-            } else {
-              this.selectedReplyIds.clear();
-              this.feedback = undefined;
-              this.onChange();
-            }
+          if (getQuickActionMultiSelectGroup(matched) !== undefined) {
+            this.toggleReplySelection(matched, actions);
           } else {
-            this.feedback = undefined;
-            this.onChange();
+            this.toggleSystemActionSelection(matched);
           }
         }
       }
@@ -1634,6 +1846,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (isKeyRepeat(data)) return;
+      if (this.customInputSelected) {
+        this.customInputSelected = false;
+        this.feedback = undefined;
+        this.setFocusArea('actions');
+        return;
+      }
       this.onAction({ type: 'close' });
       return;
     }
@@ -1701,10 +1919,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.feedback = undefined;
     }
 
+    const textBefore = this.editor.getText();
     handleOrcEditorInput(this.editor, data, {
       skillNames: this.skillNames,
       ...(this.autocompleteProvider ? { autocompleteProvider: this.autocompleteProvider } : {}),
     });
+    const textAfter = this.editor.getText();
+    if (
+      !this.customInputSelected &&
+      textAfter !== textBefore &&
+      textAfter.length > 0 &&
+      (this.selectedReplyIds.size > 0 || this.selectedSystemActionId !== undefined)
+    ) {
+      this.selectedReplyIds.clear();
+      this.selectedSystemActionId = undefined;
+    }
     this.onChange();
   }
 
@@ -1715,53 +1944,82 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const actions = resolveEffectiveQuickActions(selected, {
       includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
     });
-    this.pruneSelectedReplies(actions);
+    this.pruneSelections(actions);
     const barFocused = this.focusArea === 'actions';
-    const checkedCount = this.selectedReplyIds.size;
+    const hasCustomInput = this.hasCustomInputSlot(actions);
+    const checkedCount = this.selectedReplyIds.size + (this.customInputSelected ? 1 : 0);
     const replyCount = actions.filter((a) => a.kind === 'reply').length;
     const postCount = actions.filter(isPostCompletionQuickAction).length;
-    const hasMultiSelectable = replyCount >= 2 || postCount >= 2;
-    const prefix =
-      checkedCount > 0
-        ? barFocused
-          ? palette.bold(palette.ok(t('tui.inbox.quickBarSelectedActive', { count: checkedCount })))
-          : palette.ok(t('tui.inbox.quickBarSelectedIdle', { count: checkedCount }))
-        : barFocused
-          ? palette.bold(palette.task(t('tui.inbox.quickBarActive')))
-          : palette.muted(t('tui.inbox.quickBarIdle'));
-    const hintSuffix =
-      checkedCount > 0
-        ? barFocused
-          ? palette.subtle(t('tui.inbox.quickBarHintSelected'))
-          : palette.subtle(t('tui.inbox.quickBarHintSelectedIdle'))
-        : barFocused
-          ? hasMultiSelectable
-            ? palette.subtle(t('tui.inbox.quickBarHintMulti'))
-            : palette.subtle(t('tui.inbox.quickBarHint'))
-          : palette.subtle('  (Shift+Tab)');
+    const hasMultiSelectable = replyCount >= 2 || postCount >= 2 || hasCustomInput;
 
-    const chips = actions.map((action, idx) =>
-      formatActionChip(
-        action,
-        idx === this.selectedActionIdx,
-        barFocused,
-        getQuickActionMultiSelectGroup(action) !== undefined && this.selectedReplyIds.has(action.id),
-      ),
-    );
+    let prefix: string;
+    let hintSuffix: string;
+    if (this.customInputSelected && !barFocused) {
+      if (this.selectedReplyIds.size > 0) {
+        prefix = palette.bold(
+          palette.ok(
+            t('tui.inbox.quickBarCustomInputCombo', { count: this.selectedReplyIds.size }),
+          ),
+        );
+        hintSuffix = palette.info(t('tui.inbox.quickBarHintCustomInput'));
+      } else {
+        prefix = palette.bold(palette.ok(t('tui.inbox.quickBarCustomInputOnly')));
+        hintSuffix = palette.info(t('tui.inbox.quickBarHintCustomInputOnly'));
+      }
+    } else if (checkedCount > 0) {
+      prefix = barFocused
+        ? palette.bold(palette.ok(t('tui.inbox.quickBarSelectedActive', { count: checkedCount })))
+        : palette.ok(t('tui.inbox.quickBarSelectedIdle', { count: checkedCount }));
+      hintSuffix = barFocused
+        ? palette.subtle(t('tui.inbox.quickBarHintSelected'))
+        : palette.subtle(t('tui.inbox.quickBarHintSelectedIdle'));
+    } else {
+      prefix = barFocused
+        ? palette.bold(palette.task(t('tui.inbox.quickBarActive')))
+        : palette.muted(t('tui.inbox.quickBarIdle'));
+      hintSuffix = barFocused
+        ? hasMultiSelectable
+          ? palette.subtle(t('tui.inbox.quickBarHintMulti'))
+          : palette.subtle(t('tui.inbox.quickBarHint'))
+        : palette.subtle('  (Shift+Tab)');
+    }
+
+    const chips = actions.map((action, idx) => {
+      const checked =
+        getQuickActionMultiSelectGroup(action) !== undefined
+          ? this.selectedReplyIds.has(action.id)
+          : this.selectedSystemActionId === action.id;
+      return formatActionChip(action, idx === this.selectedActionIdx, barFocused, checked);
+    });
+    if (hasCustomInput) {
+      chips.push(
+        formatCustomInputChip(
+          this.selectedActionIdx === actions.length,
+          barFocused,
+          this.customInputSelected,
+        ),
+      );
+    }
 
     const hintW = visibleWidth(hintSuffix);
     const prefixW = visibleWidth(prefix);
     const includeHint = innerWidth >= 56;
     const chipBudget = Math.max(12, innerWidth - prefixW - (includeHint ? hintW : 0));
 
-    // Keep the focused chip visible if narrow terminals must clip chips
+    // Keep the focused (or active custom-input) chip visible if narrow terminals must clip chips
     const renderedChips: string[] = [];
     let used = 0;
     let startIdx = 0;
-    if (barFocused && this.selectedActionIdx > 0 && this.selectedActionIdx < chips.length) {
-      // Ensure selected chip fits within chipBudget while keeping as many preceding chips visible as possible
-      let windowWidth = visibleWidth(chips[this.selectedActionIdx]!);
-      startIdx = this.selectedActionIdx;
+    const focusChipIdx =
+      barFocused
+        ? this.selectedActionIdx
+        : this.customInputSelected && hasCustomInput
+          ? actions.length
+          : -1;
+    if (focusChipIdx > 0 && focusChipIdx < chips.length) {
+      // Ensure target chip fits within chipBudget while keeping as many preceding chips visible as possible
+      let windowWidth = visibleWidth(chips[focusChipIdx]!);
+      startIdx = focusChipIdx;
       while (startIdx > 0) {
         const prevW = visibleWidth(chips[startIdx - 1]!) + 1;
         if (windowWidth + prevW > chipBudget) break;
@@ -1846,7 +2104,13 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (isEmpty && absIdx === 0) {
         const placeholder = palette.faint(
           isFocused
-            ? t('tui.inbox.composerPlaceholderActive')
+            ? this.customInputSelected
+              ? this.selectedReplyIds.size > 0
+                ? t('tui.inbox.composerPlaceholderCustomInputCombo', {
+                    count: this.selectedReplyIds.size,
+                  })
+                : t('tui.inbox.composerPlaceholderCustomInput')
+              : t('tui.inbox.composerPlaceholderActive')
             : t('tui.inbox.composerPlaceholderIdle'),
         );
         content = fitWidth(`${content.trimEnd()} ${placeholder}`, contentAvail);
@@ -2222,13 +2486,16 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     });
     const hasMultiReplyChoices =
       selectedActions.filter((a) => a.kind === 'reply').length >= 2 ||
-      selectedActions.filter(isPostCompletionQuickAction).length >= 2;
+      selectedActions.filter(isPostCompletionQuickAction).length >= 2 ||
+      this.hasCustomInputSlot(selectedActions);
+    const totalMultiSelectedCount =
+      this.selectedReplyIds.size + (this.customInputSelected ? 1 : 0);
     const leftFooter =
       this.focusArea === 'actions'
-        ? this.selectedReplyIds.size > 0
+        ? totalMultiSelectedCount > 0
           ? palette.ok(
               t('tui.inbox.footerActionsSelected', {
-                count: this.selectedReplyIds.size,
+                count: totalMultiSelectedCount,
                 code: selected.sessionCode,
               }),
             )
