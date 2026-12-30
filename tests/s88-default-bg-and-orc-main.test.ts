@@ -100,7 +100,7 @@ describe('S-88: Default background WorkSession dispatch, $orc direct Main chat, 
 
     const wrapped = wrapOrcPromptForTurn('总结当前所有会话进展', {
       cwd: '/tmp/demo',
-      domainSlug: 'personal',
+      domainSlug: 'default',
     });
     expect(extractRawOrcPrompt(wrapped)).toBe('总结当前所有会话进展');
     expect(extractRawOrcPrompt('plain text')).toBe('plain text');
@@ -166,12 +166,12 @@ describe('S-88: Default background WorkSession dispatch, $orc direct Main chat, 
       // 2. Removed `$bg` reports unknown command without creating any WorkSession
       await ctrl.handleSubmit('$bg should fail');
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain("Unknown command '$bg'");
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(1);
 
       // 3. `$orc <prompt>` converses directly in Main without spawning a WorkSession or calling decideMainRoute
       await ctrl.handleSubmit('$orc 今天系统整体状态怎么样？');
       expect(decideMainRouteSpy).not.toHaveBeenCalled();
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(1);
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain('ok: 今天系统整体状态怎么样？');
 
       // 4. `$orc <prompt>` invoked while focused inside a WorkSession switches back to Main and runs in Main
@@ -190,7 +190,7 @@ describe('S-88: Default background WorkSession dispatch, $orc direct Main chat, 
 
       await ctrl.handleSubmit('CONCURRENT_PLAIN_BG_WHILE_ORC_RUNNING');
       expect(ctrl.getQueuedInputs()).toEqual([]);
-      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code).sort()).toEqual([
+      expect(app.workSessions.listWorkSessions('default').map((s) => s.code).sort()).toEqual([
         'S-1',
         'S-2',
       ]);
@@ -266,15 +266,15 @@ describe('S-88: Default background WorkSession dispatch, $orc direct Main chat, 
 
         // 1. $bg is removed
         await sendAndWait('$bg legacy', "Unknown command '$bg'");
-        expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+        expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
         // 2. $orc <prompt> chats directly in Main without creating a WorkSession
         await sendAndWait('$orc 直接在主会话聊天', 'REPL_OK:直接在主会话聊天');
-        expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+        expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
         // 3. Plain Main input dispatches a WorkSession directly
         await sendAndWait('排查登录接口超时', 'Dispatched WorkSession S-1');
-        expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
+        expect(app.workSessions.listWorkSessions('default')).toHaveLength(1);
         expect(stripAnsi(replOut)).toContain('REPL_OK:排查登录接口超时');
 
         input.write('$exit\n');

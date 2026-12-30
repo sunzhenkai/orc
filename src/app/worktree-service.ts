@@ -17,6 +17,7 @@ import {
   DEFAULT_UI_PREFERENCES,
   parseWorktreeEnvFlag,
   shouldAutoProvisionWorktree,
+  type Domain,
   type UiPreferences,
   type WorkSession,
   type WorktreeInfo,
@@ -113,9 +114,16 @@ export class WorktreeService {
       : DEFAULT_UI_PREFERENCES.useWorktree;
   }
 
-  isAutoWorktreeEnabled(): boolean {
+  isAutoWorktreeEnabled(domainOrSlug?: Domain | string): boolean {
     const envVal = this.getEnvOverride();
     if (envVal !== undefined) return envVal;
+    if (domainOrSlug !== undefined) {
+      const domain =
+        typeof domainOrSlug === 'string' ? this.domains.get(domainOrSlug) : domainOrSlug;
+      if (domain?.policy?.safety?.useWorktree !== undefined) {
+        return domain.policy.safety.useWorktree;
+      }
+    }
     return this.getPreferenceEnabled();
   }
 
@@ -195,8 +203,9 @@ export class WorktreeService {
       };
     }
 
+    const domain = this.store.getDomainById(ws.domainId);
     const shouldCreate = shouldAutoProvisionWorktree(ws.policy, {
-      defaultEnabled: this.isAutoWorktreeEnabled(),
+      defaultEnabled: this.isAutoWorktreeEnabled(domain),
       ...(options.useWorktree !== undefined ? { explicitOverride: options.useWorktree } : {}),
       ...(options.requireWorktree !== undefined ? { requireWorktree: options.requireWorktree } : {}),
     });

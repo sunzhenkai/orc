@@ -263,7 +263,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       await ctrl.handleSubmit('$orc 你好');
       expect(
         app.workSessions
-          .listWorkSessions('personal')
+          .listWorkSessions('default')
           .map((s) => s.code)
           .sort(),
       ).toEqual(['S-1', 'S-2', 'S-3']);
@@ -397,7 +397,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
 
       // Send a follow-up while focused inside running S-1 -> queues ONLY onto S-1 (does not create S-3!)
       await ctrl.handleSubmit('顺便统计一下 docker 镜像体积');
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(2);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(2);
       const s1Screen = stripAnsi(ctrl.tui.render(130).join('\n'));
       expect(s1Screen).toContain('Queued (1)');
       expect(s1Screen).toContain('顺便统计一下 docker 镜像体积');
@@ -618,21 +618,21 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       });
 
       const h1 = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'ACP Session 1',
         input: '梳理机器 A 清理方案',
         cwd: dir,
         overrideBinding: parseBindingSpec('acp:antigravity'),
       });
       const h2 = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'ACP Session 2',
         input: '梳理机器 B 清理方案',
         cwd: dir,
         overrideBinding: parseBindingSpec('acp:antigravity'),
       });
       const h3 = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'ACP Session 3',
         input: '梳理机器 C 清理方案',
         cwd: dir,
@@ -645,7 +645,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       // 3. WorkSession-scoped IPC header routing: MCP call scoped to s1 mutates s1 even when UI focus is s2!
       const s1 = app.workSessions.getWorkSession(h1.session.id);
       const s2 = app.workSessions.getWorkSession(h2.session.id);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
 
       const ipc = new OrcIpcServer({
         registry: app.plugins,
@@ -695,7 +695,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
         app.workSessions.completeWorkSession(h.session.id);
         app.workSessionRunner.archiveSession(h.session.id);
       }
-      app.workSessionRunner.pruneClosedSessions({ domainSlug: 'personal' });
+      app.workSessionRunner.pruneClosedSessions({ domainSlug: 'default' });
       expect(bridge.closedSessions).toContain(h1.session.transcriptSessionId);
       expect(bridge.closedSessions).toContain(h2.session.transcriptSessionId);
       expect(bridge.closedSessions).toContain(h3.session.transcriptSessionId);
@@ -738,7 +738,7 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
 
       // 1. Direct Main Q&A via $orc stays inline without spawning background WorkSessions
       await ctrl.handleSubmit('$orc 解释一下当前模块结构');
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
       // 2. Explicit $bg dispatches a background WorkSession non-blockingly and converges to 'waiting'
       await ctrl.handleSubmit('$ship 显式后台任务 :: 梳理显式清理方案');
@@ -749,12 +749,12 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       // 3. Direct Main Q&A via $orc in readonly mode also keeps turns inline without creating WorkSessions
       await ctrl.handleSubmit('$permission readonly');
       await ctrl.handleSubmit('$orc 梳理 host-b 机器磁盘清理方案');
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(1);
       await ctrl.handleSubmit('$permission ask');
 
       // 4. Main LLM cooperative fan-out via session_dispatch:
       //    single conversational turns converge to 'waiting' (never dangling 'active', never premature 'done')
-      const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
+      const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('default'), dir);
       await app.chat.sendMessage({
         sessionId: mainSes.id,
         agentMode: 'main',
@@ -762,8 +762,8 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       });
       await app.workSessionRunner.waitForSessions();
 
-      const alpha = app.workSessions.listWorkSessions('personal').find((s) => s.title === 'BG Alpha');
-      const beta = app.workSessions.listWorkSessions('personal').find((s) => s.title === 'BG Beta');
+      const alpha = app.workSessions.listWorkSessions('default').find((s) => s.title === 'BG Alpha');
+      const beta = app.workSessions.listWorkSessions('default').find((s) => s.title === 'BG Beta');
       expect(alpha?.status).toBe('waiting');
       expect(beta?.status).toBe('waiting');
 

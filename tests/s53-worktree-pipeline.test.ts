@@ -658,9 +658,9 @@ describe('Slice 53: On-Demand Git Worktree Isolation & End-to-End Pipeline', () 
       expect(inspected.live?.isClean).toBe(true);
 
       // 2. Main pre-write auto-offload provisions worktree BEFORE offloaded WorkSession Turn 1 executes
-      const mainSession = app.chat.getOrCreateMainSession('personal', subRepo);
+      const mainSession = app.chat.getOrCreateMainSession('default', subRepo);
       const offloadRes = await app.mainRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: mainSession.id,
         cwd: subRepo,
         input: '实现用户登录态校验与单测回归',
@@ -679,7 +679,7 @@ describe('Slice 53: On-Demand Git Worktree Isolation & End-to-End Pipeline', () 
         activeMode: 'main',
         promptTemplates: [],
         acpCommands: [],
-        domainSlugs: ['personal'],
+        domainSlugs: ['default'],
         sessionCodes: [offloadedFresh.code],
         taskKeys: [],
         providerIds: [],

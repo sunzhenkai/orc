@@ -215,7 +215,7 @@ describe('S-118: Archive Session Confirmation & Running-Session Warning Guard', 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const handle = app.workSessionRunner.dispatchTurn({
         title: '长耗时运行会话',
         goal: 'HOLD_RUNNING_SESSION',

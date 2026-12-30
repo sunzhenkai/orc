@@ -142,8 +142,8 @@ describe('Slice 2: AgentPluginRegistry, orc-control & session-tasks plugins, per
         apiKey: 'unit-key',
       });
       app.agents.setDefaultHarnessKind('native');
-      const domain = app.domains.resolve('personal');
-      const session = app.chat.createMainSession({ domainSlug: 'personal', title: 'Plugin test' });
+      const domain = app.domains.resolve('default');
+      const session = app.chat.createMainSession({ domainSlug: 'default', title: 'Plugin test' });
 
       const processControl: OrcProcessControlPort = {
         getState(): LiveOrcStateSnapshot {
@@ -365,8 +365,8 @@ describe('Slice 2: AgentPluginRegistry, orc-control & session-tasks plugins, per
 
   it('exposes live plugins over authenticated loopback IPC, stdio MCP bridge & orc ctl fallback', async () => {
     const app = createOrcApp({ dbPath: ':memory:', bridge: new FakeBridge() });
-    const domain = app.domains.resolve('personal');
-    const session = app.chat.createMainSession({ domainSlug: 'personal', title: 'IPC session' });
+    const domain = app.domains.resolve('default');
+    const session = app.chat.createMainSession({ domainSlug: 'default', title: 'IPC session' });
 
     let defaultSessionStyle: 'sage' | 'orchestrator' = 'sage';
     let tasksChanged = 0;
@@ -546,13 +546,13 @@ describe('Slice 2: AgentPluginRegistry, orc-control & session-tasks plugins, per
         },
       });
 
-      const session = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      const session = app.chat.createMainSession({ domainSlug: 'default', cwd: dir });
       const ipc = new OrcIpcServer({
         registry: app.plugins,
         getContext: () => ({
           mode: 'main',
           domainId: session.domainId,
-          domainSlug: 'personal',
+          domainSlug: 'default',
           sessionId: session.id,
           cwd: dir,
           permissionMode: 'ask',

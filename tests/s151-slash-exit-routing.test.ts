@@ -210,7 +210,7 @@ describe('s151: /exit -> $exit auto-routing across domain, parity, autocomplete,
       promptTemplates: [],
       acpCommands: [],
       skills: [exitMentionSkill, exitHyphenSkill],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: [],
       taskKeys: [],
       providerIds: [],
@@ -446,7 +446,7 @@ describe('s151: /exit -> $exit auto-routing across domain, parity, autocomplete,
         });
         const runPromise = ctrl.run();
         const handle = app.workSessionRunner.dispatchTurn({
-          domainSlug: 'personal',
+          domainSlug: 'default',
           title: 'Running bg task',
           goal: 'HOLD_BG',
           input: 'HOLD_BG',

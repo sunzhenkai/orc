@@ -199,7 +199,7 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
       activeMode: 'main',
       promptTemplates: [],
       acpCommands: [],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: [],
       taskKeys: [],
       providerIds: [],
@@ -486,7 +486,7 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
       expect(capturedPrompt).toContain('orc_update_config');
       expect(app.getUiPreferences().outputMode).toBe('minimal');
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
       ctrl.stop();
     } finally {

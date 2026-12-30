@@ -11,6 +11,7 @@ import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
   buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
+  buildDomainPolicyPromptLines,
   buildNonInteractiveCliDisciplineLines,
   buildWorkflowStepsPromptLines,
   buildWorkSessionPresetSystemDirective,
@@ -226,7 +227,21 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   const ws = activeId ? app.store.getWorkSessionById(activeId) : undefined;
   const plan = ws ? app.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined) : undefined;
   const hasApprovedPlan = plan?.status === 'approved';
-  const deliveryMode = app.getUiPreferences().deliveryMode;
+  const domain =
+    (ws ? app.store.getDomainById(ws.domainId) : undefined) ??
+    app.domains.get(ctx.domainSlug) ??
+    app.domains.getActive();
+  const effectiveDomainPolicy = app.domains.resolveEffectivePolicy(domain);
+  const deliveryMode = effectiveDomainPolicy.delivery.mode;
+  const deliveryProtocolOptions = {
+    mergeStrategy: effectiveDomainPolicy.delivery.mergeStrategy,
+    protectDefaultBranch: effectiveDomainPolicy.delivery.protectDefaultBranch,
+    releaseStages: effectiveDomainPolicy.delivery.releaseStages,
+    approvalRequiredStages: effectiveDomainPolicy.delivery.approvalRequiredStages,
+    reviewRequiredBeforeDelivery: effectiveDomainPolicy.review.requiredBeforeDelivery,
+    requireTrackerUpdate: effectiveDomainPolicy.postCompletion.requireTrackerUpdate,
+  };
+  const domainPolicyLines = buildDomainPolicyPromptLines(domain, effectiveDomainPolicy);
 
   if (ws?.policy.preset === 'quick') {
     const priorRuns = app.store.listRuns({ workSessionId: ws.id, limit: 2 });
@@ -241,14 +256,17 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       '- **Scope Escalation**: If the task turns out to require cross-module changes, deep root-cause debugging, or architectural tradeoffs, stop early and explicitly recommend upgrading to `$ship`, `$fix`, or `$shape`.',
       ...buildWorktreePolicyLines({
         session: ws,
-        autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
+        autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
       }),
       ...buildNonInteractiveCliDisciplineLines(),
       ...buildDangerousActionGuardLines(),
       ...(ws.policy.phaseGate !== 'readonly_only'
-        ? buildDeliveryWrapupProtocolLines(deliveryMode)
+        ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
         : []),
     ];
+    if (domainPolicyLines.length > 0) {
+      lines.push('', ...domainPolicyLines);
+    }
     const presetDirective = buildWorkSessionPresetSystemDirective(ws, {
       hasApprovedPlan,
       isFirstTurn,
@@ -294,13 +312,14 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
     '- **High-Frequency Session Tool Signatures**: `session_advance_step({ stepId?, status?: "done"|"skipped"|"in_progress"|"waiting", summary?, evidence? })` · `session_complete({ verificationSummary, reason?, force? })` (strict policy requires `verificationSummary`) · `session_transition({ toStatus, reason? })` (`toStatus` required: `active|waiting|paused|blocked|done|failed|cancelled`) · `session_record_wrapup({ deliverySummary, knowledgeAdded?, knowledgeCorrected?, lessonsLearned?, followUps? })`.',
     ...buildWorktreePolicyLines({
       ...(ws ? { session: ws } : {}),
-      autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(),
+      autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
     }),
     ...buildNonInteractiveCliDisciplineLines(),
     ...buildDangerousActionGuardLines(),
     ...(!ws || (ws.policy.preset !== 'research' && ws.policy.phaseGate !== 'readonly_only')
-      ? buildDeliveryWrapupProtocolLines(deliveryMode)
+      ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
       : []),
+    ...(domainPolicyLines.length > 0 ? ['', ...domainPolicyLines] : []),
   ];
 
   if (ws) {
@@ -843,10 +862,20 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                     touchedPaths: mergedPaths,
                     ...(extraRepoRoots ? { extraRepoRoots } : {}),
                   }).catch(() => undefined);
-                  const deliveryMode = app.getUiPreferences().deliveryMode;
+                  const wsDomain =
+                    app.store.getDomainById(ws.domainId) ??
+                    app.domains.get(ctx.domainSlug) ??
+                    app.domains.getActive();
+                  const effectivePolicy = app.domains.resolveEffectivePolicy(wsDomain);
+                  const deliveryMode = effectivePolicy.delivery.mode;
+                  const protectDefaultBranch = effectivePolicy.delivery.protectDefaultBranch;
                   const effectivePendingRepos = gitDelivery
                     ? gitDelivery.repos.filter((r) => {
-                        if (deliveryMode === 'auto_local_confirm_remote') {
+                        if (
+                          deliveryMode === 'auto_local_confirm_remote' ||
+                          deliveryMode === 'mr_required' ||
+                          deliveryMode === 'auto_all'
+                        ) {
                           return r.pendingItems.some(
                             (item) => item !== 'unpushed_commits' || r.hasRemote,
                           );
@@ -860,6 +889,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                     );
                     const hasLocalOnlyPending =
                       deliveryMode === 'auto_local_confirm_remote' &&
+                      !protectDefaultBranch &&
                       !hasUnpushedWithRemote &&
                       effectivePendingRepos.some(
                         (r) =>
@@ -871,7 +901,9 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                         ? app.workSessions.transitionWorkSession(ws.id, 'waiting', {
                             ...(verificationSummary ? { verificationSummary } : {}),
                             reason:
-                              'Delivery gate: pending Git changes (uncommitted/unmerged/unpushed) require user decision before closing.',
+                              deliveryMode === 'mr_required'
+                                ? 'Delivery gate (mr_required): pending Git changes must be pushed on a feature branch and delivered via MR/PR before closing.'
+                                : 'Delivery gate: pending Git changes (uncommitted/unmerged/unpushed) require user decision before closing.',
                             actor: 'system',
                           }).session
                         : ws;
@@ -884,21 +916,33 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                       ...(latestCp?.criterion ? { criterion: latestCp.criterion } : {}),
                       decisions: latestCp?.decisions ?? [],
                       blockers: [],
-                      nextAction: hasLocalOnlyPending
-                        ? `Pending local Git delivery (${gitDelivery.summaryLine}). Complete local commit/merge cleanly first, then confirm remote push if a remote exists.`
-                        : `Pending Git delivery (${gitDelivery.summaryLine}). Confirm commit/merge/push/deploy with user before completing.`,
+                      nextAction:
+                        deliveryMode === 'mr_required'
+                          ? `Pending MR-required Git delivery (${gitDelivery.summaryLine}). Do NOT merge directly into the default branch; confirm branch push + MR/PR creation${effectivePolicy.delivery.releaseStages.length > 0 ? ` and release stages (${effectivePolicy.delivery.releaseStages.join(' → ')})` : ''}.`
+                          : hasLocalOnlyPending
+                            ? `Pending local Git delivery (${gitDelivery.summaryLine}). Complete local commit/merge cleanly first, then confirm remote push if a remote exists.`
+                            : `Pending Git delivery (${gitDelivery.summaryLine}). Confirm commit/merge/push/deploy with user before completing.`,
                       contextSummary:
                         verificationSummary ||
                         reason ||
                         `Verified locally; awaiting delivery disposition (${gitDelivery.summaryLine}).`,
                     });
                     notifyState();
+                    const stagesNote =
+                      effectivePolicy.delivery.releaseStages.length > 0
+                        ? ` Configured release stages: ${effectivePolicy.delivery.releaseStages.join(' → ')}${effectivePolicy.delivery.approvalRequiredStages.length > 0 ? ` (approval required: ${effectivePolicy.delivery.approvalRequiredStages.join(', ')})` : ''}.`
+                        : '';
+                    const reviewNote = effectivePolicy.review.requiredBeforeDelivery
+                      ? ' Code review is required before delivery in this domain.'
+                      : '';
                     const guidance =
-                      deliveryMode === 'auto_local_confirm_remote'
-                        ? hasLocalOnlyPending
-                          ? 'Delivery mode is `auto_local_confirm_remote` and only local `uncommitted_changes` / `unmerged_branch` remain (no unpushed remote commits yet). If changes are clean, conflict-free, and require no destructive Git commands, you may directly complete local `commit` and local default-branch `merge` (and clean worktree cleanup) without pausing to ask first; then call `session_complete` directly if no remote exists, or hold in `waiting` and present ONE complete end-to-end delivery option (`- [1] (推荐)` secret-scan & push, `- [2]` 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化）, `- [3]` 暂不推送). Only pass `force=true` if the user explicitly approved leaving local changes pending, OR if this session’s own commits are already delivered and the only remaining ahead commit belongs to an unrelated concurrent session (state that reason explicitly).'
-                          : 'Delivery mode is `auto_local_confirm_remote` and unpushed remote commits remain. Keep the session in `waiting`, audit remaining remote wrap-up steps once read-only, and present ONE complete end-to-end delivery option (`- [1] (推荐)` covering secret-scan & push plus any remaining local commit/merge/cleanup, paired with `- [2]` 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化） and narrower fallbacks). Only pass `force=true` if the user explicitly asked to close without pushing, OR if this session’s own commits are already delivered and the only remaining ahead commit belongs to an unrelated concurrent session (state that reason explicitly).'
-                        : 'Local edits are still uncommitted, unmerged, or unpushed. Keep the session in waiting, audit all remaining wrap-up steps once read-only, and present ONE complete end-to-end delivery option (- [1] (推荐) covering commit → merge → rebuild/worktree cleanup → secret-scan & push, paired with an optional combined choice such as `- [2]` 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化）) plus narrower fallbacks. Only pass force=true if the user explicitly asked to close without committing/pushing, OR if this session’s own commits are already delivered and the only remaining ahead commit belongs to an unrelated concurrent session (state that reason explicitly).';
+                      deliveryMode === 'mr_required'
+                        ? `Domain delivery mode is \`mr_required\` (mergeStrategy=\`${effectivePolicy.delivery.mergeStrategy}\`, protectDefaultBranch=\`${protectDefaultBranch ? 'on' : 'off'}\`). Do NOT merge directly into or push directly to the default branch. Keep the session in \`waiting\`, audit branch/secret-scan status once read-only, and present ONE confirmation choice to push the feature branch and create/update an MR/PR.${reviewNote}${stagesNote} Only pass \`force=true\` if the user explicitly approved closing while the branch awaits MR merge.`
+                        : deliveryMode === 'auto_local_confirm_remote'
+                          ? hasLocalOnlyPending
+                            ? `Delivery mode is \`auto_local_confirm_remote\` and only local \`uncommitted_changes\` / \`unmerged_branch\` remain (no unpushed remote commits yet). If changes are clean, conflict-free, and require no destructive Git commands, you may directly complete local \`commit\` and local default-branch \`merge\` (and clean worktree cleanup) without pausing to ask first; then call \`session_complete\` directly if no remote exists, or hold in \`waiting\` and present ONE complete end-to-end delivery option (\`- [1] (推荐)\` secret-scan & push, \`- [2]\` 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化）, \`- [3]\` 暂不推送).${reviewNote}${stagesNote} Only pass \`force=true\` if the user explicitly approved leaving local changes pending, OR if this session’s own commits are already delivered and the only remaining ahead commit belongs to an unrelated concurrent session (state that reason explicitly).`
+                            : `Delivery mode is \`auto_local_confirm_remote\`${protectDefaultBranch ? ' with protected default branch' : ''} and remote/branch delivery remains. Keep the session in \`waiting\`, audit remaining wrap-up steps once read-only, and present ONE complete end-to-end delivery option (\`- [1] (推荐)\` covering secret-scan & push plus any remaining local commit/merge/cleanup, paired with \`- [2]\` 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化） and narrower fallbacks).${reviewNote}${stagesNote} Only pass \`force=true\` if the user explicitly asked to close without pushing, OR if this session’s own commits are already delivered and the only remaining ahead commit belongs to an unrelated concurrent session (state that reason explicitly).`
+                          : `Local edits are still uncommitted, unmerged, or unpushed (deliveryMode=\`${deliveryMode}\`). Keep the session in waiting, audit all remaining wrap-up steps once read-only, and present ONE complete end-to-end delivery option (- [1] (推荐) covering commit → ${protectDefaultBranch ? 'branch push & MR/PR' : 'merge → rebuild/worktree cleanup → secret-scan & push'}, paired with an optional combined choice such as \`- [2]\` 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化）) plus narrower fallbacks.${reviewNote}${stagesNote} Only pass force=true if the user explicitly asked to close without committing/pushing, OR if this session’s own commits are already delivered and the only remaining ahead commit belongs to an unrelated concurrent session (state that reason explicitly).`;
                     return {
                       content: JSON.stringify(
                         {
@@ -906,6 +950,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                           gated: true,
                           reason: 'delivery_gate_pending_git_changes',
                           deliveryMode,
+                          domainDeliveryPolicy: effectivePolicy.delivery,
                           status: held.status,
                           sessionCode: held.code,
                           deliverySummary: gitDelivery.summaryLine,
@@ -923,9 +968,12 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                           })),
                           gitDelivery,
                           guidance,
-                          message: hasLocalOnlyPending
-                            ? 'Blocked premature session_complete: touched Git repo(s) still have local uncommitted/unmerged changes. Under auto_local_confirm_remote you may finish local commit/merge first, then re-evaluate remote push or pass force=true if explicitly approved.'
-                            : 'Blocked premature session_complete: touched Git repo(s) still have uncommitted/unmerged/unpushed changes. Hold in waiting and ask the user whether to commit/merge/push, or pass force=true if the user explicitly approved leaving them pending.',
+                          message:
+                            deliveryMode === 'mr_required'
+                              ? 'Blocked premature session_complete: domain policy requires MR/PR delivery (mr_required). Hold in waiting and confirm feature-branch push + MR creation rather than merging locally into the default branch.'
+                              : hasLocalOnlyPending
+                                ? 'Blocked premature session_complete: touched Git repo(s) still have local uncommitted/unmerged changes. Under auto_local_confirm_remote you may finish local commit/merge first, then re-evaluate remote push or pass force=true if explicitly approved.'
+                                : 'Blocked premature session_complete: touched Git repo(s) still have uncommitted/unmerged/unpushed changes. Hold in waiting and ask the user whether to commit/merge/push, or pass force=true if the user explicitly approved leaving them pending.',
                         },
                         null,
                         2,

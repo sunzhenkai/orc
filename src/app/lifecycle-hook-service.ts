@@ -273,13 +273,21 @@ export class LifecycleHookService {
     const sample = redactLifecycleHookPayload({
       event,
       occurredAt: new Date().toISOString(),
-      domainSlug: hook.domains?.[0] ?? 'personal',
+      domainSlug: hook.domains?.[0] ?? this.resolveDefaultTestDomainSlug(),
       sessionCode: 'S-0',
       headline: `Test lifecycle hook '${hook.id}' (${event})`,
       summary: 'Synthetic dry-test notification emitted by orc hook test.',
       metadata: { test: true, hookId: hook.id },
     });
     return this.deliverWithIsolation(hook, sample);
+  }
+
+  private resolveDefaultTestDomainSlug(): string {
+    try {
+      return this.store.getActiveDomain().slug;
+    } catch {
+      return 'default';
+    }
   }
 
   async drain(): Promise<void> {

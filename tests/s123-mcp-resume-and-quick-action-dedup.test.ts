@@ -159,8 +159,8 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
     const dir = await makeTempDir('orc-s123-ipc-');
     const app = createOrcApp({ orcHome: dir, bridge: new FakeBridge() });
     openApps.push(app);
-    const domain = app.domains.resolve('personal');
-    const mainSession = app.chat.createMainSession({ domainSlug: 'personal' });
+    const domain = app.domains.resolve('default');
+    const mainSession = app.chat.createMainSession({ domainSlug: 'default' });
 
     const createIpc = () => new OrcIpcServer({
       registry: app.plugins,
@@ -294,7 +294,7 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
       seedNativeAndAcp(app, 'acp');
 
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Cold Start Resume',
         goal: 'Resume directly after TUI cold start',
         cwd: dir,
@@ -342,7 +342,7 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
 
       // 2b-i: resumeSessionInUi on cold-start TUI with native Main & ACP WorkSession
       const wsResume = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Mixed Native Main + ACP WorkSession Resume',
         goal: 'Verify resume starts IPC even when Main is native',
         cwd: dir,
@@ -367,7 +367,7 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
       // 2b-ii: Batch task run (runSessionTasksInUi) on fresh cold-start TUI with native Main + ACP Worker
       capturedReqs.length = 0;
       const wsBatch = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Cold Start Batch Run',
         goal: 'Execute batch tasks on ACP worker',
         cwd: dir,
@@ -409,7 +409,7 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
       // 2b-iii: Single task run (runSingleTaskInUi) on fresh cold-start TUI with native Main + ACP Worker
       capturedReqs.length = 0;
       const wsSingle = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Cold Start Single Task Run',
         goal: 'Execute single task on ACP worker',
         cwd: dir,
@@ -481,7 +481,7 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
     openApps.push(app);
     seedNativeAndAcp(app, 'acp');
 
-    const domain = app.domains.resolve('personal');
+    const domain = app.domains.resolve('default');
     const ipc = new OrcIpcServer({
       registry: app.plugins,
       getContext: (scope): AgentPluginContext => ({
@@ -511,7 +511,7 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
     });
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'WorkSession MCP Provider Test',
       goal: 'Verify direct run and split both receive WorkSession MCP bridge',
       cwd: dir,
@@ -562,7 +562,7 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
     // 4a. ACP work_session WITHOUT mcpServers (phaseGate=none): warns & avoids orchestration_only deadlock,
     //     while permissionMode=readonly and dangerGuard remain enforced
     const wsOpen = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'ACP Without MCP (Open)',
       goal: 'Test no-deadlock fallback',
       cwd: dir,
@@ -627,7 +627,7 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
     // 4a-ii. ACP work_session WITHOUT mcpServers + phaseGate='plan_approval':
     //        isWorkspaceReadOnly already locks writes with workspace_readonly_phase_gate, so no redundant warning is emitted
     const wsGated = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'ACP Without MCP (Plan Gated)',
       goal: 'Verify isWorkspaceReadOnly still enforces plan gate',
       cwd: dir,

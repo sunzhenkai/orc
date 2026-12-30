@@ -1,4 +1,5 @@
 import type { HarnixSettings, HarnessKind, HarnessUsage } from 'harnix';
+import type { DomainPolicy } from './domain-policy.js';
 import type { LanguagePreference } from './i18n.js';
 import type { WorkSessionKnowledgeRetrievalSnapshot } from './knowledge-retrieval.js';
 import type { OutputMode } from './output-mode.js';
@@ -13,6 +14,43 @@ import type {
 import type { WorktreeInfo } from './worktree.js';
 
 export type PluginToolTier = 'readonly' | 'tracking' | 'orchestrator_plan' | 'side_effect';
+
+export {
+  buildDomainPolicyPromptLines,
+  DOMAIN_DANGER_GUARD_MODES,
+  DOMAIN_DELIVERY_MODES,
+  DOMAIN_MERGE_STRATEGIES,
+  formatDomainPolicySummary,
+  isDomainDangerGuardMode,
+  isDomainDeliveryMode,
+  isDomainMergeStrategy,
+  isEmptyDomainPolicy,
+  mergeDomainPolicy,
+  normalizeStoredDomainPolicy,
+  parseDomainDangerGuardMode,
+  parseDomainDangerGuardModeStrict,
+  parseDomainDeliveryMode,
+  parseDomainDeliveryModeStrict,
+  parseDomainMergeStrategy,
+  parseDomainMergeStrategyStrict,
+  resolveEffectiveDomainPolicy,
+  validateDomainPolicy,
+  type DomainDangerGuardMode,
+  type DomainDeliveryMode,
+  type DomainDeliveryPolicy,
+  type DomainDeliveryPolicyPatch,
+  type DomainMergeStrategy,
+  type DomainPolicy,
+  type DomainPolicyPatch,
+  type DomainPostCompletionPolicy,
+  type DomainPostCompletionPolicyPatch,
+  type DomainReviewPolicy,
+  type DomainReviewPolicyPatch,
+  type DomainSafetyPolicy,
+  type DomainSafetyPolicyPatch,
+  type EffectiveDomainPolicy,
+  type GlobalDomainPolicyDefaults,
+} from './domain-policy.js';
 
 export type { OutputMode } from './output-mode.js';
 export {
@@ -656,6 +694,7 @@ export interface Domain {
   readonly defaultBinding?: AgentBinding;
   readonly allowedProviders?: readonly string[];
   readonly envPassthrough?: readonly string[];
+  readonly policy?: DomainPolicy;
   readonly isActive: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -670,6 +709,7 @@ export interface CreateDomainInput {
   readonly defaultBinding?: AgentBinding;
   readonly allowedProviders?: readonly string[];
   readonly envPassthrough?: readonly string[];
+  readonly policy?: DomainPolicy;
 }
 
 export interface UpdateDomainInput {
@@ -680,6 +720,20 @@ export interface UpdateDomainInput {
   readonly defaultBinding?: AgentBinding | null;
   readonly allowedProviders?: readonly string[] | null;
   readonly envPassthrough?: readonly string[] | null;
+  readonly policy?: DomainPolicy | null;
+}
+
+export interface DeleteDomainOptions {
+  readonly reassignTo?: string;
+  readonly force?: boolean;
+}
+
+export interface DeleteDomainResult {
+  readonly deletedSlug: string;
+  readonly deletedId: string;
+  readonly reassignedToSlug?: string;
+  readonly reassignedWorkSessions: number;
+  readonly reassignedSessions: number;
 }
 
 export interface ProviderConfig {

@@ -320,7 +320,7 @@ describe('S33: You header work session id + title badge', () => {
           autoTitle: false,
           goal: '归档变更并提交',
         });
-        expect(app.workSessions.listWorkSessions('personal').map((s) => `${s.code}:${s.title}`)).toEqual([
+        expect(app.workSessions.listWorkSessions('default').map((s) => `${s.code}:${s.title}`)).toEqual([
           'S-1:/commit-push',
         ]);
 

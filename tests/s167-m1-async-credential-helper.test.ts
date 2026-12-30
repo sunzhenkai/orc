@@ -349,7 +349,7 @@ describe('S167 M1: async credential helpers & SecretStore', () => {
         timeoutMs: 500,
       });
 
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const ws = app.store.createWorkSession({
         domainId: domain.id,
         title: 'Test non-blocking retrieval timeout',
@@ -731,7 +731,7 @@ describe('S167 M1: async credential helpers & SecretStore', () => {
         enabled: true,
       });
 
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const report = app.diagnostics.inspect({ domain });
       const infoItem = report.items.find((i) => i.title.includes('p-vault'));
       expect(infoItem?.severity).toBe('info');

@@ -88,6 +88,10 @@ import type {
 } from '../../app/work-session-runner.js';
 import type { WorkSessionServiceEvent } from '../../app/work-session-service.js';
 import {
+  formatDomainDetailLines,
+  parseDomainDeleteSlashArgs,
+} from '../../app/domain-service.js';
+import {
   formatDomainWorktreesReport,
   formatSessionWorktreeLine,
   formatWorktreeInspectionReport,
@@ -179,6 +183,7 @@ import {
   findMatchingAgentPreset,
   formatAgentPresetSpec,
   formatBinding,
+  formatDomainPolicySummary,
   formatWorkSessionPolicyCompact,
   formatWorkSessionPresetBadge,
   getWorkSessionLaunchPreset,
@@ -842,14 +847,16 @@ export function classifyBusySubmission(
             reason: 'Interactive prompt picker is unavailable while busy; pass $prompt <template> [args].',
           };
 
-    case 'domain':
-      return rest.toLowerCase() === 'list'
+    case 'domain': {
+      const lower = rest.toLowerCase();
+      return lower === 'list' || lower === 'show' || lower.startsWith('show ')
         ? { kind: 'immediate', affectsNextTurn: false }
         : {
             kind: 'blocked',
             command: '$domain',
-            reason: 'Switching or creating domains is unavailable while a turn is running.',
+            reason: 'Switching, creating, or deleting domains is unavailable while a turn is running.',
           };
+    }
 
     case 'session': {
       if (
@@ -15428,7 +15435,7 @@ export class OrcTuiController {
                 id: d.slug,
                 group: d.isActive ? 'ACTIVE' : 'DOMAIN',
                 label: d.slug,
-                description: `${d.name} · ${formatBinding(d.defaultBinding)}`,
+                description: `${d.name} · ${formatBinding(d.defaultBinding)} · ${formatDomainPolicySummary(d.policy)}`,
                 value: d.slug,
               })),
               (picked) => {
@@ -15442,15 +15449,24 @@ export class OrcTuiController {
             return;
           }
           const parts = rest.split(/\s+/u);
-          const sub = parts[0];
+          const sub = (parts[0] ?? '').toLowerCase();
           if (sub === 'list') {
             const lines = this.app.domains
               .list()
               .map(
                 (d) =>
-                  `${d.isActive ? '●' : '○'} ${d.slug.padEnd(12)} ${d.name.padEnd(14)} ${formatBinding(d.defaultBinding)}  ${d.defaultCwd ?? '-'}`,
+                  `${d.isActive ? '●' : '○'} ${d.slug.padEnd(12)} ${d.name.padEnd(14)} ${formatBinding(d.defaultBinding)}  [${formatDomainPolicySummary(d.policy)}]  ${d.defaultCwd ?? '-'}`,
               );
             this.feed.addNotice('info', 'Domains', lines.join('\n'));
+          } else if (sub === 'show') {
+            const target = this.app.domains.resolve(parts[1] || this.domain.slug);
+            const linkedCounts = this.app.domains.getLinkedCounts(target.slug);
+            const effectivePolicy = this.app.domains.resolveEffectivePolicy(target);
+            this.feed.addNotice(
+              'info',
+              `Domain · ${target.slug}`,
+              formatDomainDetailLines(target, effectivePolicy, linkedCounts).join('\n'),
+            );
           } else if (sub === 'use' && parts[1]) {
             this.selectEntity({ kind: 'domain', id: parts[1] });
             return;
@@ -15459,8 +15475,27 @@ export class OrcTuiController {
             const name = parts.slice(2).join(' ') || slug;
             const created = this.app.domains.create({ slug, name });
             this.feed.addNotice('ok', `Created domain '${created.slug}' (${created.name})`);
+          } else if (sub === 'delete' || sub === 'rm' || sub === 'remove') {
+            const parsed = parseDomainDeleteSlashArgs(parts.slice(1));
+            if (!parsed.slug) {
+              this.feed.addNotice('warn', t('cli.domain.usage'));
+            } else {
+              const res = this.app.domains.delete(parsed.slug, {
+                ...(parsed.reassignTo ? { reassignTo: parsed.reassignTo } : {}),
+                ...(parsed.force ? { force: true } : {}),
+              });
+              const msg = res.reassignedToSlug
+                ? t('cli.domain.deletedReassigned', {
+                    slug: res.deletedSlug,
+                    workSessions: res.reassignedWorkSessions,
+                    sessions: res.reassignedSessions,
+                    target: res.reassignedToSlug,
+                  })
+                : t('cli.domain.deleted', { slug: res.deletedSlug });
+              this.feed.addNotice('ok', msg);
+            }
           } else {
-            this.feed.addNotice('warn', 'Usage: $domain [list | use <slug> | new <slug> <name>]');
+            this.feed.addNotice('warn', t('cli.domain.usage'));
           }
           this.refreshUi();
           return;

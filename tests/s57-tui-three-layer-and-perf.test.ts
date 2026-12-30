@@ -158,7 +158,7 @@ function createTestApp(bridge: AgentExecutionPort, cwd: string): OrcApp {
   });
   app.agents.useProvider('openai');
   app.agents.setDefaultHarnessKind('native');
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update('default', { defaultCwd: cwd });
   openApps.push(app);
   return app;
 }
@@ -218,14 +218,14 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     const app = createTestApp(bridge, cwd);
 
     const ws1 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Fix login redirect',
       goal: 'Fix login redirect bug',
       cwd,
       style: 'sage',
     });
     const ws2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Refactor metrics',
       goal: 'Refactor metrics collector',
       cwd,
@@ -235,7 +235,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     const actions: string[] = [];
     const sidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: {
           running: true,
           startedAt: Date.now() - 1200,
@@ -272,7 +272,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     const app = createTestApp(bridge, cwd);
 
     const activeWs = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Build payment webhook',
       goal: 'Implement payment webhook handler',
       cwd,
@@ -282,7 +282,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
       key: 'T1',
     });
     const archivedWs = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Old cleanup session',
       goal: 'Old cleanup',
       cwd,
@@ -294,7 +294,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     const taskSnap = app.sessionTasks.getTree('work_session', activeWs.id);
 
     const data = {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessions: [{ session: activeWs, completedTasks: 0, totalTasks: 1, isActive: true }],
       archivedSessions: [
         { session: archivedFresh, completedTasks: 0, totalTasks: 0, isActive: false },
@@ -399,7 +399,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     await waitFor(() => controller.getRunningWorkSessionCount() === 0);
     await waitFor(() => controller.getPendingHandoffCount() >= 1);
 
-    const handoffs = app.handoffs.listPending('personal');
+    const handoffs = app.handoffs.listPending('default');
     expect(handoffs.some((h) => h.workSessionId === offloaded!.id)).toBe(true);
   });
 
@@ -447,7 +447,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     // Seed 5 WorkSessions with messages to simulate a realistic populated DB
     for (let i = 1; i <= 5; i += 1) {
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: `Seeded session ${i}`,
         goal: `Goal ${i}`,
         cwd,
@@ -558,7 +558,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
 
     // Attach / back inside a WorkSession also emit no navigation notices
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Nav Silence Check',
       goal: 'Verify attach/back silence',
       cwd,

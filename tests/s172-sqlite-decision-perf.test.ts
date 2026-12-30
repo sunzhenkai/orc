@@ -344,15 +344,15 @@ describe('S-172 Package C — SQLite PRAGMAs, prepared statement cache & decisio
     // 1. Benign danger_guard fast_path (read-only shell, local test, non-execute tool) -> 0 DB rows
     const benign1 = await app.decisions.decideDangerGuard(
       { request: { toolName: 'run_command', toolKind: 'execute', input: { command: 'git status -sb' } } },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     const benign2 = await app.decisions.decideDangerGuard(
       { request: { toolName: 'run_command', toolKind: 'execute', input: { command: 'pnpm test' } } },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     const benign3 = await app.decisions.decideDangerGuard(
       { request: { toolName: 'read_file', toolKind: 'read', input: { path: 'README.md' } } },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(benign1.source).toBe('fast_path');
     expect(benign1.result.dangerous).toBe(false);
@@ -364,7 +364,7 @@ describe('S-172 Package C — SQLite PRAGMAs, prepared statement cache & decisio
     // 2. forceAudit: true overrides skip for benign danger_guard fast_path
     const forced = await app.decisions.decideDangerGuard(
       { request: { toolName: 'run_command', toolKind: 'execute', input: { command: 'git status -sb' } } },
-      { domainSlug: 'personal', cwd, forceAudit: true },
+      { domainSlug: 'default', cwd, forceAudit: true },
     );
     expect(forced.source).toBe('fast_path');
     expect(forced.result.dangerous).toBe(false);
@@ -374,7 +374,7 @@ describe('S-172 Package C — SQLite PRAGMAs, prepared statement cache & decisio
     // 3. Deterministic dangerous=true fast_path -> MUST persist audit row
     const detDanger = await app.decisions.decideDangerGuard(
       { request: { toolName: 'run_command', toolKind: 'execute', input: { command: 'rm -rf ./dist' } } },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(detDanger.source).toBe('fast_path');
     expect(detDanger.result.dangerous).toBe(true);
@@ -390,7 +390,7 @@ describe('S-172 Package C — SQLite PRAGMAs, prepared statement cache & decisio
           input: { command: 'python3 -c "import shutil; shutil.rmtree(\'/tmp/target\')"' },
         },
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(llmDanger.source).toBe('decision_llm');
     expect(llmDanger.result.dangerous).toBe(true);
@@ -405,7 +405,7 @@ describe('S-172 Package C — SQLite PRAGMAs, prepared statement cache & decisio
           input: { command: 'python3 -c "print(1 + 2)"' },
         },
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(llmSafe.source).toBe('decision_llm');
     expect(llmSafe.result.dangerous).toBe(false);
@@ -421,7 +421,7 @@ describe('S-172 Package C — SQLite PRAGMAs, prepared statement cache & decisio
           input: { command: 'python3 -c "print(999)"' },
         },
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(llmFallback.source).toBe('fallback');
     expect(llmFallback.logId).toBeDefined();
@@ -435,7 +435,7 @@ describe('S-172 Package C — SQLite PRAGMAs, prepared statement cache & decisio
         pendingHandoffs: [],
         cwd,
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(routeRes.source).toBe('decision_llm');
     expect(routeRes.logId).toBeDefined();

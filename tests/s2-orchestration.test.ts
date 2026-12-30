@@ -104,6 +104,7 @@ describe('S2: work session planning, heterogeneous multi-task DAG, handoff, retr
       return { text: VALID_PLAN_V2 };
     });
     app = setupConfiguredApp(bridge);
+    app.domains.create({ slug: 'work', name: 'Work' });
     app.domains.use('work');
 
     const mainSession = app.chat.createMainSession({ domainSlug: 'work' });
@@ -180,6 +181,7 @@ describe('S2: work session planning, heterogeneous multi-task DAG, handoff, retr
     });
 
     app = setupConfiguredApp(bridge);
+    app.domains.create({ slug: 'work', name: 'Work' });
     const ws = app.workSessions.createWorkSession({
       domainSlug: 'work',
       title: 'CSV Tool',
@@ -266,7 +268,7 @@ describe('S2: work session planning, heterogeneous multi-task DAG, handoff, retr
 
     app = setupConfiguredApp(bridge);
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Recovery Demo',
       goal: 'Test retry and attach',
       useWorktree: false,

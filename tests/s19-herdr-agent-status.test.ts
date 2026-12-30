@@ -273,8 +273,8 @@ describe('S19: Herdr agent status reporting', () => {
     );
 
     // 5. Session switch sends pane.report_agent_session and deduplicates identical calls
-    reporter.updateSession({ sessionId: 'ses-beta', domainSlug: 'personal' });
-    reporter.updateSession({ sessionId: 'ses-beta', domainSlug: 'personal' });
+    reporter.updateSession({ sessionId: 'ses-beta', domainSlug: 'default' });
+    reporter.updateSession({ sessionId: 'ses-beta', domainSlug: 'default' });
     await server.waitFor((reqs) => reqs.some((r) => r.method === 'pane.report_agent_session'));
     const sessionReqs = server.requests.filter((r) => r.method === 'pane.report_agent_session');
     expect(sessionReqs).toHaveLength(1);
@@ -284,7 +284,7 @@ describe('S19: Herdr agent status reporting', () => {
       agent: 'orc',
       agent_session_id: 'ses-beta',
       session_start_source: 'select',
-      resume_argv: ['orc', '-d', 'personal', '-s', 'ses-beta'],
+      resume_argv: ['orc', '-d', 'default', '-s', 'ses-beta'],
     });
 
     // 6. Release is idempotent and sends pane.release_agent
@@ -434,7 +434,7 @@ describe('S19: Herdr agent status reporting', () => {
     });
 
     const controller = new OrcTuiController(app, {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd,
       terminal,
       binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-test' },
@@ -489,7 +489,7 @@ describe('S19: Herdr agent status reporting', () => {
     expect(sessionReport.params['resume_argv']).toEqual([
       'orc',
       '-d',
-      'personal',
+      'default',
       '-s',
       sessionReport.params['agent_session_id'],
     ]);
@@ -543,7 +543,7 @@ describe('S19: Herdr agent status reporting', () => {
     });
 
     const replPromise = startChatRepl(app, {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd,
       binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-test' },
       permissionMode: 'ask',

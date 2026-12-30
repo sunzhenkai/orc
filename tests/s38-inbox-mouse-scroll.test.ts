@@ -178,7 +178,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     let changeCount = 0;
     const overlay = new TaskInboxOverlayComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         handoffs: [makeLongHandoff('S-1')],
         busy: false,
       },
@@ -250,7 +250,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     // Empty inbox swallows mouse input safely
     const emptyActions: TaskInboxAction[] = [];
     const emptyOverlay = new TaskInboxOverlayComponent(
-      { domainSlug: 'personal', handoffs: [], busy: false },
+      { domainSlug: 'default', handoffs: [], busy: false },
       (action) => emptyActions.push(action),
       () => {},
     );
@@ -296,7 +296,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     });
     const term = new SpyTerminal(126, 30);
     const ctrl = new OrcTuiController(app, {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: workDir,
       terminal: term,
       autoSummaryOnFinish: false,
@@ -311,7 +311,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
 
       // Produce a pending handoff with long content
       const handle = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: '长汇报滚轮测试',
         goal: '检查所有节点',
         input: '检查所有节点',

@@ -393,16 +393,22 @@ export class ChatService {
     return normalizeOutputMode(raw?.outputMode);
   }
 
-  private resolveFallbackPermissionMode(workSessionId?: string): PermissionMode {
+  private resolveFallbackPermissionMode(workSessionId?: string, domain?: Domain): PermissionMode {
     if (workSessionId) {
       const ws = this.store.getWorkSessionById(workSessionId);
       if (ws?.permissionMode) return ws.permissionMode;
+    }
+    if (domain?.policy?.safety?.permissionMode) {
+      return domain.policy.safety.permissionMode;
     }
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return normalizePermissionMode(raw?.permissionMode) ?? DEFAULT_UI_PREFERENCES.permissionMode;
   }
 
-  private resolveDangerGuard(): boolean {
+  private resolveDangerGuard(domain?: Domain): boolean {
+    if (domain?.policy?.safety?.dangerGuard !== undefined) {
+      return domain.policy.safety.dangerGuard !== 'off';
+    }
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return typeof raw?.dangerGuard === 'boolean'
       ? raw.dangerGuard
@@ -439,7 +445,7 @@ export class ChatService {
       options.permissionMode ??
       options.overrideBinding?.permissionMode ??
       session.binding?.permissionMode ??
-      this.resolveFallbackPermissionMode(resolvedWorkSessionId);
+      this.resolveFallbackPermissionMode(resolvedWorkSessionId, domain);
 
     const resolved = this.agents.resolveBinding({
       domain,
@@ -702,7 +708,7 @@ export class ChatService {
         ? () => true
         : undefined;
 
-    const effectiveDangerGuard = options.dangerGuard ?? this.resolveDangerGuard();
+    const effectiveDangerGuard = options.dangerGuard ?? this.resolveDangerGuard(domain);
     const currentPhaseGate = resolveLivePhaseGate();
     const previousAcpPhaseGate = this.lastAppliedPhaseGateBySession.get(session.id);
     const currentShapeFirstTurn =

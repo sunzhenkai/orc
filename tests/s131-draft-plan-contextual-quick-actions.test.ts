@@ -173,7 +173,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     const emitted: TaskInboxAction[] = [];
     const overlay = new TaskInboxOverlayComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         busy: false,
         handoffs: [handoff],
       },
@@ -283,9 +283,9 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     const dir = await makeTempDir('orc-s131-repl-do-');
     const app = createOrcApp({ orcHome: dir, bridge: new FakeBridge(async () => ({ text: 'ok' })) });
     openApps.push(app);
-    const domain = app.domains.resolve('personal');
+    const domain = app.domains.resolve('default');
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'SmartBid V2.1',
       goal: 'SmartBid V2.1',
       cwd: dir,
@@ -321,7 +321,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     }) as typeof process.stdout.write;
     try {
       const replPromise = startChatRepl(app, {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         input: replIn,
         output: replOutStream,
@@ -377,7 +377,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     const emitted: TaskInboxAction[] = [];
     const overlay = new TaskInboxOverlayComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         busy: false,
         handoffs: [persistedPurePlanReady],
       },
@@ -531,7 +531,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
 
     // 1. S-98 case: phaseGate='none' session saves draft Plan v1, then completes -> Plan v1 becomes 'superseded'
     const s98 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'S-98 stale draft reproduction',
       goal: 'Implement feature and later handle follow-up choices',
       cwd: dir,
@@ -578,7 +578,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
 
     // 2. Cancelling a session also supersedes its unapproved draft plan
     const wsCancelled = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Cancel supersedes draft',
       goal: 'Cancel supersedes draft',
       cwd: dir,
@@ -595,7 +595,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
 
     // 3. Approved plan stays 'approved' when session transitions to done
     const wsApproved = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Approved stays approved',
       goal: 'Approved stays approved',
       cwd: dir,
@@ -669,7 +669,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     });
     openApps.push(app);
     const epicWs = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Epic prompt contract check',
       goal: 'Epic prompt contract check',
       preset: 'epic',
@@ -678,7 +678,7 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     const plugin = createWorkSessionsPlugin(app);
     const pluginCtx = {
       mode: 'work_session' as const,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       sessionId: epicWs.transcriptSessionId,
       workSessionId: epicWs.id,

@@ -345,7 +345,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       await ctrl.handleSubmit('$preset use codex-deep');
       expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Inbox Isolation Check',
         goal: 'Verify Shift+Tab inside Inbox stays focus toggle',
         cwd: dir,
@@ -584,7 +584,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
 
       // 5. Session task assignment via preset preserves and propagates reasoningEffort on runTask
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Preset Task Verification',
         goal: 'Verify session task assigned to preset propagates effort',
         cwd: dir,
@@ -617,7 +617,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
           { id: 'codex-high', summary: 'acp:codex@o3 · think:high', active: true },
           { id: 'claude-low', summary: 'native:anthropic@claude-sonnet-4 · think:low' },
         ],
-        domainSlugs: ['personal'],
+        domainSlugs: ['default'],
         sessionCodes: [],
         taskKeys: [],
         providerIds: ['openai', 'anthropic'],
@@ -884,7 +884,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
         seedProvidersAndAcp(app1);
         expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
         const ws = app1.workSessions.createWorkSession({
-          domainSlug: 'personal',
+          domainSlug: 'default',
           title: 'Think Restart Check',
           goal: 'Verify WorkSession $model effort survives restart into Main view',
           cwd: dir,

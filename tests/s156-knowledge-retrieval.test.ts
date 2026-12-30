@@ -55,7 +55,7 @@ function createSeededApp(bridge: FakeBridge, cwd: string): OrcApp {
   });
   app.agents.useProvider('fast-llm');
   app.agents.setDefaultHarnessKind('native');
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update('default', { defaultCwd: cwd });
   openApps.push(app);
   return app;
 }

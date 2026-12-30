@@ -96,7 +96,7 @@ function createTestApp(cwd: string): OrcApp {
   });
   app.agents.useProvider('openai');
   app.agents.setDefaultHarnessKind('native');
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update('default', { defaultCwd: cwd });
   openApps.push(app);
   return app;
 }
@@ -232,7 +232,7 @@ describe('S138 — Todo summary stats, container parent rollup, and cross-layer 
     const app = createTestApp(cwd);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'TASK#8 Multi-level Split Rollout',
       goal: 'Verify 31-node split hierarchy counts and rollup icons',
       cwd,
@@ -380,7 +380,7 @@ describe('S138 — Todo summary stats, container parent rollup, and cross-layer 
         const board = new BoardOverlayComponent(
           'tasks',
           {
-            domainSlug: 'personal',
+            domainSlug: 'default',
             sessions: boardRows,
             taskScopes: [
               {
@@ -448,7 +448,7 @@ describe('S138 — Todo summary stats, container parent rollup, and cross-layer 
     const app = createTestApp(cwd);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Split Lifecycle Session',
       goal: 'Verify dynamic split parent status rollup and DAG scheduling',
       cwd,
@@ -534,7 +534,7 @@ describe('S138 — Todo summary stats, container parent rollup, and cross-layer 
     const app = createTestApp(cwd);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Proposal Parent Guard',
       goal: 'Ensure real executed parent with proposal stays countable',
       cwd,
@@ -597,7 +597,7 @@ describe('S138 — Todo summary stats, container parent rollup, and cross-layer 
     const app = createTestApp(cwd);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Unkeyed Grouping Session',
       goal: 'Verify unkeyed group parent container rollup',
       cwd,
@@ -658,7 +658,7 @@ describe('S138 — Todo summary stats, container parent rollup, and cross-layer 
   it('preserves original counting behavior for unkeyed lightweight Main checklist trees', () => {
     const cwd = makeTempDir('orc-s138-main-checklist-');
     const app = createTestApp(cwd);
-    const domain = app.domains.resolve('personal');
+    const domain = app.domains.resolve('default');
     const mainSession = app.chat.getOrCreateMainSession(domain, cwd);
 
     const tree = app.sessionTasks.setTree('main', mainSession.id, [
@@ -694,7 +694,7 @@ describe('S138 — Todo summary stats, container parent rollup, and cross-layer 
     const app = createTestApp(cwd);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'All Skipped Session',
       goal: 'Verify 0/0 with skipped badge renders cleanly',
       cwd,
@@ -740,7 +740,7 @@ describe('S138 — Todo summary stats, container parent rollup, and cross-layer 
     setActiveLocale('en-US');
     const standaloneSidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: false, isActive: false },
         sessions: [
           {

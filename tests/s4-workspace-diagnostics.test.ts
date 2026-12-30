@@ -45,7 +45,7 @@ describe('Slice 1: reasoningEffort, workspace discovery, @path, local shell & di
       expect(prefs.reasoningEffort).toBe('high');
       expect(app.getUiPreferences().expandDetails).toBe(true);
 
-      const session = app.chat.createMainSession({ domainSlug: 'personal' });
+      const session = app.chat.createMainSession({ domainSlug: 'default' });
       await app.chat.sendMessage({
         sessionId: session.id,
         input: 'hello',
@@ -172,7 +172,7 @@ describe('Slice 1: reasoningEffort, workspace discovery, @path, local shell & di
         true,
       );
 
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const snap = await app.workspace.inspect(projectDir);
       const report = app.diagnostics.inspect({ domain, workspace: snap });
 

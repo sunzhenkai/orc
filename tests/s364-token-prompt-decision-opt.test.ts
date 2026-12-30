@@ -273,7 +273,7 @@ describe('S364 — Token & Decision optimization (ACP native skills dedup, dange
     app.decisions.updateConfig({ enabled: true, mode: 'auto' });
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Handoff dedup test',
       goal: 'Verify duplicate handoff_distill calls reuse distilled summary',
       cwd,
@@ -378,7 +378,7 @@ describe('S364 — Token & Decision optimization (ACP native skills dedup, dange
     app.agents.setDefaultHarnessKind('native');
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Dedup + fast-path',
       goal: 'Verify dedup still works alongside handoffSimpleWaitRule',
       cwd,

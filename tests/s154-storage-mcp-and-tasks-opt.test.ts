@@ -216,7 +216,7 @@ describe('S-154 T6: SQLite maintenance, 120s MCP soft-detach, empty-KB hiding & 
     const bundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,
@@ -337,7 +337,7 @@ describe('S-154 T6: SQLite maintenance, 120s MCP soft-detach, empty-KB hiding & 
     const bundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,
@@ -474,7 +474,7 @@ describe('S-154 T6: SQLite maintenance, 120s MCP soft-detach, empty-KB hiding & 
     const emptyBundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: domain.id,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: 'ses_kb_1',
       cwd: dir,
       permissionMode: 'auto',
@@ -493,25 +493,25 @@ describe('S-154 T6: SQLite maintenance, 120s MCP soft-detach, empty-KB hiding & 
       id: 'personal-disabled',
       kind: 'local-markdown',
       rootDir: kbRoot,
-      domains: ['personal'],
+      domains: ['default'],
       enabled: false,
     });
     const stillEmpty = app.plugins.resolve({
       mode: 'main',
       domainId: domain.id,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: 'ses_kb_2',
       cwd: dir,
       permissionMode: 'auto',
     });
     expect(stillEmpty.tools.filter((t) => t.name.startsWith('kb_'))).toEqual([]);
 
-    // 3. Enabling a source for 'personal' exposes all 4 kb_* tools
+    // 3. Enabling a source for 'default' exposes all 4 kb_* tools
     app.knowledge.updateSource('personal-disabled', { enabled: true });
     const activeBundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: domain.id,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: 'ses_kb_3',
       cwd: dir,
       permissionMode: 'auto',
@@ -635,7 +635,7 @@ describe('S-154 T6: SQLite maintenance, 120s MCP soft-detach, empty-KB hiding & 
     const bundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,

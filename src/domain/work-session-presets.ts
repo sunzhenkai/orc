@@ -1,4 +1,5 @@
 import { t } from '../i18n/index.js';
+import type { DomainDeliveryMode, DomainMergeStrategy } from './domain-policy.js';
 import type { SpecialistRoleId } from './roles.js';
 import type { DeliveryMode } from './types.js';
 import {
@@ -621,9 +622,67 @@ export function buildNonInteractiveCliDisciplineLines(): readonly string[] {
   ];
 }
 
+export interface DeliveryWrapupProtocolOptions {
+  readonly mergeStrategy?: DomainMergeStrategy;
+  readonly protectDefaultBranch?: boolean;
+  readonly releaseStages?: readonly string[];
+  readonly approvalRequiredStages?: readonly string[];
+  readonly reviewRequiredBeforeDelivery?: boolean;
+  readonly requireTrackerUpdate?: boolean;
+}
+
 export function buildDeliveryWrapupProtocolLines(
-  deliveryMode: DeliveryMode = 'auto_local_confirm_remote',
+  deliveryMode: DeliveryMode | DomainDeliveryMode = 'auto_local_confirm_remote',
+  options?: DeliveryWrapupProtocolOptions,
 ): readonly string[] {
+  const protectDefaultBranch =
+    options?.protectDefaultBranch ?? (deliveryMode === 'mr_required');
+  const mergeStrategy: DomainMergeStrategy =
+    options?.mergeStrategy ?? (deliveryMode === 'mr_required' ? 'mr_only' : 'direct_merge');
+  const extraStageLines: string[] = [];
+  if (options?.reviewRequiredBeforeDelivery) {
+    extraStageLines.push(
+      '  - **Pre-Delivery Review Gate**: This domain requires a read-only code review before delivery (`review.requiredBeforeDelivery=true`). Run or confirm review findings before pushing/opening MR or calling `session_complete`.',
+    );
+  }
+  if (options?.releaseStages && options.releaseStages.length > 0) {
+    extraStageLines.push(
+      `  - **Domain Release Stages**: Follow the configured release pipeline in order: ${options.releaseStages.map((s) => `\`${s}\``).join(' → ')}.`,
+    );
+  }
+  if (options?.approvalRequiredStages && options.approvalRequiredStages.length > 0) {
+    extraStageLines.push(
+      `  - **Approval-Required Release Stages**: Stop and obtain explicit user confirmation before executing any of: ${options.approvalRequiredStages.map((s) => `\`${s}\``).join(', ')}.`,
+    );
+  }
+  if (options?.requireTrackerUpdate) {
+    extraStageLines.push(
+      '  - **External Tracker Update Required**: Before closing (`session_complete`), verify or propose the required external tracker status/comment update (`postCompletion.requireTrackerUpdate=true`).',
+    );
+  }
+
+  if (deliveryMode === 'mr_required') {
+    return [
+      `- **Delivery Wrap-up Protocol (\`deliveryMode=mr_required\` · \`mergeStrategy=${mergeStrategy}\` · protected default branch=${protectDefaultBranch ? 'on' : 'off'})**:`,
+      '  - **NEVER merge directly into or push directly to the default branch (`main`/`master`)**: Keep all work committed on an isolated feature/worktree branch and deliver via Merge Request / Pull Request only.',
+      '  - Distinguish local build/test pass from actual delivery. After verification passes, commit scoped changes on the session branch (excluding temp/junk files), audit read-only once (branch status, secret-scan pre-check, target MR branch, release stages), and hold in `waiting` to confirm pushing the branch + creating/updating the MR/PR (and any configured release stages) in ONE confirmation round.',
+      '  - **Bundle the MR delivery chain into ONE explicit choice**: Put `- [1] (推荐)` with the concrete branch delivery steps (secret-scan → push feature branch → open/update MR/PR targeting default branch), paired with `- [2]` combined unified wrap-up and narrower fallbacks (e.g. `- [3]` commit locally on branch only without pushing/MR). Keep approval-gated release stages separate for explicit confirmation.',
+      '  - **Execute approved MR steps and close cleanly**: Once confirmed steps succeed (MR opened/updated and verified), record `verificationSummary` and call `session_complete` (pass `force: true` with an explicit reason only if the user approved closing while the branch remains unmerged into the default branch awaiting MR review).',
+      ...extraStageLines,
+    ];
+  }
+
+  if (deliveryMode === 'auto_all') {
+    return [
+      `- **Delivery Wrap-up Protocol (\`deliveryMode=auto_all\` · streamlined routine delivery${protectDefaultBranch ? ' · default branch protected' : ''})**:`,
+      protectDefaultBranch
+        ? '  - **Protected Default Branch**: Even under `auto_all`, do NOT directly merge into or push to the protected default branch; commit on the feature branch and confirm MR/PR merge when needed.'
+        : '  - After verification passes cleanly with no conflicts or destructive Git operations, complete local commit/merge and routine remote push after passing secret-scan pre-check, then call `session_complete` with concrete `verificationSummary`.',
+      '  - Still stop and require explicit user confirmation before any irreversible/high-risk external action (production deploy, DB migration, release/tag publish, or any approval-required release stage).',
+      ...extraStageLines,
+    ];
+  }
+
   if (deliveryMode === 'confirm_all') {
     return [
       '- **Delivery Wrap-up Protocol (`deliveryMode=confirm_all` · single-round confirmation, no serial drip)**:',
@@ -633,18 +692,22 @@ export function buildDeliveryWrapupProtocolLines(
       '  - **Execute end-to-end and close once confirmed**: Run all approved steps (with secret scan before push), verify clean state, then call `session_complete` with concrete `verificationSummary`. When the completed work introduces or changes user-facing features, commands, shortcuts, or configuration, include a concise `**Usage**：` section (concrete commands, shortcuts, config keys, or activation steps) in the final reply; omit it when not applicable.',
       '  - **Multi-repo two-phase parallel delivery**: When confirmed delivery spans multiple repositories (or repo worktrees) in an orchestrated WorkSession, split execution into two waves via async `task_dispatch` + `task_wait(maxWaitMs=120000)`: **Phase 1** dispatches one `@helper` task per repository in parallel to run incremental secret scan + `commit` + `push` (escalating to `@fixer` only for non-trivial merge conflicts or build/test failures); **Phase 2** waits for all Phase 1 tasks to complete, then dispatches a single `@helper` task to batch-create/update MR/PRs and update external issue trackers/comments.',
       '  - **Concurrent-session isolation**: If an unrelated commit from another parallel session appears on the default branch, push ONLY this session’s authorized commit(s) via exact refspec (e.g. `git push origin <sha>:refs/heads/<default>`), note the foreign commit in one informational line, and do **NOT** propose pushing another session’s commit as a follow-up option. Once this session’s own delivery is closed, call `session_complete` (pass `force: true` with an explicit reason if only an unrelated foreign commit remains unpushed).',
+      ...extraStageLines,
     ];
   }
 
   return [
-    '- **Delivery Wrap-up Protocol (`deliveryMode=auto_local_confirm_remote` · auto local commit/merge, confirm remote publish once)**:',
-    '  - Distinguish local build/test pass from actual delivery (`session_complete` enforces a Git delivery gate while uncommitted, unmerged, unpushed changes remain). After verification passes, if workspace changes are clean, conflict-free, and involve **no** destructive Git commands or remote/external mutations, **automatically complete local Git delivery** without pausing to ask first: commit scoped changes inside the worktree/branch (excluding temp/junk files) and merge cleanly into the local default branch (removing clean worktree/temp branch when appropriate).',
+    `- **Delivery Wrap-up Protocol (\`deliveryMode=auto_local_confirm_remote\` · ${protectDefaultBranch ? 'protected default branch · commit on branch & confirm remote/MR once' : 'auto local commit/merge, confirm remote publish once'})**:`,
+    protectDefaultBranch
+      ? '  - **Protected Default Branch**: Do NOT automatically merge into or push to the default branch. You may commit clean scoped changes on the isolated session branch, then hold in `waiting` to confirm branch push / MR creation in ONE confirmation round.'
+      : '  - Distinguish local build/test pass from actual delivery (`session_complete` enforces a Git delivery gate while uncommitted, unmerged, unpushed changes remain). After verification passes, if workspace changes are clean, conflict-free, and involve **no** destructive Git commands or remote/external mutations, **automatically complete local Git delivery** without pausing to ask first: commit scoped changes inside the worktree/branch (excluding temp/junk files) and merge cleanly into the local default branch (removing clean worktree/temp branch when appropriate).',
     '  - **Close directly if purely local, hold once before remote publish**: If all touched repos have **no remote** (`hasRemote=false`) and no external actions remain after local commit/merge, call `session_complete` directly with concrete `verificationSummary`. If any repo has **unpushed commits** (`unpushed_commits`) or requires remote push / PR / MR / tag / release / deploy / external mutations, do **NOT** push yet and do **NOT** call `session_complete` — finish the turn in `waiting` and bundle the remaining remote delivery into ONE confirmation round.',
     '  - **Audit once read-only before asking**: Inspect every touched repo/worktree in one read-only pass — unpushed commits, available read-only secret-scan pre-check (e.g. `grepom scan` before push), local rebuild/install/reload activation steps, clean worktree/temp-branch cleanup, and release/deploy/migration signals.',
     '  - **Bundle the full routine chain into ONE explicit choice (+ optional unified wrap-up combo)**: Put the complete remaining delivery chain inside `- [1] (推荐)` and enumerate every gated step explicitly (e.g. secret-scan & push to `origin/<default>` + any remaining local rebuild/cleanup), paired with an optional combined choice such as `- [2] 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化）` and narrower fallbacks (e.g. `- [3]` 暂不推送，仅保留本地提交). Keep optional high-risk external actions (tag/release, deploy, prod DB migration) as separate numbered options for multi-select (e.g. `$do 1,4`).',
     '  - **Execute end-to-end and close once confirmed**: Run all approved steps (with secret scan before push), verify clean state, then call `session_complete` with concrete `verificationSummary`. When the completed work introduces or changes user-facing features, commands, shortcuts, or configuration, include a concise `**Usage**：` section (concrete commands, shortcuts, config keys, or activation steps) in the final reply; omit it when not applicable.',
     '  - **Multi-repo two-phase parallel delivery**: When confirmed delivery spans multiple repositories (or repo worktrees) in an orchestrated WorkSession, split execution into two waves via async `task_dispatch` + `task_wait(maxWaitMs=120000)`: **Phase 1** dispatches one `@helper` task per repository in parallel to run incremental secret scan + `commit` + `push` (escalating to `@fixer` only for non-trivial merge conflicts or build/test failures); **Phase 2** waits for all Phase 1 tasks to complete, then dispatches a single `@helper` task to batch-create/update MR/PRs and update external issue trackers/comments.',
     '  - **Concurrent-session isolation**: If an unrelated commit from another parallel session appears on the default branch, push ONLY this session’s authorized commit(s) via exact refspec (e.g. `git push origin <sha>:refs/heads/<default>`), note the foreign commit in one informational line, and do **NOT** propose pushing another session’s commit as a follow-up option. Once this session’s own delivery is closed, call `session_complete` (pass `force: true` with an explicit reason if only an unrelated foreign commit remains unpushed).',
+    ...extraStageLines,
   ];
 }
 

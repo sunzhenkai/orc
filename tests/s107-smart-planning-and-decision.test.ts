@@ -161,7 +161,7 @@ describe('S-107 Wave 1A: lightweight smart planning on default Main dispatch & D
       app.agents.setDefaultHarnessKind('acp');
       app.decisions.updateConfig({ mode: 'inherit', binding: null });
 
-      const status = app.decisions.getEffectiveStatus('personal');
+      const status = app.decisions.getEffectiveStatus('default');
       expect(status.effectiveBinding?.harnessKind).toBe('acp');
       expect(status.performanceHint).toContain('$decision agent auto');
       expect(formatDecisionStatusReport(status)).toContain('Hint:');

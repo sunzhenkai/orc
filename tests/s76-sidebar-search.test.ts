@@ -126,7 +126,7 @@ function createTestApp(cwd: string): OrcApp {
   });
   app.agents.useProvider('openai');
   app.agents.setDefaultHarnessKind('native');
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update('default', { defaultCwd: cwd });
   openApps.push(app);
   return app;
 }
@@ -159,14 +159,14 @@ describe('S76 — Right Sessions Sidebar Search', () => {
     const app = createTestApp(cwd);
 
     const s1 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Auth token refresh',
       goal: 'Fix OAuth2 refresh loop',
       cwd,
       style: 'sage',
     });
     const s2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: '右侧会话栏支持搜索',
       goal: 'Add fuzzy filter to sidebar',
       cwd,
@@ -174,7 +174,7 @@ describe('S76 — Right Sessions Sidebar Search', () => {
     });
     const s3 = app.workSessions.transitionWorkSession(
       app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Legacy billing migration',
         goal: 'Migrate invoices',
         cwd,
@@ -192,7 +192,7 @@ describe('S76 — Right Sessions Sidebar Search', () => {
     const actions: TaskSidebarAction[] = [];
     const sidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: false, isActive: true },
         sessions: [
           { session: s1, completedTasks: 0, totalTasks: 0, isActive: false },
@@ -295,19 +295,19 @@ describe('S76 — Right Sessions Sidebar Search', () => {
     const app = createTestApp(cwd);
 
     const s1 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Deploy worker alpha',
       goal: 'alpha',
       cwd,
     });
     const s2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Deploy worker beta',
       goal: 'beta',
       cwd,
     });
     const s3 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Unrelated docs',
       goal: 'docs',
       cwd,
@@ -316,7 +316,7 @@ describe('S76 — Right Sessions Sidebar Search', () => {
     const actions: TaskSidebarAction[] = [];
     const sidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: false, isActive: true },
         sessions: [
           { session: s1, completedTasks: 0, totalTasks: 0, isActive: false },
@@ -372,13 +372,13 @@ describe('S76 — Right Sessions Sidebar Search', () => {
     const app = createTestApp(cwd);
 
     const s1 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Frontend layout polish',
       goal: 'CSS improvements',
       cwd,
     });
     const s2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Database index tuning',
       goal: 'SQLite query speed',
       cwd,

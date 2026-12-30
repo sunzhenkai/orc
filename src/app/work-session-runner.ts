@@ -1387,6 +1387,10 @@ export class WorkSessionRunner {
           currentSession,
           currentOptions,
         );
+        const turnDomain = this.store.getDomainById(currentSession.domainId);
+        const effectiveDomainPolicy = turnDomain
+          ? this.domains.resolveEffectivePolicy(turnDomain)
+          : undefined;
 
         try {
           while (true) {
@@ -1408,6 +1412,9 @@ export class WorkSessionRunner {
                 currentSession.id,
                 currentOptions.permissionMode,
               ),
+              ...(effectiveDomainPolicy
+                ? { dangerGuard: effectiveDomainPolicy.safety.dangerGuard }
+                : {}),
               ...(effectiveTurnEffort.reasoningEffort
                 ? { reasoningEffort: effectiveTurnEffort.reasoningEffort }
                 : {}),

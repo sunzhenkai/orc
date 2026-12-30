@@ -286,9 +286,9 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
       // 1. Turn 1 finishes and creates pending handoff with Option A/B
       await ctrl.handleSubmit('首轮诊断请求：帮我评估方案');
       await app.workSessionRunner.waitForSessions(['S-1']);
-      await waitFor(() => app.handoffs.listPending('personal').length === 1);
+      await waitFor(() => app.handoffs.listPending('default').length === 1);
 
-      const hof1 = app.handoffs.listPending('personal')[0]!;
+      const hof1 = app.handoffs.listPending('default')[0]!;
       expect(hof1.headline).toContain('选项 A/B');
       expect(hof1.quickActions.map((a) => a.label).join(' ')).toContain('选项 A');
       expect(hof1.quickActions.map((a) => a.label).join(' ')).toContain('选项 B');
@@ -299,7 +299,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
       await waitFor(() => turn2RunStarted);
 
       // Immediately after dispatch (during Turn 2 execution): stale pending handoff MUST be gone
-      expect(app.handoffs.listPending('personal')).toHaveLength(0);
+      expect(app.handoffs.listPending('default')).toHaveLength(0);
       expect(ctrl.getPendingHandoffCount()).toBe(0);
       term.sendInput('\x0e'); // Ctrl+N
       if (ctrl.isInboxOverlayOpen()) {
@@ -314,7 +314,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
       turn2RunGate.resolve(turn2Reply);
       await waitFor(() => turn2DistillStarted);
 
-      expect(app.handoffs.listPending('personal')).toHaveLength(0);
+      expect(app.handoffs.listPending('default')).toHaveLength(0);
       expect(ctrl.getPendingHandoffCount()).toBe(0);
       term.sendInput('\x0e'); // Ctrl+N during distill window must NOT display old Option A/B
       if (ctrl.isInboxOverlayOpen()) {
@@ -339,7 +339,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
       );
       await app.workSessionRunner.waitForSessions(['S-1']);
 
-      const pendingAfterTurn2 = app.handoffs.listPending('personal');
+      const pendingAfterTurn2 = app.handoffs.listPending('default');
       expect(pendingAfterTurn2).toHaveLength(1);
       const hof2 = pendingAfterTurn2[0]!;
       expect(hof2.id).not.toBe(hof1.id);
@@ -357,20 +357,20 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
         objective: '执行子任务 T-EXEC 验收',
       });
       const runTasksHandle = app.workSessionRunner.dispatchRunTasks({ sessionRef: s1.code });
-      expect(app.handoffs.listPending('personal')).toHaveLength(0);
+      expect(app.handoffs.listPending('default')).toHaveLength(0);
       await waitFor(() => runTasksStarted);
       runTasksGate.resolve('子任务 T-EXEC 已执行完毕。');
       await runTasksHandle.promise;
-      expect(app.handoffs.listPending('personal')).toHaveLength(1);
+      expect(app.handoffs.listPending('default')).toHaveLength(1);
 
       // 6. MCP session_dispatch entry point also immediately dismisses pending handoff
       const plugin = createWorkSessionsPlugin(app);
-      const personalDomain = app.domains.resolve('personal');
-      const mainSession = app.chat.getOrCreateMainSession('personal');
+      const personalDomain = app.domains.resolve('default');
+      const mainSession = app.chat.getOrCreateMainSession('default');
       const tools = plugin.createTools({
         mode: 'main',
         domainId: personalDomain.id,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         sessionId: mainSession.id,
         permissionMode: 'auto',
@@ -383,11 +383,11 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
         prompt: 'MCP 第三轮追问：补充巡检项',
       });
       expect(res.isError).toBe(false);
-      expect(app.handoffs.listPending('personal')).toHaveLength(0);
+      expect(app.handoffs.listPending('default')).toHaveLength(0);
       await waitFor(() => mcpDispatchStarted);
       mcpDispatchGate.resolve('MCP 第三轮追问已完成。');
       await app.workSessionRunner.waitForSessions([s1.code]);
-      expect(app.handoffs.listPending('personal')).toHaveLength(1);
+      expect(app.handoffs.listPending('default')).toHaveLength(1);
     } finally {
       ctrl.stop();
     }
@@ -412,7 +412,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     seedProvider(app);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: '多轮历史任务会话',
       goal: '多轮会话验证',
       cwd: dir,
@@ -542,7 +542,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
 
     const overlay = new TaskInboxOverlayComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         busy: false,
         handoffs: [hofV1],
         fullReplyByWorkSessionId: new Map([[hofV1.workSessionId, fullReplyV1]]),
@@ -591,7 +591,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     const fullReplyV2 = '第二轮完整回复内容：与第二轮简报不同的详细补充。';
 
     overlay.updateData({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       busy: false,
       handoffs: [hofV2],
       fullReplyByWorkSessionId: new Map([[hofV2.workSessionId, fullReplyV2]]),
@@ -616,7 +616,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     expect(overlay.getViewMode()).toBe('full');
     expect(overlay.getSelectedReplyIds()).toEqual(['2', '1']);
     overlay.updateData({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       busy: false,
       handoffs: [{ ...hofV2, digestedSessionId: 'ses_main_1' }],
       fullReplyByWorkSessionId: new Map([[hofV2.workSessionId, fullReplyV2]]),

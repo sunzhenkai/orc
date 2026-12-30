@@ -600,7 +600,7 @@ describe('S-147: Worker proposal waiting_approval isolation & ApprovalCard overl
 
       // (b) InboxOverlay is open & approvalQueue receives a request -> replacing Inbox with BoardOverlay
       //     MUST NOT reentrantly pump ApprovalCard underneath; closing BoardOverlay then shows ApprovalCard
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const handoffWs = app.workSessions.createWorkSession({
         title: 'Inbox item host',
         goal: 'Provide inbox entry',

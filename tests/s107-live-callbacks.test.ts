@@ -105,7 +105,7 @@ describe('S-107 Wave 1B: live task_run and role delegation callback bus', () => 
       const bundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: ws.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: ws.transcriptSessionId,
         workSessionId: ws.id,
         sessionCode: ws.code,
@@ -275,7 +275,7 @@ describe('S-107 Wave 1B: live task_run and role delegation callback bus', () => 
       const bundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: ws.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: ws.transcriptSessionId,
         workSessionId: ws.id,
         sessionCode: ws.code,
@@ -376,7 +376,7 @@ describe('S-107 Wave 1B: live task_run and role delegation callback bus', () => 
       const bundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: ws.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: ws.transcriptSessionId,
         workSessionId: ws.id,
         sessionCode: ws.code,
