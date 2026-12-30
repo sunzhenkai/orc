@@ -428,8 +428,15 @@ export function siteData(t: Translate) {
         {
           key: '$setting [main|role|preset|provider|decision|kb|permission|output|lang|context]',
           desc: t(
-            '统一设置中心（Settings Hub）与收口配置子命令；原顶级命令仍作为兼容别名可用',
-            'Unified Settings Hub & converged config subcommands (legacy top-level forms remain as compatibility aliases)',
+            '统一设置中心（Settings Hub）与配置子命令（同步支持 role / preset；其余收口项原顶级命令仍作为兼容别名可用）',
+            'Unified Settings Hub & config subcommands (also supports role / preset; other converged legacy top-level forms remain as compatibility aliases)',
+          ),
+        },
+        {
+          key: '$preset · $role',
+          desc: t(
+            '顶级直达 Shift+Tab 常用模型预设管理（$preset / $presets）与 8 专家角色 / Council 绑定（$role / $roles）；也可在 $setting 中操作',
+            'Top-level Shift+Tab preset management ($preset / $presets) and 8 specialist roles & Council bindings ($role / $roles); also available via $setting',
           ),
         },
         {

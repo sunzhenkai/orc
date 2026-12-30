@@ -6,8 +6,6 @@ import {
 
 export const SETTING_CONVERGED_COMMANDS = [
   'main',
-  'role',
-  'preset',
   'provider',
   'decision',
   'kb',
