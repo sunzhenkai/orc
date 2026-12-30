@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
+import { captureWorkspaceSnapshotSync } from '../adapters/git/workspace-snapshot.js';
 import { redactCapabilityText } from '../domain/capability-contracts.js';
 import {
   resolveIncrementalVerifyEnabled,
@@ -980,77 +981,6 @@ function resolveToolVersion(
   return `node:${process.version}|${toolVer}`;
 }
 
-function computeWorkspaceGitStateHash(realRoot: string): string {
-  const dotGitPath = path.join(realRoot, '.git');
-  let gitDir: string | undefined;
-  try {
-    const stat = fs.statSync(dotGitPath);
-    if (stat.isDirectory()) {
-      gitDir = dotGitPath;
-    } else if (stat.isFile()) {
-      const content = fs.readFileSync(dotGitPath, 'utf8').trim();
-      const m = /^gitdir:\s*(.+)$/imu.exec(content);
-      if (m?.[1]) {
-        gitDir = path.resolve(realRoot, m[1].trim());
-      }
-    }
-  } catch {
-    return 'no-git';
-  }
-  if (!gitDir) return 'no-git';
-
-  const hasher = crypto.createHash('sha256');
-  try {
-    const headRaw = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-    hasher.update(`HEAD:${headRaw}\0`, 'utf8');
-    if (headRaw.startsWith('ref:')) {
-      const refName = headRaw.slice('ref:'.length).trim();
-      let commonDir = gitDir;
-      try {
-        const commonRel = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
-        if (commonRel) commonDir = path.resolve(gitDir, commonRel);
-      } catch {
-        // single worktree
-      }
-      let resolvedRef = '';
-      for (const base of [gitDir, commonDir]) {
-        try {
-          resolvedRef = fs.readFileSync(path.join(base, refName), 'utf8').trim();
-          if (resolvedRef) break;
-        } catch {
-          // check packed-refs
-        }
-      }
-      if (!resolvedRef) {
-        try {
-          const packed = fs.readFileSync(path.join(commonDir, 'packed-refs'), 'utf8');
-          for (const line of packed.split(/\r?\n/u)) {
-            if (!line || line.startsWith('#') || line.startsWith('^')) continue;
-            const parts = line.trim().split(/\s+/u);
-            if (parts[1] === refName && parts[0]) {
-              resolvedRef = parts[0];
-              break;
-            }
-          }
-        } catch {
-          // no packed-refs
-        }
-      }
-      hasher.update(`REF:${resolvedRef}\0`, 'utf8');
-    }
-  } catch {
-    hasher.update('HEAD:missing\0', 'utf8');
-  }
-
-  try {
-    const idxStat = fs.statSync(path.join(gitDir, 'index'));
-    hasher.update(`INDEX:${idxStat.size}:${Math.trunc(idxStat.mtimeMs)}:${idxStat.ino}\0`, 'utf8');
-  } catch {
-    hasher.update('INDEX:missing\0', 'utf8');
-  }
-  return hasher.digest('hex').slice(0, 16);
-}
-
 function detectUncoveredGitDirtyFiles(
   realRoot: string,
   coveredFiles: readonly string[],
@@ -1123,13 +1053,21 @@ export function computeVerificationFingerprint(options: {
 
   const lockRes = hashFileList(realRoot, presentLockfiles);
   const cfgRes = hashFileList(realRoot, presentConfigs);
-  const gitStateHash = computeWorkspaceGitStateHash(realRoot);
+  const workspaceSnap = captureWorkspaceSnapshotSync({ cwd: realRoot });
+  const gitStateHash = workspaceSnap.ok
+    ? workspaceSnap.isGitRepo
+      ? workspaceSnap.snapshotDigest.slice(0, 24)
+      : 'no-git'
+    : `proof_incomplete:${workspaceSnap.reasonCode}`;
   const toolVersion = resolveToolVersion(realRoot, options.templateId, options.toolVersionOverride);
 
   // Determine input files for complete proof
   let inputFilePaths: readonly string[];
-  let proofComplete = lockRes.complete && cfgRes.complete;
-  let missingProofReason = lockRes.reason ?? cfgRes.reason;
+  let proofComplete = lockRes.complete && cfgRes.complete && workspaceSnap.ok;
+  let missingProofReason =
+    lockRes.reason ??
+    cfgRes.reason ??
+    (!workspaceSnap.ok ? workspaceSnap.reason : undefined);
 
   if (options.templateId === 'git_readonly_inspect') {
     // git status/diff/rev-parse depend on live .git HEAD/index/ref state (and worktree gitdir/commondir),

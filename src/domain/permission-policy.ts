@@ -572,8 +572,23 @@ interface MutableTurnDangerGrant {
  * - NEVER grants `git_destructive`, `fs_destructive`, `data_destructive`, `infra_change`,
  *   `privilege_escalation`, force-push/ref-delete, or `npm publish` / `docker push` / `gh release`.
  */
+export interface TurnRemotePublishBlock {
+  readonly code: string;
+  readonly reason: string;
+}
+
+export interface ConsumedGitPushExecutionRecord {
+  readonly workSessionId: string;
+  readonly scope: GitPushScopeBinding;
+  readonly executionId?: string;
+  readonly deliveryActionId?: string;
+  readonly consumedAt: number;
+}
+
 export class TurnDangerGrantStore {
   private readonly grantsByWorkSession = new Map<string, MutableTurnDangerGrant[]>();
+  private readonly remotePublishBlocks = new Map<string, TurnRemotePublishBlock>();
+  private readonly consumedGitPushExecutions = new Map<string, ConsumedGitPushExecutionRecord[]>();
 
   private pruneExpired(workSessionId: string, now: number): MutableTurnDangerGrant[] {
     const existing = this.grantsByWorkSession.get(workSessionId);
@@ -673,6 +688,19 @@ export class TurnDangerGrantStore {
       }
       grant.usedCount += 1;
       const snapshot: TurnDangerGrant = { ...grant };
+      if (grant.gitPushScope) {
+        const list = this.consumedGitPushExecutions.get(trimmedId) ?? [];
+        list.push({
+          workSessionId: trimmedId,
+          scope: grant.gitPushScope,
+          ...(grant.gitPushScope.executionId ? { executionId: grant.gitPushScope.executionId } : {}),
+          ...(grant.gitPushScope.deliveryActionId
+            ? { deliveryActionId: grant.gitPushScope.deliveryActionId }
+            : {}),
+          consumedAt: now,
+        });
+        this.consumedGitPushExecutions.set(trimmedId, list);
+      }
       if (grant.usedCount >= grant.maxUses) {
         active.splice(i, 1);
         if (active.length === 0) {
@@ -699,12 +727,35 @@ export class TurnDangerGrantStore {
       .filter((s): s is GitPushScopeBinding => Boolean(s));
   }
 
+  blockRemotePublishForTurn(workSessionId: string, block: TurnRemotePublishBlock): void {
+    const trimmedId = workSessionId.trim();
+    if (!trimmedId) return;
+    this.remotePublishBlocks.set(trimmedId, block);
+  }
+
+  getRemotePublishBlock(workSessionId: string): TurnRemotePublishBlock | undefined {
+    const trimmedId = workSessionId.trim();
+    if (!trimmedId) return undefined;
+    return this.remotePublishBlocks.get(trimmedId);
+  }
+
+  getConsumedGitPushExecutions(workSessionId: string): readonly ConsumedGitPushExecutionRecord[] {
+    const trimmedId = workSessionId.trim();
+    if (!trimmedId) return [];
+    return [...(this.consumedGitPushExecutions.get(trimmedId) ?? [])];
+  }
+
   clearWorkSessionGrants(workSessionId?: string): void {
     if (!workSessionId) {
       this.grantsByWorkSession.clear();
+      this.remotePublishBlocks.clear();
+      this.consumedGitPushExecutions.clear();
       return;
     }
-    this.grantsByWorkSession.delete(workSessionId.trim());
+    const trimmedId = workSessionId.trim();
+    this.grantsByWorkSession.delete(trimmedId);
+    this.remotePublishBlocks.delete(trimmedId);
+    this.consumedGitPushExecutions.delete(trimmedId);
   }
 }
 
@@ -1124,7 +1175,10 @@ export interface PermissionPolicyOptions {
   readonly preExecuteUnscopedGitPushCheck?: (
     commandText: string,
     cwd?: string,
+    expectedVerifiedCandidateSha?: string,
   ) => Promise<GitPushPreCheckResult>;
+  readonly expectedVerifiedCandidateSha?: string;
+  readonly resolveVerifiedCandidateSha?: () => string | undefined;
   readonly onAsk?: InteractivePermissionPrompt;
 }
 
@@ -1409,6 +1463,21 @@ export function createPermissionPolicyHandler(
     const isManagedSessionAgent =
       options.agentMode === 'work_session' || options.agentMode === 'task_worker';
 
+    // P1: If this confirmation turn was explicitly rejected due to delivery action drift,
+    // invalid/expired/replayed actionId, or missing deliveryActionId, fail closed immediately
+    // without invoking `onAsk` or executing either old B or drifted C!
+    if (isGitPushAttempt && workSessionId) {
+      const turnBlock = options.turnDangerGrants?.getRemotePublishBlock(workSessionId);
+      if (turnBlock) {
+        const optionId = matchOptionId(request, 'reject_once');
+        return {
+          outcome: 'deny',
+          ...(optionId ? { optionId } : {}),
+          reason: `git_push_scope_violation:${turnBlock.code}:${turnBlock.reason}`,
+        };
+      }
+    }
+
     // Phase 5 Q3:
     // 1) When active exact-object git push scope(s) exist, NEVER relax to floating branch/HEAD,
     //    force push, compound shell, cross-repo `-C`, or unverified commit SHAs, and run live
@@ -1479,7 +1548,13 @@ export function createPermissionPolicyHandler(
           };
         }
         if (options.preExecuteUnscopedGitPushCheck) {
-          const pre = await options.preExecuteUnscopedGitPushCheck(rawCommandText, options.cwd);
+          const expectedVerifiedSha =
+            options.resolveVerifiedCandidateSha?.() ?? options.expectedVerifiedCandidateSha;
+          const pre = await options.preExecuteUnscopedGitPushCheck(
+            rawCommandText,
+            options.cwd,
+            expectedVerifiedSha,
+          );
           if (!pre.ok) {
             const optionId = matchOptionId(request, 'reject_once');
             return {
@@ -1530,9 +1605,12 @@ export function createPermissionPolicyHandler(
           };
         }
       } else if (options.preExecuteUnscopedGitPushCheck) {
+        const expectedVerifiedSha =
+          options.resolveVerifiedCandidateSha?.() ?? options.expectedVerifiedCandidateSha;
         const postAskPre = await options.preExecuteUnscopedGitPushCheck(
           rawCommandText,
           options.cwd,
+          expectedVerifiedSha,
         );
         if (!postAskPre.ok) {
           const optionId = matchOptionId(request, 'reject_once');
@@ -1927,7 +2005,10 @@ export interface IpcPluginPermissionInput {
   readonly preExecuteUnscopedGitPushCheck?: (
     commandText: string,
     cwd?: string,
+    expectedVerifiedCandidateSha?: string,
   ) => Promise<GitPushPreCheckResult>;
+  readonly expectedVerifiedCandidateSha?: string;
+  readonly resolveVerifiedCandidateSha?: () => string | undefined;
   readonly onAsk?: InteractivePermissionPrompt;
 }
 

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { validateAcceptanceSpec } from '../domain/acceptance-spec.js';
 import { DynamicDagError, isSessionTaskBlockedByFailure } from '../domain/dag.js';
 import { isPendingWorkerProposal } from '../domain/session-task-tree.js';
 import {
@@ -12,6 +13,7 @@ import {
   type SessionTaskScopeType,
   type SessionTaskTreeInput,
   type SpecialistRoleId,
+  type TaskAcceptanceSpec,
 } from '../domain/types.js';
 import {
   ContinuousDispatchError,
@@ -83,6 +85,7 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
       title: null,
       objective: null,
       acceptance: null,
+      acceptanceSpec: 'Structured acceptance constraints (checks/designReviewKey/findingIds)',
       dependsOn: null,
       roleId: null,
       bindingSpec: null,
@@ -152,6 +155,7 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
       title: null,
       objective: null,
       acceptance: null,
+      acceptanceSpec: 'Structured acceptance constraints',
       afterTaskKeys: null,
       beforeTaskKeys: null,
       replacesFailedTaskKeys: null,
@@ -199,6 +203,7 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
       decision: null,
       key: null,
       roleId: null,
+      acceptanceSpec: 'Structured acceptance constraints',
       afterTaskKeys: null,
       beforeTaskKeys: null,
       reason: null,
@@ -259,6 +264,7 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
       objective: null,
       acceptance: null,
       note: null,
+      checksOnly: 'Run only missing acceptanceSpec.checks without re-running worker edits',
       reuseWorkerFromTaskKey: null,
       compact: 'Compact JSON',
     },
@@ -431,6 +437,26 @@ function formatSummaryTaskItem(
     ...(t.dependsOn.length > 0 ? { dependsOn: t.dependsOn } : {}),
     attempts: t.attempts,
     ...(t.taskKind ? { taskKind: t.taskKind } : {}),
+    ...(t.acceptanceSpec
+      ? {
+          acceptanceSpec: {
+            kind: t.acceptanceSpec.kind,
+            ...(t.acceptanceSpec.designReviewKey
+              ? { designReviewKey: t.acceptanceSpec.designReviewKey }
+              : {}),
+            ...(t.acceptanceSpec.checks && t.acceptanceSpec.checks.length > 0
+              ? { checkIds: t.acceptanceSpec.checks.map((c) => c.id) }
+              : {}),
+            ...(t.acceptanceSpec.remediationForFindingIds?.length
+              ? { remediationForFindingIds: t.acceptanceSpec.remediationForFindingIds }
+              : {}),
+            ...(t.acceptanceSpec.verifiesFindingIds?.length
+              ? { verifiesFindingIds: t.acceptanceSpec.verifiesFindingIds }
+              : {}),
+            ...(t.acceptanceSpec.enforced ? { enforced: true } : {}),
+          },
+        }
+      : {}),
     ...(blockedByFailure ? { blockedByFailure: true } : {}),
     ...errorFields,
   };
@@ -456,6 +482,21 @@ function resolveScope(
   return { scopeType: 'main', scopeId: ctx.sessionId };
 }
 
+function parseAcceptanceSpecArg(raw: unknown): TaskAcceptanceSpec | undefined {
+  if (raw === undefined) return undefined;
+  const res = validateAcceptanceSpec(raw);
+  if (!res.ok) {
+    throw new DynamicDagError('INVALID_DAG', `${res.code}: ${res.reason}`);
+  }
+  return res.spec;
+}
+
+function parseAcceptanceSpecNullableArg(raw: unknown): TaskAcceptanceSpec | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  return parseAcceptanceSpecArg(raw);
+}
+
 function parseTreeNodes(raw: unknown): SessionTaskTreeInput[] {
   if (!Array.isArray(raw)) {
     throw new Error('Argument "tasks" must be an array of task nodes.');
@@ -470,6 +511,7 @@ function parseTreeNodes(raw: unknown): SessionTaskTreeInput[] {
     const roleId: SpecialistRoleId | undefined = normalizeSpecialistRoleId(rec['roleId']);
     const origin = normalizeSessionTaskOrigin(rec['origin']);
     const taskKind = normalizeSessionTaskKind(rec['taskKind']);
+    const acceptanceSpec = parseAcceptanceSpecArg(rec['acceptanceSpec']);
     return {
       ...(typeof rec['id'] === 'string' && rec['id'].trim() ? { id: rec['id'].trim() } : {}),
       ...(typeof rec['key'] === 'string' && rec['key'].trim() ? { key: rec['key'].trim() } : {}),
@@ -488,6 +530,7 @@ function parseTreeNodes(raw: unknown): SessionTaskTreeInput[] {
       ...(typeof rec['acceptance'] === 'string' && rec['acceptance'].trim()
         ? { acceptance: rec['acceptance'].trim() }
         : {}),
+      ...(acceptanceSpec ? { acceptanceSpec } : {}),
       ...(Array.isArray(rec['dependsOn'])
         ? {
             dependsOn: rec['dependsOn'].filter(
@@ -1127,6 +1170,11 @@ export function createSessionTasksPlugin(
               title: { type: 'string' },
               objective: { type: 'string' },
               acceptance: { type: 'string' },
+              acceptanceSpec: {
+                type: ['object', 'null'],
+                description:
+                  'Optional structured TaskAcceptanceSpec (version:1, kind, designReviewKey?, caseIds?, checks?, remediationForFindingIds?, verifiesFindingIds?, enforced?)',
+              },
               dependsOn: { type: 'array', items: { type: 'string' } },
               roleId: {
                 type: ['string', 'null'],
@@ -1212,6 +1260,7 @@ export function createSessionTasksPlugin(
               const taskKind = normalizeSessionTaskKind(args['taskKind']);
               const expectedGraphVersion = parseExpectedGraphVersion(args);
               const auth = parseAuthorizationArgs(args, ctx, scope);
+              const acceptanceSpec = parseAcceptanceSpecNullableArg(args['acceptanceSpec']);
               const item = sessionTasks.upsertTask(scope.scopeType, scope.scopeId, {
                 ...(typeof args['id'] === 'string' ? { id: args['id'] } : {}),
                 ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
@@ -1232,6 +1281,7 @@ export function createSessionTasksPlugin(
                 ...(typeof args['acceptance'] === 'string'
                   ? { acceptance: args['acceptance'] }
                   : {}),
+                ...(acceptanceSpec !== undefined ? { acceptanceSpec } : {}),
                 ...(Array.isArray(args['dependsOn'])
                   ? {
                       dependsOn: args['dependsOn'].filter(
@@ -1676,6 +1726,7 @@ export function createSessionTasksPlugin(
                   if (!title) throw new Error('Each replanned task requires a non-empty "title".');
                   const roleId = normalizeSpecialistRoleId(rec['roleId']);
                   const taskKind = normalizeSessionTaskKind(rec['taskKind']);
+                  const acceptanceSpec = parseAcceptanceSpecArg(rec['acceptanceSpec']);
                   return {
                     ...(typeof rec['key'] === 'string' && rec['key'].trim()
                       ? { key: rec['key'].trim() }
@@ -1695,6 +1746,7 @@ export function createSessionTasksPlugin(
                     ...(typeof rec['acceptance'] === 'string' && rec['acceptance'].trim()
                       ? { acceptance: rec['acceptance'].trim() }
                       : {}),
+                    ...(acceptanceSpec ? { acceptanceSpec } : {}),
                     ...(Array.isArray(rec['dependsOn'])
                       ? {
                           dependsOn: rec['dependsOn'].filter(
@@ -1778,6 +1830,11 @@ export function createSessionTasksPlugin(
                 title: { type: 'string' },
                 objective: { type: 'string' },
                 acceptance: { type: 'string' },
+                acceptanceSpec: {
+                  type: 'object',
+                  description:
+                    'Optional structured TaskAcceptanceSpec (checks, designReviewKey, remediationForFindingIds, verifiesFindingIds, enforced)',
+                },
                 afterTaskKeys: {
                   type: 'array',
                   items: { type: 'string' },
@@ -1837,6 +1894,7 @@ export function createSessionTasksPlugin(
                   args['roleId'],
                 );
                 const taskKind = normalizeSessionTaskKind(args['taskKind']);
+                const acceptanceSpec = parseAcceptanceSpecArg(args['acceptanceSpec']);
                 const res = sessionTasks.insertDynamicTask(scope.scopeId, {
                   ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
                   title: String(args['title'] ?? ''),
@@ -1846,6 +1904,7 @@ export function createSessionTasksPlugin(
                   ...(typeof args['acceptance'] === 'string'
                     ? { acceptance: args['acceptance'] }
                     : {}),
+                  ...(acceptanceSpec ? { acceptanceSpec } : {}),
                   ...(Array.isArray(args['afterTaskKeys'])
                     ? {
                         afterTaskKeys: args['afterTaskKeys'].filter(
@@ -1964,6 +2023,7 @@ export function createSessionTasksPlugin(
                 const subTasks: SplitDynamicSubTaskInput[] = args['subTasks'].map((entry) => {
                   const rec = (entry ?? {}) as Record<string, unknown>;
                   const roleId = normalizeSpecialistRoleId(rec['roleId']);
+                  const acceptanceSpec = parseAcceptanceSpecArg(rec['acceptanceSpec']);
                   return {
                     ...(typeof rec['key'] === 'string' ? { key: rec['key'] } : {}),
                     title: String(rec['title'] ?? ''),
@@ -1971,6 +2031,7 @@ export function createSessionTasksPlugin(
                     ...(typeof rec['acceptance'] === 'string'
                       ? { acceptance: rec['acceptance'] }
                       : {}),
+                    ...(acceptanceSpec ? { acceptanceSpec } : {}),
                     ...(Array.isArray(rec['dependsOn'])
                       ? {
                           dependsOn: rec['dependsOn'].filter(
@@ -2119,6 +2180,10 @@ export function createSessionTasksPlugin(
                 },
                 priority: { type: 'number' },
                 note: { type: 'string' },
+                acceptanceSpec: {
+                  type: 'object',
+                  description: 'Optional structured TaskAcceptanceSpec for adopted task',
+                },
                 authorizeForRunId: {
                   type: 'string',
                   description:
@@ -2149,6 +2214,7 @@ export function createSessionTasksPlugin(
                 const action = args['action'] === 'reject' ? 'reject' : 'adopt';
                 if (!proposalRef) return { content: 'Missing proposalRef.', isError: true };
                 const roleId = normalizeSpecialistRoleId(args['roleId']);
+                const acceptanceSpec = parseAcceptanceSpecArg(args['acceptanceSpec']);
                 const res = sessionTasks.adoptTaskProposal(scope.scopeId, proposalRef, {
                   action,
                   ...(typeof args['key'] === 'string' ? { key: args['key'] } : {}),
@@ -2171,6 +2237,7 @@ export function createSessionTasksPlugin(
                     ? { priority: Math.floor(args['priority']) }
                     : {}),
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
+                  ...(acceptanceSpec ? { acceptanceSpec } : {}),
                   ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
                   ...(auth ?? {}),
                 });
@@ -3141,6 +3208,11 @@ export function createSessionTasksPlugin(
                   type: 'string',
                   description: 'Optional guidance note passed to the worker as Orchestrator Guidance',
                 },
+                checksOnly: {
+                  type: 'boolean',
+                  description:
+                    'When true, run only missing acceptanceSpec.checks via StandardCheckExecutor without re-running worker edits.',
+                },
                 async: {
                   type: 'boolean',
                   description:
@@ -3224,6 +3296,7 @@ export function createSessionTasksPlugin(
                     ? { acceptance: args['acceptance'] }
                     : {}),
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
+                  ...(args['checksOnly'] === true ? { checksOnly: true } : {}),
                   permissionMode: ctx.permissionMode,
                   enforceRetryLimit: true,
                   signal: execCtx.signal,

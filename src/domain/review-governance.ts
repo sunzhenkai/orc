@@ -1,0 +1,387 @@
+import { isReadOnlyRole } from './roles.js';
+import type { ReviewFindingRecord, SessionTask } from './types.js';
+
+const DESIGN_REVIEW_KEY_RE = /(?:^|[-_])DESIGN[-_]?REVIEW(?:[-_]|$)/iu;
+const DESIGN_REVIEW_TITLE_RE = /(?:design\s+review|设计评审|架构评审)/iu;
+
+export function isDesignReviewTask(task: Pick<SessionTask, 'key' | 'title' | 'roleId' | 'acceptanceSpec'>): boolean {
+  if (task.acceptanceSpec?.kind === 'design_review') return true;
+  if (task.roleId !== 'reviewer') return false;
+  return Boolean(
+    (task.key && DESIGN_REVIEW_KEY_RE.test(task.key.trim())) ||
+      DESIGN_REVIEW_TITLE_RE.test(task.title),
+  );
+}
+
+export function isProtectedImplementationTask(
+  task: Pick<SessionTask, 'roleId' | 'taskKind' | 'acceptanceSpec'>,
+): boolean {
+  const kind = task.acceptanceSpec?.kind;
+  if (kind === 'design_review' || kind === 'review') return false;
+  if (kind === 'implementation' || kind === 'remediation') return true;
+  if (task.roleId && isReadOnlyRole(task.roleId)) return false;
+  if (task.roleId === 'fixer' || task.roleId === 'designer') return true;
+  return Boolean(task.acceptanceSpec?.enforced || task.acceptanceSpec?.designReviewKey);
+}
+
+export function findingMatchesRef(finding: ReviewFindingRecord, rawRef: string): boolean {
+  const ref = rawRef.trim().toLowerCase();
+  if (!ref) return false;
+  return (
+    finding.findingId.toLowerCase() === ref ||
+    finding.localId.toLowerCase() === ref ||
+    finding.findingId.toLowerCase().endsWith(`:${ref}`)
+  );
+}
+
+function collectTransitiveDependencies(
+  startTask: SessionTask,
+  byUpperKey: ReadonlyMap<string, SessionTask>,
+): Set<string> {
+  const visited = new Set<string>();
+  const stack = [...startTask.dependsOn.map((d) => d.trim().toUpperCase())];
+  while (stack.length > 0) {
+    const k = stack.pop()!;
+    if (!k || visited.has(k)) continue;
+    visited.add(k);
+    const dep = byUpperKey.get(k);
+    if (dep) {
+      for (const up of dep.dependsOn) {
+        stack.push(up.trim().toUpperCase());
+      }
+    }
+  }
+  return visited;
+}
+
+export function isRemediationOrReviewTaskForFindings(
+  task: SessionTask,
+  targetFindings: readonly ReviewFindingRecord[],
+  allTasks: readonly SessionTask[],
+): boolean {
+  if (targetFindings.length === 0) return false;
+  const remRefs = task.acceptanceSpec?.remediationForFindingIds ?? [];
+  const verRefs = task.acceptanceSpec?.verifiesFindingIds ?? [];
+  if (
+    remRefs.some((ref) => targetFindings.some((f) => findingMatchesRef(f, ref))) ||
+    verRefs.some((ref) => targetFindings.some((f) => findingMatchesRef(f, ref)))
+  ) {
+    return true;
+  }
+
+  // Also allow lineage-linked remediation / re-review tasks explicitly depending on the failing review task
+  const byUpperKey = new Map<string, SessionTask>();
+  const byId = new Map<string, SessionTask>();
+  for (const t of allTasks) {
+    byId.set(t.id, t);
+    if (t.key) byUpperKey.set(t.key.trim().toUpperCase(), t);
+  }
+  const sourceReviewKeys = new Set<string>();
+  for (const f of targetFindings) {
+    const src = byId.get(f.sourceTaskId);
+    if (src?.key) sourceReviewKeys.add(src.key.trim().toUpperCase());
+  }
+  const isRemOrRevKind =
+    task.taskKind === 'remediation' ||
+    task.acceptanceSpec?.kind === 'remediation' ||
+    task.acceptanceSpec?.kind === 'review' ||
+    task.roleId === 'reviewer' ||
+    /\b(?:fix|rem|remediat|re-?review)\b|整改|修复|复审/iu.test(`${task.key ?? ''} ${task.title}`);
+  if (!isRemOrRevKind) return false;
+
+  const transitive = collectTransitiveDependencies(task, byUpperKey);
+  for (const srcKey of sourceReviewKeys) {
+    if (transitive.has(srcKey)) return true;
+  }
+  return false;
+}
+
+export interface TaskDispatchGovernanceDecision {
+  readonly runnable: boolean;
+  readonly blockCode?:
+    | 'design_review_pending'
+    | 'design_review_blocking_findings'
+    | 'unresolved_review_findings'
+    | 'finding_remediation_stalled';
+  readonly reason?: string;
+  readonly blockingFindingIds?: readonly string[];
+  readonly blockingTaskKeys?: readonly string[];
+}
+
+/**
+ * Evaluates whether a DAG-ready task may actually be dispatched / claimed under D1 & D2 rules:
+ * - D1: Protected implementation tasks cannot launch before an active/pending design review completes
+ *   and its P0/P1 blocking findings are resolved (read-only baseline tasks remain runnable in parallel).
+ * - D2: When unresolved P0/P1 review findings exist, remediation & re-review tasks targeting those
+ *   findings ARE allowed to run, while ordinary downstream successors are blocked.
+ */
+export function evaluateTaskDispatchGovernance(params: {
+  readonly task: SessionTask;
+  readonly allTasks: readonly SessionTask[];
+  readonly findings: readonly ReviewFindingRecord[];
+}): TaskDispatchGovernanceDecision {
+  const { task, allTasks, findings } = params;
+  const byUpperKey = new Map<string, SessionTask>();
+  const byId = new Map<string, SessionTask>();
+  for (const t of allTasks) {
+    byId.set(t.id, t);
+    if (t.key) byUpperKey.set(t.key.trim().toUpperCase(), t);
+  }
+
+  const taskUpperKey = task.key?.trim().toUpperCase();
+  const isReadOnly = Boolean(task.roleId && isReadOnlyRole(task.roleId));
+
+  // 1) D1 Design Review Gate
+  const explicitDesignKey = task.acceptanceSpec?.designReviewKey?.trim().toUpperCase();
+  const designReviews: SessionTask[] = explicitDesignKey
+    ? ([byUpperKey.get(explicitDesignKey)].filter((t): t is SessionTask => Boolean(t)))
+    : allTasks.filter((t) => t.taskKind !== 'proposal' && isDesignReviewTask(t));
+
+  if (explicitDesignKey && designReviews.length === 0) {
+    return {
+      runnable: false,
+      blockCode: 'design_review_pending',
+      reason: `Task '${task.key ?? task.id}' declares designReviewKey '${explicitDesignKey}', which does not exist in this session.`,
+      blockingTaskKeys: [explicitDesignKey],
+    };
+  }
+
+  if (designReviews.length > 0 && (Boolean(explicitDesignKey) || isProtectedImplementationTask(task))) {
+    for (const dr of designReviews) {
+      if (dr.id === task.id) continue;
+      // If `task` is itself a transitive prerequisite OF the design review (e.g. baseline prep), never self-block!
+      if (taskUpperKey) {
+        const drDeps = collectTransitiveDependencies(dr, byUpperKey);
+        if (drDeps.has(taskUpperKey)) continue;
+      }
+
+      const drOpenBlocking = findings.filter(
+        (f) =>
+          f.sourceTaskId === dr.id &&
+          (f.severity === 'P0' || f.severity === 'P1') &&
+          f.status !== 'verified' &&
+          f.status !== 'waived',
+      );
+      if (isRemediationOrReviewTaskForFindings(task, drOpenBlocking, allTasks)) {
+        continue;
+      }
+
+      if (dr.status !== 'done') {
+        return {
+          runnable: false,
+          blockCode: 'design_review_pending',
+          reason: `Protected implementation task '${task.key ?? task.id}' cannot start before design review '${dr.key ?? dr.id}' completes (status=${dr.status}).`,
+          blockingTaskKeys: [dr.key ?? dr.id],
+        };
+      }
+
+      if (drOpenBlocking.length > 0) {
+        return {
+          runnable: false,
+          blockCode: 'design_review_blocking_findings',
+          reason: `Protected implementation task '${task.key ?? task.id}' is blocked by ${drOpenBlocking.length} unresolved P0/P1 finding(s) from design review '${dr.key ?? dr.id}'.`,
+          blockingTaskKeys: [dr.key ?? dr.id],
+          blockingFindingIds: drOpenBlocking.map((f) => f.findingId),
+        };
+      }
+    }
+  }
+
+  // 2) D2 Unresolved Review Findings Gate
+  const unresolvedBlockingFindings = findings.filter(
+    (f) =>
+      (f.severity === 'P0' || f.severity === 'P1') &&
+      f.status !== 'verified' &&
+      f.status !== 'waived',
+  );
+  if (unresolvedBlockingFindings.length > 0 && !isReadOnly) {
+    // Allow remediation / evidence / re-review tasks explicitly targeting the unresolved findings
+    if (isRemediationOrReviewTaskForFindings(task, unresolvedBlockingFindings, allTasks)) {
+      return { runnable: true };
+    }
+    // Block ordinary downstream successors of a failing review (or tasks whose key is targeted by an open finding, or verify/delivery steps)
+    const transitive = collectTransitiveDependencies(task, byUpperKey);
+    const matchingFindings = unresolvedBlockingFindings.filter((f) => {
+      const src = byId.get(f.sourceTaskId);
+      const srcKey = src?.key?.trim().toUpperCase();
+      if (srcKey && transitive.has(srcKey)) return true;
+      if (taskUpperKey && f.targetKeys.some((tk) => tk.toUpperCase() === taskUpperKey)) return true;
+      // Also check if task depends on any task targeted by the finding or shares a verify/deliver step
+      if (task.stepId && /^(?:verify|deliver|ship|release)$/iu.test(task.stepId.trim())) return true;
+      return false;
+    });
+    if (matchingFindings.length > 0) {
+      return {
+        runnable: false,
+        blockCode: 'unresolved_review_findings',
+        reason: `Ordinary successor task '${task.key ?? task.id}' is blocked by ${matchingFindings.length} unresolved P0/P1 review finding(s) [${matchingFindings.map((f) => f.findingId).join(', ')}]; only remediation/re-review tasks targeting these findings may run.`,
+        blockingFindingIds: matchingFindings.map((f) => f.findingId),
+      };
+    }
+  }
+
+  return { runnable: true };
+}
+
+export interface RepeatedFindingStallStatus {
+  readonly stalled: boolean;
+  readonly repeatedFindingSummaries: readonly string[];
+  readonly findingIds: readonly string[];
+  readonly reason?: string;
+}
+
+/**
+ * D2 two-round same-cause stall detector: if the same unresolved P0/P1 finding cause appears
+ * across >= 2 distinct review tasks/attempts without reaching `verified`, pause automatic
+ * remediation expansion and escalate back to design/test cases (preserving retry budgets).
+ */
+export function detectRepeatedUnresolvedFindingStall(
+  findings: readonly ReviewFindingRecord[],
+): RepeatedFindingStallStatus {
+  const unresolved = findings.filter(
+    (f) =>
+      (f.severity === 'P0' || f.severity === 'P1') &&
+      f.status !== 'verified' &&
+      f.status !== 'waived',
+  );
+  const roundsByNormalizedCause = new Map<
+    string,
+    { readonly rounds: Set<string>; readonly findingIds: string[]; readonly sample: string }
+  >();
+
+  for (const f of unresolved) {
+    // Normalize out local ID prefixes like `[P1]`, `F-1:` to detect same-cause recurrence across review rounds
+    const normalized = f.summary
+      .replace(/^\[?(?:P[01]|BLOCKER|CRITICAL|RF-\d+|F-\d+)\]?[\s:：—-]*/giu, '')
+      .replace(/\s+/gu, ' ')
+      .trim()
+      .toLowerCase();
+    if (!normalized) continue;
+    const roundTag = `${f.sourceTaskId}:${f.sourceAttempt}`;
+    const bucket = roundsByNormalizedCause.get(normalized) ?? {
+      rounds: new Set<string>(),
+      findingIds: [],
+      sample: f.summary,
+    };
+    bucket.rounds.add(roundTag);
+    bucket.findingIds.push(f.findingId);
+    roundsByNormalizedCause.set(normalized, bucket);
+  }
+
+  const repeatedSummaries: string[] = [];
+  const stalledIds: string[] = [];
+  for (const bucket of roundsByNormalizedCause.values()) {
+    if (bucket.rounds.size >= 2) {
+      repeatedSummaries.push(bucket.sample);
+      stalledIds.push(...bucket.findingIds);
+    }
+  }
+
+  if (repeatedSummaries.length === 0) {
+    return { stalled: false, repeatedFindingSummaries: [], findingIds: [] };
+  }
+
+  return {
+    stalled: true,
+    repeatedFindingSummaries: repeatedSummaries,
+    findingIds: stalledIds,
+    reason: `Same-cause blocking finding unresolved across ${repeatedSummaries.length} recurring theme(s) for 2+ rounds; stop automatic DAG expansion and return to design/test cases: ${repeatedSummaries[0]!.slice(0, 140)}`,
+  };
+}
+
+export interface MandatoryBriefConstraints {
+  readonly lines: readonly string[];
+  readonly findingIds: readonly string[];
+  readonly sourceTaskKeys: readonly string[];
+}
+
+/**
+ * Collects mandatory design review guardrails, bound finding IDs, acceptanceSpec checks/caseIds,
+ * and evidence references for injection into `buildWorkerBrief` BEFORE collapsible history.
+ */
+export function collectMandatoryBriefConstraints(params: {
+  readonly task: SessionTask;
+  readonly allTasks: readonly SessionTask[];
+  readonly findings: readonly ReviewFindingRecord[];
+}): MandatoryBriefConstraints {
+  const { task, allTasks, findings } = params;
+  const byId = new Map(allTasks.map((t) => [t.id, t]));
+  const byUpperKey = new Map(
+    allTasks.filter((t) => t.key).map((t) => [t.key!.trim().toUpperCase(), t]),
+  );
+  const taskUpperKey = task.key?.trim().toUpperCase();
+  const explicitDesignKey = task.acceptanceSpec?.designReviewKey?.trim().toUpperCase();
+  const remRefs = task.acceptanceSpec?.remediationForFindingIds ?? [];
+  const verRefs = task.acceptanceSpec?.verifiesFindingIds ?? [];
+  const taskCaseIds = new Set((task.acceptanceSpec?.caseIds ?? []).map((c) => c.toUpperCase()));
+
+  const relevantFindings: ReviewFindingRecord[] = [];
+  const seenIds = new Set<string>();
+  const sourceKeys = new Set<string>();
+
+  for (const f of findings) {
+    if (f.status === 'verified' || f.status === 'waived') continue;
+    const src = byId.get(f.sourceTaskId);
+    const srcKey = src?.key?.trim().toUpperCase();
+    const isFromExplicitDesign = Boolean(explicitDesignKey && srcKey === explicitDesignKey);
+    const isFromAnyDesignReview = Boolean(src && isDesignReviewTask(src));
+    const targetsThisTask = Boolean(
+      taskUpperKey && f.targetKeys.some((tk) => tk.trim().toUpperCase() === taskUpperKey),
+    );
+    const referencedByRemOrVer =
+      remRefs.some((r) => findingMatchesRef(f, r)) || verRefs.some((r) => findingMatchesRef(f, r));
+    const sharesCaseId = f.caseIds.some((c) => taskCaseIds.has(c.toUpperCase()));
+    const isUnmappedFromExplicitDesign = isFromExplicitDesign && f.targetKeys.length === 0;
+
+    if (
+      targetsThisTask ||
+      referencedByRemOrVer ||
+      sharesCaseId ||
+      isUnmappedFromExplicitDesign ||
+      (isFromAnyDesignReview &&
+        taskUpperKey &&
+        new RegExp(`\\b${taskUpperKey.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}\\b`, 'iu').test(
+          f.summary,
+        ))
+    ) {
+      if (!seenIds.has(f.findingId)) {
+        seenIds.add(f.findingId);
+        relevantFindings.push(f);
+        if (srcKey) sourceKeys.add(srcKey);
+      }
+    }
+  }
+
+  const lines: string[] = [];
+  if (explicitDesignKey) {
+    const dr = byUpperKey.get(explicitDesignKey);
+    sourceKeys.add(explicitDesignKey);
+    lines.push(
+      `- Design Review Reference: [${explicitDesignKey}]${dr?.summary ? ` ${dr.summary.slice(0, 180)}` : ''}`,
+    );
+  }
+  if (task.acceptanceSpec?.caseIds && task.acceptanceSpec.caseIds.length > 0) {
+    lines.push(`- Required Case IDs: ${task.acceptanceSpec.caseIds.join(', ')}`);
+  }
+  if (task.acceptanceSpec?.checks && task.acceptanceSpec.checks.length > 0) {
+    const chkList = task.acceptanceSpec.checks
+      .map((c) => `${c.id}:${c.templateId}${c.args?.length ? `(${c.args.join(' ')})` : ''}`)
+      .join(', ');
+    lines.push(`- Required Machine Checks: ${chkList}`);
+  }
+  for (const f of relevantFindings) {
+    const src = byId.get(f.sourceTaskId);
+    const srcLabel = src?.key ?? f.sourceTaskId;
+    const evSuffix = f.evidenceRef ? ` | evidence: ${f.evidenceRef}` : '';
+    const caseSuffix = f.caseIds.length > 0 ? ` | cases: ${f.caseIds.join(',')}` : '';
+    lines.push(
+      `- [${f.findingId}] (${f.severity}, ${f.status}, from ${srcLabel}): ${f.summary}${caseSuffix}${evSuffix}`,
+    );
+  }
+
+  return {
+    lines,
+    findingIds: relevantFindings.map((f) => f.findingId),
+    sourceTaskKeys: [...sourceKeys],
+  };
+}

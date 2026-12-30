@@ -94,6 +94,7 @@ import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
 import { DecisionService } from './decision-service.js';
 import { DelegationService } from './delegation-service.js';
+import { DeliveryActionRegistry } from './delivery-action-registry.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
 import { IssueLogService } from './issue-log-service.js';
@@ -155,6 +156,7 @@ export class OrcApp {
   readonly bridge: AgentExecutionPort;
   readonly permissionApprovals: SessionApprovalStore;
   readonly turnDangerGrants: TurnDangerGrantStore;
+  readonly deliveryActions: DeliveryActionRegistry;
   readonly githubIssueClient: GithubIssueClient;
   readonly turnHooks: ActiveTurnHookRegistry;
   readonly domains: DomainService;
@@ -216,6 +218,7 @@ export class OrcApp {
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
     this.permissionApprovals = new SessionApprovalStore();
     this.turnDangerGrants = new TurnDangerGrantStore();
+    this.deliveryActions = new DeliveryActionRegistry(this.instanceToken);
     this.githubIssueClient = options.githubIssueClient ?? new GithubIssueClient();
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
@@ -389,9 +392,7 @@ export class OrcApp {
             ...(decision.errorCategory ? { errorCategory: decision.errorCategory } : {}),
           };
         }
-        // Phase 5 Q2 x C1 (P1-2): after restart when in-memory outcomes are gone, slice
-        // per-task assistant output strictly by task brief/window rather than reading a shared
-        // worker session's last assistant reply.
+        // Legacy pre-v22 fallback: slice per-task output strictly by brief/window when no persisted v22 rows exist
         const task = this.store.getSessionTaskById(taskId);
         if (
           task &&
@@ -418,6 +419,7 @@ export class OrcApp {
       this.checkpoints,
       {
         decisions: this.decisions,
+        deliveryActions: this.deliveryActions,
         efficiencyFlags: this.efficiencyFlags,
         ...(options.handoffDistillTimeoutMs !== undefined
           ? { distillTimeoutMs: options.handoffDistillTimeoutMs }
@@ -472,6 +474,7 @@ export class OrcApp {
         issueLog: this.issueLog,
         roles: this.roles,
         turnDangerGrants: this.turnDangerGrants,
+        deliveryActions: this.deliveryActions,
         knowledgeRetrieval: this.knowledgeRetrieval,
         efficiencyFlags: this.efficiencyFlags,
         ...(options.env ? { env: options.env } : {}),

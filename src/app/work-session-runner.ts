@@ -6,7 +6,9 @@ import {
 } from '../domain/efficiency-flags.js';
 import { sanitizeArtifacts } from '../domain/handoff-content.js';
 import { formatToolCompletedOutput } from '../domain/tool-error-summary.js';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import {
   inferToolKind,
   type HarnessEvent,
@@ -20,9 +22,11 @@ import {
   extractTouchedPathsFromTools,
   inspectGitDeliveryState,
   verifyGitPushPostReadback,
+  verifyGitPushPreExecution,
   type GitDeliverySnapshot,
   type GitPushScopeBinding,
 } from '../adapters/git/git-delivery-inspector.js';
+import type { DeliveryActionRegistry } from './delivery-action-registry.js';
 import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
@@ -86,6 +90,8 @@ import {
 } from './task-health-observer.js';
 import type { WorkSessionService } from './work-session-service.js';
 import type { WorktreeService } from './worktree-service.js';
+
+const execFileAsync = promisify(execFile);
 
 const DEFAULT_HEALTH_INSPECT_COOLDOWN_MS = 180_000;
 const MAX_PERMISSION_DENIAL_AUTO_RECOVERIES = 1;
@@ -237,6 +243,7 @@ export interface WorkSessionRunnerOptions {
   readonly issueLog?: IssueLogService;
   readonly roles?: RoleService;
   readonly turnDangerGrants?: TurnDangerGrantStore;
+  readonly deliveryActions?: DeliveryActionRegistry;
   readonly knowledgeRetrieval?: KnowledgeRetrievalService;
   readonly efficiencyFlags?: EfficiencyFlags;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -247,6 +254,10 @@ export interface WorkSessionRunnerOptions {
 export interface ExplicitConfirmationMeta {
   readonly selectedActionLabel?: string;
   readonly selectedActionPrompt?: string;
+  /** Server-issued opaque ID of a frozen verified Git delivery action (never inferred from text). */
+  readonly deliveryActionId?: string;
+  /** True when user selected multiple combined quick actions (cannot infer a single push scope). */
+  readonly isMultiActionSelection?: boolean;
   readonly autoWrapAfterComplete?: boolean;
 }
 
@@ -608,6 +619,7 @@ export class WorkSessionRunner {
   private readonly issueLog: IssueLogService | undefined;
   private readonly roles: RoleService | undefined;
   private readonly turnDangerGrants: TurnDangerGrantStore;
+  private readonly deliveryActions: DeliveryActionRegistry | undefined;
   private readonly milestoneSwitchStateBySession = new Map<
     string,
     Map<string, MilestoneSwitchRecord>
@@ -641,6 +653,7 @@ export class WorkSessionRunner {
     this.issueLog = options.issueLog;
     this.roles = options.roles;
     this.turnDangerGrants = options.turnDangerGrants ?? new TurnDangerGrantStore();
+    this.deliveryActions = options.deliveryActions;
     this.knowledgeRetrieval = options.knowledgeRetrieval;
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
     this.envOverride = options.env;
@@ -1472,7 +1485,8 @@ export class WorkSessionRunner {
         run.turnSeq += 1;
         this.sessionTasks.setActiveRunnerTurn(currentSession.id, run.turnSeq);
 
-        // Register single-turn temporary remote_publish grants strictly when user explicitly confirmed push
+        // Register single-turn temporary remote_publish grants strictly from server-frozen deliveryActionId
+        // (never rebuilding scope from current HEAD on confirmation and never falling back to unscoped git_push!).
         this.turnDangerGrants.clearWorkSessionGrants(currentSession.id);
         let boundTurnGitPushScopes: GitPushScopeBinding[] = [];
         if (!isInternalYieldResume) {
@@ -1488,45 +1502,102 @@ export class WorkSessionRunner {
             userMessage: confirmUserMessage,
             sessionStatus: statusBeforeTurn,
           });
-          if (inferredGrants.length > 0) {
-            const needsGitPushScope = inferredGrants.some((g) =>
-              g.allowedMatchers.includes('git_push'),
+
+          const hasExplicitQuickActionWithoutDeliveryId =
+            !confirmMeta?.deliveryActionId?.trim() &&
+            !confirmMeta?.isMultiActionSelection &&
+            Boolean(
+              confirmMeta?.selectedActionLabel?.trim() || confirmMeta?.selectedActionPrompt?.trim(),
             );
-            const verifiedGitPushScopes: GitPushScopeBinding[] = [];
-            if (needsGitPushScope) {
-              const effectiveRepoRoot =
-                currentSession.worktree?.status === 'active'
-                  ? currentSession.worktree.worktreePath
-                  : currentSession.cwd;
-              const sessionTaskArtifacts = this.store
-                .listSessionTasks('work_session', currentSession.id)
-                .flatMap((t) => t.artifacts);
-              const deliverySnap = await inspectGitDeliveryState({
-                touchedPaths: sessionTaskArtifacts,
-                cwd: currentSession.cwd,
-                ...(effectiveRepoRoot ? { extraRepoRoots: [effectiveRepoRoot] } : {}),
-              }).catch(() => undefined);
-              const eligibleRepos = (deliverySnap?.repos ?? []).filter(
-                (r) => r.worktreeMatchesCandidate && !r.hasConflicts && Boolean(r.deliveryScope),
-              );
-              const basis =
-                currentSession.verificationSummary?.trim() ||
-                confirmMeta?.selectedActionLabel?.trim();
-              for (const repo of eligibleRepos) {
-                if (!repo.deliveryScope) continue;
-                verifiedGitPushScopes.push({
-                  ...repo.deliveryScope,
-                  ...(basis ? { verificationBasis: basis } : {}),
+          const nonGitPushGrants = inferredGrants
+            .map((g) => {
+              if (!g.allowedMatchers.includes('git_push')) return g;
+              if (!hasExplicitQuickActionWithoutDeliveryId) return undefined;
+              const nonGitMatchers = g.allowedMatchers.filter((m) => m !== 'git_push');
+              return nonGitMatchers.length > 0 ? { ...g, allowedMatchers: nonGitMatchers } : undefined;
+            })
+            .filter((g): g is NonNullable<typeof g> => g !== undefined);
+          const requestedGitPush =
+            Boolean(confirmMeta?.deliveryActionId?.trim()) ||
+            inferredGrants.some((g) => g.allowedMatchers.includes('git_push'));
+
+          const approvedGitPushGrants: Array<{
+            readonly category: 'remote_publish';
+            readonly allowedMatchers: readonly ('git_push')[];
+            readonly maxUses: 1;
+            readonly reason: string;
+            readonly gitPushScope: GitPushScopeBinding;
+          }> = [];
+
+          if (requestedGitPush) {
+            const actionId = confirmMeta?.deliveryActionId?.trim();
+            if (confirmMeta?.isMultiActionSelection) {
+              const reason =
+                'Combined multi-action selection cannot authorize a scoped git push; select a single verified repository push action.';
+              this.turnDangerGrants.blockRemotePublishForTurn(currentSession.id, {
+                code: 'delivery_action_ref_required',
+                reason,
+              });
+              appendUniqueWarnings(run.view.stream.warnings, [reason]);
+            } else if (!actionId || !this.deliveryActions) {
+              const reason =
+                'Managed git push confirmation requires a valid server-issued deliveryActionId from a fresh verified preview; refusing to fall back to unscoped git_push.';
+              this.turnDangerGrants.blockRemotePublishForTurn(currentSession.id, {
+                code: 'delivery_action_ref_required',
+                reason,
+              });
+              appendUniqueWarnings(run.view.stream.warnings, [reason]);
+            } else {
+              const consumed = this.deliveryActions.consumeAndValidate(actionId, {
+                workSessionId: currentSession.id,
+                processInstanceToken: this.instanceToken,
+              });
+              if (!consumed.ok) {
+                this.turnDangerGrants.blockRemotePublishForTurn(currentSession.id, {
+                  code: `delivery_action_${consumed.code}`,
+                  reason: consumed.reason,
                 });
+                appendUniqueWarnings(run.view.stream.warnings, [consumed.reason]);
+              } else {
+                const frozenScope = consumed.record.scope;
+                const liveDriftError = await this.verifyFrozenDeliveryScopeBeforeGrant(
+                  currentSession,
+                  frozenScope,
+                  consumed.record.verificationRecord,
+                );
+                if (liveDriftError) {
+                  this.deliveryActions.recordExecutionOutcome(
+                    consumed.executionId,
+                    'aborted',
+                    liveDriftError.reason,
+                  );
+                  this.turnDangerGrants.blockRemotePublishForTurn(currentSession.id, {
+                    code: liveDriftError.code,
+                    reason: liveDriftError.reason,
+                  });
+                  appendUniqueWarnings(run.view.stream.warnings, [liveDriftError.reason]);
+                } else {
+                  const boundScope: GitPushScopeBinding = {
+                    ...frozenScope,
+                    deliveryActionId: consumed.record.actionId,
+                    executionId: consumed.executionId,
+                  };
+                  boundTurnGitPushScopes = [boundScope];
+                  approvedGitPushGrants.push({
+                    category: 'remote_publish',
+                    allowedMatchers: ['git_push'],
+                    maxUses: 1,
+                    reason: `frozen_delivery_action:${consumed.record.actionId}`,
+                    gitPushScope: boundScope,
+                  });
+                }
               }
-              boundTurnGitPushScopes = [...verifiedGitPushScopes];
             }
-            const scopedGrants = inferredGrants.flatMap((g) =>
-              verifiedGitPushScopes.length > 0 && g.allowedMatchers.includes('git_push')
-                ? verifiedGitPushScopes.map((scope) => ({ ...g, gitPushScope: scope }))
-                : [g],
-            );
-            this.turnDangerGrants.grantForTurn(currentSession.id, scopedGrants);
+          }
+
+          const finalTurnGrants = [...approvedGitPushGrants, ...nonGitPushGrants];
+          if (finalTurnGrants.length > 0) {
+            this.turnDangerGrants.grantForTurn(currentSession.id, finalTurnGrants);
           }
           if (confirmMeta?.autoWrapAfterComplete === false) {
             this.pendingAutoWrapSessionIds.delete(currentSession.id);
@@ -1610,6 +1681,8 @@ export class WorkSessionRunner {
               leaseToken: run.leaseToken,
               agentMode: 'work_session',
               turnDangerGrants: this.turnDangerGrants,
+              resolveVerifiedCandidateSha: () =>
+                this.resolveSessionVerifiedCandidateSha(currentSession.id),
               input: turnInput,
               ...(currentOptions.displayInput && recoveries === 0
                 ? { displayInput: currentOptions.displayInput }
@@ -1749,25 +1822,58 @@ export class WorkSessionRunner {
             break;
           }
         } finally {
-          const activeGrantsBeforeClear = this.turnDangerGrants.getActiveGrants(currentSession.id);
-          const consumedPushScopes = boundTurnGitPushScopes.filter((scope) => {
-            const matching = activeGrantsBeforeClear.find(
-              (g) =>
-                g.gitPushScope?.repoRoot === scope.repoRoot &&
-                g.gitPushScope?.candidateSha === scope.candidateSha,
-            );
-            // Consumed if removed (usedCount reached maxUses) or usedCount > 0
-            return !matching || matching.usedCount > 0;
-          });
+          const consumedRecords = this.turnDangerGrants.getConsumedGitPushExecutions(
+            currentSession.id,
+          );
+          const consumedPushScopes: GitPushScopeBinding[] =
+            consumedRecords.length > 0
+              ? consumedRecords.map((r) => r.scope)
+              : boundTurnGitPushScopes.filter((scope) => {
+                  const activeGrantsBeforeClear = this.turnDangerGrants.getActiveGrants(
+                    currentSession.id,
+                  );
+                  const matching = activeGrantsBeforeClear.find(
+                    (g) =>
+                      g.gitPushScope?.repoRoot === scope.repoRoot &&
+                      g.gitPushScope?.candidateSha === scope.candidateSha,
+                  );
+                  return !matching || matching.usedCount > 0;
+                });
           this.sessionTasks.clearActiveRunnerTurn(currentSession.id, run.turnSeq);
           this.turnDangerGrants.clearWorkSessionGrants(currentSession.id);
           if (consumedPushScopes.length > 0 && lastOutcome === 'completed') {
             for (const scope of consumedPushScopes) {
               const readback = await verifyGitPushPostReadback(scope).catch(() => undefined);
-              if (readback && !readback.ok) {
-                emptyBlockedReason = emptyBlockedReason ?? readback.reason;
-                emptyBlockedBlockers.push(readback.reason);
-                appendUniqueWarnings(run.view.stream.warnings, [readback.reason]);
+              if (!readback || !readback.ok) {
+                const reason =
+                  readback?.reason ??
+                  `Post-push readback failed unexpectedly for ${scope.candidateSha.slice(0, 12)}; preserving workspace.`;
+                if (scope.executionId) {
+                  this.deliveryActions?.recordExecutionOutcome(
+                    scope.executionId,
+                    'readback_failed',
+                    reason,
+                  );
+                }
+                emptyBlockedReason = emptyBlockedReason ?? reason;
+                emptyBlockedBlockers.push(reason);
+                appendUniqueWarnings(run.view.stream.warnings, [reason]);
+              } else if (scope.executionId) {
+                this.deliveryActions?.recordExecutionOutcome(
+                  scope.executionId,
+                  'completed_verified',
+                  `Verified remote ${scope.remoteName} ${scope.targetFullRef} at ${readback.verifiedRemoteSha}`,
+                );
+              }
+            }
+          } else if (boundTurnGitPushScopes.length > 0 && consumedPushScopes.length === 0) {
+            for (const scope of boundTurnGitPushScopes) {
+              if (scope.executionId) {
+                this.deliveryActions?.recordExecutionOutcome(
+                  scope.executionId,
+                  'aborted',
+                  `Turn finished (${lastOutcome}) without executing authorized push.`,
+                );
               }
             }
           }
@@ -3151,6 +3257,7 @@ export class WorkSessionRunner {
         startFreshAcpSession: true,
         omitPriorHistoryForMilestoneSwitch: true,
         turnDangerGrants: this.turnDangerGrants,
+        resolveVerifiedCandidateSha: () => this.resolveSessionVerifiedCandidateSha(ws.id),
         permissionMode: this.workSessions.resolvePermissionMode(ws.id, options.permissionMode),
         ...(effectiveDomainPolicy
           ? { dangerGuard: effectiveDomainPolicy.safety.dangerGuard }
@@ -3273,6 +3380,100 @@ export class WorkSessionRunner {
         t.unref?.();
       }),
     ]);
+  }
+
+  /**
+   * Re-verifies a server-frozen `GitPushScopeBinding` against live repo HEAD, tree,
+   * session verification record, and `verifyGitPushPreExecution` right before issuing
+   * a single-use `TurnDangerGrant`. Any drift rejects BOTH old B and new C.
+   */
+  private resolveSessionVerifiedCandidateSha(workSessionId: string): string | undefined {
+    try {
+      const ws = this.workSessions.getWorkSession(workSessionId);
+      const verifySteps = (ws.workflowSteps ?? []).filter(
+        (s) => (s.id === 'verify' || s.id === 'test' || s.id === 'review') && s.status === 'done',
+      );
+      const latestVerify = verifySteps[verifySteps.length - 1];
+      return latestVerify?.verifiedGitHeadSha?.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async verifyFrozenDeliveryScopeBeforeGrant(
+    session: WorkSession,
+    frozenScope: GitPushScopeBinding,
+    verificationRecord: {
+      readonly verifiedGitHeadSha?: string;
+      readonly verifiedScopeFingerprint?: string;
+    },
+  ): Promise<{ readonly code: string; readonly reason: string } | undefined> {
+    // 1) Confirm live HEAD in the authorized repo still equals the frozen candidateSha (detects B -> C drift)
+    let liveHeadSha = '';
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['--no-optional-locks', 'rev-parse', '--verify', 'HEAD'],
+        { cwd: frozenScope.repoRoot, timeout: 2000, maxBuffer: 64 * 1024 },
+      );
+      liveHeadSha = stdout.trim();
+    } catch {
+      return {
+        code: 'delivery_action_invalid_or_drifted',
+        reason: `Unable to read live HEAD for '${frozenScope.repoRoot}'; refusing push confirmation.`,
+      };
+    }
+
+    if (liveHeadSha !== frozenScope.candidateSha) {
+      return {
+        code: 'delivery_action_drifted',
+        reason: `Repository HEAD drifted after delivery action was displayed (approved=${frozenScope.candidateSha.slice(0, 12)}, current=${liveHeadSha.slice(0, 12)}); refusing both old and new commits. Re-verify and confirm a fresh delivery action.`,
+      };
+    }
+
+    // 2) Confirm verification step/receipt still matches frozen candidate (never allow stale verification)
+    if (verificationRecord.verifiedGitHeadSha || verificationRecord.verifiedScopeFingerprint) {
+      const verifySteps = (session.workflowSteps ?? []).filter(
+        (s) => (s.id === 'verify' || s.id === 'test' || s.id === 'review') && s.status === 'done',
+      );
+      const latestVerify = verifySteps[verifySteps.length - 1];
+      if (!latestVerify) {
+        return {
+          code: 'delivery_action_verification_stale',
+          reason: `Verification record no longer exists for approved candidate ${frozenScope.candidateSha.slice(0, 12)}; re-verify before pushing.`,
+        };
+      }
+      if (
+        verificationRecord.verifiedGitHeadSha &&
+        latestVerify.verifiedGitHeadSha !== frozenScope.candidateSha
+      ) {
+        return {
+          code: 'delivery_action_verification_stale',
+          reason: `Verification record no longer matches approved candidate ${frozenScope.candidateSha.slice(0, 12)}; re-verify before pushing.`,
+        };
+      }
+      if (
+        verificationRecord.verifiedScopeFingerprint &&
+        latestVerify.verifiedScopeFingerprint &&
+        latestVerify.verifiedScopeFingerprint !== verificationRecord.verifiedScopeFingerprint
+      ) {
+        return {
+          code: 'delivery_action_verification_stale',
+          reason: `Verification scope fingerprint changed since delivery preview; re-verify before pushing.`,
+        };
+      }
+    }
+
+    // 3) Run live pre-execution verification against frozen scope (clean worktree, remote tip, single push URL, fast-forward, exact commit set)
+    const preCheck = await verifyGitPushPreExecution(frozenScope);
+    if (!preCheck.ok) {
+      return {
+        code: preCheck.code,
+        reason: preCheck.reason,
+      };
+    }
+
+    return undefined;
   }
 
   async cancelAll(): Promise<void> {

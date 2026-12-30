@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
+import { captureWorkspaceSnapshotSync } from '../adapters/git/workspace-snapshot.js';
 import type { AgentExecutionPort, InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { isWorkSessionWriteGatedForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import {
@@ -10,6 +11,18 @@ import {
   WorkSessionLeaseConflictError,
   type SqliteStore,
 } from '../adapters/storage/sqlite-store.js';
+import {
+  MAX_REVIEW_FINDINGS_PER_REVIEW,
+  resolveTaskAcceptanceRequirements,
+  validateAcceptanceSpec,
+} from '../domain/acceptance-spec.js';
+import {
+  collectMandatoryBriefConstraints,
+  detectRepeatedUnresolvedFindingStall,
+  evaluateTaskDispatchGovernance,
+  findingMatchesRef,
+  isDesignReviewTask,
+} from '../domain/review-governance.js';
 import {
   buildContinuousTaskApprovalSnapshot,
   collectDescendantTaskIds,
@@ -76,6 +89,8 @@ import {
   evaluateWorkerOutcome,
   extractReviewVerdictAndFindings,
   isMutatingDeniedPermission,
+  type EvaluatedStandardCheckEvidence,
+  type ParsedReviewFinding,
   type ReviewVerdict,
   type WorkerOutcomeDecision,
   type WorkerOutcomeErrorCategory,
@@ -121,6 +136,7 @@ import {
   type AgentBinding,
   type PermissionMode,
   type ReasoningEffort,
+  type ReviewFindingRecord,
   type RoleDelegationRecord,
   type RunRecord,
   type SessionPlan,
@@ -134,6 +150,8 @@ import {
   type SessionTaskTreeNode,
   type SpecialistRoleId,
   type StoredMessage,
+  type TaskAcceptanceResultKind,
+  type TaskAcceptanceSpec,
   type TokenUsageStats,
   type TurnDangerGrantStore,
   type WorkerEntry,
@@ -444,6 +462,7 @@ export interface UpsertSessionTaskInput {
   readonly title?: string;
   readonly objective?: string;
   readonly acceptance?: string;
+  readonly acceptanceSpec?: TaskAcceptanceSpec | null;
   readonly dependsOn?: readonly string[];
   readonly roleId?: SpecialistRoleId | null;
   readonly binding?: AgentBinding | null;
@@ -466,6 +485,7 @@ export interface ExecutableSessionTaskInput {
   readonly title: string;
   readonly objective?: string;
   readonly acceptance?: string;
+  readonly acceptanceSpec?: TaskAcceptanceSpec;
   readonly dependsOn?: readonly string[];
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
@@ -481,6 +501,7 @@ export interface InsertDynamicTaskInput {
   readonly title: string;
   readonly objective?: string;
   readonly acceptance?: string;
+  readonly acceptanceSpec?: TaskAcceptanceSpec;
   readonly afterTaskKeys?: readonly string[];
   readonly beforeTaskKeys?: readonly string[];
   /**
@@ -577,6 +598,7 @@ export interface SplitDynamicSubTaskInput {
   readonly title: string;
   readonly objective?: string;
   readonly acceptance?: string;
+  readonly acceptanceSpec?: TaskAcceptanceSpec;
   readonly dependsOn?: readonly string[];
   readonly stepId?: string;
   readonly priority?: number;
@@ -1443,7 +1465,102 @@ export class SessionTaskService {
   }
 
   getTaskOutcomeDecision(taskId: string): WorkerOutcomeDecision | undefined {
-    return this.taskOutcomeByTaskId.get(taskId);
+    const cached = this.taskOutcomeByTaskId.get(taskId);
+    if (cached) return cached;
+    const task = this.store.getSessionTaskById(taskId);
+    if (!task) return undefined;
+    const persisted = this.resolvePersistedTaskOutcome(task);
+    if (persisted) {
+      this.taskOutcomeByTaskId.set(taskId, persisted);
+      return persisted;
+    }
+    return undefined;
+  }
+
+  private resolvePersistedTaskOutcome(task: SessionTask): WorkerOutcomeDecision | undefined {
+    const results = this.store.listTaskAcceptanceResults({ taskId: task.id });
+    const findings =
+      task.scopeType === 'work_session'
+        ? this.store.listReviewFindings(task.scopeId, { sourceTaskId: task.id })
+        : [];
+    if (results.length === 0 && findings.length === 0) {
+      return undefined;
+    }
+
+    const latestAttempt = results[0]?.attempt ?? findings[0]?.sourceAttempt ?? task.attempts;
+    const attemptRows = results.filter((r) => r.attempt === latestAttempt);
+    const workerRow = attemptRows.find((r) => r.resultKind === 'worker_outcome');
+    const reviewRow = attemptRows.find((r) => r.resultKind === 'review_verdict');
+    const details = (workerRow?.details ?? {}) as Record<string, unknown>;
+    const reviewDetails = (reviewRow?.details ?? {}) as Record<string, unknown>;
+
+    const rawOutcome = workerRow?.status ?? task.status;
+    const outcome: WorkerOutcomeDecision['outcome'] =
+      rawOutcome === 'failed' ||
+      rawOutcome === 'blocked' ||
+      rawOutcome === 'waiting_approval' ||
+      rawOutcome === 'done'
+        ? rawOutcome
+        : 'done';
+
+    const errorCategory = (workerRow?.errorKind ??
+      (typeof details['errorCategory'] === 'string' ? details['errorCategory'] : undefined)) as
+      | WorkerOutcomeErrorCategory
+      | undefined;
+
+    const missingItems = Array.isArray(details['missingItems'])
+      ? (details['missingItems'] as unknown[]).filter(
+          (x): x is string => typeof x === 'string' && x.trim().length > 0,
+        )
+      : undefined;
+
+    const reviewVerdict = (reviewRow?.verdict ?? workerRow?.verdict) as ReviewVerdict | undefined;
+    const blockingFromFindings = findings
+      .filter(
+        (f) =>
+          (f.severity === 'P0' || f.severity === 'P1') &&
+          f.status !== 'verified' &&
+          f.status !== 'waived',
+      )
+      .map((f) => f.summary);
+    const blockingFromDetails = Array.isArray(reviewDetails['blockingFindings'])
+      ? (reviewDetails['blockingFindings'] as unknown[]).filter(
+          (x): x is string => typeof x === 'string' && x.trim().length > 0,
+        )
+      : Array.isArray(details['blockingFindings'])
+        ? (details['blockingFindings'] as unknown[]).filter(
+            (x): x is string => typeof x === 'string' && x.trim().length > 0,
+          )
+        : [];
+    const blockingFindings =
+      blockingFromFindings.length > 0 ? blockingFromFindings : blockingFromDetails;
+
+    const structuredFindings: ParsedReviewFinding[] = findings.map((f) => ({
+      localId: f.localId,
+      severity: f.severity,
+      summary: f.summary,
+      ...(f.targetKeys.length > 0 ? { targetKeys: f.targetKeys } : {}),
+      ...(f.caseIds.length > 0 ? { caseIds: f.caseIds } : {}),
+      ...(f.evidenceRef ? { evidenceRef: f.evidenceRef } : {}),
+    }));
+
+    const hasExternalSideEffect = details['hasExternalSideEffect'] === true;
+    const sideEffectReason =
+      typeof details['sideEffectReason'] === 'string' ? details['sideEffectReason'] : undefined;
+    const reason = typeof details['reason'] === 'string' ? details['reason'] : task.error;
+
+    return {
+      outcome,
+      ...(errorCategory ? { errorCategory } : {}),
+      ...(reason ? { reason } : {}),
+      ...(missingItems && missingItems.length > 0 ? { missingItems } : {}),
+      hasExternalSideEffect,
+      ...(sideEffectReason ? { sideEffectReason } : {}),
+      ...(reviewVerdict ? { reviewVerdict } : {}),
+      ...(reviewDetails['verdictConflict'] === true ? { verdictConflict: true } : {}),
+      ...(blockingFindings.length > 0 ? { blockingFindings } : {}),
+      ...(structuredFindings.length > 0 ? { structuredFindings } : {}),
+    };
   }
 
   getCapturedTaskHandoff(
@@ -1817,7 +1934,7 @@ export class SessionTaskService {
       truncated = offset + output.length < totalChars;
       nextOffset = truncated ? offset + output.length : undefined;
     }
-    const cachedOutcome = this.taskOutcomeByTaskId.get(task.id);
+    const cachedOutcome = this.getTaskOutcomeDecision(task.id);
     const fallbackReview =
       !cachedOutcome && task.roleId === 'reviewer' && fullOutput.trim()
         ? extractReviewVerdictAndFindings(fullOutput)
@@ -2599,6 +2716,7 @@ export class SessionTaskService {
         readonly title: string;
         readonly objective?: string;
         readonly acceptance?: string;
+        readonly acceptanceSpec?: TaskAcceptanceSpec;
         readonly dependsOn?: readonly string[];
         readonly roleId?: SpecialistRoleId;
         readonly binding?: AgentBinding;
@@ -2627,6 +2745,16 @@ export class SessionTaskService {
               'INVALID_DAG: Every task must have a non-empty title.',
             );
           }
+          let validatedSpec: TaskAcceptanceSpec | undefined;
+          if (node.acceptanceSpec !== undefined) {
+            const specRes = validateAcceptanceSpec(node.acceptanceSpec);
+            if (!specRes.ok) {
+              throw new DynamicDagError('INVALID_DAG', `${specRes.code}: ${specRes.reason}`, {
+                conflictKeys: [node.key ?? node.title],
+              });
+            }
+            validatedSpec = specRes.spec;
+          }
           const status = node.status ? normalizeSessionTaskStatus(node.status) : 'pending';
           const id = this.allocateTaskId(scopeType, scopeId, node.id, usedIds);
           flattened.push({
@@ -2644,6 +2772,7 @@ export class SessionTaskService {
             title,
             ...(node.objective?.trim() ? { objective: node.objective.trim() } : {}),
             ...(node.acceptance?.trim() ? { acceptance: node.acceptance.trim() } : {}),
+            ...(validatedSpec ? { acceptanceSpec: validatedSpec } : {}),
             ...(node.dependsOn && node.dependsOn.length > 0
               ? { dependsOn: node.dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean) }
               : {}),
@@ -2672,8 +2801,29 @@ export class SessionTaskService {
         ? new Set<string>()
         : protectedClosure.ancestorIds;
 
+      const currentByUpperKey = new Map(
+        currentTasks
+          .filter((t): t is SessionTask & { readonly key: string } => Boolean(t.key))
+          .map((t) => [t.key.trim().toUpperCase(), t]),
+      );
+
       const candidateTasks: SessionTask[] = flattened.map((item) => {
         const prev = currentById.get(item.id);
+        const prevSameKey = item.key ? currentByUpperKey.get(item.key.trim().toUpperCase()) : undefined;
+        const priorRef = prev ?? prevSameKey;
+        if (!options?.forceReset && priorRef && scopeType === 'work_session') {
+          this.assertNoAcceptanceDowngradeInTx(priorRef, item.acceptanceSpec, item.roleId, {
+            nextTitle: item.title,
+            ...(item.acceptance !== undefined ? { nextAcceptance: item.acceptance } : {}),
+          });
+          if (!prev && prevSameKey && prevSameKey.attempts > 0) {
+            throw new DynamicDagError(
+              'PROTECTED_TASK',
+              `PROTECTED_TASK: Cannot recreate same-key task '${item.key}' via task_set_tree to reset attempts (existing attempts=${prevSameKey.attempts}).`,
+              { conflictKeys: [item.key!] },
+            );
+          }
+        }
         if (
           options?.forbidStatusForgery &&
           scopeType === 'work_session' &&
@@ -2689,6 +2839,8 @@ export class SessionTaskService {
             { conflictKeys: [item.key] },
           );
         }
+        const effectiveAcceptanceSpec =
+          item.acceptanceSpec ?? (prev && !options?.forceReset ? prev.acceptanceSpec : undefined);
         return {
           id: item.id,
           scopeType,
@@ -2706,6 +2858,7 @@ export class SessionTaskService {
           title: item.title,
           objective: item.objective ?? '',
           acceptance: item.acceptance ?? '',
+          ...(effectiveAcceptanceSpec ? { acceptanceSpec: effectiveAcceptanceSpec } : {}),
           dependsOn: item.dependsOn ? [...item.dependsOn] : [],
           ...(item.roleId ? { roleId: item.roleId } : {}),
           ...(item.binding ? { binding: item.binding } : {}),
@@ -2737,6 +2890,12 @@ export class SessionTaskService {
         candidateTasks,
         protectedIds: effectiveProtectedIds,
         ancestorIds: effectiveAncestorIds,
+      });
+      this.validateCandidateAcceptanceAndDesignReviewInTx({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
       });
 
       const validatedAuth = this.validatePreCommitAuthorizationInTx(
@@ -2801,6 +2960,7 @@ export class SessionTaskService {
             title: item.title,
             ...(item.objective ? { objective: item.objective } : {}),
             ...(item.acceptance ? { acceptance: item.acceptance } : {}),
+            ...(item.acceptanceSpec ? { acceptanceSpec: item.acceptanceSpec } : {}),
             ...(item.dependsOn ? { dependsOn: item.dependsOn } : {}),
             ...(item.roleId ? { roleId: item.roleId } : {}),
             ...(item.binding ? { binding: item.binding } : {}),
@@ -2849,6 +3009,7 @@ export class SessionTaskService {
               title: item.title,
               objective: item.objective ?? '',
               acceptance: item.acceptance ?? '',
+              ...(item.acceptanceSpec !== undefined ? { acceptanceSpec: item.acceptanceSpec } : {}),
               dependsOn: item.dependsOn ?? [],
               roleId: item.roleId ?? null,
               binding: item.binding ?? null,
@@ -2873,6 +3034,7 @@ export class SessionTaskService {
               title: item.title,
               ...(item.objective ? { objective: item.objective } : {}),
               ...(item.acceptance ? { acceptance: item.acceptance } : {}),
+              ...(item.acceptanceSpec ? { acceptanceSpec: item.acceptanceSpec } : {}),
               ...(item.dependsOn ? { dependsOn: item.dependsOn } : {}),
               ...(item.roleId ? { roleId: item.roleId } : {}),
               ...(item.binding ? { binding: item.binding } : {}),
@@ -3071,6 +3233,41 @@ export class SessionTaskService {
         }
       }
 
+      let validatedAcceptanceSpec: TaskAcceptanceSpec | null | undefined;
+      if (input.acceptanceSpec === null) {
+        validatedAcceptanceSpec = null;
+      } else if (input.acceptanceSpec !== undefined) {
+        const specCheck = validateAcceptanceSpec(input.acceptanceSpec);
+        if (!specCheck.ok) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            `${specCheck.code}: ${specCheck.reason}`,
+            { conflictKeys: [input.key ?? input.id ?? 'acceptanceSpec'] },
+          );
+        }
+        validatedAcceptanceSpec = specCheck.spec;
+      }
+
+      if (existing && scopeType === 'work_session') {
+        const nextSpecForCheck =
+          validatedAcceptanceSpec === null
+            ? undefined
+            : validatedAcceptanceSpec !== undefined
+              ? validatedAcceptanceSpec
+              : existing.acceptanceSpec;
+        const nextRoleForCheck =
+          input.roleId === null
+            ? undefined
+            : input.roleId !== undefined
+              ? input.roleId
+              : existing.roleId;
+        this.assertNoAcceptanceDowngradeInTx(existing, nextSpecForCheck, nextRoleForCheck, {
+          explicitSpecCleared: input.acceptanceSpec === null,
+          ...(input.title !== undefined ? { nextTitle: input.title } : {}),
+          ...(input.acceptance !== undefined ? { nextAcceptance: input.acceptance } : {}),
+        });
+      }
+
       const now = new Date().toISOString();
       let targetId: string;
       let candidateTasks: SessionTask[];
@@ -3134,6 +3331,13 @@ export class SessionTaskService {
           objective: input.objective !== undefined ? input.objective.trim() : existing.objective,
           acceptance:
             input.acceptance !== undefined ? input.acceptance.trim() : existing.acceptance,
+          ...(validatedAcceptanceSpec === null
+            ? {}
+            : validatedAcceptanceSpec !== undefined
+              ? { acceptanceSpec: validatedAcceptanceSpec }
+              : existing.acceptanceSpec
+                ? { acceptanceSpec: existing.acceptanceSpec }
+                : {}),
           dependsOn: normalizedDependsOn ?? existing.dependsOn,
           ...(nextRoleId !== undefined ? { roleId: nextRoleId } : {}),
           ...(nextBinding !== undefined ? { binding: nextBinding } : {}),
@@ -3150,6 +3354,9 @@ export class SessionTaskService {
           delete (updatedCandidate as { reuseWorkerFromTaskKey?: string }).reuseWorkerFromTaskKey;
         }
         if (nextNote === undefined) delete (updatedCandidate as { note?: string }).note;
+        if (validatedAcceptanceSpec === null) {
+          delete (updatedCandidate as { acceptanceSpec?: TaskAcceptanceSpec }).acceptanceSpec;
+        }
 
         candidateTasks = currentTasks.map((t) => (t.id === existing.id ? updatedCandidate : t));
       } else {
@@ -3182,6 +3389,7 @@ export class SessionTaskService {
           title,
           objective: input.objective?.trim() ?? '',
           acceptance: input.acceptance?.trim() ?? '',
+          ...(validatedAcceptanceSpec ? { acceptanceSpec: validatedAcceptanceSpec } : {}),
           dependsOn: normalizedDependsOn ?? [],
           ...(input.roleId ? { roleId: input.roleId } : {}),
           ...(input.binding ? { binding: input.binding } : {}),
@@ -3208,6 +3416,12 @@ export class SessionTaskService {
         ancestorIds: protectedClosure.ancestorIds,
         allowedStatusOnlyIds,
       });
+      this.validateCandidateAcceptanceAndDesignReviewInTx({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
+      });
 
       const validatedAuth = this.validatePreCommitAuthorizationInTx(
         scopeType,
@@ -3233,6 +3447,9 @@ export class SessionTaskService {
           ...(input.title !== undefined ? { title: input.title.trim() || existing.title } : {}),
           ...(input.objective !== undefined ? { objective: input.objective.trim() } : {}),
           ...(input.acceptance !== undefined ? { acceptance: input.acceptance.trim() } : {}),
+          ...(validatedAcceptanceSpec !== undefined
+            ? { acceptanceSpec: validatedAcceptanceSpec }
+            : {}),
           ...(normalizedDependsOn !== undefined ? { dependsOn: normalizedDependsOn } : {}),
           ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
           ...(input.binding !== undefined ? { binding: input.binding } : {}),
@@ -3270,6 +3487,7 @@ export class SessionTaskService {
           title: input.title!.trim(),
           ...(input.objective?.trim() ? { objective: input.objective.trim() } : {}),
           ...(input.acceptance?.trim() ? { acceptance: input.acceptance.trim() } : {}),
+          ...(validatedAcceptanceSpec ? { acceptanceSpec: validatedAcceptanceSpec } : {}),
           ...(normalizedDependsOn && normalizedDependsOn.length > 0
             ? { dependsOn: normalizedDependsOn }
             : {}),
@@ -3363,6 +3581,20 @@ export class SessionTaskService {
         );
       }
 
+      if (scopeType === 'work_session') {
+        const reviewFindings = this.store.listReviewFindings(scopeId);
+        const governedToDelete = currentTasks
+          .filter((t) => toDeleteIds.has(t.id) && this.hasTaskGovernanceConstraints(t, reviewFindings))
+          .map((t) => t.key ?? t.id);
+        if (governedToDelete.length > 0) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `cannot_bypass_acceptance_checks: Cannot remove governed task(s) [${governedToDelete.join(', ')}] via removeTask.`,
+            { conflictKeys: governedToDelete },
+          );
+        }
+      }
+
       // Build transitive upstream map for all deleted keyed nodes so removing a node preserves
       // transitive dependencies (including any failed upstream) on surviving downstream tasks.
       const deletedTasksByUpperKey = new Map<string, SessionTask>();
@@ -3426,6 +3658,12 @@ export class SessionTaskService {
         candidateTasks,
         protectedIds: protectedClosure.directlyProtectedIds,
         ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.validateCandidateAcceptanceAndDesignReviewInTx({
+        scopeType,
+        scopeId,
+        previousTasks: currentTasks,
+        candidateTasks,
       });
 
       const validatedAuth = this.validatePreCommitAuthorizationInTx(
@@ -3771,6 +4009,44 @@ export class SessionTaskService {
       }
       const supersededIdSet = new Set(supersededTasks.map((t) => t.id));
 
+      let validatedInsertSpec: TaskAcceptanceSpec | undefined;
+      if (input.acceptanceSpec !== undefined) {
+        const specCheck = validateAcceptanceSpec(input.acceptanceSpec);
+        if (!specCheck.ok) {
+          throw new DynamicDagError('INVALID_DAG', `${specCheck.code}: ${specCheck.reason}`, {
+            conflictKeys: [key],
+          });
+        }
+        validatedInsertSpec = specCheck.spec;
+      }
+
+      // D2 two-round same-cause stall guard: pause automatic remediation DAG expansion & preserve retry budgets
+      const isRemediationInsert =
+        input.taskKind === 'remediation' ||
+        validatedInsertSpec?.kind === 'remediation' ||
+        (validatedInsertSpec?.remediationForFindingIds?.length ?? 0) > 0;
+      if (isRemediationInsert) {
+        const existingFindings = this.store.listReviewFindings(session.id);
+        const stall = detectRepeatedUnresolvedFindingStall(existingFindings);
+        if (stall.stalled) {
+          const targetRefs = validatedInsertSpec?.remediationForFindingIds ?? [];
+          const hitsStalledFinding =
+            targetRefs.length === 0 ||
+            targetRefs.some((ref) =>
+              existingFindings.some(
+                (f) => stall.findingIds.includes(f.findingId) && findingMatchesRef(f, ref),
+              ),
+            );
+          if (hitsStalledFinding) {
+            throw new DynamicDagError(
+              'PROTECTED_TASK',
+              `finding_remediation_stalled: ${stall.reason}`,
+              { conflictKeys: [...stall.findingIds] },
+            );
+          }
+        }
+      }
+
       const createdCandidate: SessionTask = {
         id: newId,
         scopeType: 'work_session',
@@ -3785,6 +4061,7 @@ export class SessionTaskService {
         title,
         objective: (input.objective ?? title).trim(),
         acceptance: (input.acceptance ?? '').trim(),
+        ...(validatedInsertSpec ? { acceptanceSpec: validatedInsertSpec } : {}),
         dependsOn: [...dagPlan.dependsOn],
         ...(input.roleId ? { roleId: input.roleId } : {}),
         ...(input.binding ? { binding: input.binding } : {}),
@@ -3820,6 +4097,12 @@ export class SessionTaskService {
         protectedIds: protectedClosure.directlyProtectedIds,
         ancestorIds: protectedClosure.ancestorIds,
       });
+      this.validateCandidateAcceptanceAndDesignReviewInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+      });
 
       const validatedAuth = this.validatePreCommitAuthorizationInTx(
         'work_session',
@@ -3843,6 +4126,7 @@ export class SessionTaskService {
         title,
         objective: (input.objective ?? title).trim(),
         acceptance: (input.acceptance ?? '').trim(),
+        ...(validatedInsertSpec ? { acceptanceSpec: validatedInsertSpec } : {}),
         dependsOn: dagPlan.dependsOn,
         ...(input.roleId ? { roleId: input.roleId } : {}),
         ...(input.binding ? { binding: input.binding } : {}),
@@ -4015,6 +4299,12 @@ export class SessionTaskService {
       const basePos = preserved.reduce((max, t) => Math.max(max, t.position), -1) + 1;
       const nowIso = new Date().toISOString();
 
+      const removedByUpperKey = new Map(
+        toRemove
+          .filter((t): t is SessionTask & { readonly key: string } => Boolean(t.key))
+          .map((t) => [t.key.trim().toUpperCase(), t]),
+      );
+
       const normalizedNew = nextTasks.map((item, idx) => {
         const title = item.title.trim();
         if (!title) {
@@ -4022,6 +4312,16 @@ export class SessionTaskService {
             'INVALID_DAG',
             'INVALID_DAG: Every replanned task requires a non-empty title.',
           );
+        }
+        let validatedSpec: TaskAcceptanceSpec | undefined;
+        if (item.acceptanceSpec !== undefined) {
+          const specCheck = validateAcceptanceSpec(item.acceptanceSpec);
+          if (!specCheck.ok) {
+            throw new DynamicDagError('INVALID_DAG', `${specCheck.code}: ${specCheck.reason}`, {
+              conflictKeys: [item.key ?? title],
+            });
+          }
+          validatedSpec = specCheck.spec;
         }
         let key = item.key?.trim().toUpperCase();
         if (!key) {
@@ -4035,6 +4335,14 @@ export class SessionTaskService {
           );
         }
         usedKeys.add(key);
+
+        const prevRemoved = removedByUpperKey.get(key);
+        if (prevRemoved) {
+          this.assertNoAcceptanceDowngradeInTx(prevRemoved, validatedSpec, item.roleId, {
+            nextTitle: title,
+            nextAcceptance: (item.acceptance ?? '').trim(),
+          });
+        }
 
         let resolvedParentId: string | undefined;
         if (item.parentId?.trim()) {
@@ -4062,16 +4370,122 @@ export class SessionTaskService {
           title,
           objective: (item.objective ?? title).trim(),
           acceptance: (item.acceptance ?? '').trim(),
+          ...(validatedSpec ? { validatedSpec } : {}),
           dependsOn,
         };
       });
 
       const newKeySet = new Set(normalizedNew.map((n) => n.key));
+      const inheritedAttemptsByKey = new Map<string, number>();
+      for (const item of normalizedNew) {
+        const prevSame = removedByUpperKey.get(item.key);
+        if (prevSame && prevSame.attempts > 0) {
+          inheritedAttemptsByKey.set(item.key, prevSame.attempts);
+        }
+      }
+      const reviewFindingsForReplan = this.store.listReviewFindings(session.id);
+      const removedGovernedDroppedKey = toRemove.filter(
+        (t) =>
+          (!t.key || !newKeySet.has(t.key.trim().toUpperCase())) &&
+          this.hasTaskGovernanceConstraints(t, reviewFindingsForReplan),
+      );
+      if (removedGovernedDroppedKey.length > 0) {
+        for (const dropped of removedGovernedDroppedKey) {
+          const droppedKey = dropped.key ?? dropped.id;
+          const coveringReplacement = normalizedNew.find((cand) => {
+            if (isDesignReviewTask(dropped)) {
+              const candIsDr =
+                cand.validatedSpec?.kind === 'design_review' ||
+                isDesignReviewTask({
+                  key: cand.key,
+                  title: cand.title,
+                  ...(cand.validatedSpec ? { acceptanceSpec: cand.validatedSpec } : {}),
+                  ...(cand.roleId ? { roleId: cand.roleId } : {}),
+                });
+              return candIsDr;
+            }
+            const prevSpec = dropped.acceptanceSpec;
+            const nextSpec = cand.validatedSpec;
+            if (prevSpec?.enforced && !nextSpec?.enforced) return false;
+            if (
+              prevSpec?.designReviewKey &&
+              nextSpec?.designReviewKey?.trim().toUpperCase() !==
+                prevSpec.designReviewKey.trim().toUpperCase()
+            ) {
+              return false;
+            }
+            const prevChecks = prevSpec?.checks ?? [];
+            if (prevChecks.length > 0) {
+              const nextCheckIds = new Set((nextSpec?.checks ?? []).map((c) => c.id));
+              if (prevChecks.some((c) => !nextCheckIds.has(c.id))) return false;
+            }
+            const prevRemIds = prevSpec?.remediationForFindingIds ?? [];
+            if (prevRemIds.length > 0) {
+              const nextRemIds = new Set(nextSpec?.remediationForFindingIds ?? []);
+              if (prevRemIds.some((id) => !nextRemIds.has(id))) return false;
+            }
+            const prevVerIds = prevSpec?.verifiesFindingIds ?? [];
+            if (prevVerIds.length > 0) {
+              const nextVerIds = new Set(nextSpec?.verifiesFindingIds ?? []);
+              if (prevVerIds.some((id) => !nextVerIds.has(id))) return false;
+            }
+            if (
+              dropped.roleId &&
+              !isReadOnlyRole(dropped.roleId) &&
+              cand.roleId &&
+              isReadOnlyRole(cand.roleId)
+            ) {
+              return false;
+            }
+            if (
+              dropped.roleId &&
+              !isReadOnlyRole(dropped.roleId) &&
+              resolveTaskAcceptanceRequirements({ task: dropped }).hasMachineCheckRequirement
+            ) {
+              const candReq = resolveTaskAcceptanceRequirements({
+                task: {
+                  title: cand.title,
+                  objective: cand.objective,
+                  acceptance: cand.acceptance,
+                  ...(nextSpec ? { acceptanceSpec: nextSpec } : {}),
+                  ...(cand.roleId ? { roleId: cand.roleId } : {}),
+                  ...(cand.stepId ? { stepId: cand.stepId } : {}),
+                },
+              });
+              if (!candReq.hasMachineCheckRequirement && (nextSpec?.checks?.length ?? 0) === 0) {
+                return false;
+              }
+            }
+            return true;
+          });
+          if (!coveringReplacement) {
+            throw new DynamicDagError(
+              'PROTECTED_TASK',
+              `cannot_downgrade_acceptance_spec: Replan cannot drop or strip governance constraints from unfinished task '${droppedKey}'.`,
+              { conflictKeys: [droppedKey] },
+            );
+          }
+          if (dropped.attempts > 0) {
+            const cur = inheritedAttemptsByKey.get(coveringReplacement.key) ?? 0;
+            inheritedAttemptsByKey.set(
+              coveringReplacement.key,
+              Math.max(cur, dropped.attempts),
+            );
+          }
+        }
+      }
+      const computeReplannedAttempts = (item: (typeof normalizedNew)[number]): number => {
+        const isEntryReplanned =
+          maxDiscardedAttempts > 0 && !item.dependsOn.some((dep) => newKeySet.has(dep));
+        return Math.max(
+          isEntryReplanned ? maxDiscardedAttempts : 0,
+          inheritedAttemptsByKey.get(item.key) ?? 0,
+        );
+      };
       const candidateTasks: SessionTask[] = [
         ...preserved,
         ...normalizedNew.map((item) => {
-          const isEntryReplanned =
-            maxDiscardedAttempts > 0 && !item.dependsOn.some((dep) => newKeySet.has(dep));
+          const initialAttempts = computeReplannedAttempts(item);
           return {
             id: item.id,
             scopeType: 'work_session' as const,
@@ -4090,6 +4504,7 @@ export class SessionTaskService {
             title: item.title,
             objective: item.objective,
             acceptance: item.acceptance,
+            ...(item.validatedSpec ? { acceptanceSpec: item.validatedSpec } : {}),
             dependsOn: item.dependsOn,
             ...(item.roleId ? { roleId: item.roleId } : {}),
             ...(item.binding ? { binding: item.binding } : {}),
@@ -4099,7 +4514,7 @@ export class SessionTaskService {
             status: 'pending' as const,
             ...(item.note ? { note: item.note.trim() } : {}),
             artifacts: [],
-            attempts: isEntryReplanned ? maxDiscardedAttempts : 0,
+            attempts: initialAttempts,
             createdAt: nowIso,
             updatedAt: nowIso,
           } satisfies SessionTask;
@@ -4114,6 +4529,12 @@ export class SessionTaskService {
         candidateTasks,
         protectedIds: protectedClosure.directlyProtectedIds,
         ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.validateCandidateAcceptanceAndDesignReviewInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
       });
 
       const validatedAuth = this.validatePreCommitAuthorizationInTx(
@@ -4158,8 +4579,7 @@ export class SessionTaskService {
 
       const createdTasks: SessionTask[] = [];
       for (const item of normalizedNew) {
-        const isEntryReplanned =
-          maxDiscardedAttempts > 0 && !item.dependsOn.some((dep) => newKeySet.has(dep));
+        const initialAttempts = computeReplannedAttempts(item);
         createdTasks.push(
           this.store.createSessionTask({
             id: item.id,
@@ -4177,6 +4597,7 @@ export class SessionTaskService {
             title: item.title,
             objective: item.objective,
             acceptance: item.acceptance,
+            ...(item.validatedSpec ? { acceptanceSpec: item.validatedSpec } : {}),
             dependsOn: item.dependsOn,
             ...(item.roleId ? { roleId: item.roleId } : {}),
             ...(item.binding ? { binding: item.binding } : {}),
@@ -4184,7 +4605,7 @@ export class SessionTaskService {
               ? { reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey.trim() }
               : {}),
             ...(item.note ? { note: item.note.trim() } : {}),
-            ...(isEntryReplanned ? { attempts: maxDiscardedAttempts } : {}),
+            ...(initialAttempts > 0 ? { attempts: initialAttempts } : {}),
             status: 'pending',
           }),
         );
@@ -4375,8 +4796,17 @@ export class SessionTaskService {
           key = candidate;
         }
         usedKeys.add(key);
+        const mergedSpec = this.mergeSubtaskAcceptanceSpec(target.acceptanceSpec, sub.acceptanceSpec);
+        if (mergedSpec !== undefined) {
+          const specCheck = validateAcceptanceSpec(mergedSpec);
+          if (!specCheck.ok) {
+            throw new DynamicDagError('INVALID_DAG', `${specCheck.code}: ${specCheck.reason}`, {
+              conflictKeys: [key],
+            });
+          }
+        }
         const id = this.allocateTaskId('work_session', session.id, undefined, usedIds);
-        return { ...sub, id, key, title };
+        return { ...sub, id, key, title, ...(mergedSpec ? { mergedSpec } : {}) };
       });
 
       let dagPlan: ReturnType<typeof computeSplitTaskDependencyUpdates>;
@@ -4411,6 +4841,15 @@ export class SessionTaskService {
       const now = new Date().toISOString();
       const splitNote = `Split into: ${normalizedSubs.map((s) => s.key).join(', ')}`;
       const downstreamMap = new Map(dagPlan.downstreamUpdates.map((u) => [u.taskId, [...u.nextDependsOn]]));
+      const shouldInheritAttemptsOnSplit =
+        target.attempts > 0 &&
+        (Boolean(target.acceptanceSpec?.enforced) ||
+          (target.acceptanceSpec?.checks?.length ?? 0) > 0 ||
+          Boolean(target.acceptanceSpec?.designReviewKey?.trim()) ||
+          (target.acceptanceSpec?.remediationForFindingIds?.length ?? 0) > 0 ||
+          (target.acceptanceSpec?.verifiesFindingIds?.length ?? 0) > 0 ||
+          target.taskKind === 'remediation');
+      const inheritedSubAttempts = shouldInheritAttemptsOnSplit ? target.attempts : 0;
 
       const candidateTasks: SessionTask[] = [
         ...existing.map((t) => {
@@ -4445,6 +4884,7 @@ export class SessionTaskService {
             title: sub.title,
             objective: (sub.objective ?? sub.title).trim(),
             acceptance: (sub.acceptance ?? target.acceptance ?? '').trim(),
+            ...(sub.mergedSpec ? { acceptanceSpec: sub.mergedSpec } : {}),
             dependsOn: [...planEntry.dependsOn],
             ...(effectiveRole ? { roleId: effectiveRole } : {}),
             ...(effectiveBinding ? { binding: effectiveBinding } : {}),
@@ -4454,7 +4894,7 @@ export class SessionTaskService {
             status: 'pending' as const,
             ...(sub.note ? { note: sub.note.trim() } : {}),
             artifacts: [],
-            attempts: 0,
+            attempts: inheritedSubAttempts,
             createdAt: now,
             updatedAt: now,
           } satisfies SessionTask;
@@ -4468,6 +4908,12 @@ export class SessionTaskService {
         candidateTasks,
         protectedIds: protectedClosure.directlyProtectedIds,
         ancestorIds: protectedClosure.ancestorIds,
+      });
+      this.validateCandidateAcceptanceAndDesignReviewInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
       });
 
       const validatedAuth = this.validatePreCommitAuthorizationInTx(
@@ -4509,6 +4955,7 @@ export class SessionTaskService {
             title: sub.title,
             objective: (sub.objective ?? sub.title).trim(),
             acceptance: (sub.acceptance ?? target.acceptance ?? '').trim(),
+            ...(sub.mergedSpec ? { acceptanceSpec: sub.mergedSpec } : {}),
             dependsOn: planEntry.dependsOn,
             ...(sub.roleId ?? target.roleId ? { roleId: (sub.roleId ?? target.roleId)! } : {}),
             ...(sub.binding ?? target.binding
@@ -4518,6 +4965,7 @@ export class SessionTaskService {
               ? { reuseWorkerFromTaskKey: sub.reuseWorkerFromTaskKey.trim() }
               : {}),
             ...(sub.note ? { note: sub.note.trim() } : {}),
+            ...(inheritedSubAttempts > 0 ? { attempts: inheritedSubAttempts } : {}),
             status: 'pending',
           }),
         );
@@ -4637,6 +5085,40 @@ export class SessionTaskService {
         throw new DynamicDagError(
           'PROTECTED_TASK',
           `PROTECTED_TASK: Cannot skip protected task '${task.key ?? task.id}' (status=${task.status}).`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      // P3 D3: Protect governed tasks (enforced acceptanceSpec, machine checks, design review, or active remediation)
+      const isGovernedCheckTask =
+        Boolean(task.acceptanceSpec?.enforced) ||
+        (task.acceptanceSpec?.checks?.length ?? 0) > 0 ||
+        isDesignReviewTask(task);
+      if (isGovernedCheckTask) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `cannot_skip_governed_task: Cannot skip governed task '${task.key ?? task.id}' with required acceptance checks or design review gate.`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      const openSessionFindings = this.store
+        .listReviewFindings(session.id)
+        .filter(
+          (f) =>
+            (f.severity === 'P0' || f.severity === 'P1') &&
+            f.status !== 'verified' &&
+            f.status !== 'waived',
+        );
+      const taskFindingRefs = [
+        ...(task.acceptanceSpec?.remediationForFindingIds ?? []),
+        ...(task.acceptanceSpec?.verifiesFindingIds ?? []),
+      ];
+      if (
+        taskFindingRefs.length > 0 &&
+        taskFindingRefs.some((ref) => openSessionFindings.some((f) => findingMatchesRef(f, ref)))
+      ) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `cannot_skip_governed_task: Cannot skip task '${task.key ?? task.id}' while bound P0/P1 review finding(s) remain unresolved.`,
           { conflictKeys: [task.key ?? task.id] },
         );
       }
@@ -4864,6 +5346,7 @@ export class SessionTaskService {
       readonly roleId?: SpecialistRoleId;
       readonly priority?: number;
       readonly note?: string;
+      readonly acceptanceSpec?: TaskAcceptanceSpec;
       readonly expectedGraphVersion?: string;
       readonly authorizeForRunId?: string;
       readonly approveKeys?: readonly string[];
@@ -4990,6 +5473,17 @@ export class SessionTaskService {
         );
       }
 
+      let validatedProposalSpec: TaskAcceptanceSpec | undefined;
+      if (decision.acceptanceSpec !== undefined) {
+        const specCheck = validateAcceptanceSpec(decision.acceptanceSpec);
+        if (!specCheck.ok) {
+          throw new DynamicDagError('INVALID_DAG', `${specCheck.code}: ${specCheck.reason}`, {
+            conflictKeys: [key],
+          });
+        }
+        validatedProposalSpec = specCheck.spec;
+      }
+
       const downstreamMap = new Map(
         dagPlan.downstreamUpdates.map((u) => [u.taskId, [...u.nextDependsOn]]),
       );
@@ -5004,6 +5498,7 @@ export class SessionTaskService {
             ...(decision.roleId !== undefined ? { roleId: decision.roleId } : {}),
             ...(decision.priority !== undefined ? { priority: decision.priority } : {}),
             ...(decision.note?.trim() ? { note: decision.note.trim() } : {}),
+            ...(validatedProposalSpec ? { acceptanceSpec: validatedProposalSpec } : {}),
           };
         }
         if (downstreamMap.has(t.id)) {
@@ -5020,6 +5515,12 @@ export class SessionTaskService {
         protectedIds: protectedClosure.directlyProtectedIds,
         ancestorIds: protectedClosure.ancestorIds,
         allowedProposalTransitionIds,
+      });
+      this.validateCandidateAcceptanceAndDesignReviewInTx({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
       });
 
       const validatedAuth = this.validatePreCommitAuthorizationInTx(
@@ -5038,6 +5539,7 @@ export class SessionTaskService {
         ...(decision.roleId !== undefined ? { roleId: decision.roleId } : {}),
         ...(decision.priority !== undefined ? { priority: decision.priority } : {}),
         ...(decision.note?.trim() ? { note: decision.note.trim() } : {}),
+        ...(validatedProposalSpec ? { acceptanceSpec: validatedProposalSpec } : {}),
       });
       this.graphMutationCommitHook?.('after_first_write');
 
@@ -5301,12 +5803,23 @@ export class SessionTaskService {
             'INVALID_DAG: Every task requires a non-empty title.',
           );
         }
+        let validatedSpec: TaskAcceptanceSpec | undefined;
+        if (item.acceptanceSpec !== undefined) {
+          const specCheck = validateAcceptanceSpec(item.acceptanceSpec);
+          if (!specCheck.ok) {
+            throw new DynamicDagError('INVALID_DAG', `${specCheck.code}: ${specCheck.reason}`, {
+              conflictKeys: [item.key ?? title],
+            });
+          }
+          validatedSpec = specCheck.spec;
+        }
         return {
           id: this.allocateTaskId('work_session', session.id, undefined, usedIds),
           key: (item.key?.trim() || `T${idx + 1}`).toUpperCase(),
           title,
           objective: (item.objective ?? title).trim(),
           acceptance: (item.acceptance ?? '').trim(),
+          ...(validatedSpec ? { validatedSpec } : {}),
           dependsOn: (item.dependsOn ?? []).map((d) => d.trim().toUpperCase()).filter(Boolean),
           ...(item.roleId ? { roleId: item.roleId } : {}),
           ...(item.binding ? { binding: item.binding } : {}),
@@ -5326,6 +5839,7 @@ export class SessionTaskService {
         title: item.title,
         objective: item.objective,
         acceptance: item.acceptance,
+        ...(item.validatedSpec ? { acceptanceSpec: item.validatedSpec } : {}),
         dependsOn: item.dependsOn,
         ...(item.roleId ? { roleId: item.roleId } : {}),
         ...(item.binding ? { binding: item.binding } : {}),
@@ -5338,6 +5852,12 @@ export class SessionTaskService {
       }));
 
       validateCandidateSessionTaskGraph({
+        scopeType: 'work_session',
+        scopeId: session.id,
+        previousTasks: existing,
+        candidateTasks,
+      });
+      this.validateCandidateAcceptanceAndDesignReviewInTx({
         scopeType: 'work_session',
         scopeId: session.id,
         previousTasks: existing,
@@ -5369,6 +5889,7 @@ export class SessionTaskService {
             title: item.title,
             objective: item.objective,
             acceptance: item.acceptance,
+            ...(item.validatedSpec ? { acceptanceSpec: item.validatedSpec } : {}),
             dependsOn: item.dependsOn,
             ...(item.roleId ? { roleId: item.roleId } : {}),
             ...(item.binding ? { binding: item.binding } : {}),
@@ -6377,6 +6898,18 @@ export class SessionTaskService {
     if (task.acceptance) {
       headerLines.push('', '## Acceptance Criteria', task.acceptance);
     }
+    const mandatoryConstraints = collectMandatoryBriefConstraints({
+      task,
+      allTasks,
+      findings: this.store.listReviewFindings(session.id),
+    });
+    if (mandatoryConstraints.lines.length > 0) {
+      headerLines.push(
+        '',
+        '## Mandatory Design & Review Constraints',
+        ...mandatoryConstraints.lines,
+      );
+    }
     if (task.note?.trim()) {
       headerLines.push('', '## Orchestrator Guidance', task.note.trim());
     }
@@ -6927,6 +7460,25 @@ export class SessionTaskService {
     if (!found) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
 
     const allTasks = this.store.listSessionTasks('work_session', session.id);
+    if (!options.preClaimed) {
+      const gov = evaluateTaskDispatchGovernance({
+        task: found,
+        allTasks,
+        findings: this.store.listReviewFindings(session.id),
+      });
+      if (!gov.runnable) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `${gov.blockCode ?? 'governance_blocked'}: ${gov.reason ?? `Task '${found.key ?? found.id}' is blocked by review governance.`}`,
+          {
+            conflictKeys: [
+              ...(gov.blockingTaskKeys ?? []),
+              ...(gov.blockingFindingIds ?? []),
+            ],
+          },
+        );
+      }
+    }
     const plan = this.store.getSessionPlan(session.id, session.activePlanVersion ?? undefined);
     const effectivePermissionMode = this.workSessions.resolvePermissionMode(
       session.id,
@@ -7226,11 +7778,55 @@ export class SessionTaskService {
 
           this.consecutiveFailuresBySession.set(session.id, 0);
           this.taskFailureEvidenceByTaskId.delete(startedCheck.id);
-          const completed = this.store.updateSessionTask(startedCheck.id, {
-            status: 'done',
+          const snapAfterCheck = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
+          const checkSnapToken = snapAfterCheck.ok
+            ? snapAfterCheck.snapshotDigest
+            : `proof_incomplete:${snapAfterCheck.reasonCode}`;
+          const checkRunRef = `stdchk_${crypto.randomBytes(6).toString('hex')}`;
+          const checkDecision: WorkerOutcomeDecision = {
+            outcome: 'done',
+            hasExternalSideEffect: false,
+          };
+          this.taskOutcomeByTaskId.set(startedCheck.id, checkDecision);
+          const completed = this.store.commitTaskAttemptTerminalInTx({
+            workSessionId: session.id,
+            taskId: startedCheck.id,
+            expectedAttempt: startedCheck.attempts,
+            expectedStatus: 'in_progress',
+            nextStatus: 'done',
             summary,
             artifacts: [],
             finishedAt: new Date().toISOString(),
+            acceptanceResults: [
+              {
+                resultKind: 'standard_check',
+                checkId: effectiveSpec.templateId,
+                runRef: checkRunRef,
+                specVersion: startedCheck.acceptanceSpec?.specVersion ?? 1,
+                workspaceSnapshot: checkSnapToken,
+                status: 'passed',
+                details: {
+                  templateId: effectiveSpec.templateId,
+                  command: checkRes.command,
+                  args: checkRes.args ?? [],
+                  executed: checkRes.executed,
+                  exitCode: checkRes.exitCode,
+                  timedOut: checkRes.timedOut,
+                  durationMs: checkRes.durationMs,
+                  cacheHit: checkRes.cacheHit,
+                  fingerprint: checkRes.fingerprint?.fingerprint,
+                },
+              },
+              {
+                resultKind: 'worker_outcome',
+                checkId: '',
+                runRef: checkRunRef,
+                specVersion: startedCheck.acceptanceSpec?.specVersion ?? 1,
+                workspaceSnapshot: checkSnapToken,
+                status: 'done',
+                details: { hasExternalSideEffect: false },
+              },
+            ],
           });
           if (this.isArtifactHandoffEnabled()) {
             this.taskHandoffEvidenceByTaskId.set(
@@ -7483,16 +8079,6 @@ export class SessionTaskService {
         readonly reason?: string;
       }> = [];
       const seenDeniedKeys = new Set<string>();
-      const buildDeniedDedupeKey = (item: {
-        readonly requestId?: string;
-        readonly toolName?: string;
-        readonly title?: string;
-        readonly commandSummary?: string;
-        readonly reason?: string;
-      }): string =>
-        item.requestId?.trim()
-          ? `req:${item.requestId.trim()}`
-          : `sig:${(item.toolName ?? '').toLowerCase()}|${(item.commandSummary ?? item.title ?? '').toLowerCase()}|${(item.reason ?? '').toLowerCase()}`;
       const recordDeniedPermission = (item: {
         readonly requestId?: string;
         readonly toolName?: string;
@@ -7500,9 +8086,11 @@ export class SessionTaskService {
         readonly commandSummary?: string;
         readonly reason?: string;
       }): void => {
-        const dedupeKey = buildDeniedDedupeKey(item);
-        if (seenDeniedKeys.has(dedupeKey)) return;
-        seenDeniedKeys.add(dedupeKey);
+        const reqKey = item.requestId?.trim() ? `req:${item.requestId.trim()}` : undefined;
+        const sigKey = `sig:${(item.toolName ?? '').toLowerCase()}|${(item.commandSummary ?? item.title ?? '').toLowerCase()}|${(item.reason ?? '').toLowerCase()}`;
+        if ((reqKey && seenDeniedKeys.has(reqKey)) || seenDeniedKeys.has(sigKey)) return;
+        if (reqKey) seenDeniedKeys.add(reqKey);
+        seenDeniedKeys.add(sigKey);
         observedDeniedPermissions.push(item);
       };
       const isTaskReadOnlyForRecovery = Boolean(
@@ -7635,6 +8223,23 @@ export class SessionTaskService {
           }
         }
       };
+
+      const isReviewerExecution =
+        effectiveRoleId === 'reviewer' ||
+        started.roleId === 'reviewer' ||
+        started.stepId?.trim().toLowerCase() === 'review' ||
+        started.acceptanceSpec?.kind === 'review' ||
+        started.acceptanceSpec?.kind === 'design_review';
+      const preReviewWorkspaceRoot =
+        session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+      const preReviewSnapToken = isReviewerExecution
+        ? (() => {
+            const snapBefore = captureWorkspaceSnapshotSync({ cwd: preReviewWorkspaceRoot });
+            return snapBefore.ok
+              ? snapBefore.snapshotDigest
+              : `proof_incomplete:${snapBefore.reasonCode}`;
+          })()
+        : undefined;
 
       const workerOptions: SendMessageOptions = {
         sessionId: started.workerSessionId!,
@@ -7951,16 +8556,33 @@ export class SessionTaskService {
 
       let prematureProgressWarning: string | undefined;
       let prematureContinuationAttempted = false;
+      let verifiedStandardCheckResults: EvaluatedStandardCheckEvidence[] = [];
+      let standardCheckResultRows: Array<{
+        readonly resultKind: TaskAcceptanceResultKind;
+        readonly checkId: string;
+        readonly runRef: string;
+        readonly specVersion: number;
+        readonly workspaceSnapshot: string;
+        readonly status: string;
+        readonly errorKind?: string;
+        readonly details: Readonly<Record<string, unknown>>;
+      }> = [];
+
       const evaluateCurrentOutcome = (): WorkerOutcomeDecision =>
         evaluateWorkerOutcome({
           taskKey: taskKeyOrId,
           taskTitle: started.title,
           taskObjective: started.objective,
           ...(started.acceptance ? { taskAcceptance: started.acceptance } : {}),
+          ...(started.acceptanceSpec ? { acceptanceSpec: started.acceptanceSpec } : {}),
           ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          ...(started.stepId ? { stepId: started.stepId } : {}),
           replyText: finalOutput,
           ...(finalStopReason ? { stopReason: finalStopReason } : {}),
           toolExecutions: observedToolExecutions as readonly WorkerToolExecutionRecord[],
+          ...(verifiedStandardCheckResults.length > 0
+            ? { verifiedStandardCheckResults }
+            : {}),
           deniedPermissions: allDeniedPermissions,
           hasPendingApproval: checkPendingApproval(),
           prematureProgressContinuationAttempted: prematureContinuationAttempted,
@@ -7968,6 +8590,35 @@ export class SessionTaskService {
         });
 
       let outcomeDecision = evaluateCurrentOutcome();
+
+      // P2 A4: When structured acceptanceSpec.checks exist and the worker finished without
+      // fatal failure/waiting/premature progress, execute missing checks via StandardCheckExecutor
+      // while the task is still `in_progress`, verifying pre/post workspace snapshot consistency.
+      if (
+        started.acceptanceSpec?.checks &&
+        started.acceptanceSpec.checks.length > 0 &&
+        (outcomeDecision.outcome === 'done' ||
+          (outcomeDecision.outcome === 'blocked' &&
+            outcomeDecision.errorCategory === 'missing_verification_evidence')) &&
+        !options.signal?.aborted
+      ) {
+        const effectiveWorkspaceRoot =
+          session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+        const ranChecks = await this.executeAcceptanceSpecChecks({
+          session,
+          task: started,
+          workspaceRoot: effectiveWorkspaceRoot,
+          permissionMode: resolved.binding.permissionMode ?? effectivePermissionMode,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+          ...(options.callbacks?.onAskPermission
+            ? { onAskPermission: options.callbacks.onAskPermission }
+            : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        verifiedStandardCheckResults = [...ranChecks.evidence];
+        standardCheckResultRows = [...ranChecks.resultRows];
+        outcomeDecision = evaluateCurrentOutcome();
+      }
       const shouldRunReadOnlyProgressContinuation =
         outcomeDecision.outcome === 'blocked' &&
         outcomeDecision.eligibleForReadOnlyContinuation === true &&
@@ -8030,6 +8681,16 @@ export class SessionTaskService {
         }
       }
 
+      const effectiveWorkspaceRootForSnap =
+        session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+      const terminalSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRootForSnap });
+      const terminalSnapToken = terminalSnap.ok
+        ? terminalSnap.snapshotDigest
+        : `proof_incomplete:${terminalSnap.reasonCode}`;
+      const latestRunForTask = this.store.listRunsBySessionTaskId(started.id, 1)[0];
+      const terminalRunRef =
+        latestRunForTask?.id ?? `run_task_${started.id}_a${started.attempts}`;
+
       if (outcomeDecision.outcome === 'waiting_approval') {
         recordReuseObservationOnce();
         this.taskOutcomeByTaskId.set(started.id, outcomeDecision);
@@ -8055,10 +8716,18 @@ export class SessionTaskService {
         recordReuseObservationOnce();
         this.taskOutcomeByTaskId.set(started.id, outcomeDecision);
         this.taskHandoffEvidenceByTaskId.delete(started.id);
-        throw new WorkerOutcomeFailureError({
-          message:
-            outcomeDecision.reason ??
-            `[${outcomeDecision.errorCategory ?? 'provider_error_envelope'}] Task '${taskKeyOrId}' failed outcome validation.`,
+        const failReason =
+          outcomeDecision.reason ??
+          `[${outcomeDecision.errorCategory ?? 'provider_error_envelope'}] Task '${taskKeyOrId}' failed outcome validation.`;
+        const failPayload = this.buildTerminalPersistencePayload({
+          task: started,
+          decision: outcomeDecision,
+          runRef: terminalRunRef,
+          workspaceSnapshot: terminalSnapToken,
+          standardCheckRows: standardCheckResultRows,
+        });
+        const failErr = new WorkerOutcomeFailureError({
+          message: failReason,
           errorCategory: outcomeDecision.errorCategory ?? 'provider_error_envelope',
           taskKey: taskKeyOrId,
           hasExternalSideEffect: outcomeDecision.hasExternalSideEffect,
@@ -8066,6 +8735,9 @@ export class SessionTaskService {
             ? { sideEffectReason: outcomeDecision.sideEffectReason }
             : {}),
         });
+        (failErr as { __p2PersistencePayload?: typeof failPayload }).__p2PersistencePayload =
+          failPayload;
+        throw failErr;
       }
 
       let summary = extractSummaryFromOutput(finalOutput);
@@ -8137,12 +8809,24 @@ export class SessionTaskService {
                 : {}),
           });
         }
-        const blockedTask = this.store.updateSessionTask(started.id, {
-          status: 'blocked',
+        const blockedPayload = this.buildTerminalPersistencePayload({
+          task: started,
+          decision: outcomeDecision,
+          runRef: terminalRunRef,
+          workspaceSnapshot: terminalSnapToken,
+          standardCheckRows: standardCheckResultRows,
+        });
+        const blockedTask = this.store.commitTaskAttemptTerminalInTx({
+          workSessionId: session.id,
+          taskId: started.id,
+          expectedAttempt: started.attempts,
+          nextStatus: 'blocked',
           summary: summary || clipHeadTail(finalOutput, 240),
           artifacts,
           error: blockReason,
           finishedAt: new Date().toISOString(),
+          acceptanceResults: blockedPayload.acceptanceResults,
+          reviewFindings: blockedPayload.reviewFindings,
         });
         this.finalizeTaskLiveView(started.id, 'error', {
           errorMessage: blockReason,
@@ -8180,11 +8864,31 @@ export class SessionTaskService {
       this.taskFailureEvidenceByTaskId.delete(started.id);
       this.taskOutcomeByTaskId.set(started.id, outcomeDecision);
 
-      const completed = this.store.updateSessionTask(started.id, {
-        status: 'done',
+      const donePayload = this.buildTerminalPersistencePayload({
+        task: started,
+        decision: outcomeDecision,
+        runRef: terminalRunRef,
+        workspaceSnapshot: terminalSnapToken,
+        standardCheckRows: standardCheckResultRows,
+      });
+      const completed = this.store.commitTaskAttemptTerminalInTx({
+        workSessionId: session.id,
+        taskId: started.id,
+        expectedAttempt: started.attempts,
+        nextStatus: 'done',
         summary,
         artifacts,
         finishedAt: new Date().toISOString(),
+        acceptanceResults: donePayload.acceptanceResults,
+        reviewFindings: donePayload.reviewFindings,
+      });
+      this.syncReviewFindingsAfterTaskDone({
+        session,
+        completedTask: completed,
+        decision: outcomeDecision,
+        runRef: terminalRunRef,
+        workspaceSnapshot: terminalSnapToken,
+        ...(preReviewSnapToken ? { preReviewSnapToken } : {}),
       });
       if (this.isArtifactHandoffEnabled()) {
         const effectiveWorkspaceRoot =
@@ -8305,10 +9009,50 @@ export class SessionTaskService {
       this.taskHandoffEvidenceByTaskId.delete(started.id);
       let failedTask = this.store.getSessionTaskById(started.id) ?? started;
       if (isCurrentAttemptOwner() && failedTask.status !== 'failed') {
-        failedTask = this.store.updateSessionTask(started.id, {
-          status: 'failed',
+        const attachedPayload = (
+          err as {
+            readonly __p2PersistencePayload?: ReturnType<
+              SessionTaskService['buildTerminalPersistencePayload']
+            >;
+          }
+        )?.__p2PersistencePayload;
+        const failSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
+        const failSnapToken = failSnap.ok
+          ? failSnap.snapshotDigest
+          : `proof_incomplete:${failSnap.reasonCode}`;
+        const latestFailRun = this.store.listRunsBySessionTaskId(started.id, 1)[0];
+        const fallbackResults = [
+          {
+            resultKind: 'worker_outcome' as const,
+            checkId: '',
+            runRef: latestFailRun?.id ?? `run_task_${started.id}_a${started.attempts}`,
+            specVersion: started.acceptanceSpec?.specVersion ?? 1,
+            workspaceSnapshot: failSnapToken,
+            status: 'failed',
+            ...(err instanceof WorkerOutcomeFailureError
+              ? { errorKind: err.errorCategory }
+              : { errorKind: 'runtime_error' }),
+            details: {
+              ...(err instanceof WorkerOutcomeFailureError
+                ? {
+                    errorCategory: err.errorCategory,
+                    hasExternalSideEffect: err.hasExternalSideEffect,
+                    ...(err.sideEffectReason ? { sideEffectReason: err.sideEffectReason } : {}),
+                  }
+                : { hasExternalSideEffect: enrichedFailure.hasExternalSideEffect }),
+              reason: message,
+            },
+          },
+        ];
+        failedTask = this.store.commitTaskAttemptTerminalInTx({
+          workSessionId: session.id,
+          taskId: started.id,
+          expectedAttempt: started.attempts,
+          nextStatus: 'failed',
           error: message,
           finishedAt: new Date().toISOString(),
+          acceptanceResults: attachedPayload?.acceptanceResults ?? fallbackResults,
+          reviewFindings: attachedPayload?.reviewFindings ?? [],
         });
         this.finalizeTaskLiveView(started.id, 'error', { errorMessage: message });
         this.emit({
@@ -8681,9 +9425,7 @@ export class SessionTaskService {
         targets.push(found);
       }
     } else {
-      const runnable = getRunnableSessionTasks(nonProposalKeyed).filter(
-        (t) => !isSessionTaskBlockedByFailure(t, nonProposalKeyed),
-      );
+      const runnable = this.getGovernanceRunnableTasks(session.id, nonProposalKeyed);
       // In next_wave, keep legacy slice(0, concurrency) unless caller explicitly opts into dynamicBackfill=true.
       targets =
         options.dynamicBackfill === true && dynamicBackfillActive
@@ -8716,7 +9458,7 @@ export class SessionTaskService {
       let effectiveRoleId: SpecialistRoleId | undefined = fresh.roleId;
       let agentRef: string | undefined;
       let bindingLabel: string | undefined;
-      let outcomeDecision: WorkerOutcomeDecision | undefined = this.taskOutcomeByTaskId.get(fresh.id);
+      let outcomeDecision: WorkerOutcomeDecision | undefined = this.getTaskOutcomeDecision(fresh.id);
       let exhausted = false;
       if (res.status === 'fulfilled') {
         rawOutput = res.value.rawOutput?.trim();
@@ -8983,9 +9725,7 @@ export class SessionTaskService {
           const freshKeyed = freshAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
           const freshById = new Map(freshAll.map((t) => [t.id, t]));
           const readyIdSet = new Set(
-            getRunnableSessionTasks(freshKeyed)
-              .filter((t) => !isSessionTaskBlockedByFailure(t, freshKeyed))
-              .map((t) => t.id),
+            this.getGovernanceRunnableTasks(session.id, freshKeyed).map((t) => t.id),
           );
 
           while (activeComputeCount < concurrency && !shouldStopBackfill()) {
@@ -9040,9 +9780,7 @@ export class SessionTaskService {
     const latestKeyed = latestAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
     const nextRunnableKeys = sessionPaused
       ? []
-      : getRunnableSessionTasks(latestKeyed)
-          .filter((t) => !isSessionTaskBlockedByFailure(t, latestKeyed))
-          .map((t) => t.key!);
+      : this.getGovernanceRunnableTasks(session.id, latestKeyed).map((t) => t.key!);
     const blockedKeys = latestKeyed
       .filter(
         (t) =>
@@ -9261,10 +9999,8 @@ export class SessionTaskService {
         candidates.push(found);
       }
     } else {
-      const runnable = getRunnableSessionTasks(nonProposalKeyed).filter(
-        (t) =>
-          !isSessionTaskBlockedByFailure(t, nonProposalKeyed) &&
-          !this.dispatchManager.isTaskRunning(t.id),
+      const runnable = this.getGovernanceRunnableTasks(session.id, nonProposalKeyed).filter(
+        (t) => !this.dispatchManager.isTaskRunning(t.id),
       );
       if (
         options.mode === 'all' ||
@@ -9298,12 +10034,9 @@ export class SessionTaskService {
 
     const targetTaskIds = targets.map((t) => t.id);
     const targetKeys = targets.map((t) => t.key ?? t.id);
-    const nextRunnableKeys = getRunnableSessionTasks(nonProposalKeyed)
+    const nextRunnableKeys = this.getGovernanceRunnableTasks(session.id, nonProposalKeyed)
       .filter(
-        (t) =>
-          !isSessionTaskBlockedByFailure(t, nonProposalKeyed) &&
-          !this.dispatchManager.isTaskRunning(t.id) &&
-          !seenTargetIds.has(t.id),
+        (t) => !this.dispatchManager.isTaskRunning(t.id) && !seenTargetIds.has(t.id),
       )
       .map((t) => t.key!);
 
@@ -9595,6 +10328,7 @@ export class SessionTaskService {
       inspectState: () => {
         const liveWs = this.store.getWorkSessionById(session.id);
         const freshTasks = this.store.listSessionTasks('work_session', session.id);
+        const freshFindings = this.store.listReviewFindings(session.id);
         const leaseValid = this.isWorkSessionLeaseValidForThisInstance(session.id);
         const status = liveWs?.status ?? 'cancelled';
         const pauseReason =
@@ -9605,6 +10339,17 @@ export class SessionTaskService {
           allTasks: freshTasks,
           graphVersion: computeSessionTaskGraphVersion(freshTasks),
           ...(pauseReason ? { pauseReason } : {}),
+          isTaskGovernanceRunnable: (candidate, all) => {
+            const gov = evaluateTaskDispatchGovernance({
+              task: candidate,
+              allTasks: all,
+              findings: freshFindings,
+            });
+            return {
+              runnable: gov.runnable,
+              ...(gov.reason ? { reason: gov.reason } : {}),
+            };
+          },
         };
       },
       classifyTask: (task) => classifyTaskForDynamicBackfill(task),
@@ -9642,6 +10387,18 @@ export class SessionTaskService {
             isSessionTaskBlockedByFailure(freshTask, freshKeyed)
           ) {
             return { claimed: false, reason: 'not_ready' };
+          }
+          const claimGov = evaluateTaskDispatchGovernance({
+            task: freshTask,
+            allTasks: freshAll,
+            findings: this.store.listReviewFindings(session.id),
+          });
+          if (!claimGov.runnable) {
+            return {
+              claimed: false,
+              reason: 'not_ready',
+              ...(claimGov.reason ? { detail: claimGov.reason } : {}),
+            };
           }
 
           // Re-verify tighten-only permission policy against live WorkSession before claiming
@@ -9850,9 +10607,7 @@ export class SessionTaskService {
           .map((t) => t.key!);
         const nextRunnableKeys = sessionPaused
           ? []
-          : getRunnableSessionTasks(latestKeyed)
-              .filter((t) => !isSessionTaskBlockedByFailure(t, latestKeyed))
-              .map((t) => t.key!);
+          : this.getGovernanceRunnableTasks(session.id, latestKeyed).map((t) => t.key!);
         const remainingTasks: TaskWaveRemainingTaskSummary[] = latestKeyed
           .filter(
             (t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled',
@@ -10025,12 +10780,8 @@ export class SessionTaskService {
 
         const nextRunnableKeys = sessionPaused
           ? []
-          : getRunnableSessionTasks(latestKeyed)
-              .filter(
-                (t) =>
-                  !isSessionTaskBlockedByFailure(t, latestKeyed) &&
-                  !this.dispatchManager.isTaskRunning(t.id),
-              )
+          : this.getGovernanceRunnableTasks(session.id, latestKeyed)
+              .filter((t) => !this.dispatchManager.isTaskRunning(t.id))
               .map((t) => t.key!);
 
         return {
@@ -10162,7 +10913,7 @@ export class SessionTaskService {
     let hasPermissionDenial = false;
     for (const key of settledKeys) {
       const taskRow = byKey.get(key);
-      const outcomeMeta = taskRow ? this.taskOutcomeByTaskId.get(taskRow.id) : undefined;
+      const outcomeMeta = taskRow ? this.getTaskOutcomeDecision(taskRow.id) : undefined;
       if (outcomeMeta?.errorCategory === 'permission_denied') {
         hasPermissionDenial = true;
       }
@@ -10399,7 +11150,7 @@ export class SessionTaskService {
 
     for (const task of keyedTasks) {
       const key = task.key!;
-      const outcomeMeta = this.taskOutcomeByTaskId.get(task.id);
+      const outcomeMeta = this.getTaskOutcomeDecision(task.id);
       if (outcomeMeta?.errorCategory === 'permission_denied') {
         hasPermissionDenial = true;
       }
@@ -10502,12 +11253,8 @@ export class SessionTaskService {
     const nextRunnableKeys =
       sessionPaused || staleInProgressKeys.length > 0 || waitingApprovalTasks.length > 0
         ? []
-        : getRunnableSessionTasks(keyedTasks)
-            .filter(
-              (t) =>
-                !isSessionTaskBlockedByFailure(t, keyedTasks) &&
-                !activeManagerIds.has(t.id),
-            )
+        : this.getGovernanceRunnableTasks(session.id, keyedTasks)
+            .filter((t) => !activeManagerIds.has(t.id))
             .map((t) => t.key!);
 
     const nextAction = sessionPaused
@@ -10746,9 +11493,7 @@ export class SessionTaskService {
         const current = this.store
           .listSessionTasks('work_session', currentSession.id)
           .filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
-        const runnable = getRunnableSessionTasks(current).filter(
-          (t) => !isSessionTaskBlockedByFailure(t, current),
-        );
+        const runnable = this.getGovernanceRunnableTasks(currentSession.id, current);
         if (runnable.length === 0) break;
 
         const batch = runnable.slice(0, concurrency);
@@ -10993,7 +11738,7 @@ export class SessionTaskService {
       let effectiveRoleId: SpecialistRoleId | undefined = fresh.roleId;
       let agentRef: string | undefined;
       let bindingLabel: string | undefined;
-      let outcomeDecision: WorkerOutcomeDecision | undefined = this.taskOutcomeByTaskId.get(fresh.id);
+      let outcomeDecision: WorkerOutcomeDecision | undefined = this.getTaskOutcomeDecision(fresh.id);
       let exhausted = false;
 
       if (outcome.kind === 'done' || outcome.kind === 'blocked') {
@@ -11082,12 +11827,8 @@ export class SessionTaskService {
     const latestKeyed = latestAll.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
     const nextRunnableKeys = sessionPaused
       ? []
-      : getRunnableSessionTasks(latestKeyed)
-          .filter(
-            (t) =>
-              !isSessionTaskBlockedByFailure(t, latestKeyed) &&
-              !this.dispatchManager.isTaskRunning(t.id),
-          )
+      : this.getGovernanceRunnableTasks(session.id, latestKeyed)
+          .filter((t) => !this.dispatchManager.isTaskRunning(t.id))
           .map((t) => t.key!);
     const blockedKeys = latestKeyed
       .filter(
@@ -11227,13 +11968,8 @@ export class SessionTaskService {
       const nextRunnableKeys =
         session.status === 'paused'
           ? []
-          : getRunnableSessionTasks(nonProposalKeyed)
-              .filter(
-                (t) =>
-                  t.id !== excludeTaskId &&
-                  !isSessionTaskBlockedByFailure(t, nonProposalKeyed) &&
-                  !this.dispatchManager.isTaskRunning(t.id),
-              )
+          : this.getGovernanceRunnableTasks(session.id, nonProposalKeyed)
+              .filter((t) => t.id !== excludeTaskId && !this.dispatchManager.isTaskRunning(t.id))
               .map((t) => t.key!);
       return { alreadyRunningKeys, remainingCount, nextRunnableKeys };
     };
@@ -11565,6 +12301,8 @@ export class SessionTaskService {
       readonly enforceRetryLimit?: boolean;
       readonly relatedFiles?: readonly string[];
       readonly allowSideEffectReplay?: boolean;
+      /** P2 A4: re-run ONLY structured acceptanceSpec.checks without re-running the fixer LLM/writes. */
+      readonly checksOnly?: boolean;
       readonly signal?: AbortSignal;
       readonly callbacks?: TaskRunCallbacks;
     },
@@ -11574,6 +12312,13 @@ export class SessionTaskService {
     readonly standardCheckResult?: StandardCheckExecutionResult;
     readonly partialRerunResult?: PartialRerunExecutionResult;
   }> {
+    if (options?.checksOnly) {
+      return this.verifyTaskChecksOnly(sessionRef, taskRef, {
+        ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.callbacks ? { callbacks: options.callbacks } : {}),
+      });
+    }
     const session = this.workSessions.getWorkSession(sessionRef);
     const activeContinuousRunId = this.dispatchManager.getActiveContinuousRunId(session.id);
     if (activeContinuousRunId) {
@@ -11713,6 +12458,450 @@ export class SessionTaskService {
     return res;
   }
 
+  /**
+   * P2 A4 check-only recovery entrypoint: executes ONLY the task's structured `acceptanceSpec.checks`
+   * via `StandardCheckExecutor` (ZERO LLM / fixer write calls), verifies pre/post workspace snapshot
+   * consistency, and atomically commits the resulting evidence & terminal task state in SQLite.
+   */
+  async verifyTaskChecksOnly(
+    sessionRef: string,
+    taskRef: string,
+    options?: {
+      readonly permissionMode?: PermissionMode;
+      readonly signal?: AbortSignal;
+      readonly callbacks?: TaskRunCallbacks;
+    },
+  ): Promise<{
+    readonly task: SessionTask;
+    readonly warnings: readonly string[];
+    readonly outcomeDecision: WorkerOutcomeDecision;
+  }> {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const task = this.resolveScopedTask('work_session', session.id, taskRef);
+    if (!task) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
+    const checks = task.acceptanceSpec?.checks ?? [];
+    if (checks.length === 0) {
+      throw new Error(
+        `missing_check_spec: Task '${task.key ?? task.id}' has no structured acceptanceSpec.checks to run in checksOnly recovery mode.`,
+      );
+    }
+
+    const effectiveWorkspaceRoot =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const effectivePermissionMode = this.workSessions.resolvePermissionMode(
+      session.id,
+      options?.permissionMode,
+    );
+    const started = this.store.updateSessionTask(task.id, {
+      status: 'in_progress',
+      attempts: task.attempts + 1,
+      error: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    });
+    this.emitTasksChanged('work_session', session.id);
+
+    const ran = await this.executeAcceptanceSpecChecks({
+      session,
+      task: started,
+      workspaceRoot: effectiveWorkspaceRoot,
+      permissionMode: effectivePermissionMode,
+      ...(started.roleId ? { effectiveRoleId: started.roleId } : {}),
+      ...(options?.callbacks?.onAskPermission
+        ? { onAskPermission: options.callbacks.onAskPermission }
+        : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+
+    const decision = evaluateWorkerOutcome({
+      taskKey: started.key ?? started.id,
+      taskTitle: started.title,
+      taskObjective: started.objective,
+      ...(started.acceptance ? { taskAcceptance: started.acceptance } : {}),
+      ...(started.acceptanceSpec ? { acceptanceSpec: started.acceptanceSpec } : {}),
+      ...(started.roleId ? { roleId: started.roleId } : {}),
+      ...(started.stepId ? { stepId: started.stepId } : {}),
+      replyText: started.summary ?? 'Check-only verification recovery.',
+      stopReason: 'completed',
+      verifiedStandardCheckResults: ran.evidence,
+    });
+
+    const snapAfter = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
+    const snapToken = snapAfter.ok
+      ? snapAfter.snapshotDigest
+      : `proof_incomplete:${snapAfter.reasonCode}`;
+    const runRef = `chkonly_${crypto.randomBytes(6).toString('hex')}`;
+    const payload = this.buildTerminalPersistencePayload({
+      task: started,
+      decision,
+      runRef,
+      workspaceSnapshot: snapToken,
+      standardCheckRows: ran.resultRows,
+    });
+
+    const nextStatus: SessionTaskStatus =
+      decision.outcome === 'done'
+        ? 'done'
+        : decision.outcome === 'failed'
+          ? 'failed'
+          : 'blocked';
+    const nextSummary =
+      nextStatus === 'done'
+        ? `${started.summary ? `${started.summary}\n` : ''}[checks-only] Verified ${checks.length}/${checks.length} acceptance checks cleanly.`
+        : started.summary ?? null;
+
+    this.taskOutcomeByTaskId.set(started.id, decision);
+    const committed = this.store.commitTaskAttemptTerminalInTx({
+      workSessionId: session.id,
+      taskId: started.id,
+      expectedAttempt: started.attempts,
+      expectedStatus: 'in_progress',
+      nextStatus,
+      summary: nextSummary,
+      artifacts: started.artifacts,
+      error: nextStatus === 'done' ? null : (decision.reason ?? 'Check-only verification did not pass.'),
+      finishedAt: new Date().toISOString(),
+      acceptanceResults: payload.acceptanceResults,
+      reviewFindings: payload.reviewFindings,
+    });
+    this.emitTasksChanged('work_session', session.id);
+    if (committed.status === 'done') {
+      this.syncReviewFindingsAfterTaskDone({
+        session,
+        completedTask: committed,
+        decision,
+        runRef,
+        workspaceSnapshot: snapToken,
+      });
+      this.reconcileSessionAfterRetrySuccess(session.id, committed);
+    }
+    return {
+      task: committed,
+      warnings: [],
+      outcomeDecision: decision,
+    };
+  }
+
+  private async executeAcceptanceSpecChecks(params: {
+    readonly session: WorkSession;
+    readonly task: SessionTask;
+    readonly workspaceRoot: string;
+    readonly permissionMode: PermissionMode;
+    readonly effectiveRoleId?: SpecialistRoleId;
+    readonly onAskPermission?: InteractivePermissionPrompt;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly evidence: EvaluatedStandardCheckEvidence[];
+    readonly resultRows: Array<{
+      readonly resultKind: TaskAcceptanceResultKind;
+      readonly checkId: string;
+      readonly runRef: string;
+      readonly specVersion: number;
+      readonly workspaceSnapshot: string;
+      readonly status: string;
+      readonly errorKind?: string;
+      readonly details: Readonly<Record<string, unknown>>;
+    }>;
+  }> {
+    const checks = params.task.acceptanceSpec?.checks ?? [];
+    const specVersion = params.task.acceptanceSpec?.specVersion ?? 1;
+    const evidence: EvaluatedStandardCheckEvidence[] = [];
+    const resultRows: Array<{
+      readonly resultKind: TaskAcceptanceResultKind;
+      readonly checkId: string;
+      readonly runRef: string;
+      readonly specVersion: number;
+      readonly workspaceSnapshot: string;
+      readonly status: string;
+      readonly errorKind?: string;
+      readonly details: Readonly<Record<string, unknown>>;
+    }> = [];
+
+    const latestAnyResult = this.store.getLatestTaskAcceptanceResult(params.task.id);
+    const isPostResetAttemptWindow =
+      latestAnyResult !== undefined &&
+      (latestAnyResult.attempt > params.task.attempts ||
+        (latestAnyResult.attempt === params.task.attempts &&
+          latestAnyResult.resultKind !== 'standard_check'));
+    const existingSameAttempt = isPostResetAttemptWindow
+      ? []
+      : this.store.listTaskAcceptanceResults({
+          taskId: params.task.id,
+          attempt: params.task.attempts,
+          resultKind: 'standard_check',
+        });
+    const existingByCheckId = new Map(existingSameAttempt.map((r) => [r.checkId, r]));
+
+    for (const chk of checks) {
+      const snapBefore = captureWorkspaceSnapshotSync({ cwd: params.workspaceRoot });
+      const snapBeforeToken = snapBefore.ok
+        ? snapBefore.snapshotDigest
+        : `proof_incomplete:${snapBefore.reasonCode}`;
+
+      // Reuse already-valid same-attempt same-snapshot check result without re-running
+      const prev = existingByCheckId.get(chk.id);
+      if (
+        prev &&
+        prev.status === 'passed' &&
+        prev.workspaceSnapshot === snapBeforeToken &&
+        snapBefore.ok &&
+        !chk.forceFullVerify &&
+        !chk.isFinalVerification
+      ) {
+        evidence.push({
+          checkId: chk.id,
+          templateId: chk.templateId,
+          status: 'passed',
+          executed: true,
+          exitCode: 0,
+          timedOut: false,
+          snapshotMatch: true,
+          taskIdMatch: true,
+        });
+        continue;
+      }
+
+      const runRef = `stdchk_${crypto.randomBytes(6).toString('hex')}`;
+      const execSpec: StandardCheckSpec = {
+        templateId: chk.templateId,
+        ...(chk.args ? { args: chk.args } : {}),
+        ...(chk.relativeCwd ? { relativeCwd: chk.relativeCwd } : {}),
+        ...(chk.inputFiles ? { inputFiles: chk.inputFiles } : {}),
+        ...(chk.timeoutMs !== undefined ? { timeoutMs: chk.timeoutMs } : {}),
+        ...(chk.maxOutputBytes !== undefined ? { maxOutputBytes: chk.maxOutputBytes } : {}),
+        // Always execute freshly for a task's own acceptance check (never reuse a foreign task's session cache hit!)
+        forceFullVerify: true,
+        ...(chk.isFinalVerification ? { isFinalVerification: true } : {}),
+      };
+
+      const res = await this.standardCheckExecutor.execute(execSpec, {
+        workSessionId: params.session.id,
+        domainId: params.session.domainId,
+        workspaceRoot: params.workspaceRoot,
+        permissionMode: params.permissionMode,
+        ...(params.effectiveRoleId ? { effectiveRoleId: params.effectiveRoleId } : {}),
+        isWorkspaceReadOnly: isWorkSessionWriteGatedForStore(this.store, params.session.id),
+        ...(this.turnDangerGrants ? { turnDangerGrants: this.turnDangerGrants } : {}),
+        ...(params.onAskPermission ? { onAskPermission: params.onAskPermission } : {}),
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+
+      const snapAfter = captureWorkspaceSnapshotSync({ cwd: params.workspaceRoot });
+      const snapAfterToken = snapAfter.ok
+        ? snapAfter.snapshotDigest
+        : `proof_incomplete:${snapAfter.reasonCode}`;
+      const snapshotMatch =
+        snapBefore.ok &&
+        snapAfter.ok &&
+        snapBeforeToken === snapAfterToken &&
+        !res.changedDuringRun;
+
+      const effectiveStatus =
+        res.status === 'passed' && !snapshotMatch ? 'unknown' : res.status;
+      const effectiveReason =
+        res.status === 'passed' && !snapshotMatch
+          ? 'Workspace snapshot changed during acceptance check execution.'
+          : res.reason;
+
+      evidence.push({
+        checkId: chk.id,
+        templateId: chk.templateId,
+        status: effectiveStatus,
+        executed: res.executed,
+        exitCode: res.exitCode,
+        timedOut: res.timedOut,
+        snapshotMatch,
+        taskIdMatch: true,
+        ...(effectiveReason ? { reason: effectiveReason } : {}),
+      });
+
+      resultRows.push({
+        resultKind: 'standard_check',
+        checkId: chk.id,
+        runRef,
+        specVersion,
+        workspaceSnapshot: snapAfterToken,
+        status: effectiveStatus,
+        ...(effectiveStatus !== 'passed'
+          ? {
+              errorKind:
+                res.timedOut
+                  ? 'check_timeout'
+                  : !snapshotMatch
+                    ? 'snapshot_mismatch'
+                    : res.status === 'denied'
+                      ? 'permission_denied'
+                      : res.status === 'disabled'
+                        ? 'standard_check_disabled'
+                        : 'acceptance_check_failed',
+            }
+          : {}),
+        details: {
+          templateId: chk.templateId,
+          command: res.command,
+          args: res.args ?? [],
+          executed: res.executed,
+          exitCode: res.exitCode,
+          timedOut: res.timedOut,
+          durationMs: res.durationMs,
+          snapshotBefore: snapBeforeToken,
+          snapshotAfter: snapAfterToken,
+          snapshotMatch,
+          ...(effectiveReason ? { reason: effectiveReason } : {}),
+        },
+      });
+    }
+
+    return { evidence, resultRows };
+  }
+
+  private buildTerminalPersistencePayload(params: {
+    readonly task: SessionTask;
+    readonly decision: WorkerOutcomeDecision;
+    readonly runRef: string;
+    readonly workspaceSnapshot: string;
+    readonly standardCheckRows: readonly {
+      readonly resultKind: TaskAcceptanceResultKind;
+      readonly checkId: string;
+      readonly runRef: string;
+      readonly specVersion: number;
+      readonly workspaceSnapshot: string;
+      readonly status: string;
+      readonly errorKind?: string;
+      readonly details: Readonly<Record<string, unknown>>;
+    }[];
+  }): {
+    readonly acceptanceResults: Array<{
+      readonly resultKind: TaskAcceptanceResultKind;
+      readonly checkId?: string;
+      readonly runRef?: string;
+      readonly specVersion?: number;
+      readonly workspaceSnapshot?: string;
+      readonly status: string;
+      readonly verdict?: 'PASS' | 'FAIL' | 'WARN';
+      readonly errorKind?: string;
+      readonly details?: Readonly<Record<string, unknown>>;
+    }>;
+    readonly reviewFindings: Array<{
+      readonly findingId: string;
+      readonly localId: string;
+      readonly severity: 'P0' | 'P1' | 'P2';
+      readonly status?: 'open';
+      readonly summary: string;
+      readonly targetKeys?: readonly string[];
+      readonly caseIds?: readonly string[];
+      readonly evidenceRef?: string;
+    }>;
+  } {
+    const { task, decision, runRef, workspaceSnapshot, standardCheckRows } = params;
+    const specVersion = task.acceptanceSpec?.specVersion ?? 1;
+    const acceptanceResults: Array<{
+      readonly resultKind: TaskAcceptanceResultKind;
+      readonly checkId?: string;
+      readonly runRef?: string;
+      readonly specVersion?: number;
+      readonly workspaceSnapshot?: string;
+      readonly status: string;
+      readonly verdict?: 'PASS' | 'FAIL' | 'WARN';
+      readonly errorKind?: string;
+      readonly details?: Readonly<Record<string, unknown>>;
+    }> = [...standardCheckRows];
+
+    acceptanceResults.push({
+      resultKind: 'worker_outcome',
+      checkId: '',
+      runRef,
+      specVersion,
+      workspaceSnapshot,
+      status: decision.outcome,
+      ...(decision.reviewVerdict ? { verdict: decision.reviewVerdict } : {}),
+      ...(decision.errorCategory ? { errorKind: decision.errorCategory } : {}),
+      details: {
+        ...(decision.errorCategory ? { errorCategory: decision.errorCategory } : {}),
+        ...(decision.reason ? { reason: decision.reason } : {}),
+        ...(decision.missingItems && decision.missingItems.length > 0
+          ? { missingItems: decision.missingItems }
+          : {}),
+        hasExternalSideEffect: decision.hasExternalSideEffect,
+        ...(decision.sideEffectReason ? { sideEffectReason: decision.sideEffectReason } : {}),
+        ...(decision.blockingFindings && decision.blockingFindings.length > 0
+          ? { blockingFindings: decision.blockingFindings }
+          : {}),
+      },
+    });
+
+    const isReviewer =
+      task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review';
+    const reviewFindings: Array<{
+      readonly findingId: string;
+      readonly localId: string;
+      readonly severity: 'P0' | 'P1' | 'P2';
+      readonly status?: 'open';
+      readonly summary: string;
+      readonly targetKeys?: readonly string[];
+      readonly caseIds?: readonly string[];
+      readonly evidenceRef?: string;
+    }> = [];
+
+    if (
+      isReviewer ||
+      decision.reviewVerdict !== undefined ||
+      (decision.blockingFindings && decision.blockingFindings.length > 0)
+    ) {
+      acceptanceResults.push({
+        resultKind: 'review_verdict',
+        checkId: '',
+        runRef,
+        specVersion,
+        workspaceSnapshot,
+        status: decision.outcome,
+        ...(decision.reviewVerdict ? { verdict: decision.reviewVerdict } : {}),
+        details: {
+          ...(decision.verdictConflict ? { verdictConflict: true } : {}),
+          blockingFindings: decision.blockingFindings ?? [],
+          findingCount: decision.structuredFindings?.length ?? decision.blockingFindings?.length ?? 0,
+        },
+      });
+
+      const structured = (decision.structuredFindings ?? []).slice(
+        0,
+        MAX_REVIEW_FINDINGS_PER_REVIEW,
+      );
+      if (structured.length > 0) {
+        for (const f of structured) {
+          reviewFindings.push({
+            findingId: `${task.id}:${task.attempts}:${f.localId}`,
+            localId: f.localId,
+            severity: f.severity,
+            status: 'open',
+            summary: f.summary,
+            ...(f.targetKeys && f.targetKeys.length > 0 ? { targetKeys: f.targetKeys } : {}),
+            ...(f.caseIds && f.caseIds.length > 0 ? { caseIds: f.caseIds } : {}),
+            ...(f.evidenceRef ? { evidenceRef: f.evidenceRef } : {}),
+          });
+        }
+      } else {
+        const fallbackList = (decision.blockingFindings ?? []).slice(
+          0,
+          MAX_REVIEW_FINDINGS_PER_REVIEW,
+        );
+        for (let i = 0; i < fallbackList.length; i += 1) {
+          const summary = fallbackList[i]!;
+          const localId = `F-${i + 1}`;
+          reviewFindings.push({
+            findingId: `${task.id}:${task.attempts}:${localId}`,
+            localId,
+            severity: /\bP0\b|BLOCKER|CRITICAL/iu.test(summary) ? 'P0' : 'P1',
+            status: 'open',
+            summary,
+          });
+        }
+      }
+    }
+
+    return { acceptanceResults, reviewFindings };
+  }
+
   async chatWithTaskWorker(
     sessionRef: string,
     taskRef: string,
@@ -11810,6 +12999,493 @@ export class SessionTaskService {
     }
   }
 
+  private getGovernanceRunnableTasks(
+    workSessionId: string,
+    tasks: readonly SessionTask[],
+  ): SessionTask[] {
+    const dagRunnable = getRunnableSessionTasks(tasks).filter(
+      (t) => !isSessionTaskBlockedByFailure(t, tasks),
+    );
+    if (dagRunnable.length === 0) return [];
+    const findings = this.store.listReviewFindings(workSessionId);
+    const allSessionTasks = this.store.listSessionTasks('work_session', workSessionId);
+    return dagRunnable.filter(
+      (t) =>
+        evaluateTaskDispatchGovernance({
+          task: t,
+          allTasks: allSessionTasks.length >= tasks.length ? allSessionTasks : tasks,
+          findings,
+        }).runnable,
+    );
+  }
+
+  private hasTaskGovernanceConstraints(
+    task: SessionTask,
+    reviewFindings?: readonly ReviewFindingRecord[],
+  ): boolean {
+    const spec = task.acceptanceSpec;
+    if (
+      isDesignReviewTask(task) ||
+      Boolean(spec?.enforced) ||
+      (spec?.checks?.length ?? 0) > 0 ||
+      Boolean(spec?.designReviewKey?.trim()) ||
+      (spec?.remediationForFindingIds?.length ?? 0) > 0 ||
+      (spec?.verifiesFindingIds?.length ?? 0) > 0
+    ) {
+      return true;
+    }
+    if (
+      task.roleId &&
+      !isReadOnlyRole(task.roleId) &&
+      resolveTaskAcceptanceRequirements({ task }).hasMachineCheckRequirement
+    ) {
+      return true;
+    }
+    if (reviewFindings && reviewFindings.length > 0) {
+      const hasOpenFindingLink = reviewFindings.some(
+        (f) =>
+          f.status !== 'verified' &&
+          f.status !== 'waived' &&
+          (f.sourceTaskId === task.id ||
+            f.remediationTaskId === task.id ||
+            f.reviewTaskId === task.id),
+      );
+      if (hasOpenFindingLink) return true;
+    }
+    return false;
+  }
+
+  private assertNoAcceptanceDowngradeInTx(
+    existing: SessionTask,
+    nextSpec: TaskAcceptanceSpec | undefined,
+    nextRoleId: SpecialistRoleId | undefined,
+    options?: {
+      readonly explicitSpecCleared?: boolean;
+      readonly nextTitle?: string;
+      readonly nextAcceptance?: string;
+    },
+  ): void {
+    const prevSpec = existing.acceptanceSpec;
+    const prevEnforced = Boolean(prevSpec?.enforced);
+    const prevChecks = prevSpec?.checks ?? [];
+    const prevIsDesignReview = isDesignReviewTask(existing);
+    const prevRemIds = prevSpec?.remediationForFindingIds ?? [];
+    const prevVerIds = prevSpec?.verifiesFindingIds ?? [];
+    const prevHasTextMachineCheck = Boolean(
+      existing.roleId &&
+        !isReadOnlyRole(existing.roleId) &&
+        resolveTaskAcceptanceRequirements({ task: existing }).hasMachineCheckRequirement,
+    );
+    const hadGovernance =
+      prevEnforced ||
+      prevChecks.length > 0 ||
+      Boolean(prevSpec?.designReviewKey) ||
+      prevIsDesignReview ||
+      prevRemIds.length > 0 ||
+      prevVerIds.length > 0 ||
+      prevHasTextMachineCheck;
+    if (!hadGovernance) return;
+
+    const key = existing.key ?? existing.id;
+    if (options?.explicitSpecCleared || (prevEnforced && !nextSpec?.enforced)) {
+      throw new DynamicDagError(
+        'PROTECTED_TASK',
+        `cannot_downgrade_acceptance_spec: Cannot clear or weaken enforced acceptanceSpec on task '${key}'.`,
+        { conflictKeys: [key] },
+      );
+    }
+    if (prevIsDesignReview) {
+      const nextStillDesignReview = isDesignReviewTask({
+        ...(existing.key ? { key: existing.key } : {}),
+        title: options?.nextTitle !== undefined ? options.nextTitle : existing.title,
+        ...(nextSpec ? { acceptanceSpec: nextSpec } : {}),
+        ...(nextRoleId !== undefined
+          ? { roleId: nextRoleId }
+          : existing.roleId
+            ? { roleId: existing.roleId }
+            : {}),
+      });
+      if (!nextStillDesignReview) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `cannot_downgrade_acceptance_spec: Cannot downgrade or strip design review classification from task '${key}'.`,
+          { conflictKeys: [key] },
+        );
+      }
+    }
+    if (prevChecks.length > 0) {
+      const nextCheckIds = new Set((nextSpec?.checks ?? []).map((c) => c.id));
+      const missingChecks = prevChecks.filter((c) => !nextCheckIds.has(c.id)).map((c) => c.id);
+      if (missingChecks.length > 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `cannot_downgrade_acceptance_spec: Cannot remove required acceptance check(s) [${missingChecks.join(', ')}] from task '${key}'.`,
+          { conflictKeys: [key] },
+        );
+      }
+    }
+    if (
+      prevSpec?.designReviewKey &&
+      nextSpec?.designReviewKey?.trim().toUpperCase() !== prevSpec.designReviewKey.trim().toUpperCase()
+    ) {
+      throw new DynamicDagError(
+        'PROTECTED_TASK',
+        `cannot_downgrade_acceptance_spec: Cannot drop designReviewKey '${prevSpec.designReviewKey}' from task '${key}'.`,
+        { conflictKeys: [key] },
+      );
+    }
+    if (prevRemIds.length > 0) {
+      const nextRemSet = new Set(nextSpec?.remediationForFindingIds ?? []);
+      const missingRem = prevRemIds.filter((id) => !nextRemSet.has(id));
+      if (missingRem.length > 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `cannot_downgrade_acceptance_spec: Cannot remove remediationForFindingIds [${missingRem.join(', ')}] from task '${key}'.`,
+          { conflictKeys: [key] },
+        );
+      }
+    }
+    if (prevVerIds.length > 0) {
+      const nextVerSet = new Set(nextSpec?.verifiesFindingIds ?? []);
+      const missingVer = prevVerIds.filter((id) => !nextVerSet.has(id));
+      if (missingVer.length > 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `cannot_downgrade_acceptance_spec: Cannot remove verifiesFindingIds [${missingVer.join(', ')}] from task '${key}'.`,
+          { conflictKeys: [key] },
+        );
+      }
+    }
+    if (prevHasTextMachineCheck && options?.nextAcceptance !== undefined) {
+      const nextReq = resolveTaskAcceptanceRequirements({
+        task: {
+          ...existing,
+          acceptance: options.nextAcceptance,
+          ...(nextSpec ? { acceptanceSpec: nextSpec } : {}),
+        },
+      });
+      if (!nextReq.hasMachineCheckRequirement && (nextSpec?.checks?.length ?? 0) === 0) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `cannot_downgrade_acceptance_spec: Cannot strip machine-check acceptance requirements from task '${key}'.`,
+          { conflictKeys: [key] },
+        );
+      }
+    }
+    if (
+      existing.roleId &&
+      !isReadOnlyRole(existing.roleId) &&
+      nextRoleId &&
+      isReadOnlyRole(nextRoleId) &&
+      hadGovernance
+    ) {
+      throw new DynamicDagError(
+        'PROTECTED_TASK',
+        `cannot_downgrade_task_role: Cannot downgrade governed write task '${key}' from '${existing.roleId}' to read-only role '${nextRoleId}'.`,
+        { conflictKeys: [key] },
+      );
+    }
+  }
+
+  private mergeSubtaskAcceptanceSpec(
+    parentSpec: TaskAcceptanceSpec | undefined,
+    subSpec: TaskAcceptanceSpec | undefined,
+  ): TaskAcceptanceSpec | undefined {
+    if (!parentSpec) return subSpec;
+    if (!subSpec) return parentSpec;
+    const mergedChecks =
+      subSpec.checks && subSpec.checks.length > 0
+        ? subSpec.checks
+        : parentSpec.checks;
+    const mergedCaseIds = Array.from(
+      new Set([...(parentSpec.caseIds ?? []), ...(subSpec.caseIds ?? [])]),
+    );
+    const mergedRemIds = Array.from(
+      new Set([
+        ...(parentSpec.remediationForFindingIds ?? []),
+        ...(subSpec.remediationForFindingIds ?? []),
+      ]),
+    );
+    const mergedVerIds = Array.from(
+      new Set([
+        ...(parentSpec.verifiesFindingIds ?? []),
+        ...(subSpec.verifiesFindingIds ?? []),
+      ]),
+    );
+    return {
+      ...parentSpec,
+      ...subSpec,
+      version: 1,
+      ...(parentSpec.designReviewKey && !subSpec.designReviewKey
+        ? { designReviewKey: parentSpec.designReviewKey }
+        : {}),
+      ...(parentSpec.enforced || subSpec.enforced ? { enforced: true } : {}),
+      ...(mergedCaseIds.length > 0 ? { caseIds: mergedCaseIds } : {}),
+      ...(mergedRemIds.length > 0 ? { remediationForFindingIds: mergedRemIds } : {}),
+      ...(mergedVerIds.length > 0 ? { verifiesFindingIds: mergedVerIds } : {}),
+      ...(mergedChecks && mergedChecks.length > 0 ? { checks: mergedChecks } : {}),
+    };
+  }
+
+  private validateCandidateAcceptanceAndDesignReviewInTx(params: {
+    readonly scopeType: SessionTaskScopeType;
+    readonly scopeId: string;
+    readonly previousTasks: readonly SessionTask[];
+    readonly candidateTasks: readonly SessionTask[];
+  }): void {
+    const { scopeType, scopeId, previousTasks, candidateTasks } = params;
+    const nonProposals = candidateTasks.filter((t) => t.taskKind !== 'proposal');
+    const byUpperKey = new Map<string, SessionTask>();
+    for (const t of nonProposals) {
+      if (t.key) byUpperKey.set(t.key.trim().toUpperCase(), t);
+    }
+    const prevById = new Map(previousTasks.map((t) => [t.id, t]));
+
+    let hasDesignReviewEdges = false;
+    for (const t of nonProposals) {
+      if (t.acceptanceSpec) {
+        const res = validateAcceptanceSpec(t.acceptanceSpec);
+        if (!res.ok) {
+          throw new DynamicDagError('INVALID_DAG', `${res.code}: ${res.reason}`, {
+            conflictKeys: [t.key ?? t.id],
+          });
+        }
+      }
+      const drKey = t.acceptanceSpec?.designReviewKey?.trim().toUpperCase();
+      if (!drKey) continue;
+      hasDesignReviewEdges = true;
+
+      if (scopeType !== 'work_session') {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `design_review_cross_session: designReviewKey '${drKey}' is only valid inside a work_session.`,
+          { conflictKeys: [t.key ?? t.id, drKey] },
+        );
+      }
+      const target = byUpperKey.get(drKey);
+      if (!target || target.scopeId !== scopeId) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `design_review_target_not_found: Task '${t.key ?? t.id}' references designReviewKey '${drKey}' which does not exist in this WorkSession.`,
+          { conflictKeys: [t.key ?? t.id, drKey] },
+        );
+      }
+      if (target.id === t.id) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `design_review_cycle: Task '${t.key ?? t.id}' cannot reference itself as designReviewKey.`,
+          { conflictKeys: [t.key ?? t.id] },
+        );
+      }
+      const prev = prevById.get(t.id);
+      const prevDrKey = prev?.acceptanceSpec?.designReviewKey?.trim().toUpperCase();
+      if (
+        prev &&
+        prevDrKey !== drKey &&
+        (prev.status === 'in_progress' || prev.status === 'done' || prev.status === 'waiting_approval') &&
+        target.status !== 'done'
+      ) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `design_review_retroactive_attach: Cannot attach unfinished designReviewKey '${drKey}' to already started/completed task '${t.key ?? t.id}' (status=${prev.status}).`,
+          { conflictKeys: [t.key ?? t.id, drKey] },
+        );
+      }
+    }
+
+    if (hasDesignReviewEdges) {
+      const augmentedNodes = nonProposals
+        .filter((t): t is SessionTask & { readonly key: string } => Boolean(t.key))
+        .map((t) => {
+          const drKey = t.acceptanceSpec?.designReviewKey?.trim().toUpperCase();
+          const deps = new Set(t.dependsOn.map((d) => d.trim().toUpperCase()));
+          if (drKey) deps.add(drKey);
+          return { key: t.key.trim().toUpperCase(), dependsOn: [...deps] };
+        });
+      const dagRes = validateSessionTaskDag(augmentedNodes);
+      if (!dagRes.valid) {
+        throw new DynamicDagError(
+          'INVALID_DAG',
+          `design_review_cycle: ${dagRes.errors.join('; ')}`,
+        );
+      }
+    }
+  }
+
+  private syncReviewFindingsAfterTaskDone(params: {
+    readonly session: WorkSession;
+    readonly completedTask: SessionTask;
+    readonly decision: WorkerOutcomeDecision;
+    readonly runRef: string;
+    readonly workspaceSnapshot: string;
+    readonly preReviewSnapToken?: string;
+  }): void {
+    const { session, completedTask, decision, runRef, workspaceSnapshot } = params;
+    const allFindings = this.store.listReviewFindings(session.id);
+    if (allFindings.length === 0) return;
+
+    const allTasks = this.store.listSessionTasks('work_session', session.id);
+    const byUpperKey = new Map<string, SessionTask>();
+    const byId = new Map<string, SessionTask>();
+    for (const t of allTasks) {
+      byId.set(t.id, t);
+      if (t.key) byUpperKey.set(t.key.trim().toUpperCase(), t);
+    }
+
+    const collectTransitiveDeps = (start: SessionTask): Set<string> => {
+      const visitedKeys = new Set<string>();
+      const visitedIds = new Set<string>([start.id]);
+      const stack: SessionTask[] = [start];
+
+      const enqueueRef = (ref: string | undefined): void => {
+        const cleaned = ref?.trim();
+        if (!cleaned) return;
+        const nextById = byId.get(cleaned);
+        if (nextById) {
+          if (nextById.key?.trim()) visitedKeys.add(nextById.key.trim().toUpperCase());
+          if (!visitedIds.has(nextById.id)) {
+            visitedIds.add(nextById.id);
+            stack.push(nextById);
+          }
+          return;
+        }
+        const upper = cleaned.toUpperCase();
+        visitedKeys.add(upper);
+        const nextByKey = byUpperKey.get(upper);
+        if (nextByKey && !visitedIds.has(nextByKey.id)) {
+          visitedIds.add(nextByKey.id);
+          stack.push(nextByKey);
+        }
+      };
+
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        for (const dep of cur.dependsOn) enqueueRef(dep);
+        enqueueRef(cur.proposedByTaskId);
+        enqueueRef(cur.parentId);
+      }
+      return visitedKeys;
+    };
+
+    const isReviewerTask =
+      completedTask.roleId === 'reviewer' ||
+      completedTask.stepId?.trim().toLowerCase() === 'review' ||
+      completedTask.acceptanceSpec?.kind === 'review' ||
+      completedTask.acceptanceSpec?.kind === 'design_review';
+
+    // 1) Remediation task completed done -> open findings advance to fixed_pending_review
+    const explicitRemRefs = completedTask.acceptanceSpec?.remediationForFindingIds ?? [];
+    if (explicitRemRefs.length > 0) {
+      for (const f of allFindings) {
+        if (f.status !== 'open') continue;
+        if (explicitRemRefs.some((ref) => findingMatchesRef(f, ref))) {
+          this.store.updateReviewFindingCas({
+            workSessionId: session.id,
+            findingId: f.findingId,
+            expectedRowVersion: f.rowVersion,
+            status: 'fixed_pending_review',
+            remediationTaskId: completedTask.id,
+            evidenceRef: runRef,
+          });
+        }
+      }
+    } else if (
+      !isReviewerTask &&
+      (completedTask.taskKind === 'remediation' ||
+        completedTask.acceptanceSpec?.kind === 'remediation' ||
+        /\b(?:fix|rem|remediat)\b|整改|修复/iu.test(
+          `${completedTask.key ?? ''} ${completedTask.title}`,
+        ))
+    ) {
+      const transitive = collectTransitiveDeps(completedTask);
+      for (const f of allFindings) {
+        if (f.status !== 'open') continue;
+        const src = byId.get(f.sourceTaskId);
+        if (src?.key && transitive.has(src.key.trim().toUpperCase())) {
+          this.store.updateReviewFindingCas({
+            workSessionId: session.id,
+            findingId: f.findingId,
+            expectedRowVersion: f.rowVersion,
+            status: 'fixed_pending_review',
+            remediationTaskId: completedTask.id,
+            evidenceRef: runRef,
+          });
+        }
+      }
+    }
+
+    // 2) Re-review task completed done with verdict=PASS on current workspace snapshot -> verify covered findings
+    if (isReviewerTask && decision.reviewVerdict === 'PASS') {
+      if (workspaceSnapshot.startsWith('proof_incomplete:')) return;
+      if (
+        params.preReviewSnapToken &&
+        (params.preReviewSnapToken.startsWith('proof_incomplete:') ||
+          params.preReviewSnapToken !== workspaceSnapshot)
+      ) {
+        return; // Candidate code drifted during review execution; do NOT clear findings
+      }
+      const effectiveWorkspaceRoot =
+        session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+      const liveSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
+      if (
+        !liveSnap.ok ||
+        liveSnap.snapshotDigest !== workspaceSnapshot ||
+        (params.preReviewSnapToken && liveSnap.snapshotDigest !== params.preReviewSnapToken)
+      ) {
+        return; // Candidate code drifted since review ran; do NOT clear findings
+      }
+
+      const freshFindings = this.store.listReviewFindings(session.id);
+      const explicitVerRefs = completedTask.acceptanceSpec?.verifiesFindingIds ?? [];
+      const transitive = collectTransitiveDeps(completedTask);
+      const hasCompletedRemInLineage = [...transitive].some((k) => {
+        const dep = byUpperKey.get(k);
+        return (
+          dep &&
+          dep.status === 'done' &&
+          dep.roleId !== 'reviewer' &&
+          !isDesignReviewTask(dep)
+        );
+      });
+
+      if (explicitVerRefs.length > 0) {
+        for (const f of freshFindings) {
+          if (f.status === 'verified' || f.status === 'waived') continue;
+          if (!explicitVerRefs.some((ref) => findingMatchesRef(f, ref))) continue;
+          // Require remediation completed first (fixed_pending_review or completed non-reviewer dep in lineage)
+          if (f.status !== 'fixed_pending_review' && !hasCompletedRemInLineage) continue;
+          this.store.updateReviewFindingCas({
+            workSessionId: session.id,
+            findingId: f.findingId,
+            expectedRowVersion: f.rowVersion,
+            status: 'verified',
+            reviewTaskId: completedTask.id,
+            evidenceRef: runRef,
+          });
+        }
+      } else {
+        // Legacy lineage-scoped re-review (without explicit verifiesFindingIds):
+        // ONLY verify findings from ancestor review tasks that have been remediated (fixed_pending_review or intervening done fix)
+        for (const f of freshFindings) {
+          if (f.status === 'verified' || f.status === 'waived') continue;
+          if (f.sourceTaskId === completedTask.id) continue;
+          const src = byId.get(f.sourceTaskId);
+          const srcKey = src?.key?.trim().toUpperCase();
+          if (!srcKey || !transitive.has(srcKey)) continue;
+          if (f.status !== 'fixed_pending_review' && !hasCompletedRemInLineage) continue;
+          this.store.updateReviewFindingCas({
+            workSessionId: session.id,
+            findingId: f.findingId,
+            expectedRowVersion: f.rowVersion,
+            status: 'verified',
+            reviewTaskId: completedTask.id,
+            evidenceRef: runRef,
+          });
+        }
+      }
+    }
+  }
+
   completeTask(
     sessionRef: string,
     taskRef: string,
@@ -11842,11 +13518,53 @@ export class SessionTaskService {
           { conflictKeys: [task.key ?? task.id] },
         );
       }
-      if (task.status === 'failed') {
+      if (task.status === 'failed' || task.status === 'blocked') {
         throw new DynamicDagError(
           'PROTECTED_TASK',
-          `PROTECTED_TASK: Cannot mark failed task '${task.key ?? task.id}' as done directly via completeTask (use task_retry, task_insert remediation, or task_skip).`,
+          `cannot_bypass_acceptance_checks: Cannot mark ${task.status} task '${task.key ?? task.id}' as done directly via completeTask (use task_retry / checksOnly, task_insert remediation, or resolve blocker).`,
           { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      const reqInfo = resolveTaskAcceptanceRequirements({ task });
+      if (
+        task.acceptanceSpec?.enforced ||
+        (task.acceptanceSpec?.checks?.length ?? 0) > 0 ||
+        reqInfo.hasMachineCheckRequirement ||
+        isDesignReviewTask(task)
+      ) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `cannot_bypass_acceptance_checks: Task '${task.key ?? task.id}' has governed acceptance/review requirements and cannot be manually marked done via completeTask.`,
+          { conflictKeys: [task.key ?? task.id] },
+        );
+      }
+      const isReviewOrVerifyTask =
+        task.roleId === 'reviewer' ||
+        task.stepId?.trim().toLowerCase() === 'verify' ||
+        task.stepId?.trim().toLowerCase() === 'review' ||
+        task.acceptanceSpec?.kind === 'review' ||
+        (task.acceptanceSpec?.verifiesFindingIds?.length ?? 0) > 0;
+      if (isReviewOrVerifyTask) {
+        const persistedResults = this.store.listTaskAcceptanceResults({ taskId: task.id });
+        if (task.attempts <= 0 && persistedResults.length === 0) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `cannot_bypass_acceptance_checks: Verification/review task '${task.key ?? task.id}' has not been executed (attempts=0) and cannot be manually marked done via completeTask.`,
+            { conflictKeys: [task.key ?? task.id] },
+          );
+        }
+      }
+      const reviewFindings = this.store.listReviewFindings(session.id);
+      const gov = evaluateTaskDispatchGovernance({
+        task,
+        allTasks: currentTasks,
+        findings: reviewFindings,
+      });
+      if (!gov.runnable) {
+        throw new DynamicDagError(
+          'PROTECTED_TASK',
+          `${gov.blockCode ?? 'design_review_pending'}: Cannot manually complete task '${task.key ?? task.id}': ${gov.reason ?? 'Blocked by review governance.'}`,
+          { conflictKeys: [task.key ?? task.id, ...(gov.blockingTaskKeys ?? [])] },
         );
       }
       const updated = this.store.updateSessionTask(task.id, {

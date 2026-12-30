@@ -322,6 +322,10 @@ export interface ContinuousSchedulerInspectResult {
   readonly allTasks: readonly SessionTask[];
   readonly graphVersion: string;
   readonly pauseReason?: string;
+  readonly isTaskGovernanceRunnable?: (
+    task: SessionTask,
+    allTasks: readonly SessionTask[],
+  ) => { readonly runnable: boolean; readonly reason?: string };
 }
 
 export type ContinuousClaimTaskResult =
@@ -775,9 +779,18 @@ export class TaskDispatchManager {
     const cont = entry.continuous!;
     const keyed = state.allTasks.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
     const pendingProposals = state.allTasks.filter((t) => isPendingWorkerProposal(t));
-    const readyList = getRunnableSessionTasks(keyed).filter(
-      (t) => !isSessionTaskBlockedByFailure(t, keyed),
-    );
+    const govBlockedDetails = new Map<string, string>();
+    const readyList = getRunnableSessionTasks(keyed).filter((t) => {
+      if (isSessionTaskBlockedByFailure(t, keyed)) return false;
+      if (state.isTaskGovernanceRunnable) {
+        const gov = state.isTaskGovernanceRunnable(t, state.allTasks);
+        if (!gov.runnable) {
+          govBlockedDetails.set(t.id, gov.reason ?? 'Blocked by review/design governance.');
+          return false;
+        }
+      }
+      return true;
+    });
     const readyIds = new Set(readyList.map((t) => t.id));
     const awaitingAuthorizationKeys: string[] = [];
     const blockedReasons: TaskBlockedReasonItem[] = [];
@@ -814,7 +827,13 @@ export class TaskDispatchManager {
           detail: 'Awaiting human permission approval.',
         });
       } else if (task.status === 'pending' && !readyIds.has(task.id)) {
-        if (isSessionTaskBlockedByFailure(task, keyed)) {
+        if (govBlockedDetails.has(task.id)) {
+          blockedReasons.push({
+            key: task.key!,
+            reason: 'waiting_dependencies',
+            detail: govBlockedDetails.get(task.id)!,
+          });
+        } else if (isSessionTaskBlockedByFailure(task, keyed)) {
           blockedReasons.push({
             key: task.key!,
             reason: 'blocked_by_failure',
@@ -918,7 +937,13 @@ export class TaskDispatchManager {
     if (!cont.stopDispatchingReason) {
       const keyed = state.allTasks.filter((t) => Boolean(t.key) && t.taskKind !== 'proposal');
       const readyTasks = getRunnableSessionTasks(keyed)
-        .filter((t) => !isSessionTaskBlockedByFailure(t, keyed))
+        .filter((t) => {
+          if (isSessionTaskBlockedByFailure(t, keyed)) return false;
+          if (state.isTaskGovernanceRunnable) {
+            return state.isTaskGovernanceRunnable(t, state.allTasks).runnable;
+          }
+          return true;
+        })
         .sort(
           (a, b) =>
             (b.priority ?? 0) - (a.priority ?? 0) ||
@@ -1034,6 +1059,8 @@ export class TaskDispatchManager {
         getRunnableSessionTasks(finalKeyed).some(
           (t) =>
             !isSessionTaskBlockedByFailure(t, finalKeyed) &&
+            (!finalCheck.isTaskGovernanceRunnable ||
+              finalCheck.isTaskGovernanceRunnable(t, finalCheck.allTasks).runnable) &&
             cont.approvedByTaskId.has(t.id) &&
             !cont.claimedTaskIds.has(t.id) &&
             !this.runningTaskOwnerById.has(t.id),

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,6 +60,14 @@ export interface GitRepoDeliveryStatus {
   readonly candidateSha?: string;
   /** Phase 5 Q3: expected remote old tip SHA from live remote or tracking ref. */
   readonly expectedRemoteOldSha?: string;
+  /** P1: explicit remote ref presence (`absent` for new branch first push). */
+  readonly expectedRemoteState?: 'present' | 'absent';
+  /** P1: candidate commit tree SHA (`<candidateSha>^{tree}`). */
+  readonly candidateTreeSha?: string;
+  /** P1: true when remote has multiple push URLs configured (blocked for auto-push). */
+  readonly hasMultiplePushUrls?: boolean;
+  /** P1: true when new branch lacks a verified remote baseline for commit enumeration. */
+  readonly missingBaseline?: boolean;
   /** Phase 5 Q3: whether live remote query succeeded. */
   readonly remoteReadable?: boolean;
   /** Phase 5 Q3: ordered full SHAs in `expectedRemoteOldSha..candidateSha`. */
@@ -396,9 +405,14 @@ async function inspectSingleRepoDelivery(
     unmergedCount = rawUnmerged ? Number.parseInt(rawUnmerged, 10) || 0 : 0;
   }
 
-  // Phase 5 Q3: bind exact candidate SHA, safe remote name, full target ref, expected old SHA, and pending commit set
+  // Phase 5 Q3 + P1: bind exact candidate SHA, tree SHA, safe remote name, push URL digest, full target ref, expected old SHA/state, and pending commit set
   const candidateShaRaw = await runGit(canonicalRoot, ['rev-parse', '--verify', 'HEAD']);
   const candidateSha = candidateShaRaw && FULL_GIT_SHA_RE.test(candidateShaRaw) ? candidateShaRaw : undefined;
+  const candidateTreeRaw = candidateSha
+    ? await runGit(canonicalRoot, ['rev-parse', '--verify', `${candidateSha}^{tree}`])
+    : undefined;
+  const candidateTreeSha =
+    candidateTreeRaw && FULL_GIT_SHA_RE.test(candidateTreeRaw) ? candidateTreeRaw : undefined;
   const upstreamRemote = upstream?.includes('/') ? upstream.split('/')[0] : undefined;
   const upstreamBranch = upstream?.includes('/') ? upstream.slice(upstream.indexOf('/') + 1) : undefined;
   const rawRemoteName =
@@ -412,8 +426,20 @@ async function inspectSingleRepoDelivery(
   const targetFullRef = targetBranch ? `refs/heads/${targetBranch}` : undefined;
 
   let expectedRemoteOldSha: string | undefined;
+  let expectedRemoteState: 'present' | 'absent' | undefined;
   let remoteReadable: boolean | undefined;
+  let hasMultiplePushUrls = false;
+  let remotePushTargetDigest: string | undefined;
   if (remoteName && targetFullRef) {
+    const pushTarget = await inspectRemotePushTarget(canonicalRoot, remoteName);
+    if (!pushTarget.ok) {
+      if (pushTarget.code === 'multiple_push_urls_forbidden') {
+        hasMultiplePushUrls = true;
+      }
+    } else {
+      remotePushTargetDigest = pushTarget.pushTargetDigest;
+    }
+
     const lsRes = await runGitDetailed(canonicalRoot, [
       'ls-remote',
       '--heads',
@@ -426,9 +452,11 @@ async function inspectSingleRepoDelivery(
       const parsedSha = firstLine?.trim().split(/\s+/u)[0];
       if (parsedSha && FULL_GIT_SHA_RE.test(parsedSha)) {
         expectedRemoteOldSha = parsedSha;
+        expectedRemoteState = 'present';
       } else if (!firstLine) {
         // Remote is reachable, target branch does not exist yet on remote (new feature branch first push)
         expectedRemoteOldSha = ZERO_GIT_SHA;
+        expectedRemoteState = 'absent';
       }
     } else {
       remoteReadable = false;
@@ -436,11 +464,13 @@ async function inspectSingleRepoDelivery(
       const fallbackSha = await runGit(canonicalRoot, ['rev-parse', '--verify', '--quiet', trackingRef]);
       if (fallbackSha && FULL_GIT_SHA_RE.test(fallbackSha)) {
         expectedRemoteOldSha = fallbackSha;
+        expectedRemoteState = 'present';
       }
     }
   }
 
   let pendingCommitShas: string[] | undefined;
+  let missingBaseline = false;
   if (candidateSha && expectedRemoteOldSha) {
     if (expectedRemoteOldSha === ZERO_GIT_SHA && remoteName) {
       const resolvedNew = await resolveNewBranchPendingCommits(
@@ -449,7 +479,11 @@ async function inspectSingleRepoDelivery(
         candidateSha,
         defaultBranch,
       );
-      pendingCommitShas = [...resolvedNew.commits];
+      if (!resolvedNew.hasVerifiedBaseline) {
+        missingBaseline = true;
+      } else {
+        pendingCommitShas = [...resolvedNew.commits];
+      }
     } else {
       const revListRaw = await runGit(canonicalRoot, [
         'rev-list',
@@ -467,14 +501,22 @@ async function inspectSingleRepoDelivery(
 
   const worktreeMatchesCandidate = dirtyCount === 0 && untrackedCount === 0 && !hasConflicts;
   const deliveryScope: GitPushScopeBinding | undefined =
-    remoteName && targetFullRef && expectedRemoteOldSha && candidateSha
+    remoteName &&
+    targetFullRef &&
+    expectedRemoteOldSha &&
+    candidateSha &&
+    !hasMultiplePushUrls &&
+    !missingBaseline
       ? {
           repoRoot: canonicalRoot,
           repoName: path.basename(canonicalRoot),
           remoteName,
           targetFullRef,
           expectedRemoteOldSha,
+          ...(expectedRemoteState ? { expectedRemoteState } : {}),
           candidateSha,
+          ...(candidateTreeSha ? { candidateTreeSha } : {}),
+          ...(remotePushTargetDigest ? { remotePushTargetDigest } : {}),
           pendingCommitShas: pendingCommitShas ?? [],
         }
       : undefined;
@@ -486,7 +528,7 @@ async function inspectSingleRepoDelivery(
   if (unmergedCount > 0) {
     pendingItems.push('unmerged_branch');
   }
-  if (aheadCount > 0) {
+  if (aheadCount > 0 || (expectedRemoteState === 'absent' && (pendingCommitShas?.length ?? 0) > 0)) {
     pendingItems.push('unpushed_commits');
   }
 
@@ -508,7 +550,11 @@ async function inspectSingleRepoDelivery(
     ...(remoteName ? { remoteName } : {}),
     ...(targetFullRef ? { targetFullRef } : {}),
     ...(candidateSha ? { candidateSha } : {}),
+    ...(candidateTreeSha ? { candidateTreeSha } : {}),
     ...(expectedRemoteOldSha ? { expectedRemoteOldSha } : {}),
+    ...(expectedRemoteState ? { expectedRemoteState } : {}),
+    ...(hasMultiplePushUrls ? { hasMultiplePushUrls: true } : {}),
+    ...(missingBaseline ? { missingBaseline: true } : {}),
     ...(remoteReadable !== undefined ? { remoteReadable } : {}),
     ...(pendingCommitShas ? { pendingCommitShas } : {}),
     hasConflicts,
@@ -631,7 +677,10 @@ export async function inspectGitDeliveryState(options: {
  */
 export function buildGitDeliveryQuickActions(
   snapshot: GitDeliverySnapshot | undefined,
-  options?: { readonly verificationBasis?: string },
+  options?: {
+    readonly verificationBasis?: string;
+    readonly deliveryActionIdsByRepoRoot?: ReadonlyMap<string, string>;
+  },
 ): SessionQuickAction[] {
   if (!snapshot?.hasPendingDelivery) return [];
   const pending = snapshot.repos.filter((r) => r.pendingItems.length > 0);
@@ -760,26 +809,58 @@ export function buildGitDeliveryQuickActions(
   }
 
   if (hasUnpushed) {
-    const scope = primary.deliveryScope;
-    const exactPushCmd = scope ? buildExactGitPushCommand(scope) : undefined;
+    const pushableRepos = pending.filter(
+      (r) =>
+        r.pendingItems.includes('unpushed_commits') &&
+        r.worktreeMatchesCandidate &&
+        !r.hasConflicts &&
+        r.remoteReadable !== false &&
+        Boolean(r.deliveryScope),
+    );
     const basisNote = options?.verificationBasis?.trim()
       ? `（验证依据：${options.verificationBasis.trim().slice(0, 120)}）`
       : '';
-    const scopeDetail =
-      scope && !multi
-        ? `目标 ${scope.remoteName} ${scope.targetFullRef}，预期远端基线 ${scope.expectedRemoteOldSha.slice(0, 12)}，已验证候选 ${scope.candidateSha}（共 ${scope.pendingCommitShas.length} 个提交），仅执行单一精确快进推送 \`${exactPushCmd}\`（禁止浮动分支/force）并在推送后回读远端 SHA 核对`
-        : `将 ${targetDesc} 领先远端的本任务提交按固定候选 SHA 精确推送到远端并回读校验`;
-    actions.push({
-      id: String(actions.length + 1),
-      label: '推送到远端',
-      kind: 'reply',
-      prompt: `经密钥扫描与执行前远端校验后，${scopeDetail}${basisNote}；校验一致后再单独处理清理。`,
-      description:
+
+    if (pushableRepos.length > 0) {
+      for (const repo of pushableRepos) {
+        const scope = repo.deliveryScope!;
+        const exactPushCmd = buildExactGitPushCommand(scope);
+        const oldLabel =
+          scope.expectedRemoteState === 'absent' || scope.expectedRemoteOldSha === ZERO_GIT_SHA
+            ? 'absent(新分支)'
+            : scope.expectedRemoteOldSha.slice(0, 12);
+        const deliveryActionId = options?.deliveryActionIdsByRepoRoot?.get(repo.repoRoot);
+        const label =
+          pushableRepos.length > 1 ? `推送 ${repo.repoName}` : '推送到远端';
+        actions.push({
+          id: String(actions.length + 1),
+          label,
+          kind: 'reply',
+          prompt: `经密钥扫描与执行前远端校验后，目标 ${scope.remoteName} ${scope.targetFullRef}，预期远端基线 ${oldLabel}，已验证候选 ${scope.candidateSha}（共 ${scope.pendingCommitShas.length} 个提交），仅执行单一精确快进推送 \`${exactPushCmd}\`（禁止浮动分支/force）并在推送后回读远端 SHA 核对${basisNote}；校验一致后再单独处理清理。`,
+          description: `精确快进推送 ${repo.repoName} ${scope.candidateSha.slice(0, 12)} → ${scope.remoteName} ${scope.targetFullRef}（旧值 ${oldLabel}，${scope.pendingCommitShas.length} 提交）`,
+          ...(pushableRepos.length === 1 ? { recommended: true } : {}),
+          ...(deliveryActionId ? { deliveryActionId } : {}),
+        });
+      }
+    } else {
+      const scope = primary.deliveryScope;
+      const exactPushCmd = scope ? buildExactGitPushCommand(scope) : undefined;
+      const scopeDetail =
         scope && !multi
-          ? `精确快进推送 ${scope.candidateSha.slice(0, 12)} → ${scope.remoteName} ${scope.targetFullRef}（${scope.pendingCommitShas.length} 提交）`
-          : `推送 ${primary.repoName} 本地提交至远端`,
-      recommended: true,
-    });
+          ? `目标 ${scope.remoteName} ${scope.targetFullRef}，预期远端基线 ${scope.expectedRemoteOldSha.slice(0, 12)}，已验证候选 ${scope.candidateSha}（共 ${scope.pendingCommitShas.length} 个提交），仅执行单一精确快进推送 \`${exactPushCmd}\`（禁止浮动分支/force）并在推送后回读远端 SHA 核对`
+          : `将 ${targetDesc} 领先远端的本任务提交按固定候选 SHA 精确推送到远端并回读校验`;
+      actions.push({
+        id: String(actions.length + 1),
+        label: '推送到远端',
+        kind: 'reply',
+        prompt: `经密钥扫描与执行前远端校验后，${scopeDetail}${basisNote}；校验一致后再单独处理清理。`,
+        description:
+          scope && !multi
+            ? `精确快进推送 ${scope.candidateSha.slice(0, 12)} → ${scope.remoteName} ${scope.targetFullRef}（${scope.pendingCommitShas.length} 提交）`
+            : `推送 ${primary.repoName} 本地提交至远端`,
+        recommended: true,
+      });
+    }
   }
 
   return actions;
@@ -787,12 +868,67 @@ export function buildGitDeliveryQuickActions(
 
 const ZERO_GIT_SHA = '0'.repeat(40);
 
+async function inspectRemotePushTarget(
+  repoRoot: string,
+  remoteName: string,
+): Promise<
+  | { readonly ok: true; readonly pushTargetDigest: string }
+  | {
+      readonly ok: false;
+      readonly code: 'remote_unreadable' | 'multiple_push_urls_forbidden';
+      readonly reason: string;
+    }
+> {
+  const urlRes = await runGitDetailed(repoRoot, [
+    'remote',
+    'get-url',
+    '--push',
+    '--all',
+    remoteName,
+  ]);
+  if (!urlRes.ok) {
+    return {
+      ok: false,
+      code: 'remote_unreadable',
+      reason: `Unable to resolve push URL for remote '${remoteName}': ${urlRes.stderr}`,
+    };
+  }
+  const urls = Array.from(
+    new Set(
+      urlRes.stdout
+        .split(/\r?\n/u)
+        .map((u) => u.trim())
+        .filter(Boolean),
+    ),
+  );
+  if (urls.length === 0) {
+    return {
+      ok: false,
+      code: 'remote_unreadable',
+      reason: `Remote '${remoteName}' has no push URL configured.`,
+    };
+  }
+  if (urls.length > 1) {
+    return {
+      ok: false,
+      code: 'multiple_push_urls_forbidden',
+      reason: `Remote '${remoteName}' has ${urls.length} push URLs configured; refusing ambiguous multi-target push.`,
+    };
+  }
+  const digest = crypto.createHash('sha256').update(urls[0]!, 'utf8').digest('hex').slice(0, 16);
+  return { ok: true, pushTargetDigest: digest };
+}
+
 async function resolveNewBranchPendingCommits(
   repoRoot: string,
   remoteName: string,
   candidateSha: string,
   defaultBranch?: string,
-): Promise<{ readonly baselineRef?: string; readonly commits: readonly string[] }> {
+): Promise<{
+  readonly hasVerifiedBaseline: boolean;
+  readonly baselineRef?: string;
+  readonly commits: readonly string[];
+}> {
   const effectiveDefault = defaultBranch ?? (await resolveDefaultBranch(repoRoot));
   if (effectiveDefault) {
     const remoteDefaultRef = `refs/remotes/${remoteName}/${effectiveDefault}`;
@@ -810,6 +946,7 @@ async function resolveNewBranchPendingCommits(
       ]);
       if (revListRes.ok) {
         return {
+          hasVerifiedBaseline: true,
           baselineRef: remoteDefaultRef,
           commits: revListRes.stdout
             .split(/\r?\n/u)
@@ -819,9 +956,24 @@ async function resolveNewBranchPendingCommits(
       }
     }
   }
-  const candRes = await runGitDetailed(repoRoot, ['rev-parse', '--verify', `${candidateSha}^{commit}`]);
+  // Check whether remote is truly empty (brand new repo with 0 heads); if remote already has heads
+  // but no local tracking baseline exists, refuse to fabricate `[candidateSha]` as the full set!
+  const allRemoteHeads = await runGitDetailed(repoRoot, ['ls-remote', '--heads', remoteName]);
+  if (allRemoteHeads.ok && allRemoteHeads.stdout.trim().length === 0) {
+    const allCommitsRes = await runGitDetailed(repoRoot, ['rev-list', '--reverse', candidateSha]);
+    if (allCommitsRes.ok) {
+      return {
+        hasVerifiedBaseline: true,
+        commits: allCommitsRes.stdout
+          .split(/\r?\n/u)
+          .map((s) => s.trim())
+          .filter((s) => FULL_GIT_SHA_RE.test(s)),
+      };
+    }
+  }
   return {
-    commits: candRes.ok && candRes.stdout === candidateSha ? [candidateSha] : [],
+    hasVerifiedBaseline: false,
+    commits: [],
   };
 }
 
@@ -946,7 +1098,7 @@ export async function verifyGitPushPreExecution(
     };
   }
 
-  // 2) Verify candidate SHA resolves to a real commit
+  // 2) Verify candidate SHA resolves to a real commit (and matching tree when pinned)
   const candRes = await runGitDetailed(repoRoot, [
     'rev-parse',
     '--verify',
@@ -957,6 +1109,43 @@ export async function verifyGitPushPreExecution(
       ok: false,
       code: 'candidate_sha_not_found',
       reason: `Verified candidate commit '${scope.candidateSha}' could not be resolved in repository.`,
+      shouldPreserveWorkspace: true,
+    };
+  }
+  if (scope.candidateTreeSha) {
+    const treeRes = await runGitDetailed(repoRoot, [
+      'rev-parse',
+      '--verify',
+      `${scope.candidateSha}^{tree}`,
+    ]);
+    if (!treeRes.ok || treeRes.stdout !== scope.candidateTreeSha) {
+      return {
+        ok: false,
+        code: 'push_scope_mismatch',
+        reason: `Candidate commit tree '${treeRes.stdout || 'unknown'}' does not match verified tree '${scope.candidateTreeSha.slice(0, 12)}'.`,
+        shouldPreserveWorkspace: true,
+      };
+    }
+  }
+
+  // 2.5) Verify remote push target URL is unambiguous (single URL) and unchanged since inspection
+  const pushTarget = await inspectRemotePushTarget(repoRoot, scope.remoteName);
+  if (!pushTarget.ok) {
+    return {
+      ok: false,
+      code: pushTarget.code,
+      reason: pushTarget.reason,
+      shouldPreserveWorkspace: true,
+    };
+  }
+  if (
+    scope.remotePushTargetDigest &&
+    pushTarget.pushTargetDigest !== scope.remotePushTargetDigest
+  ) {
+    return {
+      ok: false,
+      code: 'remote_target_changed',
+      reason: `Remote '${scope.remoteName}' push target changed since candidate verification; re-verify before pushing.`,
       shouldPreserveWorkspace: true,
     };
   }
@@ -979,7 +1168,8 @@ export async function verifyGitPushPreExecution(
 
   const firstLine = lsRes.stdout.split(/\r?\n/u).find((l) => l.trim().length > 0);
   const parsedRemoteSha = firstLine?.trim().split(/\s+/u)[0];
-  const isNewRemoteBranch = scope.expectedRemoteOldSha === ZERO_GIT_SHA;
+  const isNewRemoteBranch =
+    scope.expectedRemoteState === 'absent' || scope.expectedRemoteOldSha === ZERO_GIT_SHA;
 
   if (isNewRemoteBranch) {
     // New remote branch first push: remote MUST still have no head for targetFullRef.
@@ -995,12 +1185,21 @@ export async function verifyGitPushPreExecution(
       };
     }
 
-    // Skip `merge-base --is-ancestor` for all-zero SHA; verify pendingCommitShas against remote default baseline (or candidate existence)
+    // Skip `merge-base --is-ancestor` for absent/all-zero SHA; verify pendingCommitShas against verified remote baseline
     const resolvedNew = await resolveNewBranchPendingCommits(
       repoRoot,
       scope.remoteName,
       scope.candidateSha,
     );
+    if (!resolvedNew.hasVerifiedBaseline) {
+      return {
+        ok: false,
+        code: 'baseline_missing',
+        reason: `Unable to verify new-branch baseline for '${scope.remoteName}' '${scope.targetFullRef}'; fetch remote baseline before pushing.`,
+        actualRemoteSha: ZERO_GIT_SHA,
+        shouldPreserveWorkspace: true,
+      };
+    }
     const actualCommits = resolvedNew.commits;
     const expectedSet = new Set(scope.pendingCommitShas);
     const extraCommits = actualCommits.filter((sha) => !expectedSet.has(sha));
@@ -1118,6 +1317,10 @@ export async function verifyGitPushPreExecution(
 export async function verifyManagedGitPushCommandPreExecution(
   commandText: string,
   cwd?: string,
+  options?: {
+    readonly expectedVerifiedCandidateSha?: string;
+    readonly expectedVerifiedRepoRoot?: string;
+  },
 ): Promise<GitPushPreCheckResult> {
   const parsed = parseManagedGitPushCommand(commandText);
   if (!parsed.valid || !parsed.remoteName || !parsed.sourceRef || !parsed.targetRef) {
@@ -1145,15 +1348,49 @@ export async function verifyManagedGitPushCommandPreExecution(
   const repoRoot = path.resolve(topRes.stdout);
 
   // Reject cross-repository `-C` pointing outside the session's workspace repository
-  if (cwd && parsed.explicitCwd) {
+  let cwdRepoRoot: string | undefined;
+  if (cwd) {
     const cwdTopRes = await runGitDetailed(baseDir, ['rev-parse', '--show-toplevel']);
-    if (cwdTopRes.ok && cwdTopRes.stdout && path.resolve(cwdTopRes.stdout) !== repoRoot) {
-      return {
-        ok: false,
-        code: 'push_scope_mismatch',
-        reason: `Push command '-C ${parsed.explicitCwd}' targets '${repoRoot}', outside session workspace repository '${path.resolve(cwdTopRes.stdout)}'.`,
-        shouldPreserveWorkspace: true,
-      };
+    if (cwdTopRes.ok && cwdTopRes.stdout) {
+      cwdRepoRoot = path.resolve(cwdTopRes.stdout);
+      if (parsed.explicitCwd && cwdRepoRoot !== repoRoot) {
+        return {
+          ok: false,
+          code: 'push_scope_mismatch',
+          reason: `Push command '-C ${parsed.explicitCwd}' targets '${repoRoot}', outside session workspace repository '${cwdRepoRoot}'.`,
+          shouldPreserveWorkspace: true,
+        };
+      }
+    }
+  }
+
+  // P2-6 (A1): When the session has a recorded verified candidate SHA for this repository,
+  // reject pushing any unverified commit SHA (e.g. drifted commit C) even via interactive onAsk.
+  const expectedVerifiedSha = options?.expectedVerifiedCandidateSha?.trim();
+  if (expectedVerifiedSha) {
+    const expectedRoot = options?.expectedVerifiedRepoRoot
+      ? path.resolve(options.expectedVerifiedRepoRoot)
+      : cwdRepoRoot;
+    if (!expectedRoot || expectedRoot === repoRoot) {
+      if (
+        expectedVerifiedSha.startsWith('proof_incomplete:') ||
+        expectedVerifiedSha.includes(':snap:')
+      ) {
+        return {
+          ok: false,
+          code: 'push_scope_mismatch',
+          reason: `Session verification record '${expectedVerifiedSha}' is not a clean commit SHA; re-verify cleanly before pushing '${parsed.sourceRef.slice(0, 12)}'.`,
+          shouldPreserveWorkspace: true,
+        };
+      }
+      if (parsed.sourceRef !== expectedVerifiedSha) {
+        return {
+          ok: false,
+          code: 'push_scope_mismatch',
+          reason: `Push target SHA '${parsed.sourceRef.slice(0, 12)}' does not match session's verified candidate SHA '${expectedVerifiedSha.slice(0, 12)}'; re-verify before pushing.`,
+          shouldPreserveWorkspace: true,
+        };
+      }
     }
   }
 
@@ -1192,6 +1429,15 @@ export async function verifyManagedGitPushCommandPreExecution(
       parsed.remoteName,
       parsed.sourceRef,
     );
+    if (!resolvedNew.hasVerifiedBaseline) {
+      return {
+        ok: false,
+        code: 'baseline_missing',
+        reason: `Unable to verify new-branch baseline for '${parsed.remoteName}' '${parsed.targetRef}'; fetch remote baseline before pushing.`,
+        actualRemoteSha: ZERO_GIT_SHA,
+        shouldPreserveWorkspace: true,
+      };
+    }
     pendingCommitShas = resolvedNew.commits;
   } else {
     const revListRes = await runGitDetailed(repoRoot, [
@@ -1213,6 +1459,7 @@ export async function verifyManagedGitPushCommandPreExecution(
       remoteName: parsed.remoteName,
       targetFullRef: parsed.targetRef,
       expectedRemoteOldSha: actualRemoteSha,
+      expectedRemoteState: isNewRemoteBranch ? 'absent' : 'present',
       candidateSha: parsed.sourceRef,
       pendingCommitShas,
     },

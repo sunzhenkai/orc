@@ -55,6 +55,9 @@ import {
   type PlanSections,
   type ProviderConfig,
   type ProviderKind,
+  type ReviewFindingRecord,
+  type ReviewFindingSeverity,
+  type ReviewFindingStatus,
   type RoleDelegationMode,
   type RoleDelegationRecord,
   type RoleDelegationStatus,
@@ -85,6 +88,9 @@ import {
   type SpecialistRoleId,
   type StoredMessage,
   type StoredUsage,
+  type TaskAcceptanceResultKind,
+  type TaskAcceptanceResultRecord,
+  type TaskAcceptanceSpec,
   type UiPreferences,
   type UpdateDomainInput,
   type UpsertSessionWrapupInput,
@@ -1631,6 +1637,63 @@ const MIGRATIONS: readonly {
 
       CREATE INDEX IF NOT EXISTS idx_sync_conflicts_entity
         ON sync_conflicts (entity_type, entity_id, resolved_at);
+    `,
+  },
+  {
+    version: 22,
+    ensureColumns: [
+      { table: 'session_tasks', column: 'acceptance_spec_json', definition: 'TEXT' },
+    ],
+    sql: `
+      CREATE TABLE IF NOT EXISTS task_acceptance_results (
+        task_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        result_kind TEXT NOT NULL,
+        check_id TEXT NOT NULL DEFAULT '',
+        work_session_id TEXT NOT NULL,
+        run_ref TEXT,
+        spec_version INTEGER NOT NULL DEFAULT 1,
+        workspace_snapshot TEXT,
+        status TEXT NOT NULL,
+        verdict TEXT,
+        error_kind TEXT,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, attempt, result_kind, check_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_acceptance_results_ws
+        ON task_acceptance_results (work_session_id, task_id, attempt DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_task_acceptance_results_task
+        ON task_acceptance_results (task_id, attempt DESC);
+
+      CREATE TABLE IF NOT EXISTS review_findings (
+        work_session_id TEXT NOT NULL,
+        finding_id TEXT NOT NULL,
+        source_task_id TEXT NOT NULL,
+        source_attempt INTEGER NOT NULL DEFAULT 1,
+        local_id TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        summary TEXT NOT NULL DEFAULT '',
+        target_keys_json TEXT NOT NULL DEFAULT '[]',
+        case_ids_json TEXT NOT NULL DEFAULT '[]',
+        remediation_task_id TEXT,
+        review_task_id TEXT,
+        evidence_ref TEXT,
+        row_version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (work_session_id, finding_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_review_findings_ws_status
+        ON review_findings (work_session_id, status);
+
+      CREATE INDEX IF NOT EXISTS idx_review_findings_source
+        ON review_findings (source_task_id, source_attempt);
     `,
   },
 ];
@@ -3290,6 +3353,7 @@ export class SqliteStore {
     const error = asOptString(row['error']);
     const startedAt = asOptString(row['started_at']);
     const finishedAt = asOptString(row['finished_at']);
+    const acceptanceSpec = parseJson<TaskAcceptanceSpec>(row['acceptance_spec_json']);
 
     return {
       id: asString(row['id']),
@@ -3306,6 +3370,7 @@ export class SqliteStore {
       title: asString(row['title']),
       objective: asString(row['objective']),
       acceptance: asString(row['acceptance']),
+      ...(acceptanceSpec !== undefined ? { acceptanceSpec } : {}),
       dependsOn: parseJson<string[]>(row['depends_on_json']) ?? [],
       ...(roleId !== undefined ? { roleId } : {}),
       ...(binding !== undefined ? { binding } : {}),
@@ -3368,6 +3433,7 @@ export class SqliteStore {
     readonly title: string;
     readonly objective?: string;
     readonly acceptance?: string;
+    readonly acceptanceSpec?: TaskAcceptanceSpec;
     readonly dependsOn?: readonly string[];
     readonly roleId?: SpecialistRoleId;
     readonly binding?: AgentBinding;
@@ -3425,10 +3491,10 @@ export class SqliteStore {
         INSERT INTO session_tasks (
           id, scope_type, scope_id, key, parent_id, position,
           step_id, origin, task_kind, priority, proposed_by_task_id,
-          title, objective, acceptance,
+          title, objective, acceptance, acceptance_spec_json,
           depends_on_json, role_id, binding_json, reuse_worker_from_task_key, status, worker_session_id, note,
           artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
       `)
       .run(
         id,
@@ -3445,6 +3511,7 @@ export class SqliteStore {
         input.title,
         input.objective ?? '',
         input.acceptance ?? '',
+        input.acceptanceSpec ? JSON.stringify(input.acceptanceSpec) : null,
         JSON.stringify(input.dependsOn ?? []),
         input.roleId ?? null,
         input.binding ? JSON.stringify(input.binding) : null,
@@ -3494,6 +3561,7 @@ export class SqliteStore {
       readonly title?: string;
       readonly objective?: string;
       readonly acceptance?: string;
+      readonly acceptanceSpec?: TaskAcceptanceSpec | null;
       readonly dependsOn?: readonly string[];
       readonly roleId?: SpecialistRoleId | null;
       readonly binding?: AgentBinding | null;
@@ -3579,12 +3647,20 @@ export class SqliteStore {
         : patch.finishedAt !== undefined
           ? patch.finishedAt
           : (existing.finishedAt ?? null);
+    const nextAcceptanceSpec =
+      patch.acceptanceSpec === null
+        ? null
+        : patch.acceptanceSpec !== undefined
+          ? JSON.stringify(patch.acceptanceSpec)
+          : existing.acceptanceSpec
+            ? JSON.stringify(existing.acceptanceSpec)
+            : null;
 
     this.db
       .prepare(`
         UPDATE session_tasks
         SET key = ?, parent_id = ?, position = ?, step_id = ?, origin = ?, task_kind = ?, priority = ?, proposed_by_task_id = ?,
-            title = ?, objective = ?, acceptance = ?,
+            title = ?, objective = ?, acceptance = ?, acceptance_spec_json = ?,
             depends_on_json = ?, role_id = ?, binding_json = ?, reuse_worker_from_task_key = ?, status = ?, worker_session_id = ?,
             note = ?, summary = ?, artifacts_json = ?, error = ?, attempts = ?,
             started_at = ?, finished_at = ?, updated_at = ?
@@ -3602,6 +3678,7 @@ export class SqliteStore {
         patch.title ?? existing.title,
         patch.objective ?? existing.objective,
         patch.acceptance ?? existing.acceptance,
+        nextAcceptanceSpec,
         JSON.stringify(patch.dependsOn ?? existing.dependsOn),
         nextRoleId,
         nextBinding,
@@ -6129,6 +6206,10 @@ export class SqliteStore {
           ? rec['description'].trim()
           : undefined;
       const recommended = rec['recommended'] === true;
+      const deliveryActionId =
+        typeof rec['deliveryActionId'] === 'string' && rec['deliveryActionId'].trim()
+          ? rec['deliveryActionId'].trim()
+          : undefined;
       out.push({
         id,
         label,
@@ -6136,6 +6217,7 @@ export class SqliteStore {
         ...(prompt !== undefined ? { prompt } : {}),
         ...(description !== undefined ? { description } : {}),
         ...(recommended ? { recommended: true } : {}),
+        ...(deliveryActionId !== undefined ? { deliveryActionId } : {}),
       });
     }
     return out;
@@ -7391,5 +7473,518 @@ export class SqliteStore {
   deleteSyncConflict(id: string): boolean {
     const res = this.db.prepare('DELETE FROM sync_conflicts WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  // ---- P2 (v22): Task Acceptance Results & Review Findings ----
+
+  private mapTaskAcceptanceResult(row: Record<string, unknown>): TaskAcceptanceResultRecord {
+    const runRef = asOptString(row['run_ref']);
+    const workspaceSnapshot = asOptString(row['workspace_snapshot']);
+    const rawVerdict = asOptString(row['verdict']);
+    const verdict =
+      rawVerdict === 'PASS' || rawVerdict === 'FAIL' || rawVerdict === 'WARN'
+        ? rawVerdict
+        : undefined;
+    const errorKind = asOptString(row['error_kind']);
+    const details = parseJson<Record<string, unknown>>(row['details_json']) ?? {};
+    return {
+      taskId: asString(row['task_id']),
+      attempt: asNumber(row['attempt']),
+      resultKind: asString(row['result_kind']) as TaskAcceptanceResultKind,
+      checkId: asString(row['check_id']),
+      workSessionId: asString(row['work_session_id']),
+      ...(runRef !== undefined ? { runRef } : {}),
+      specVersion: asNumber(row['spec_version']) || 1,
+      ...(workspaceSnapshot !== undefined ? { workspaceSnapshot } : {}),
+      status: asString(row['status']),
+      ...(verdict !== undefined ? { verdict } : {}),
+      ...(errorKind !== undefined ? { errorKind } : {}),
+      details,
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  private mapReviewFinding(row: Record<string, unknown>): ReviewFindingRecord {
+    const remediationTaskId = asOptString(row['remediation_task_id']);
+    const reviewTaskId = asOptString(row['review_task_id']);
+    const evidenceRef = asOptString(row['evidence_ref']);
+    return {
+      workSessionId: asString(row['work_session_id']),
+      findingId: asString(row['finding_id']),
+      sourceTaskId: asString(row['source_task_id']),
+      sourceAttempt: asNumber(row['source_attempt']) || 1,
+      localId: asString(row['local_id']),
+      severity: asString(row['severity']) as ReviewFindingSeverity,
+      status: asString(row['status']) as ReviewFindingStatus,
+      summary: asString(row['summary']),
+      targetKeys: parseJson<string[]>(row['target_keys_json']) ?? [],
+      caseIds: parseJson<string[]>(row['case_ids_json']) ?? [],
+      ...(remediationTaskId !== undefined ? { remediationTaskId } : {}),
+      ...(reviewTaskId !== undefined ? { reviewTaskId } : {}),
+      ...(evidenceRef !== undefined ? { evidenceRef } : {}),
+      rowVersion: asNumber(row['row_version']) || 1,
+      createdAt: asString(row['created_at']),
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  /**
+   * Idempotently inserts a task acceptance result row for `(taskId, attempt, resultKind, checkId)`.
+   * Identical duplicate writes succeed idempotently (`idempotentHit: true`); conflicting writes
+   * for the same primary key throw `ACCEPTANCE_RESULT_CONFLICT`.
+   */
+  upsertTaskAcceptanceResult(input: {
+    readonly taskId: string;
+    readonly attempt: number;
+    readonly resultKind: TaskAcceptanceResultKind;
+    readonly checkId?: string;
+    readonly workSessionId: string;
+    readonly runRef?: string;
+    readonly specVersion?: number;
+    readonly workspaceSnapshot?: string;
+    readonly status: string;
+    readonly verdict?: 'PASS' | 'FAIL' | 'WARN';
+    readonly errorKind?: string;
+    readonly details?: Readonly<Record<string, unknown>>;
+  }): { readonly record: TaskAcceptanceResultRecord; readonly idempotentHit: boolean } {
+    const checkId = (input.checkId ?? '').trim();
+    const specVersion = input.specVersion ?? 1;
+    const detailsJson = JSON.stringify(input.details ?? {});
+    const existingRow = this.db
+      .prepare(
+        `SELECT * FROM task_acceptance_results
+         WHERE task_id = ? AND attempt = ? AND result_kind = ? AND check_id = ?`,
+      )
+      .get(input.taskId, input.attempt, input.resultKind, checkId) as
+      | Record<string, unknown>
+      | undefined;
+
+    if (existingRow) {
+      const existing = this.mapTaskAcceptanceResult(existingRow);
+      const isIdentical =
+        existing.workSessionId === input.workSessionId &&
+        existing.status === input.status &&
+        (existing.verdict ?? undefined) === (input.verdict ?? undefined) &&
+        (existing.errorKind ?? undefined) === (input.errorKind ?? undefined) &&
+        (existing.workspaceSnapshot ?? undefined) === (input.workspaceSnapshot ?? undefined) &&
+        existing.specVersion === specVersion;
+      if (isIdentical) {
+        return { record: existing, idempotentHit: true };
+      }
+      throw new Error(
+        `ACCEPTANCE_RESULT_CONFLICT: Conflicting result for (${input.taskId}, attempt=${input.attempt}, kind=${input.resultKind}, check=${checkId}): existing status='${existing.status}' verdict='${existing.verdict ?? ''}' vs incoming status='${input.status}' verdict='${input.verdict ?? ''}'.`,
+      );
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO task_acceptance_results (
+           task_id, attempt, result_kind, check_id, work_session_id,
+           run_ref, spec_version, workspace_snapshot, status, verdict,
+           error_kind, details_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.taskId,
+        input.attempt,
+        input.resultKind,
+        checkId,
+        input.workSessionId,
+        input.runRef ?? null,
+        specVersion,
+        input.workspaceSnapshot ?? null,
+        input.status,
+        input.verdict ?? null,
+        input.errorKind ?? null,
+        detailsJson,
+        now,
+        now,
+      );
+
+    const created = this.db
+      .prepare(
+        `SELECT * FROM task_acceptance_results
+         WHERE task_id = ? AND attempt = ? AND result_kind = ? AND check_id = ?`,
+      )
+      .get(input.taskId, input.attempt, input.resultKind, checkId) as Record<string, unknown>;
+    return { record: this.mapTaskAcceptanceResult(created), idempotentHit: false };
+  }
+
+  listTaskAcceptanceResults(filter: {
+    readonly workSessionId?: string;
+    readonly taskId?: string;
+    readonly attempt?: number;
+    readonly resultKind?: TaskAcceptanceResultKind;
+  }): TaskAcceptanceResultRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter.workSessionId !== undefined) {
+      clauses.push('work_session_id = ?');
+      params.push(filter.workSessionId);
+    }
+    if (filter.taskId !== undefined) {
+      clauses.push('task_id = ?');
+      params.push(filter.taskId);
+    }
+    if (filter.attempt !== undefined) {
+      clauses.push('attempt = ?');
+      params.push(filter.attempt);
+    }
+    if (filter.resultKind !== undefined) {
+      clauses.push('result_kind = ?');
+      params.push(filter.resultKind);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM task_acceptance_results ${where} ORDER BY attempt DESC, updated_at DESC, rowid DESC`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTaskAcceptanceResult(r));
+  }
+
+  getLatestTaskAcceptanceResult(
+    taskId: string,
+    resultKind?: TaskAcceptanceResultKind,
+  ): TaskAcceptanceResultRecord | undefined {
+    const row = resultKind
+      ? (this.db
+          .prepare(
+            `SELECT * FROM task_acceptance_results
+             WHERE task_id = ? AND result_kind = ?
+             ORDER BY attempt DESC, updated_at DESC, rowid DESC LIMIT 1`,
+          )
+          .get(taskId, resultKind) as Record<string, unknown> | undefined)
+      : (this.db
+          .prepare(
+            `SELECT * FROM task_acceptance_results
+             WHERE task_id = ?
+             ORDER BY attempt DESC, updated_at DESC, rowid DESC LIMIT 1`,
+          )
+          .get(taskId) as Record<string, unknown> | undefined);
+    return row ? this.mapTaskAcceptanceResult(row) : undefined;
+  }
+
+  upsertReviewFinding(input: {
+    readonly workSessionId: string;
+    readonly findingId: string;
+    readonly sourceTaskId: string;
+    readonly sourceAttempt: number;
+    readonly localId: string;
+    readonly severity: ReviewFindingSeverity;
+    readonly status?: ReviewFindingStatus;
+    readonly summary: string;
+    readonly targetKeys?: readonly string[];
+    readonly caseIds?: readonly string[];
+    readonly remediationTaskId?: string;
+    readonly reviewTaskId?: string;
+    readonly evidenceRef?: string;
+  }): { readonly record: ReviewFindingRecord; readonly idempotentHit: boolean } {
+    const status = input.status ?? 'open';
+    const existingRow = this.db
+      .prepare('SELECT * FROM review_findings WHERE work_session_id = ? AND finding_id = ?')
+      .get(input.workSessionId, input.findingId) as Record<string, unknown> | undefined;
+
+    if (existingRow) {
+      const existing = this.mapReviewFinding(existingRow);
+      const isIdentical =
+        existing.sourceTaskId === input.sourceTaskId &&
+        existing.sourceAttempt === input.sourceAttempt &&
+        existing.severity === input.severity &&
+        existing.status === status &&
+        existing.summary === input.summary;
+      if (isIdentical) {
+        return { record: existing, idempotentHit: true };
+      }
+      throw new Error(
+        `REVIEW_FINDING_CONFLICT: Conflicting finding write for (${input.workSessionId}, ${input.findingId}); use updateReviewFindingCas with expectedRowVersion.`,
+      );
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO review_findings (
+           work_session_id, finding_id, source_task_id, source_attempt, local_id,
+           severity, status, summary, target_keys_json, case_ids_json,
+           remediation_task_id, review_task_id, evidence_ref, row_version, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        input.workSessionId,
+        input.findingId,
+        input.sourceTaskId,
+        input.sourceAttempt,
+        input.localId,
+        input.severity,
+        status,
+        input.summary,
+        JSON.stringify(input.targetKeys ?? []),
+        JSON.stringify(input.caseIds ?? []),
+        input.remediationTaskId ?? null,
+        input.reviewTaskId ?? null,
+        input.evidenceRef ?? null,
+        now,
+        now,
+      );
+
+    const created = this.db
+      .prepare('SELECT * FROM review_findings WHERE work_session_id = ? AND finding_id = ?')
+      .get(input.workSessionId, input.findingId) as Record<string, unknown>;
+    return { record: this.mapReviewFinding(created), idempotentHit: false };
+  }
+
+  /**
+   * Optimistically updates a `review_findings` row using `expectedRowVersion` CAS.
+   * Rejects stale/concurrent writes with `REVIEW_FINDING_VERSION_CONFLICT`.
+   */
+  updateReviewFindingCas(input: {
+    readonly workSessionId: string;
+    readonly findingId: string;
+    readonly expectedRowVersion: number;
+    readonly status: ReviewFindingStatus;
+    readonly remediationTaskId?: string | null;
+    readonly reviewTaskId?: string | null;
+    readonly evidenceRef?: string | null;
+  }): ReviewFindingRecord {
+    const existingRow = this.db
+      .prepare('SELECT * FROM review_findings WHERE work_session_id = ? AND finding_id = ?')
+      .get(input.workSessionId, input.findingId) as Record<string, unknown> | undefined;
+    if (!existingRow) {
+      throw new Error(
+        `REVIEW_FINDING_NOT_FOUND: Finding '${input.findingId}' not found in session '${input.workSessionId}'.`,
+      );
+    }
+    const existing = this.mapReviewFinding(existingRow);
+    const now = nowIso();
+    const nextRemediation =
+      input.remediationTaskId === null
+        ? null
+        : input.remediationTaskId !== undefined
+          ? input.remediationTaskId
+          : (existing.remediationTaskId ?? null);
+    const nextReview =
+      input.reviewTaskId === null
+        ? null
+        : input.reviewTaskId !== undefined
+          ? input.reviewTaskId
+          : (existing.reviewTaskId ?? null);
+    const nextEvidence =
+      input.evidenceRef === null
+        ? null
+        : input.evidenceRef !== undefined
+          ? input.evidenceRef
+          : (existing.evidenceRef ?? null);
+
+    const res = this.db
+      .prepare(
+        `UPDATE review_findings
+         SET status = ?, remediation_task_id = ?, review_task_id = ?, evidence_ref = ?,
+             row_version = row_version + 1, updated_at = ?
+         WHERE work_session_id = ? AND finding_id = ? AND row_version = ?`,
+      )
+      .run(
+        input.status,
+        nextRemediation,
+        nextReview,
+        nextEvidence,
+        now,
+        input.workSessionId,
+        input.findingId,
+        input.expectedRowVersion,
+      );
+
+    if (Number(res.changes) !== 1) {
+      throw new Error(
+        `REVIEW_FINDING_VERSION_CONFLICT: Finding '${input.findingId}' row_version mismatch (expected=${input.expectedRowVersion}, current=${existing.rowVersion}).`,
+      );
+    }
+
+    const updated = this.db
+      .prepare('SELECT * FROM review_findings WHERE work_session_id = ? AND finding_id = ?')
+      .get(input.workSessionId, input.findingId) as Record<string, unknown>;
+    return this.mapReviewFinding(updated);
+  }
+
+  listReviewFindings(
+    workSessionId: string,
+    filter?: {
+      readonly sourceTaskId?: string;
+      readonly status?: ReviewFindingStatus;
+    },
+  ): ReviewFindingRecord[] {
+    const clauses = ['work_session_id = ?'];
+    const params: Array<string> = [workSessionId];
+    if (filter?.sourceTaskId !== undefined) {
+      clauses.push('source_task_id = ?');
+      params.push(filter.sourceTaskId);
+    }
+    if (filter?.status !== undefined) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM review_findings WHERE ${clauses.join(' AND ')} ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapReviewFinding(r));
+  }
+
+  listRunsBySessionTaskId(sessionTaskId: string, limit = 20): RunRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM runs WHERE session_task_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?',
+      )
+      .all(sessionTaskId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRun(r));
+  }
+
+  /**
+   * Atomically commits a task attempt's terminal state (`status`, `summary`, `artifacts`, `error`)
+   * together with its `task_acceptance_results` and `review_findings` inside a single SQLite
+   * transaction, guarded by conditional CAS (`id`, `scope_id`, `attempts`, and optional `expectedStatus`).
+   */
+  commitTaskAttemptTerminalInTx(input: {
+    readonly workSessionId: string;
+    readonly taskId: string;
+    readonly expectedAttempt: number;
+    readonly expectedStatus?: SessionTaskStatus;
+    readonly nextStatus: SessionTaskStatus;
+    readonly summary?: string | null;
+    readonly artifacts?: readonly string[];
+    readonly error?: string | null;
+    readonly finishedAt?: string | null;
+    readonly acceptanceResults?: readonly {
+      readonly resultKind: TaskAcceptanceResultKind;
+      readonly checkId?: string;
+      readonly runRef?: string;
+      readonly specVersion?: number;
+      readonly workspaceSnapshot?: string;
+      readonly status: string;
+      readonly verdict?: 'PASS' | 'FAIL' | 'WARN';
+      readonly errorKind?: string;
+      readonly details?: Readonly<Record<string, unknown>>;
+    }[];
+    readonly reviewFindings?: readonly {
+      readonly findingId: string;
+      readonly localId: string;
+      readonly severity: ReviewFindingSeverity;
+      readonly status?: ReviewFindingStatus;
+      readonly summary: string;
+      readonly targetKeys?: readonly string[];
+      readonly caseIds?: readonly string[];
+      readonly evidenceRef?: string;
+    }[];
+  }): SessionTask {
+    return this.runInTransaction(() => {
+      const existing = this.getSessionTaskById(input.taskId);
+      if (!existing || existing.scopeId !== input.workSessionId) {
+        throw new Error(
+          `TASK_TERMINAL_CAS_CONFLICT: Task '${input.taskId}' not found in workSession '${input.workSessionId}'.`,
+        );
+      }
+      const now = nowIso();
+      const nextSummary =
+        input.summary === null
+          ? null
+          : input.summary !== undefined
+            ? input.summary
+            : (existing.summary ?? null);
+      const nextArtifacts = JSON.stringify(input.artifacts ?? existing.artifacts);
+      const nextError =
+        input.error === null
+          ? null
+          : input.error !== undefined
+            ? input.error
+            : (existing.error ?? null);
+      const nextFinishedAt =
+        input.finishedAt === null
+          ? null
+          : input.finishedAt !== undefined
+            ? input.finishedAt
+            : (existing.finishedAt ?? null);
+
+      const whereExtra = input.expectedStatus !== undefined ? ' AND status = ?' : '';
+      const params: Array<string | number | null> = [
+        input.nextStatus,
+        nextSummary,
+        nextArtifacts,
+        nextError,
+        nextFinishedAt,
+        now,
+        input.taskId,
+        input.workSessionId,
+        input.expectedAttempt,
+      ];
+      if (input.expectedStatus !== undefined) {
+        params.push(input.expectedStatus);
+      }
+
+      const res = this.db
+        .prepare(
+          `UPDATE session_tasks
+           SET status = ?, summary = ?, artifacts_json = ?, error = ?, finished_at = ?, updated_at = ?
+           WHERE id = ? AND scope_id = ? AND attempts = ?${whereExtra}`,
+        )
+        .run(...params);
+
+      if (Number(res.changes) !== 1) {
+        throw new Error(
+          `TASK_TERMINAL_CAS_CONFLICT: Conditional commit failed for task '${input.taskId}' (expectedAttempt=${input.expectedAttempt}${input.expectedStatus ? `, expectedStatus=${input.expectedStatus}` : ''}, actualAttempt=${existing.attempts}, actualStatus=${existing.status}).`,
+        );
+      }
+
+      const maxAttemptRow = this.db
+        .prepare(`SELECT MAX(attempt) AS max_attempt FROM task_acceptance_results WHERE task_id = ?`)
+        .get(input.taskId) as { max_attempt: number | null } | undefined;
+      const maxExistingAttempt =
+        typeof maxAttemptRow?.max_attempt === 'number' && Number.isFinite(maxAttemptRow.max_attempt)
+          ? maxAttemptRow.max_attempt
+          : 0;
+      const evidenceAttempt = Math.max(input.expectedAttempt, maxExistingAttempt + 1);
+
+      for (const ar of input.acceptanceResults ?? []) {
+        this.upsertTaskAcceptanceResult({
+          taskId: input.taskId,
+          attempt: evidenceAttempt,
+          resultKind: ar.resultKind,
+          ...(ar.checkId !== undefined ? { checkId: ar.checkId } : {}),
+          workSessionId: input.workSessionId,
+          ...(ar.runRef !== undefined ? { runRef: ar.runRef } : {}),
+          ...(ar.specVersion !== undefined ? { specVersion: ar.specVersion } : {}),
+          ...(ar.workspaceSnapshot !== undefined ? { workspaceSnapshot: ar.workspaceSnapshot } : {}),
+          status: ar.status,
+          ...(ar.verdict !== undefined ? { verdict: ar.verdict } : {}),
+          ...(ar.errorKind !== undefined ? { errorKind: ar.errorKind } : {}),
+          ...(ar.details !== undefined ? { details: ar.details } : {}),
+        });
+      }
+
+      const expectedFindingPrefix = `${input.taskId}:${input.expectedAttempt}:`;
+      for (const rf of input.reviewFindings ?? []) {
+        const normalizedFindingId =
+          evidenceAttempt !== input.expectedAttempt && rf.findingId.startsWith(expectedFindingPrefix)
+            ? `${input.taskId}:${evidenceAttempt}:${rf.findingId.slice(expectedFindingPrefix.length)}`
+            : rf.findingId;
+        this.upsertReviewFinding({
+          workSessionId: input.workSessionId,
+          findingId: normalizedFindingId,
+          sourceTaskId: input.taskId,
+          sourceAttempt: evidenceAttempt,
+          localId: rf.localId,
+          severity: rf.severity,
+          ...(rf.status !== undefined ? { status: rf.status } : {}),
+          summary: rf.summary,
+          ...(rf.targetKeys !== undefined ? { targetKeys: rf.targetKeys } : {}),
+          ...(rf.caseIds !== undefined ? { caseIds: rf.caseIds } : {}),
+          ...(rf.evidenceRef !== undefined ? { evidenceRef: rf.evidenceRef } : {}),
+        });
+      }
+
+      return this.getSessionTaskById(input.taskId)!;
+    });
   }
 }

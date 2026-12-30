@@ -5,9 +5,11 @@ import {
   type ReviewVerdict,
 } from './task-outcome-evaluator.js';
 import type {
+  ReviewFindingRecord,
   RunRecord,
   SessionTask,
   StoredMessage,
+  TaskAcceptanceResultRecord,
   WorkflowStep,
   WorkflowStepStatus,
   WorkSession,
@@ -63,6 +65,9 @@ export interface EvaluateVerificationGateInput {
   readonly tasks: readonly SessionTask[];
   readonly activeWorkerRuns?: readonly RunRecord[];
   readonly taskOutcomes?: ReadonlyMap<string, VerificationGateTaskOutcomeHint>;
+  readonly reviewFindings?: readonly ReviewFindingRecord[];
+  readonly taskAcceptanceResults?: readonly TaskAcceptanceResultRecord[];
+  readonly currentWorkspaceSnapshot?: string;
   readonly summary?: string;
   readonly evidence?: string;
   readonly gitHeadSha?: string;
@@ -686,13 +691,75 @@ export function evaluateSessionVerificationGate(
     }
   }
 
-  // 7) Unresolved reviewer FAIL / blocking findings (lineage-scoped clearing — P1-4)
+  // 7) Unresolved reviewer FAIL / blocking findings (D2 persisted finding-level + legacy lineage fallback)
+  const persistedFindings = input.reviewFindings ?? [];
+  const acceptanceResults = input.taskAcceptanceResults ?? [];
+  const persistedBlockingBySourceTask = new Map<string, ReviewFindingRecord[]>();
+  const staleVerifiedFindingIds = new Set<string>();
+  const sourceTasksWithPersistedBlocking = new Set<string>();
+  for (const f of persistedFindings) {
+    if (f.severity !== 'P0' && f.severity !== 'P1') continue;
+    sourceTasksWithPersistedBlocking.add(f.sourceTaskId);
+    if (f.status !== 'verified' && f.status !== 'waived') {
+      const list = persistedBlockingBySourceTask.get(f.sourceTaskId) ?? [];
+      list.push(f);
+      persistedBlockingBySourceTask.set(f.sourceTaskId, list);
+      continue;
+    }
+    // P2-5 (D2/A3): Re-check verified finding's re-review workspace_snapshot against current workspace snapshot
+    if (f.status === 'verified' && input.currentWorkspaceSnapshot && f.reviewTaskId) {
+      const matchingReviews = acceptanceResults.filter(
+        (r) =>
+          r.taskId === f.reviewTaskId &&
+          (r.resultKind === 'review_verdict' || r.resultKind === 'worker_outcome'),
+      );
+      const reviewRow =
+        (f.evidenceRef
+          ? matchingReviews.find((r) => r.runRef === f.evidenceRef && r.workspaceSnapshot)
+          : undefined) ?? matchingReviews.find((r) => Boolean(r.workspaceSnapshot));
+      if (
+        reviewRow?.workspaceSnapshot &&
+        reviewRow.workspaceSnapshot !== input.currentWorkspaceSnapshot
+      ) {
+        staleVerifiedFindingIds.add(f.findingId);
+        const list = persistedBlockingBySourceTask.get(f.sourceTaskId) ?? [];
+        list.push(f);
+        persistedBlockingBySourceTask.set(f.sourceTaskId, list);
+      }
+    }
+  }
+  const taskById = new Map(input.tasks.map((t) => [t.id, t]));
+  const scopedTaskIds = new Set(scopedTasks.map((t) => t.id));
+  for (const [sourceTaskId, openFindings] of persistedBlockingBySourceTask.entries()) {
+    const srcTask = taskById.get(sourceTaskId);
+    // If sourceTask exists in session_tasks but is outside current verify_step scope, skip only for verify_step
+    if (srcTask && input.targetKind === 'verify_step' && !scopedTaskIds.has(srcTask.id)) {
+      continue;
+    }
+    const key = srcTask?.key ?? srcTask?.id ?? openFindings[0]!.findingId;
+    const idsStr = openFindings
+      .map((f) => `${f.findingId}(${staleVerifiedFindingIds.has(f.findingId) ? 'stale_verified' : f.status})`)
+      .join(', ');
+    const sampleSummary = openFindings[0]?.summary ? `: ${openFindings[0].summary.slice(0, 140)}` : '';
+    blockers.push({
+      kind: 'unresolved_review_findings',
+      key,
+      ...(srcTask ? { title: srcTask.title } : {}),
+      status: srcTask?.status ?? 'open',
+      reason: `Unresolved P0/P1 review finding(s) [${idsStr}] from '${key}'${sampleSummary} (requires remediation and same-version passing re-review covering each finding).`,
+      nextAction: `Remediate unresolved finding(s) [${openFindings.map((f) => f.findingId).join(', ')}] and run a same-version passing re-review covering them.`,
+    });
+  }
+
   const unresolvedReviewerFailures = findUnresolvedReviewerFailures({
     allTasks: input.tasks,
     scopedTasks,
     ...(input.taskOutcomes ? { taskOutcomes: input.taskOutcomes } : {}),
   });
   for (const rev of unresolvedReviewerFailures) {
+    // If this review task has persisted P0/P1 findings, finding-level status above is authoritative
+    // (already blocked if any remain open/fixed_pending_review, or cleared if all verified/waived).
+    if (sourceTasksWithPersistedBlocking.has(rev.task.id)) continue;
     const key = rev.task.key ?? rev.task.id;
     const sampleFinding = rev.blockingFindings[0]
       ? `: ${rev.blockingFindings[0].slice(0, 140)}`
@@ -708,8 +775,12 @@ export function evaluateSessionVerificationGate(
   }
 
   // 8) Required verify-step skip / missing verification evidence check (P1-3)
+  const tasksWithPersistedEvidence = new Set(acceptanceResults.map((r) => r.taskId));
   const hasDoneVerifyTask = scopedTasks.some(
-    (t) => t.status === 'done' && isVerificationOrReviewTask(t),
+    (t) =>
+      t.status === 'done' &&
+      isVerificationOrReviewTask(t) &&
+      (t.attempts > 0 || tasksWithPersistedEvidence.has(t.id)),
   );
   if (input.targetKind === 'verify_step' && input.targetStep) {
     const targetStatus = input.targetStatus ?? 'done';
@@ -760,6 +831,22 @@ export function evaluateSessionVerificationGate(
         });
       }
     }
+  }
+
+  // 8.5) Fail closed when workspace candidate snapshot proof is incomplete (unreadable, over bounds, conflict, concurrent mutation, timeout)
+  if (input.gitHeadSha?.startsWith('proof_incomplete:')) {
+    const rest = input.gitHeadSha.slice('proof_incomplete:'.length);
+    const sepIdx = rest.indexOf(':');
+    const reasonCode = sepIdx >= 0 ? rest.slice(0, sepIdx) : rest || 'unknown';
+    const detail = sepIdx >= 0 ? rest.slice(sepIdx + 1).trim() : 'Workspace snapshot incomplete.';
+    staleTaskKeys.push('proof_incomplete');
+    blockers.push({
+      kind: 'stale_verification_evidence',
+      key: 'proof_incomplete',
+      reason: `Workspace snapshot proof incomplete (${reasonCode}): ${detail}`,
+      nextAction:
+        'Resolve workspace scan issue (conflicts, unreadable files, limits, or concurrent edits) and re-run verification.',
+    });
   }
 
   // 9) Post-verification staleness check on `session_complete`:

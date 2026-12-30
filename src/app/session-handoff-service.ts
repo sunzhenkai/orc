@@ -4,6 +4,7 @@ import {
   formatRepoDeliveryLine,
   type GitDeliverySnapshot,
 } from '../adapters/git/git-delivery-inspector.js';
+import type { DeliveryActionRegistry } from './delivery-action-registry.js';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
@@ -166,6 +167,7 @@ export interface SessionHandoffServiceOptions {
   readonly distillTimeoutMs?: number;
   readonly immediateHandoffGraceMs?: number;
   readonly decisions?: DecisionService;
+  readonly deliveryActions?: DeliveryActionRegistry;
   readonly efficiencyFlags?: EfficiencyFlags;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly immediateHandoffEnabled?: boolean;
@@ -339,6 +341,7 @@ interface SanitizedReplyCandidate {
   readonly prompt: string;
   readonly description?: string;
   readonly recommended?: boolean;
+  readonly deliveryActionId?: string;
 }
 
 function cleanQuickActionLabelText(raw: string): string {
@@ -579,6 +582,7 @@ function sanitizeContextualReplyActions(
       prompt: clipText(rawPrompt, 360),
       ...(item.description?.trim() ? { description: clipText(item.description.trim(), 88) } : {}),
       ...(item.recommended ? { recommended: true } : {}),
+      ...(item.deliveryActionId?.trim() ? { deliveryActionId: item.deliveryActionId.trim() } : {}),
     });
   }
 
@@ -591,6 +595,7 @@ function sanitizeContextualReplyActions(
     prompt: entry.prompt,
     ...(entry.description ? { description: entry.description } : {}),
     ...(entry.recommended ? { recommended: true } : {}),
+    ...(entry.deliveryActionId ? { deliveryActionId: entry.deliveryActionId } : {}),
   }));
 }
 
@@ -1429,6 +1434,10 @@ function mentionsPendingGitDelivery(text?: string): boolean {
 function mergeGitDeliveryQuickActions(
   existing: readonly SessionQuickAction[],
   gitDelivery?: GitDeliverySnapshot,
+  options?: {
+    readonly verificationBasis?: string;
+    readonly deliveryActionIdsByRepoRoot?: ReadonlyMap<string, string>;
+  },
 ): SessionQuickAction[] {
   const sanitizedExisting = sanitizeContextualReplyActions(
     existing,
@@ -1437,14 +1446,28 @@ function mergeGitDeliveryQuickActions(
   if (!gitDelivery?.hasPendingDelivery) {
     return sanitizedExisting;
   }
+  const hasServerBoundActions = Boolean(
+    options?.deliveryActionIdsByRepoRoot && options.deliveryActionIdsByRepoRoot.size > 0,
+  );
+  const deliveryActions = buildGitDeliveryQuickActions(gitDelivery, options);
+  if (deliveryActions.length === 0) {
+    return sanitizedExisting;
+  }
+  if (hasServerBoundActions) {
+    // Authoritative server-bound push actions ALWAYS take precedence over model/text push replies
+    // so model output can never shadow or forge a deliveryActionId.
+    const nonPushExisting = sanitizedExisting.filter(
+      (a) => !GIT_DELIVERY_ACTION_RE.test(`${a.label} ${a.prompt ?? ''} ${a.description ?? ''}`),
+    );
+    return sanitizeContextualReplyActions(
+      [...deliveryActions, ...nonPushExisting],
+      MAX_CONTEXTUAL_REPLY_ACTIONS,
+    );
+  }
   const hasDeliveryAction = sanitizedExisting.some((a) =>
     GIT_DELIVERY_ACTION_RE.test(`${a.label} ${a.prompt ?? ''} ${a.description ?? ''}`),
   );
   if (hasDeliveryAction) {
-    return sanitizedExisting;
-  }
-  const deliveryActions = buildGitDeliveryQuickActions(gitDelivery);
-  if (deliveryActions.length === 0) {
     return sanitizedExisting;
   }
   return sanitizeContextualReplyActions(
@@ -2982,6 +3005,7 @@ export class SessionHandoffService {
   private readonly hasExplicitDistillTimeout: boolean;
   private readonly immediateHandoffGraceMs: number;
   private readonly decisions: DecisionService | undefined;
+  private readonly deliveryActions: DeliveryActionRegistry | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
   private readonly immediateHandoffEnabledOverride: boolean | undefined;
@@ -3023,6 +3047,7 @@ export class SessionHandoffService {
         ? Math.max(0, Math.trunc(options.immediateHandoffGraceMs))
         : 50;
     this.decisions = options.decisions;
+    this.deliveryActions = options.deliveryActions;
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
     this.envOverride = options.env;
     this.immediateHandoffEnabledOverride = options.immediateHandoffEnabled;
@@ -3153,12 +3178,134 @@ export class SessionHandoffService {
     };
   }
 
+  /**
+   * Registers frozen server-side delivery action snapshots ONLY for cleanly verified, pushable repos.
+   * Never trusts model text or dirty-tree verification as clean commit verification.
+   */
+  private registerFrozenDeliveryActions(
+    session: WorkSession,
+    gitDelivery: GitDeliverySnapshot | undefined,
+  ): {
+    readonly actionIdsByRepoRoot: Map<string, string>;
+    readonly registeredActionIds: string[];
+    readonly verificationBasis?: string;
+  } {
+    const actionIdsByRepoRoot = new Map<string, string>();
+    const registeredActionIds: string[] = [];
+    if (!this.deliveryActions || !gitDelivery?.hasPendingDelivery) {
+      return { actionIdsByRepoRoot, registeredActionIds };
+    }
+
+    const steps = session.workflowSteps ?? [];
+    const verifySteps = steps.filter(
+      (s) => s.id === 'verify' || s.id === 'test' || s.id === 'review',
+    );
+    const requiredVerifySteps = verifySteps.filter((s) => s.required);
+    const completedVerifySteps = verifySteps.filter((s) => s.status === 'done');
+    const latestVerifyStep = completedVerifySteps[completedVerifySteps.length - 1];
+
+    // If the session declares required verification step(s) and none are done (or proof is incomplete),
+    // do NOT mint executable push actions.
+    if (requiredVerifySteps.length > 0 && !latestVerifyStep) {
+      return { actionIdsByRepoRoot, registeredActionIds };
+    }
+    if (latestVerifyStep?.verifiedGitHeadSha?.startsWith('proof_incomplete:')) {
+      return { actionIdsByRepoRoot, registeredActionIds };
+    }
+    if (latestVerifyStep?.verifiedGitHeadSha?.includes(':snap:')) {
+      // Dirty working tree verification does NOT verify a clean commit!
+      return { actionIdsByRepoRoot, registeredActionIds };
+    }
+
+    const basis =
+      latestVerifyStep?.evidence?.trim() ||
+      latestVerifyStep?.summary?.trim() ||
+      session.verificationSummary?.trim();
+
+    const effectiveCwd =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+
+    for (const repo of gitDelivery.repos) {
+      if (
+        !repo.pendingItems.includes('unpushed_commits') ||
+        !repo.worktreeMatchesCandidate ||
+        repo.hasConflicts ||
+        repo.remoteReadable === false ||
+        repo.hasMultiplePushUrls ||
+        repo.missingBaseline ||
+        !repo.deliveryScope
+      ) {
+        continue;
+      }
+
+      const normalizedCwd = effectiveCwd ? effectiveCwd.replace(/\/+$/u, '') : '';
+      const normalizedRepoRoot = repo.repoRoot.replace(/\/+$/u, '');
+      const isPrimaryWorkspaceRepo =
+        Boolean(normalizedCwd) &&
+        (normalizedCwd === normalizedRepoRoot ||
+          normalizedCwd.startsWith(`${normalizedRepoRoot}/`));
+
+      // When a clean commit SHA was recorded at verification time for the session's primary repo,
+      // require exact SHA equality before freezing an executable push action.
+      if (
+        latestVerifyStep?.verifiedGitHeadSha &&
+        isPrimaryWorkspaceRepo &&
+        latestVerifyStep.verifiedGitHeadSha !== repo.deliveryScope.candidateSha
+      ) {
+        continue;
+      }
+
+      const frozen = this.deliveryActions.registerAction({
+        workSessionId: session.id,
+        repoRoot: repo.repoRoot,
+        scope: {
+          ...repo.deliveryScope,
+          ...(basis ? { verificationBasis: basis } : {}),
+          ...(latestVerifyStep?.verifiedScopeFingerprint
+            ? { verifiedScopeFingerprint: latestVerifyStep.verifiedScopeFingerprint }
+            : {}),
+        },
+        verificationRecord: {
+          // Only bind the session's primary-repo verifiedGitHeadSha when this action targets the
+          // primary repo; secondary/nested repos still enforce their own frozen candidateSha,
+          // candidateTreeSha, clean-worktree, remote-tip, and verifiedScopeFingerprint checks.
+          ...(isPrimaryWorkspaceRepo && latestVerifyStep?.verifiedGitHeadSha
+            ? { verifiedGitHeadSha: latestVerifyStep.verifiedGitHeadSha }
+            : {}),
+          ...(latestVerifyStep?.verifiedScopeFingerprint
+            ? { verifiedScopeFingerprint: latestVerifyStep.verifiedScopeFingerprint }
+            : {}),
+          ...(latestVerifyStep?.verifiedAt ? { verifiedAt: latestVerifyStep.verifiedAt } : {}),
+          ...(session.verificationSummary
+            ? { verificationSummary: session.verificationSummary }
+            : {}),
+        },
+      });
+      actionIdsByRepoRoot.set(repo.repoRoot, frozen.actionId);
+      registeredActionIds.push(frozen.actionId);
+    }
+
+    if (registeredActionIds.length > 0) {
+      this.deliveryActions.invalidateForSession(session.id, new Set(registeredActionIds));
+    }
+
+    return {
+      actionIdsByRepoRoot,
+      registeredActionIds,
+      ...(basis ? { verificationBasis: basis } : {}),
+    };
+  }
+
   private buildHeuristicSummary(
     session: WorkSession,
     outcome: SessionHandoffOutcome,
     input: RecordBackgroundFinishInput,
     tasks: readonly SessionTask[],
     checkpoint: SessionCheckpoint | undefined,
+    deliveryBinding?: {
+      readonly actionIdsByRepoRoot: ReadonlyMap<string, string>;
+      readonly verificationBasis?: string;
+    },
   ): StructuredSummaryResult {
     const confirmCtx = this.inspectSessionConfirmationContext(session);
     const keyedTasks = tasks.filter((t) => Boolean(t.key));
@@ -3187,7 +3334,14 @@ export class SessionHandoffService {
       !confirmCtx.hasApprovedPlan;
     const contextualReplies = isAwaitingDraftPlanApproval
       ? sanitizeContextualReplyActions(extractedReplies, MAX_CONTEXTUAL_REPLY_ACTIONS)
-      : mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery);
+      : mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery, {
+          ...(deliveryBinding?.verificationBasis
+            ? { verificationBasis: deliveryBinding.verificationBasis }
+            : {}),
+          ...(deliveryBinding?.actionIdsByRepoRoot
+            ? { deliveryActionIdsByRepoRoot: deliveryBinding.actionIdsByRepoRoot }
+            : {}),
+        });
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
       outcome,
@@ -3484,6 +3638,10 @@ export class SessionHandoffService {
     heuristic: StructuredSummaryResult,
     priorAssistantContext?: string,
     enrichmentSignal?: AbortSignal,
+    deliveryBinding?: {
+      readonly actionIdsByRepoRoot: ReadonlyMap<string, string>;
+      readonly verificationBasis?: string;
+    },
   ): Promise<StructuredSummaryResult | null> {
     const confirmCtx = this.inspectSessionConfirmationContext(session);
     const rawReply = input.replyText?.trim() || input.directSummary?.trim();
@@ -3752,7 +3910,14 @@ export class SessionHandoffService {
       !confirmCtx.hasApprovedPlan;
     const contextualReplies = isAwaitingDraftPlanApproval
       ? sanitizeContextualReplyActions(rawContextualReplies, MAX_CONTEXTUAL_REPLY_ACTIONS)
-      : mergeGitDeliveryQuickActions(rawContextualReplies, input.gitDelivery);
+      : mergeGitDeliveryQuickActions(rawContextualReplies, input.gitDelivery, {
+          ...(deliveryBinding?.verificationBasis
+            ? { verificationBasis: deliveryBinding.verificationBasis }
+            : {}),
+          ...(deliveryBinding?.actionIdsByRepoRoot
+            ? { deliveryActionIdsByRepoRoot: deliveryBinding.actionIdsByRepoRoot }
+            : {}),
+        });
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
       outcome,
@@ -3830,7 +3995,15 @@ export class SessionHandoffService {
     const outcome = classifyHandoffOutcome(session, input.turnOutcome);
     const tasks = this.store.listSessionTasks('work_session', session.id);
     const checkpoint = this.store.getLatestSessionCheckpoint(session.id);
-    const heuristic = this.buildHeuristicSummary(session, outcome, input, tasks, checkpoint);
+    const frozenDelivery = this.registerFrozenDeliveryActions(session, input.gitDelivery);
+    const heuristic = this.buildHeuristicSummary(
+      session,
+      outcome,
+      input,
+      tasks,
+      checkpoint,
+      frozenDelivery,
+    );
 
     const rawText = input.replyText?.trim() || input.directSummary?.trim() || '';
     const priorAssistantContext =
@@ -3879,6 +4052,9 @@ export class SessionHandoffService {
         deliveryState: input.deliveryState ?? 'pending',
         durationMs: input.durationMs,
       });
+      if (frozenDelivery.registeredActionIds.length > 0) {
+        this.deliveryActions?.bindHandoffId(frozenDelivery.registeredActionIds, created.id);
+      }
       this.emit({ kind: 'created', handoff: created });
       return created;
     }
@@ -3895,6 +4071,8 @@ export class SessionHandoffService {
         checkpoint,
         heuristic,
         priorAssistantContext,
+        undefined,
+        frozenDelivery,
       );
       if (distilled) chosen = distilled;
 
@@ -3918,6 +4096,9 @@ export class SessionHandoffService {
         deliveryState: input.deliveryState ?? 'pending',
         durationMs: input.durationMs,
       });
+      if (frozenDelivery.registeredActionIds.length > 0) {
+        this.deliveryActions?.bindHandoffId(frozenDelivery.registeredActionIds, created.id);
+      }
       this.emit({ kind: 'created', handoff: created });
       return created;
     }
@@ -3934,6 +4115,7 @@ export class SessionHandoffService {
       heuristic,
       priorAssistantContext,
       enrichmentController.signal,
+      frozenDelivery,
     ).catch(() => null);
 
     let fastDistilled: StructuredSummaryResult | null | undefined;
@@ -3983,6 +4165,9 @@ export class SessionHandoffService {
       deliveryState: input.deliveryState ?? 'pending',
       durationMs: input.durationMs,
     });
+    if (frozenDelivery.registeredActionIds.length > 0) {
+      this.deliveryActions?.bindHandoffId(frozenDelivery.registeredActionIds, created.id);
+    }
 
     this.emit({ kind: 'created', handoff: created });
 
@@ -4227,6 +4412,15 @@ export class SessionHandoffService {
     disposition?: SessionHandoffDispositionInput,
   ): number {
     this.invalidateSessionHandoffVersion(workSessionId);
+    // Revoke frozen delivery actions on explicit dismiss/cancel/archive (never on 'reply' which immediately consumes it)
+    if (
+      !disposition?.kind ||
+      disposition.kind === 'dismiss' ||
+      disposition.kind === 'cancel' ||
+      disposition.kind === 'archive'
+    ) {
+      this.deliveryActions?.invalidateForSession(workSessionId);
+    }
     const ws = this.store.getWorkSessionById(workSessionId);
     const updated = this.store.dismissPendingHandoffsForWorkSession(workSessionId, disposition);
     if (updated > 0 && ws) {

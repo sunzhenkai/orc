@@ -156,6 +156,7 @@ export interface ExecuteAgentRequest {
   readonly approvalStore?: SessionApprovalStore;
   readonly approvalScope?: ApprovalScope;
   readonly turnDangerGrants?: TurnDangerGrantStore;
+  readonly resolveVerifiedCandidateSha?: () => string | undefined;
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
@@ -271,7 +272,12 @@ export function buildPermissionHandler(options: PermissionPolicyOptions): Permis
         })),
     preExecuteUnscopedGitPushCheck:
       options.preExecuteUnscopedGitPushCheck ??
-      ((commandText, cwd) => verifyManagedGitPushCommandPreExecution(commandText, cwd)),
+      ((commandText, cwd, expectedVerifiedCandidateSha) =>
+        verifyManagedGitPushCommandPreExecution(
+          commandText,
+          cwd,
+          expectedVerifiedCandidateSha ? { expectedVerifiedCandidateSha } : undefined,
+        )),
   });
 }
 
@@ -1054,6 +1060,9 @@ export class HarnixBridge implements AgentExecutionPort {
           ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
           ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
           ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
+          ...(request.resolveVerifiedCandidateSha
+            ? { resolveVerifiedCandidateSha: request.resolveVerifiedCandidateSha }
+            : {}),
           ...(request.onAskPermission
             ? {
                 onAsk: (permReq, inferredKind) =>
@@ -1185,6 +1194,9 @@ export class HarnixBridge implements AgentExecutionPort {
           ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
           ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
           ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
+          ...(request.resolveVerifiedCandidateSha
+            ? { resolveVerifiedCandidateSha: request.resolveVerifiedCandidateSha }
+            : {}),
           ...(wrappedOnAsk ? { onAsk: wrappedOnAsk } : {}),
         }),
       );

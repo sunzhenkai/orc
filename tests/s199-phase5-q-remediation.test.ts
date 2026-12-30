@@ -342,12 +342,25 @@ describe('S-199 Q-REMEDIATION P1-1: Q3 runtime wiring, single-approval & -C bypa
       actor: 'system',
     });
 
+    const gitDelivery = await inspectGitDeliveryState({
+      cwd: env.workDir,
+      touchedPaths: [path.join(env.workDir, 'app.txt')],
+    });
+    const handoff = await app.handoffs.recordFromBackgroundFinish({
+      workSessionId: ws.id,
+      replyText: 'Local commit ready for push.',
+      gitDelivery,
+    });
+    const pushAction = handoff!.quickActions.find((a) => Boolean(a.deliveryActionId));
+    expect(pushAction?.deliveryActionId).toBeTruthy();
+
     const handle = app.workSessionRunner.dispatchTurn({
       sessionRef: ws.id,
       input: '确认推送到远端',
       explicitConfirmationMeta: {
-        selectedActionLabel: '推送到远端',
-        selectedActionPrompt: `请精确快进推送 ${shaB}:refs/heads/main`,
+        selectedActionLabel: pushAction!.label,
+        selectedActionPrompt: pushAction!.prompt,
+        deliveryActionId: pushAction!.deliveryActionId!,
       },
     });
     await handle.promise;
@@ -1179,18 +1192,37 @@ describe('S-199 Q-REMEDIATION-2: P1-1 new-branch push, P1-2 verdict/table regex,
       actor: 'system',
     });
 
+    // P1 A1: Handoff discovers BOTH repo-a and repo-b via task artifacts from parent cwd,
+    // issuing separate per-repo deliveryActionIds so confirming repo-a strictly binds ONLY repo-a.
+    const gitDelivery = await inspectGitDeliveryState({
+      cwd: workspaceRoot,
+      touchedPaths: [path.join(repoA.dir, 'f.txt'), path.join(repoB.dir, 'f.txt')],
+    });
+    const handoff = await app.handoffs.recordFromBackgroundFinish({
+      workSessionId: ws.id,
+      replyText: 'Both repo-a and repo-b have local commits ready.',
+      gitDelivery,
+    });
+    const pushActions = handoff!.quickActions.filter((a) => Boolean(a.deliveryActionId));
+    expect(pushActions.length).toBe(2);
+    const repoAAction = pushActions.find((a) => a.prompt.includes(repoA.sha));
+    const repoBAction = pushActions.find((a) => a.prompt.includes(repoB.sha));
+    expect(repoAAction?.deliveryActionId).toBeTruthy();
+    expect(repoBAction?.deliveryActionId).toBeTruthy();
+
     const handle = app.workSessionRunner.dispatchTurn({
       sessionRef: ws.id,
-      input: '确认推送到远端',
+      input: '确认推送 repo-a 到远端',
       explicitConfirmationMeta: {
-        selectedActionLabel: '推送到远端',
-        selectedActionPrompt: '请推送 repo-a 和 repo-b',
+        selectedActionLabel: repoAAction!.label,
+        selectedActionPrompt: repoAAction!.prompt,
+        deliveryActionId: repoAAction!.deliveryActionId!,
       },
     });
     await handle.promise;
 
-    expect(observedScopes.length).toBe(2);
-    expect(observedScopes.map((s) => s.candidateSha).sort()).toEqual([repoA.sha, repoB.sha].sort());
+    expect(observedScopes.length).toBe(1);
+    expect(observedScopes[0]!.candidateSha).toBe(repoA.sha);
     expect(app.workSessions.getWorkSession(ws.id)?.status).toBe('blocked');
 
     // 2) Post-ask re-verification prefers matchedScope (checking expectedRemoteOldSha!)

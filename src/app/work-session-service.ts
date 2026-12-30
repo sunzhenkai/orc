@@ -1,6 +1,8 @@
-import { execFileSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import type { HarnessEvent } from 'harnix';
+import {
+  captureWorkspaceSnapshotSync,
+  formatProofIncompleteToken,
+} from '../adapters/git/workspace-snapshot.js';
 import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
@@ -192,52 +194,15 @@ export class WorkSessionService {
     if (this.verificationEvidenceProvider?.resolveGitHeadSha) {
       return this.verificationEvidenceProvider.resolveGitHeadSha(effectiveCwd);
     }
-    try {
-      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
-        cwd: effectiveCwd,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 1500,
-      }).trim();
-      if (!/^[0-9a-f]{7,64}$/iu.test(headSha)) return undefined;
-      // Phase 5 Q2 (P2-3): include working-tree dirty status + diff digest when uncommitted changes exist
-      // so edits made after verification at the SAME HEAD commit trigger `stale_verification_evidence`.
-      try {
-        const statusOut = execFileSync('git', ['status', '--porcelain=v1'], {
-          cwd: effectiveCwd,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          timeout: 1500,
-        }).trim();
-        if (statusOut.length > 0) {
-          let diffOut = '';
-          try {
-            diffOut = execFileSync('git', ['diff', 'HEAD'], {
-              cwd: effectiveCwd,
-              encoding: 'utf8',
-              stdio: ['ignore', 'pipe', 'ignore'],
-              timeout: 1500,
-              maxBuffer: 512 * 1024,
-            });
-          } catch {
-            // fallback to status-only digest if diff is huge or HEAD unborn
-          }
-          const dirtyHash = crypto
-            .createHash('sha256')
-            .update(statusOut)
-            .update('\0')
-            .update(diffOut)
-            .digest('hex')
-            .slice(0, 12);
-          return `${headSha}:dirty:${dirtyHash}`;
-        }
-      } catch {
-        // ignore status probe error and fall back to HEAD SHA
-      }
-      return headSha;
-    } catch {
+    const snap = captureWorkspaceSnapshotSync({ cwd: effectiveCwd });
+    if (!snap.ok) {
+      // Never fall back to bare HEAD when snapshot proof is incomplete!
+      return formatProofIncompleteToken(snap.reasonCode, snap.reason);
+    }
+    if (!snap.isGitRepo) {
       return undefined;
     }
+    return snap.versionToken;
   }
 
   evaluateVerificationGate(
@@ -270,24 +235,67 @@ export class WorkSessionService {
       const providerHint = this.verificationEvidenceProvider?.getTaskOutcomeHint?.(task.id);
       if (providerHint) {
         taskOutcomes.set(task.id, providerHint);
-      } else if (
-        (task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review') &&
-        task.workerSessionId
-      ) {
-        const msgs = this.store.listMessages(task.workerSessionId);
-        const scopedOutput = sliceScopedTaskAssistantOutput({
-          sessionCode: ws.code,
-          task,
-          allSessionTasks: tasks,
-          messages: msgs,
-        }).trim();
-        if (scopedOutput) {
-          taskOutcomes.set(task.id, { rawOutput: scopedOutput });
+      } else {
+        // P2 (v22): Prefer durable SQLite task_acceptance_results & review_findings over transcript slicing!
+        const persistedResults = this.store.listTaskAcceptanceResults({ taskId: task.id });
+        const persistedFindings = this.store.listReviewFindings(ws.id, { sourceTaskId: task.id });
+        const latestReviewRes = persistedResults.find((r) => r.resultKind === 'review_verdict');
+        const latestOutcomeRes = persistedResults.find((r) => r.resultKind === 'worker_outcome');
+        if (latestReviewRes || latestOutcomeRes || persistedFindings.length > 0) {
+          const verdict = latestReviewRes?.verdict ?? latestOutcomeRes?.verdict;
+          const details = (latestReviewRes?.details ?? latestOutcomeRes?.details ?? {}) as Record<
+            string,
+            unknown
+          >;
+          const blockingFromFindings = persistedFindings
+            .filter(
+              (f) =>
+                (f.severity === 'P0' || f.severity === 'P1') &&
+                f.status !== 'verified' &&
+                f.status !== 'waived',
+            )
+            .map((f) => f.summary);
+          const blockingFromDetails = Array.isArray(details['blockingFindings'])
+            ? (details['blockingFindings'] as unknown[]).filter(
+                (x): x is string => typeof x === 'string' && x.trim().length > 0,
+              )
+            : [];
+          const blockingFindings =
+            blockingFromFindings.length > 0 ? blockingFromFindings : blockingFromDetails;
+          const errorCategory = latestOutcomeRes?.errorKind;
+          taskOutcomes.set(task.id, {
+            ...(verdict ? { reviewVerdict: verdict } : {}),
+            ...(blockingFindings.length > 0 ? { blockingFindings } : {}),
+            ...(errorCategory ? { errorCategory } : {}),
+          });
+        } else if (
+          (task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review') &&
+          task.workerSessionId
+        ) {
+          // Legacy pre-v22 fallback: recover strictly via brief/run boundary (never blindly taking shared session last message)
+          const msgs = this.store.listMessages(task.workerSessionId);
+          const scopedOutput = sliceScopedTaskAssistantOutput({
+            sessionCode: ws.code,
+            task,
+            allSessionTasks: tasks,
+            messages: msgs,
+          }).trim();
+          if (scopedOutput) {
+            taskOutcomes.set(task.id, { rawOutput: scopedOutput });
+          }
         }
       }
     }
 
     const gitHeadSha = this.resolveWorkspaceGitHeadSha(ws);
+    const reviewFindings = this.store.listReviewFindings(ws.id);
+    const taskAcceptanceResults = this.store.listTaskAcceptanceResults({ workSessionId: ws.id });
+    const effectiveWorkspaceRoot =
+      ws.worktree?.status === 'active' ? ws.worktree.worktreePath : ws.cwd;
+    const liveSnap = effectiveWorkspaceRoot
+      ? captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot })
+      : undefined;
+    const currentWorkspaceSnapshot = liveSnap?.ok ? liveSnap.snapshotDigest : undefined;
     return evaluateSessionVerificationGate({
       session: ws,
       targetKind: options.targetKind,
@@ -296,6 +304,9 @@ export class WorkSessionService {
       tasks,
       activeWorkerRuns,
       taskOutcomes,
+      reviewFindings,
+      taskAcceptanceResults,
+      ...(currentWorkspaceSnapshot ? { currentWorkspaceSnapshot } : {}),
       ...(options.summary !== undefined ? { summary: options.summary } : {}),
       ...(options.evidence !== undefined ? { evidence: options.evidence } : {}),
       ...(gitHeadSha ? { gitHeadSha } : {}),

@@ -957,6 +957,99 @@ export function normalizeSessionTaskStatus(raw: unknown): SessionTaskStatus {
   return 'pending';
 }
 
+export type TaskAcceptanceKind =
+  | 'design_review'
+  | 'implementation'
+  | 'remediation'
+  | 'review'
+  | 'verification'
+  | 'general';
+
+export type AcceptanceCheckTemplateId =
+  | 'tsc_noemit'
+  | 'vitest_run'
+  | 'git_readonly_inspect'
+  | 'eslint_readonly'
+  | 'go_test_vet'
+  | 'node_check_syntax';
+
+export interface AcceptanceCheckSpec {
+  readonly id: string;
+  readonly templateId: AcceptanceCheckTemplateId;
+  readonly args?: readonly string[];
+  readonly relativeCwd?: string;
+  readonly inputFiles?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly maxOutputBytes?: number;
+  readonly forceFullVerify?: boolean;
+  readonly isFinalVerification?: boolean;
+}
+
+export interface TaskAcceptanceSpec {
+  readonly version: 1;
+  readonly specVersion?: number;
+  readonly kind: TaskAcceptanceKind;
+  readonly designReviewKey?: string;
+  readonly caseIds?: readonly string[];
+  readonly targetKeys?: readonly string[];
+  /** Finding IDs (full findingId or localId) that this remediation task addresses. */
+  readonly remediationForFindingIds?: readonly string[];
+  /** Finding IDs (full findingId or localId) explicitly verified by this re-review task. */
+  readonly verifiesFindingIds?: readonly string[];
+  readonly checks?: readonly AcceptanceCheckSpec[];
+  readonly nonAutomatedReview?: {
+    readonly reviewerRoleId?: SpecialistRoleId;
+    readonly artifacts?: readonly string[];
+    readonly rationale?: string;
+  };
+  readonly enforced?: boolean;
+}
+
+export type TaskAcceptanceResultKind =
+  | 'worker_outcome'
+  | 'standard_check'
+  | 'review_verdict'
+  | 'final_verification';
+
+export interface TaskAcceptanceResultRecord {
+  readonly taskId: string;
+  readonly attempt: number;
+  readonly resultKind: TaskAcceptanceResultKind;
+  readonly checkId: string;
+  readonly workSessionId: string;
+  readonly runRef?: string;
+  readonly specVersion: number;
+  readonly workspaceSnapshot?: string;
+  readonly status: string;
+  readonly verdict?: 'PASS' | 'FAIL' | 'WARN';
+  readonly errorKind?: string;
+  readonly details: Readonly<Record<string, unknown>>;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type ReviewFindingSeverity = 'P0' | 'P1' | 'P2';
+export type ReviewFindingStatus = 'open' | 'fixed_pending_review' | 'verified' | 'waived';
+
+export interface ReviewFindingRecord {
+  readonly workSessionId: string;
+  readonly findingId: string;
+  readonly sourceTaskId: string;
+  readonly sourceAttempt: number;
+  readonly localId: string;
+  readonly severity: ReviewFindingSeverity;
+  readonly status: ReviewFindingStatus;
+  readonly summary: string;
+  readonly targetKeys: readonly string[];
+  readonly caseIds: readonly string[];
+  readonly remediationTaskId?: string;
+  readonly reviewTaskId?: string;
+  readonly evidenceRef?: string;
+  readonly rowVersion: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface SessionTask {
   readonly id: string;
   readonly scopeType: SessionTaskScopeType;
@@ -972,6 +1065,7 @@ export interface SessionTask {
   readonly title: string;
   readonly objective: string;
   readonly acceptance: string;
+  readonly acceptanceSpec?: TaskAcceptanceSpec;
   readonly dependsOn: readonly string[];
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
@@ -1007,6 +1101,7 @@ export interface SessionTaskTreeInput {
   readonly title: string;
   readonly objective?: string;
   readonly acceptance?: string;
+  readonly acceptanceSpec?: TaskAcceptanceSpec;
   readonly dependsOn?: readonly string[];
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
@@ -1135,6 +1230,8 @@ export interface SessionQuickAction {
   readonly prompt?: string;
   readonly description?: string;
   readonly recommended?: boolean;
+  /** Server-issued opaque reference for frozen verified Git delivery actions (never model-authored). */
+  readonly deliveryActionId?: string;
 }
 
 export interface SessionHandoff {

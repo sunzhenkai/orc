@@ -358,8 +358,12 @@ export class OrcIpcServer {
             commandText,
             ...(cwd ? { cwd } : {}),
           }),
-        preExecuteUnscopedGitPushCheck: (commandText, cwd) =>
-          verifyManagedGitPushCommandPreExecution(commandText, cwd),
+        preExecuteUnscopedGitPushCheck: (commandText, cwd, expectedVerifiedCandidateSha) =>
+          verifyManagedGitPushCommandPreExecution(
+            commandText,
+            cwd,
+            expectedVerifiedCandidateSha ? { expectedVerifiedCandidateSha } : undefined,
+          ),
         ...(ask ? { onAsk: ask } : {}),
       },
       signal,

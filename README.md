@@ -445,6 +445,71 @@ task_wait({ "runId": "run_...", "waitFor": "all", "maxWaitMs": 120000 })
 - `ORC_EXP_CONTINUOUS_DAG=0`: disables `mode: "continuous"` (explicitly rejects continuous dispatches with `CONTINUOUS_DISABLED` instead of silently falling back to `all`), while keeping atomic dynamic DAG transactions and execution protections active.
 - `ORC_EXP_DYNAMIC_BACKFILL=0`: disables dynamic backfill and continuous scheduling, reverting legacy `batch`/`next_wave` runs to whole-chunk barrier execution.
 
+## Task Acceptance Constraints & Review Governance
+
+Tasks can declare an optional structured `acceptanceSpec` (`version: 1`) across `task_set_tree`, `task_upsert`, `task_insert`, `task_replan`, `task_split`, and `task_adopt_proposal` to enforce design-review gating, machine-verified acceptance checks, and review-finding lifecycle transitions (persisted in SQLite `task_acceptance_results` and `review_findings`):
+
+```json
+task_upsert({
+  "key": "Q2",
+  "title": "Harden verification gate",
+  "roleId": "fixer",
+  "dependsOn": ["Q1"],
+  "acceptanceSpec": {
+    "version": 1,
+    "kind": "implementation",
+    "designReviewKey": "DESIGN-REVIEW",
+    "caseIds": ["D1-1", "D1-2"],
+    "checks": [
+      { "id": "typecheck", "templateId": "tsc_noemit" },
+      { "id": "unit", "templateId": "vitest_run", "args": ["tests/s376-review-flow.test.ts"] }
+    ],
+    "enforced": true
+  }
+})
+```
+
+- **Design Review Handoff (`designReviewKey`)**: protected implementation tasks wait until the same-session design review finishes and its P0/P1 findings are resolved (read-only exploration remains runnable in parallel); mandatory design guardrails, finding IDs, and case IDs are injected into the worker brief ahead of collapsible history.
+- **Remediation & Re-Review Lifecycle**: review findings transition `open → fixed_pending_review → verified` via optimistic locking (`row_version`). Remediation tasks link findings via `remediationForFindingIds`, and independent same-version re-reviews clear only findings listed in `verifiesFindingIds` (unrelated or stale-snapshot PASS results never clear open findings).
+- **Common Rejection Reasons**:
+  - `missing_check_spec` / `missing_verification_evidence` / `acceptance_check_failed`: governed or check-declaring task lacks real passing `StandardCheckExecutor` evidence on the current workspace snapshot (task stops in `blocked` or `failed`, never `done`).
+  - `design_review_pending` / `design_review_blocking_findings` / `unresolved_review_findings`: protected implementation, ordinary successor, or `session_complete` blocked until design review or P0/P1 findings are verified.
+  - `finding_remediation_stalled`: same-cause P0/P1 finding remained unresolved across 2+ review rounds; automatic remediation expansion pauses and returns to design while preserving retry budgets.
+  - `cannot_downgrade_acceptance_spec` / `cannot_bypass_acceptance_checks` / `cannot_skip_governed_task`: manual `task_complete`, `task_skip`, role downgrade, or stripping `acceptanceSpec` on governed tasks is rejected.
+  - `delivery_action_drifted` / `proof_incomplete`: workspace or candidate SHA changed after verification/display, or workspace snapshot scan hit safety bounds/unreadable files; re-verify and re-confirm a freshly displayed action.
+- **Check-Only & Remediation Recovery**:
+
+```json
+// Re-run only missing acceptanceSpec.checks on a blocked task (no LLM/fixer re-edit)
+task_retry({ "taskRef": "Q2", "checksOnly": true })
+
+// Insert targeted remediation & independent re-review for a specific finding
+task_insert({
+  "key": "REM-1",
+  "title": "Fix P1 finding F-1",
+  "roleId": "fixer",
+  "taskKind": "remediation",
+  "afterTaskKeys": ["REV-1"],
+  "acceptanceSpec": {
+    "version": 1,
+    "kind": "remediation",
+    "remediationForFindingIds": ["F-1"],
+    "checks": [{ "id": "typecheck", "templateId": "tsc_noemit" }]
+  }
+})
+task_insert({
+  "key": "REV-2",
+  "title": "Re-review F-1",
+  "roleId": "reviewer",
+  "afterTaskKeys": ["REM-1"],
+  "acceptanceSpec": {
+    "version": 1,
+    "kind": "review",
+    "verifiesFindingIds": ["F-1"]
+  }
+})
+```
+
 ## Security & Data Isolation
 
 - State is persisted locally at `~/.orc/orc.db` (override with `ORC_HOME` for isolated runs or tests). Existing pre-v12 databases migrate losslessly to v12 on first launch after creating an automatic `VACUUM INTO` backup (`~/.orc/orc.db.bak-v<from>-to-v12`).

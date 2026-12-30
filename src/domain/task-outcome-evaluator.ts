@@ -1,10 +1,18 @@
 import {
+  MAX_REVIEW_FINDINGS_PER_REVIEW,
+  resolveTaskAcceptanceRequirements,
+} from './acceptance-spec.js';
+import {
   detectPrematureProgressReply,
   type DeliveryPreflightCheckResult,
 } from './delivery-preflight.js';
 import { isReadOnlyRole } from './roles.js';
 import { detectExternalSideEffect } from './tool-error-summary.js';
-import type { SpecialistRoleId } from './types.js';
+import type {
+  ReviewFindingSeverity,
+  SpecialistRoleId,
+  TaskAcceptanceSpec,
+} from './types.js';
 
 export type WorkerOutcomeStatus = 'done' | 'failed' | 'blocked' | 'waiting_approval';
 
@@ -16,9 +24,33 @@ export type WorkerOutcomeErrorCategory =
   | 'tool_execution_failed'
   | 'premature_progress'
   | 'active_command_pending'
-  | 'pending_approval';
+  | 'pending_approval'
+  | 'missing_verification_evidence'
+  | 'missing_check_spec'
+  | 'acceptance_check_failed';
 
 export type ReviewVerdict = 'PASS' | 'FAIL' | 'WARN';
+
+export interface ParsedReviewFinding {
+  readonly localId: string;
+  readonly severity: ReviewFindingSeverity;
+  readonly summary: string;
+  readonly targetKeys?: readonly string[];
+  readonly caseIds?: readonly string[];
+  readonly evidenceRef?: string;
+}
+
+export interface EvaluatedStandardCheckEvidence {
+  readonly checkId: string;
+  readonly templateId?: string;
+  readonly status: 'passed' | 'failed' | 'denied' | 'unknown' | 'disabled';
+  readonly executed: boolean;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly snapshotMatch: boolean;
+  readonly taskIdMatch?: boolean;
+  readonly reason?: string;
+}
 
 export interface WorkerToolExecutionRecord {
   readonly toolCallId?: string;
@@ -44,10 +76,13 @@ export interface EvaluateWorkerOutcomeInput {
   readonly taskTitle?: string;
   readonly taskObjective?: string;
   readonly taskAcceptance?: string;
+  readonly acceptanceSpec?: TaskAcceptanceSpec;
   readonly roleId?: SpecialistRoleId;
+  readonly stepId?: string;
   readonly replyText: string;
   readonly stopReason?: string;
   readonly toolExecutions?: readonly WorkerToolExecutionRecord[];
+  readonly verifiedStandardCheckResults?: readonly EvaluatedStandardCheckEvidence[];
   readonly deniedPermissions?: readonly WorkerDeniedPermissionInput[];
   readonly hasPendingApproval?: boolean;
   readonly prematureProgressContinuationAttempted?: boolean;
@@ -63,7 +98,9 @@ export interface WorkerOutcomeDecision {
   readonly hasExternalSideEffect: boolean;
   readonly sideEffectReason?: string;
   readonly reviewVerdict?: ReviewVerdict;
+  readonly verdictConflict?: boolean;
   readonly blockingFindings?: readonly string[];
+  readonly structuredFindings?: readonly ParsedReviewFinding[];
   readonly eligibleForReadOnlyContinuation?: boolean;
 }
 
@@ -200,76 +237,186 @@ export function detectStandaloneErrorEnvelope(replyText: string): StandaloneErro
 }
 
 // Split English (word-boundary `\b`) and Chinese (CJK-safe trailing boundary) verdict tokens,
-// allowing optional bold/backticks/quotes around verdicts and Chinese parenthetical notes
-// (e.g. `**评审结论：通过（原 5 项 P1 已闭环）**`, `评审结论：\`FAIL\``).
+// allowing optional bold/backticks/quotes around verdicts and Chinese/ASCII parenthetical notes
+// (e.g. `**评审结论：通过（原 5 项 P1 已闭环）**`, `Verdict: PASS(all green)`, `评审结论：\`FAIL\``).
 const REVIEW_FAIL_VERDICT_RE =
-  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|Conclusion|Decision|审查结论|评审结论|放行结论|结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:FAIL(?:ED)?|NO[- ]?GO|REJECT(?:ED)?|REQUEST[- ]?CHANGES)\b|(?:不通过|拒绝放行|打回)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*|\bverdict\s*[:=]\s*`?fail`?\b)/iu;
+  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|Conclusion|Decision|审查结论|评审结论|放行结论|结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:FAIL(?:ED)?|NO[- ]?GO|REJECT(?:ED)?|REQUEST[- ]?CHANGES)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-])|(?:不通过|拒绝放行|打回)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*|\bverdict\s*[:=]\s*`?fail`?(?=$|[\s*`"'（(）)]))/iu;
 
 const REVIEW_PASS_VERDICT_RE =
-  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|Conclusion|Decision|审查结论|评审结论|放行结论|结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:PASS(?:ED)?|APPROVE(?:D)?|GO|LGTM)\b|(?:审查通过|建议放行|可以放行|通过)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*|\bverdict\s*[:=]\s*`?pass`?\b)/iu;
+  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|Conclusion|Decision|审查结论|评审结论|放行结论|结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:PASS(?:ED)?|APPROVE(?:D)?|GO|LGTM)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-])|(?:审查通过|建议放行|可以放行|通过)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*|\bverdict\s*[:=]\s*`?pass`?(?=$|[\s*`"'（(）)]))/iu;
 
 const REVIEW_WARN_VERDICT_RE =
-  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|审查结论|评审结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:PASS\s+WITH\s+WARNINGS|WARN(?:ING)?)\b|(?:有条件通过)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*)/iu;
+  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|审查结论|评审结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:PASS\s+WITH\s+WARNINGS|WARN(?:ING)?)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-])|(?:有条件通过)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*)/iu;
 
 const BLOCKING_FINDING_LINE_RE =
   /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?\*\*|\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?)[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
 
+const P2_FINDING_LINE_RE =
+  /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?P2(?:-\d+)?\]?\*\*|\[?P2(?:-\d+)?\]?)[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?P2(?:-\d+)?\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
+
 const FINDINGS_SECTION_HEADER_RE =
   /^#{1,4}\s*(?:Blocking\s+Findings|Findings|Issues|Defects|Review\s+Findings|阻塞发现|问题清单|审查发现)\b/iu;
 
+const NESTED_METADATA_BULLET_RE =
+  /^(?:\*\*)?(?:位置|文件|行号|根因|原因|影响|证据|建议|修复建议|整改建议|复现|说明|location|file|line|root\s*cause|cause|impact|evidence|suggestion|recommendation|fix|repro)(?:\*\*)?\s*[:：]/iu;
+
+const TABLE_SEPARATOR_ROW_RE = /^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/u;
+
+function stripFencedCodeBlocks(text: string): string {
+  const lines = text.split('\n');
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*```/u.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) out.push(line);
+  }
+  return out.join('\n');
+}
+
+function inferFindingSeverity(text: string): ReviewFindingSeverity {
+  if (/(?:\bP0(?:-\d+)?\b|\bBLOCKER\b|\bCRITICAL\b|阻断)/iu.test(text)) return 'P0';
+  if (/(?:\bP2(?:-\d+)?\b)/iu.test(text)) return 'P2';
+  return 'P1';
+}
+
+function extractTargetKeysFromFinding(text: string): string[] {
+  const targets = new Set<string>();
+  const targetMatch =
+    /(?:Target|目标|针对)\s*[:：]?\s*([A-Z][A-Z0-9_-]{1,24}(?:\s*[,，/、]\s*[A-Z][A-Z0-9_-]{1,24})*)/gu;
+  for (const m of text.matchAll(targetMatch)) {
+    const rawList = m[1] ?? '';
+    for (const part of rawList.split(/[,，/、\s]+/u)) {
+      const k = part.trim().toUpperCase();
+      if (k && !/^P[012]$/.test(k)) targets.add(k);
+    }
+  }
+  return [...targets].slice(0, 32);
+}
+
 /**
- * Extracts structured review verdict (`PASS` / `FAIL` / `WARN`) and blocking findings from
+ * Extracts structured review verdict (`PASS` / `FAIL` / `WARN`) and blocking/P2 findings from
  * a reviewer task's output so review tasks can finish as `done` while keeping blocking
  * findings traceable for Q2 verification gates and remediation follow-ups.
+ *
+ * Hardened for S2/F2:
+ * - Ignores fenced code examples
+ * - Supports EN/ZH verdicts, backticks, bold, and parenthetical notes (`PASS(...)`, `通过（...）`)
+ * - Detects conflicting top-level PASS + FAIL verdicts (fails closed with conflict finding)
+ * - Supports Markdown headings, bullets, and 1st/2nd-column severity tables
+ * - Never double-counts nested sub-bullets or metadata lines (`位置`/`根因`/`修复建议`)
  */
 export function extractReviewVerdictAndFindings(replyText: string): {
   readonly reviewVerdict?: ReviewVerdict;
+  readonly verdictConflict?: boolean;
   readonly blockingFindings: readonly string[];
+  readonly structuredFindings: readonly ParsedReviewFinding[];
 } {
   const normalized = (replyText ?? '').replace(/\r\n/gu, '\n').trim();
-  if (!normalized) return { blockingFindings: [] };
+  if (!normalized) return { blockingFindings: [], structuredFindings: [] };
+
+  const unscopedText = stripFencedCodeBlocks(normalized);
+  const hasFail = REVIEW_FAIL_VERDICT_RE.test(unscopedText);
+  const hasPass = REVIEW_PASS_VERDICT_RE.test(unscopedText);
+  const hasWarn = REVIEW_WARN_VERDICT_RE.test(unscopedText);
 
   let reviewVerdict: ReviewVerdict | undefined;
-  if (REVIEW_FAIL_VERDICT_RE.test(normalized)) {
+  let verdictConflict = false;
+  if (hasFail && hasPass) {
     reviewVerdict = 'FAIL';
-  } else if (REVIEW_WARN_VERDICT_RE.test(normalized)) {
+    verdictConflict = true;
+  } else if (hasFail) {
+    reviewVerdict = 'FAIL';
+  } else if (hasWarn) {
     reviewVerdict = 'WARN';
-  } else if (REVIEW_PASS_VERDICT_RE.test(normalized)) {
+  } else if (hasPass) {
     reviewVerdict = 'PASS';
   }
 
   const findings: string[] = [];
+  const structuredFindings: ParsedReviewFinding[] = [];
   const seen = new Set<string>();
-  const addFinding = (raw: string): void => {
+  let findingSeq = 0;
+
+  const addFinding = (raw: string, explicitSeverity?: ReviewFindingSeverity): void => {
+    if (structuredFindings.length >= MAX_REVIEW_FINDINGS_PER_REVIEW) return;
     const cleaned = raw.trim().replace(/\s+/gu, ' ').slice(0, 240);
     if (!cleaned) return;
     const key = cleaned.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
-    findings.push(cleaned);
+    findingSeq += 1;
+    const severity = explicitSeverity ?? inferFindingSeverity(cleaned);
+    const localIdMatch = /\b((?:P[012]|RF|F|D|S)-?\d+)\b/u.exec(cleaned);
+    const localId = localIdMatch?.[1] ?? `F-${findingSeq}`;
+    const targetKeys = extractTargetKeysFromFinding(cleaned);
+    structuredFindings.push({
+      localId: `${localId}-${findingSeq}`,
+      severity,
+      summary: cleaned,
+      ...(targetKeys.length > 0 ? { targetKeys } : {}),
+    });
+    if (severity === 'P0' || severity === 'P1') {
+      findings.push(cleaned);
+    }
   };
 
-  const lines = normalized.split('\n');
+  if (verdictConflict) {
+    addFinding(
+      '[P1] Conflicting review verdicts detected (both PASS and FAIL present); explicit structured re-review required.',
+      'P1',
+    );
+  }
+
+  const lines = unscopedText.split('\n');
   let inFindingsSection = false;
   for (const line of lines) {
     const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (TABLE_SEPARATOR_ROW_RE.test(trimmed)) continue;
+
+    // Ignore indented nested sub-bullets (2+ leading spaces or tab) to avoid double-counting sub-items
+    const leadingIndent = /^([ \t]*)/u.exec(line)?.[1] ?? '';
+    const isNestedSubBullet =
+      (leadingIndent.includes('\t') || leadingIndent.length >= 2) &&
+      /^(?:[-*•]|\d+[.)、])\s+/u.test(trimmed);
+    if (isNestedSubBullet) continue;
+
     const blockingMatch = BLOCKING_FINDING_LINE_RE.exec(line);
     if (blockingMatch) {
       const cleaned = trimmed
         .replace(/^(?:[-*•]|\d+[.)、]|#{2,5})\s*/u, '')
         .replace(/^\|\s*|\s*\|$/gu, '')
         .replace(/\s*\|\s*/gu, ' · ');
-      addFinding(cleaned);
+      addFinding(cleaned, inferFindingSeverity(cleaned) === 'P0' ? 'P0' : 'P1');
       continue;
     }
+
+    const p2Match = P2_FINDING_LINE_RE.exec(line);
+    if (p2Match) {
+      const cleaned = trimmed
+        .replace(/^(?:[-*•]|\d+[.)、]|#{2,5})\s*/u, '')
+        .replace(/^\|\s*|\s*\|$/gu, '')
+        .replace(/\s*\|\s*/gu, ' · ');
+      addFinding(cleaned, 'P2');
+      continue;
+    }
+
     if (/^#{1,4}\s+/u.test(trimmed)) {
       inFindingsSection = FINDINGS_SECTION_HEADER_RE.test(trimmed);
       continue;
     }
+
     if (inFindingsSection && reviewVerdict === 'FAIL') {
-      const bullet = /^\s*(?:[-*•]|\d+[.)、])\s+(.+)$/u.exec(line);
-      if (bullet?.[1] && !/^(?:none|无|no\s+issues?)$/iu.test(bullet[1].trim())) {
-        addFinding(bullet[1]);
+      const bullet = /^(?:[-*•]|\d+[.)、])\s+(.+)$/u.exec(trimmed);
+      if (
+        bullet?.[1] &&
+        !/^(?:none|无|no\s+issues?)$/iu.test(bullet[1].trim()) &&
+        !NESTED_METADATA_BULLET_RE.test(bullet[1].trim())
+      ) {
+        addFinding(bullet[1], 'P1');
       }
     }
   }
@@ -281,7 +428,9 @@ export function extractReviewVerdictAndFindings(replyText: string): {
 
   return {
     ...(reviewVerdict ? { reviewVerdict } : {}),
-    blockingFindings: findings.slice(0, 10),
+    ...(verdictConflict ? { verdictConflict: true } : {}),
+    blockingFindings: findings.slice(0, MAX_REVIEW_FINDINGS_PER_REVIEW),
+    structuredFindings,
   };
 }
 
@@ -554,7 +703,11 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
       outcome: 'done',
       hasExternalSideEffect: false,
       ...(review.reviewVerdict ? { reviewVerdict: review.reviewVerdict } : {}),
+      ...(review.verdictConflict ? { verdictConflict: true } : {}),
       ...(review.blockingFindings.length > 0 ? { blockingFindings: review.blockingFindings } : {}),
+      ...(review.structuredFindings.length > 0
+        ? { structuredFindings: review.structuredFindings }
+        : {}),
     };
   }
 
@@ -708,6 +861,141 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
       ...(sideEffectReason ? { sideEffectReason } : {}),
       eligibleForReadOnlyContinuation: canContinueReadOnly,
     };
+  }
+
+  // 7.5) P2 A4: Enforce explicit acceptanceSpec / taskAcceptance check evidence on managed write tasks.
+  // Never accept text-only "已通过" claims with zero valid execution records.
+  if (!isReadOnlyTask && !isDocOnlyObjective && !isExpectedFailureTask) {
+    const reqs = resolveTaskAcceptanceRequirements({
+      task: {
+        title: input.taskTitle ?? '',
+        objective: input.taskObjective ?? '',
+        acceptance: input.taskAcceptance ?? '',
+        ...(input.acceptanceSpec ? { acceptanceSpec: input.acceptanceSpec } : {}),
+        ...(input.roleId ? { roleId: input.roleId } : {}),
+        ...(input.stepId ? { stepId: input.stepId } : {}),
+      },
+      replyText,
+    });
+
+    if (reqs.missingCheckSpecReason) {
+      return {
+        outcome: 'blocked',
+        errorCategory: 'missing_check_spec',
+        reason: `[missing_check_spec] Task '${taskKey}': ${reqs.missingCheckSpecReason}`,
+        missingItems:
+          reqs.unprovableTextRequirements.length > 0
+            ? reqs.unprovableTextRequirements
+            : ['acceptance_check_spec'],
+        hasExternalSideEffect,
+        ...(sideEffectReason ? { sideEffectReason } : {}),
+      };
+    }
+
+    if (reqs.structuredChecks.length > 0) {
+      const checkResults = input.verifiedStandardCheckResults ?? [];
+      const byCheckId = new Map(checkResults.map((r) => [r.checkId, r]));
+      const failedChecks: string[] = [];
+      const missingOrInvalidChecks: string[] = [];
+
+      for (const specCheck of reqs.structuredChecks) {
+        const res = byCheckId.get(specCheck.id);
+        if (!res) {
+          missingOrInvalidChecks.push(specCheck.id);
+          continue;
+        }
+        if (res.status === 'failed' || (res.executed && (res.exitCode !== 0 || res.timedOut))) {
+          failedChecks.push(
+            `${specCheck.id}(exit=${res.exitCode ?? 'null'}${res.timedOut ? ',timeout' : ''}${res.reason ? `:${res.reason}` : ''})`,
+          );
+          continue;
+        }
+        const isStrictlyValid =
+          res.executed === true &&
+          res.status === 'passed' &&
+          res.exitCode === 0 &&
+          !res.timedOut &&
+          res.snapshotMatch === true &&
+          res.taskIdMatch !== false;
+        if (!isStrictlyValid) {
+          missingOrInvalidChecks.push(
+            `${specCheck.id}(${res.status}${!res.snapshotMatch ? ',snapshot_mismatch' : ''}${res.taskIdMatch === false ? ',task_mismatch' : ''}${!res.executed ? ',not_executed' : ''})`,
+          );
+        }
+      }
+
+      if (failedChecks.length > 0) {
+        return {
+          outcome: 'failed',
+          errorCategory: 'acceptance_check_failed',
+          reason: `[acceptance_check_failed] Task '${taskKey}' failed required acceptance check(s): ${failedChecks.join('; ')}.`,
+          missingItems: failedChecks,
+          hasExternalSideEffect,
+          ...(sideEffectReason ? { sideEffectReason } : {}),
+        };
+      }
+
+      if (missingOrInvalidChecks.length > 0) {
+        return {
+          outcome: 'blocked',
+          errorCategory: 'missing_verification_evidence',
+          reason: `[missing_verification_evidence] Task '${taskKey}' lacks valid same-snapshot execution evidence for required acceptance check(s): ${missingOrInvalidChecks.join('; ')}. Run check-only verification to recover.`,
+          missingItems: missingOrInvalidChecks,
+          hasExternalSideEffect,
+          ...(sideEffectReason ? { sideEffectReason } : {}),
+        };
+      }
+    } else if (reqs.textCheckRequirements.length > 0) {
+      // Find index of last write tool call so checks run BEFORE a later edit do not count as fresh evidence
+      let lastWriteIdx = -1;
+      for (let i = 0; i < toolExecutions.length; i += 1) {
+        const w = isToolWriteOrSideEffect(toolExecutions[i]!);
+        if (w.isWrite) lastWriteIdx = i;
+      }
+      const passingFamiliesAfterWrite = new Set<string>();
+      for (let i = lastWriteIdx + 1; i < toolExecutions.length; i += 1) {
+        const exec = toolExecutions[i]!;
+        if (!exec.started || !exec.completed || exec.isError) continue;
+        if (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0) continue;
+        const fam = classifyCheckFamily(exec.command ?? exec.title);
+        if (fam) passingFamiliesAfterWrite.add(fam);
+      }
+      // Also accept passing verified standard check results matching required families
+      for (const sc of input.verifiedStandardCheckResults ?? []) {
+        if (
+          sc.executed &&
+          sc.status === 'passed' &&
+          sc.exitCode === 0 &&
+          !sc.timedOut &&
+          sc.snapshotMatch &&
+          sc.taskIdMatch !== false
+        ) {
+          if (sc.templateId === 'tsc_noemit') passingFamiliesAfterWrite.add('typecheck');
+          else if (sc.templateId === 'vitest_run' || sc.templateId === 'go_test_vet') {
+            passingFamiliesAfterWrite.add('test');
+          } else if (sc.templateId === 'eslint_readonly') {
+            passingFamiliesAfterWrite.add('lint');
+          }
+        }
+      }
+
+      const missingFamilies = reqs.textCheckRequirements
+        .filter((r) => !passingFamiliesAfterWrite.has(r.family))
+        .map((r) => r.id);
+      if (reqs.unprovableTextRequirements.length > 0) {
+        missingFamilies.push(...reqs.unprovableTextRequirements);
+      }
+      if (missingFamilies.length > 0) {
+        return {
+          outcome: 'blocked',
+          errorCategory: 'missing_verification_evidence',
+          reason: `[missing_verification_evidence] Task '${taskKey}' declares required verification in acceptance without valid passing execution evidence (${missingFamilies.join(', ')}). Text-only pass claims are rejected.`,
+          missingItems: missingFamilies,
+          hasExternalSideEffect,
+          ...(sideEffectReason ? { sideEffectReason } : {}),
+        };
+      }
+    }
   }
 
   // 8) Default: substantive deliverable accepted as `done`

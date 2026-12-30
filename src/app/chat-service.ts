@@ -237,6 +237,7 @@ export interface SendMessageOptions {
   readonly activeMcpProfiles?: readonly string[];
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly turnDangerGrants?: TurnDangerGrantStore;
+  readonly resolveVerifiedCandidateSha?: () => string | undefined;
   readonly turnHooks?: ActiveTurnHooks;
   readonly processControl?: OrcProcessControlPort;
   readonly mcpServers?: readonly unknown[];
@@ -1435,6 +1436,9 @@ export class ChatService {
           ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
         },
         ...(effectiveTurnDangerGrants ? { turnDangerGrants: effectiveTurnDangerGrants } : {}),
+        ...(options.resolveVerifiedCandidateSha
+          ? { resolveVerifiedCandidateSha: options.resolveVerifiedCandidateSha }
+          : {}),
         ...(options.mcpServers && options.mcpServers.length > 0
           ? { mcpServers: options.mcpServers }
           : {}),

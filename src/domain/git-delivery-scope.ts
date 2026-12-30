@@ -19,14 +19,26 @@ export interface GitPushScopeBinding {
   readonly remoteName: string;
   /** Explicit full target ref (e.g. `refs/heads/main`). */
   readonly targetFullRef: string;
-  /** Expected remote tip SHA captured when delivery action was generated. */
+  /** Expected remote tip SHA captured when delivery action was generated (`'0'.repeat(40)` when absent). */
   readonly expectedRemoteOldSha: string;
+  /** Explicit remote ref state at inspection time (`absent` for new branch first push, `present` otherwise). */
+  readonly expectedRemoteState?: 'present' | 'absent';
   /** Verified full 40-char candidate commit SHA approved for push. */
   readonly candidateSha: string;
+  /** Verified candidate commit tree SHA (`<candidateSha>^{tree}`). */
+  readonly candidateTreeSha?: string;
+  /** SHA-256 digest of the resolved remote push target URL (never raw URL/credentials). */
+  readonly remotePushTargetDigest?: string;
   /** Ordered full 40-char commit SHAs in `expectedRemoteOldSha..candidateSha`. */
   readonly pendingCommitShas: readonly string[];
   /** Concise verification basis (e.g. verification receipt or test pass summary). */
   readonly verificationBasis?: string;
+  /** Verification scope receipt fingerprint associated with this candidate. */
+  readonly verifiedScopeFingerprint?: string;
+  /** Opaque server-side delivery action ID bound when displayed to the user. */
+  readonly deliveryActionId?: string;
+  /** Unique execution ID minted atomically when the approval action is consumed. */
+  readonly executionId?: string;
 }
 
 export type GitPushPreCheckErrorCode =
@@ -38,6 +50,10 @@ export type GitPushPreCheckErrorCode =
   | 'merge_conflict_detected'
   | 'candidate_sha_not_found'
   | 'remote_unreadable'
+  | 'multiple_push_urls_forbidden'
+  | 'remote_target_changed'
+  | 'baseline_missing'
+  | 'delivery_action_invalid_or_drifted'
   | 'remote_tip_advanced'
   | 'non_fast_forward'
   | 'commit_set_mismatch';
