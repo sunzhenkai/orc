@@ -3181,7 +3181,13 @@ export class SessionHandoffService {
     const extractedReplies = extractReplyQuickActionsFromText(
       input.replyText ?? input.directSummary,
     );
-    const contextualReplies = mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery);
+    const isAwaitingDraftPlanApproval =
+      session.status === 'waiting' &&
+      confirmCtx.hasPendingDraftPlan &&
+      !confirmCtx.hasApprovedPlan;
+    const contextualReplies = isAwaitingDraftPlanApproval
+      ? sanitizeContextualReplyActions(extractedReplies, MAX_CONTEXTUAL_REPLY_ACTIONS)
+      : mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery);
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
       outcome,
@@ -3740,10 +3746,13 @@ export class SessionHandoffService {
             if (fromRawReply.length > 0) return fromRawReply;
             return extractReplyQuickActionsFromDispositions(cleanDispositions);
           })();
-    const contextualReplies = mergeGitDeliveryQuickActions(
-      rawContextualReplies,
-      input.gitDelivery,
-    );
+    const isAwaitingDraftPlanApproval =
+      session.status === 'waiting' &&
+      confirmCtx.hasPendingDraftPlan &&
+      !confirmCtx.hasApprovedPlan;
+    const contextualReplies = isAwaitingDraftPlanApproval
+      ? sanitizeContextualReplyActions(rawContextualReplies, MAX_CONTEXTUAL_REPLY_ACTIONS)
+      : mergeGitDeliveryQuickActions(rawContextualReplies, input.gitDelivery);
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
       outcome,
