@@ -167,6 +167,7 @@ export interface DelegationServiceOptions {
 export class DelegationService {
   private readonly activeJobs = new Map<string, ActiveBackgroundJob>();
   private readonly activeHeartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly stateListeners = new Set<() => void>();
   private readonly instanceToken: string;
   private readonly staleLeaseTtlMs: number;
   private readonly approvalStore?: SessionApprovalStore;
@@ -194,6 +195,24 @@ export class DelegationService {
 
   getActiveDelegationIds(): ReadonlySet<string> {
     return new Set([...this.activeJobs.keys(), ...this.activeHeartbeatTimers.keys()]);
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  private notifyStateChanged(callback?: () => void): void {
+    for (const listener of this.stateListeners) {
+      try {
+        listener();
+      } catch {
+        // Non-fatal
+      }
+    }
+    callback?.();
   }
 
   private startDelegationHeartbeat(delegationId: string): void {
@@ -349,7 +368,7 @@ export class DelegationService {
         ownerPid: process.pid,
         ownerToken: this.instanceToken,
       });
-      options.onStateChanged?.();
+      this.notifyStateChanged(options.onStateChanged);
     }
     this.startDelegationHeartbeat(delegationId);
 
@@ -451,7 +470,7 @@ export class DelegationService {
         durationMs,
         finishedAt: new Date().toISOString(),
       });
-      options.onStateChanged?.();
+      this.notifyStateChanged(options.onStateChanged);
 
       return {
         delegation,
@@ -480,7 +499,7 @@ export class DelegationService {
         durationMs,
         finishedAt: new Date().toISOString(),
       });
-      options.onStateChanged?.();
+      this.notifyStateChanged(options.onStateChanged);
       throw err;
     } finally {
       this.stopDelegationHeartbeat(delegationId);
@@ -537,7 +556,7 @@ export class DelegationService {
         ownerPid: process.pid,
         ownerToken: this.instanceToken,
       });
-      options.onStateChanged?.();
+      this.notifyStateChanged(options.onStateChanged);
     }
     this.startDelegationHeartbeat(delegationId);
 
@@ -751,7 +770,7 @@ export class DelegationService {
         if (trackedRun) {
           this.store.finishRun(trackedRun.id, { status: 'cancelled', error: abortErr.message });
         }
-        options.onStateChanged?.();
+        this.notifyStateChanged(options.onStateChanged);
         throw abortErr;
       }
 
@@ -779,7 +798,7 @@ export class DelegationService {
         if (trackedRun) {
           this.store.finishRun(trackedRun.id, { status: 'failed', error: errMsg });
         }
-        options.onStateChanged?.();
+        this.notifyStateChanged(options.onStateChanged);
         throw new Error(errMsg);
       }
 
@@ -887,7 +906,7 @@ export class DelegationService {
           if (trackedRun) {
             this.store.finishRun(trackedRun.id, { status: 'cancelled', error: abortMsg });
           }
-          options.onStateChanged?.();
+          this.notifyStateChanged(options.onStateChanged);
           throw err;
         }
         masterStatus = 'fallback_raw';
@@ -943,7 +962,7 @@ export class DelegationService {
         durationMs,
         finishedAt: new Date().toISOString(),
       });
-      options.onStateChanged?.();
+      this.notifyStateChanged(options.onStateChanged);
 
       return {
         delegation,
@@ -971,7 +990,7 @@ export class DelegationService {
             error: message,
           });
         }
-        options.onStateChanged?.();
+        this.notifyStateChanged(options.onStateChanged);
       }
       throw err;
     } finally {
@@ -1036,7 +1055,7 @@ export class DelegationService {
       ownerToken: this.instanceToken,
     });
     this.startDelegationHeartbeat(delegationId);
-    options.onStateChanged?.();
+    this.notifyStateChanged(options.onStateChanged);
 
     const controller = new AbortController();
     const promise = (async () => {
@@ -1080,7 +1099,7 @@ export class DelegationService {
         // Error state already persisted on role_delegations by executeSpecialist / executeCouncil
       } finally {
         this.activeJobs.delete(delegationId);
-        options.onStateChanged?.();
+        this.notifyStateChanged(options.onStateChanged);
       }
     })();
 

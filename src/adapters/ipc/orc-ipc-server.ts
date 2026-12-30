@@ -1,5 +1,6 @@
 import { resolveInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -230,12 +231,23 @@ export class OrcIpcServer {
     }
     if (scope?.sessionCode) env.push({ name: 'ORC_IPC_SESSION_CODE', value: scope.sessionCode });
     if (scope?.taskKey) env.push({ name: 'ORC_IPC_TASK_KEY', value: scope.taskKey });
+    const args = this.resolveMcpBridgeArgs(binPath);
     return {
       name: serverName,
       command: process.execPath,
-      args: [binPath, 'mcp-bridge'],
+      args,
       env,
     };
+  }
+
+  private resolveMcpBridgeArgs(binPath: string): readonly string[] {
+    if (path.basename(binPath) === 'bin.js') {
+      const siblingPath = path.join(path.dirname(binPath), 'mcp-bridge-bin.js');
+      if (fsSync.existsSync(siblingPath)) {
+        return [siblingPath];
+      }
+    }
+    return [binPath, 'mcp-bridge'];
   }
 
   buildEnvOverrides(scope?: IpcContextScope): Readonly<Record<string, string>> {

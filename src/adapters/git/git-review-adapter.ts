@@ -270,48 +270,21 @@ export async function resolveGitRoot(cwd: string, signal?: AbortSignal): Promise
   return path.resolve(res.stdout.trim());
 }
 
-async function detectDefaultBranch(gitRoot: string, signal?: AbortSignal): Promise<string> {
-  const sym = await runGit(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], gitRoot, {
-    check: false,
-    ...(signal ? { signal } : {}),
-  });
-  if (sym.ok && sym.stdout.trim()) {
-    return sym.stdout.trim().replace(/^refs\/remotes\/origin\//u, '');
+function resolveDefaultBranchFromRefs(
+  originHeadOut: string,
+  refSet: ReadonlySet<string>,
+  currentBranch: string,
+): string {
+  const sym = originHeadOut.trim();
+  if (sym) {
+    return sym.replace(/^refs\/remotes\/origin\//u, '');
   }
   for (const candidate of ['main', 'master', 'develop']) {
-    const localRef = await runGit(['rev-parse', '--verify', '--quiet', candidate], gitRoot, {
-      check: false,
-      ...(signal ? { signal } : {}),
-    });
-    if (localRef.ok) return candidate;
-    const remoteRef = await runGit(
-      ['rev-parse', '--verify', '--quiet', `origin/${candidate}`],
-      gitRoot,
-      { check: false, ...(signal ? { signal } : {}) },
-    );
-    if (remoteRef.ok) return candidate;
+    if (refSet.has(`refs/heads/${candidate}`) || refSet.has(`refs/remotes/origin/${candidate}`)) {
+      return candidate;
+    }
   }
-  const current = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], gitRoot, {
-    check: false,
-    ...(signal ? { signal } : {}),
-  });
-  return current.ok && current.stdout.trim() && current.stdout.trim() !== 'HEAD'
-    ? current.stdout.trim()
-    : 'main';
-}
-
-async function detectComparisonRef(
-  gitRoot: string,
-  defaultBranch: string,
-  signal?: AbortSignal,
-): Promise<string> {
-  const remote = await runGit(
-    ['rev-parse', '--verify', '--quiet', `origin/${defaultBranch}`],
-    gitRoot,
-    { check: false, ...(signal ? { signal } : {}) },
-  );
-  if (remote.ok) return `origin/${defaultBranch}`;
-  return defaultBranch;
+  return currentBranch && currentBranch !== 'HEAD' ? currentBranch : 'main';
 }
 
 async function detectGuidelines(
@@ -355,44 +328,60 @@ export async function inspectGitRepo(
   const gitRoot = await resolveGitRoot(cwd, signal);
   const repoName = path.basename(gitRoot);
 
-  const headCheck = await runGit(['rev-parse', '--verify', '--quiet', 'HEAD'], gitRoot, {
-    check: false,
-    ...(signal ? { signal } : {}),
-  });
+  const [headCheck, branchRes, porcelain, originHeadRes, refsRes, guidelines] = await Promise.all([
+    runGit(['rev-parse', '--verify', '--quiet', 'HEAD'], gitRoot, {
+      check: false,
+      ...(signal ? { signal } : {}),
+    }),
+    runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], gitRoot, {
+      check: false,
+      ...(signal ? { signal } : {}),
+    }),
+    runGit(['status', '--porcelain', '-uall'], gitRoot, {
+      check: false,
+      ...(signal ? { signal } : {}),
+    }),
+    runGit(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'], gitRoot, {
+      check: false,
+      ...(signal ? { signal } : {}),
+    }),
+    runGit(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes/origin'], gitRoot, {
+      check: false,
+      ...(signal ? { signal } : {}),
+    }),
+    detectGuidelines(gitRoot, undefined, signal),
+  ]);
   const hasCommits = headCheck.ok && Boolean(headCheck.stdout.trim());
-
-  const branchRes = await runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], gitRoot, {
-    check: false,
-    ...(signal ? { signal } : {}),
-  });
   const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : 'HEAD';
-
-  const porcelain = await runGit(['status', '--porcelain', '-uall'], gitRoot, {
-    check: false,
-    ...(signal ? { signal } : {}),
-  });
   const dirtyPaths = porcelain.stdout
     .split(/\r?\n/u)
     .filter((line) => line.length >= 4)
     .map((line) => line.slice(3).trim())
     .filter(Boolean);
 
-  const defaultBranch = await detectDefaultBranch(gitRoot, signal);
-  const comparisonRef = await detectComparisonRef(gitRoot, defaultBranch, signal);
+  const refSet = new Set(
+    refsRes.stdout
+      .split(/\r?\n/u)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  const defaultBranch = resolveDefaultBranchFromRefs(
+    originHeadRes.ok ? originHeadRes.stdout : '',
+    refSet,
+    branch,
+  );
+  const hasRemoteDefault = refSet.has(`refs/remotes/origin/${defaultBranch}`);
+  const comparisonRef = hasRemoteDefault ? `origin/${defaultBranch}` : defaultBranch;
+  const comparisonRefExists =
+    hasRemoteDefault || refSet.has(`refs/heads/${defaultBranch}`);
 
   let aheadOfDefault = 0;
-  if (hasCommits) {
-    const cmpExists = await runGit(['rev-parse', '--verify', '--quiet', comparisonRef], gitRoot, {
+  if (hasCommits && comparisonRefExists && branch !== comparisonRef) {
+    const countRes = await runGit(['rev-list', '--count', `${comparisonRef}..HEAD`], gitRoot, {
       check: false,
       ...(signal ? { signal } : {}),
     });
-    if (cmpExists.ok) {
-      const countRes = await runGit(['rev-list', '--count', `${comparisonRef}..HEAD`], gitRoot, {
-        check: false,
-        ...(signal ? { signal } : {}),
-      });
-      aheadOfDefault = Number.parseInt(countRes.stdout.trim(), 10) || 0;
-    }
+    aheadOfDefault = Number.parseInt(countRes.stdout.trim(), 10) || 0;
   }
 
   const dirty = dirtyPaths.length > 0;
@@ -413,8 +402,6 @@ export async function inspectGitRepo(
     recommendation = 'nothing';
     reason = `工作区干净且相对 ${comparisonRef} 没有新提交。`;
   }
-
-  const guidelines = await detectGuidelines(gitRoot, undefined, signal);
 
   return {
     gitRoot,
@@ -439,6 +426,7 @@ export interface PreviewGitReviewOptions {
   readonly fromRef?: string;
   readonly toRef?: string;
   readonly exclude?: readonly string[];
+  readonly inspection?: GitReviewInspection;
 }
 
 export async function previewGitReview(
@@ -446,7 +434,7 @@ export async function previewGitReview(
   options: PreviewGitReviewOptions,
   signal?: AbortSignal,
 ): Promise<GitReviewPreview> {
-  const inspection = await inspectGitRepo(cwd, signal);
+  const inspection = options.inspection ?? (await inspectGitRepo(cwd, signal));
   const { gitRoot, repoName, branch, defaultBranch, comparisonRef } = inspection;
   const extraPatterns = (options.exclude ?? []).map((p) => p.trim()).filter(Boolean);
 
@@ -467,23 +455,31 @@ export async function previewGitReview(
 
   if (options.mode === 'uncommitted') {
     const diffTarget = inspection.hasCommits ? ['HEAD'] : ['--cached'];
-    let nsRes = await runGit(['diff', ...GIT_DIFF_ARGS, '--numstat', ...diffTarget], gitRoot, {
-      check: false,
-      ...(signal ? { signal } : {}),
-    });
-    let stRes = await runGit(['diff', ...GIT_DIFF_ARGS, '--name-status', ...diffTarget], gitRoot, {
-      check: false,
-      ...(signal ? { signal } : {}),
-    });
+    let [nsRes, stRes, untrackedRes] = await Promise.all([
+      runGit(['diff', ...GIT_DIFF_ARGS, '--numstat', ...diffTarget], gitRoot, {
+        check: false,
+        ...(signal ? { signal } : {}),
+      }),
+      runGit(['diff', ...GIT_DIFF_ARGS, '--name-status', ...diffTarget], gitRoot, {
+        check: false,
+        ...(signal ? { signal } : {}),
+      }),
+      runGit(['ls-files', '--others', '--exclude-standard'], gitRoot, {
+        check: false,
+        ...(signal ? { signal } : {}),
+      }),
+    ]);
     if (!inspection.hasCommits && !nsRes.stdout.trim()) {
-      nsRes = await runGit(['diff', ...GIT_DIFF_ARGS, '--numstat'], gitRoot, {
-        check: false,
-        ...(signal ? { signal } : {}),
-      });
-      stRes = await runGit(['diff', ...GIT_DIFF_ARGS, '--name-status'], gitRoot, {
-        check: false,
-        ...(signal ? { signal } : {}),
-      });
+      [nsRes, stRes] = await Promise.all([
+        runGit(['diff', ...GIT_DIFF_ARGS, '--numstat'], gitRoot, {
+          check: false,
+          ...(signal ? { signal } : {}),
+        }),
+        runGit(['diff', ...GIT_DIFF_ARGS, '--name-status'], gitRoot, {
+          check: false,
+          ...(signal ? { signal } : {}),
+        }),
+      ]);
     }
     const numstats = parseNumstat(nsRes.stdout);
     const statuses = parseNameStatus(stRes.stdout);
@@ -499,10 +495,6 @@ export async function previewGitReview(
       });
     }
 
-    const untrackedRes = await runGit(['ls-files', '--others', '--exclude-standard'], gitRoot, {
-      check: false,
-      ...(signal ? { signal } : {}),
-    });
     for (const rawRel of untrackedRes.stdout.split(/\r?\n/u)) {
       const rel = rawRel.trim();
       if (!rel) continue;
