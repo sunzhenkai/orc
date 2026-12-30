@@ -30,7 +30,10 @@ import {
   splitInlineMultiStepText,
 } from '../src/cli/tui/inbox-summary-formatter.js';
 import { MOUSE_WHEEL_SCROLL_LINES } from '../src/cli/tui/mouse.js';
-import { extractInboxActionableItems } from '../src/domain/handoff-content.js';
+import {
+  extractInboxActionableItems,
+  extractUsageBulletsFromText,
+} from '../src/domain/handoff-content.js';
 import type { SessionHandoffView } from '../src/domain/types.js';
 import { t } from '../src/i18n/index.js';
 
@@ -721,5 +724,178 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
       ctrl.stop();
       await app.close();
     }
+  });
+
+  it('T9 legacy replay: backfills explicit Usage bullets & commands from fallbackReplyText without fabricating or duplicating Usage', () => {
+    // 1. Unit checks for shared extractUsageBulletsFromText() across heading variants
+    expect(
+      extractUsageBulletsFromText('结论：已完成。\n\nUsage：\n- 运行 `orc config show` 查看配置'),
+    ).toEqual(['运行 `orc config show` 查看配置']);
+    expect(
+      extractUsageBulletsFromText('**Usage**：\n- 在 `portal-api` 执行 `python3 scripts/sync_menu.py --dry-run`'),
+    ).toEqual(['在 `portal-api` 执行 `python3 scripts/sync_menu.py --dry-run`']);
+    expect(
+      extractUsageBulletsFromText('## Usage\n- 启用 `APP_MENU_FLAG` 后访问 `/navigation`'),
+    ).toEqual(['启用 `APP_MENU_FLAG` 后访问 `/navigation`']);
+    expect(extractUsageBulletsFromText('**Usage**：无')).toEqual([]);
+    expect(
+      extractUsageBulletsFromText('## 排查结论\n仅排查超时配置，未修改代码或新增用法。'),
+    ).toEqual([]);
+
+    // 2. Realistic legacy S-31 handoff: summaryMarkdown lacks BOTH **交付产物** AND **Usage**, has noisy artifacts
+    const legacyS31Summary = [
+      '**结论**：TASK#18 / TICKET#80 跨 4 仓开发完成（!11 / !22 / !33 / !44），当前等待 MR 合入。',
+      '',
+      '**需关注与下一步**：等待 4 个 MR 评审与合入确认。',
+      '',
+      '**产物**：`无（只读 Explorer 角色，未修改任何文件）`, `(none — read-only exploration)`',
+    ].join('\n');
+
+    const legacyS31FullReply = [
+      '## 交付 MR',
+      '| 仓库 | MR |',
+      '|------|----|',
+      `| api-service | [!11](${MR_URLS[0]}) |`,
+      `| web-app | [!22](${MR_URLS[1]}) |`,
+      `| portal-api | [!33](${MR_URLS[2]}) |`,
+      `| app-charts | [!44](${MR_URLS[3]}) |`,
+      '',
+      'Usage：',
+      '- 应用导航入口：配置 APP_MENU_FLAG 并设置 enabled: true；访问 /navigation 进入统一导航中心。',
+      '- 同步应用菜单：在 portal-api 执行 python3 scripts/sync_menu.py --manifest <web-app>/src/router/menu-manifest.json（默认 --dry-run 预览；加 --apply --regen 同步）。',
+    ].join('\n');
+
+    const noisyArtifacts = [
+      '无（只读 Explorer 角色，未修改任何文件）',
+      '无受跟踪文件修改（仅向 .tmp/task18_mr.json 写入临时检查数据）',
+      '(none — read-only exploration)',
+      'no files modified',
+    ];
+
+    // 2a. renderInboxSummaryLines() backfills 4 MR URLs + ▌ Usage and removes 100% of artifact noise
+    const renderedLegacy = renderInboxSummaryLines({
+      summaryMarkdown: legacyS31Summary,
+      artifacts: noisyArtifacts,
+      fallbackReplyText: legacyS31FullReply,
+      outcome: 'awaiting_action',
+      workSessionStatus: 'waiting',
+      width: 120,
+    })
+      .map(stripAnsi)
+      .join('\n');
+
+    expect(renderedLegacy).toContain(`▌ ${t('tui.inboxFmt.secDeliverables')}`);
+    for (const url of MR_URLS) {
+      expect(renderedLegacy).toContain(url);
+    }
+    expect(renderedLegacy).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+    expect(renderedLegacy).toContain('APP_MENU_FLAG');
+    expect(renderedLegacy).toContain('python3 scripts/sync_menu.py --manifest');
+    expect(renderedLegacy).not.toContain('只读 Explorer');
+    expect(renderedLegacy).not.toContain('无受跟踪文件修改');
+    expect(renderedLegacy).not.toContain('read-only exploration');
+    expect(renderedLegacy).not.toContain('no files modified');
+    expect(renderedLegacy).not.toContain(`▌ ${t('tui.inboxFmt.secArtifacts')}`);
+
+    // 2b. extractInboxActionableItems() + Ctrl+L overlay include all 4 MR URLs + fallback Usage command
+    const actionable = extractInboxActionableItems({
+      summaryMarkdown: legacyS31Summary,
+      fallbackReplyText: legacyS31FullReply,
+      artifacts: noisyArtifacts,
+    });
+    expect(actionable.filter((i) => i.kind === 'url').map((i) => i.value)).toEqual([...MR_URLS]);
+    expect(actionable.filter((i) => i.kind === 'command').map((i) => i.value)).toEqual([
+      'python3 scripts/sync_menu.py --manifest <web-app>/src/router/menu-manifest.json',
+    ]);
+
+    const emitted: TaskInboxAction[] = [];
+    const legacyHandoff = makeS31Handoff({
+      id: 'hof_s31_legacy_t9',
+      summaryMarkdown: legacyS31Summary,
+      artifacts: noisyArtifacts,
+    });
+    const overlay = new TaskInboxOverlayComponent(
+      {
+        domainSlug: 'personal',
+        handoffs: [legacyHandoff],
+        busy: false,
+        fullReplyByWorkSessionId: new Map([[legacyHandoff.workSessionId, legacyS31FullReply]]),
+      },
+      (action) => emitted.push(action),
+      () => {},
+    );
+    overlay.setMaxHeightProvider(() => 30);
+    overlay.focused = true;
+
+    const overlaySummary = stripAnsi(overlay.render(120).join('\n'));
+    expect(overlaySummary).toContain(`▌ ${t('tui.inboxFmt.secDeliverables')}`);
+    expect(overlaySummary).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+    expect(overlaySummary).not.toContain('只读 Explorer');
+
+    // Open Ctrl+L -> jump to item 5 (fallback Usage command) -> Enter copies command
+    overlay.handleInput('\x0c');
+    expect(overlay.isLinksPanelOpen()).toBe(true);
+    overlay.handleInput('5');
+    overlay.handleInput('\r');
+    expect(emitted).toEqual([
+      {
+        type: 'copy_text',
+        handoffId: legacyHandoff.id,
+        sessionCode: legacyHandoff.sessionCode,
+        text: 'python3 scripts/sync_menu.py --manifest <web-app>/src/router/menu-manifest.json',
+        label: '同步应用菜单',
+        kind: 'command',
+      },
+    ]);
+
+    // 3. No duplication when summaryMarkdown ALREADY has a **Usage** section
+    const summaryWithOwnUsage = [
+      '**结论**：已完成同步脚本。',
+      '',
+      '**Usage**：',
+      '- 执行 `orc status` 查看状态',
+    ].join('\n');
+    const renderedNoDup = renderInboxSummaryLines({
+      summaryMarkdown: summaryWithOwnUsage,
+      fallbackReplyText: legacyS31FullReply,
+      outcome: 'done',
+      workSessionStatus: 'done',
+      width: 120,
+    })
+      .map(stripAnsi)
+      .join('\n');
+    expect(renderedNoDup).toContain('orc status');
+    expect(renderedNoDup).not.toContain('sync_menu.py');
+    expect(
+      extractInboxActionableItems({
+        summaryMarkdown: summaryWithOwnUsage,
+        fallbackReplyText: legacyS31FullReply,
+      })
+        .filter((i) => i.kind === 'command')
+        .map((i) => i.value),
+    ).toEqual(['orc status']);
+
+    // 4. Pure investigation fallbackReplyText with NO explicit Usage must NOT fabricate ▌ Usage
+    const pureInvestigationReply = [
+      '## 排查过程',
+      '- 检查了 3 个服务日志，确认是上游超时导致。',
+      '- 建议调整 timeout 后重试。',
+    ].join('\n');
+    const renderedNoUsage = renderInboxSummaryLines({
+      summaryMarkdown: '**结论**：已定位上游超时根因。\n\n**需关注与下一步**：是否调大超时？',
+      fallbackReplyText: pureInvestigationReply,
+      outcome: 'awaiting_action',
+      workSessionStatus: 'waiting',
+      width: 120,
+    })
+      .map(stripAnsi)
+      .join('\n');
+    expect(renderedNoUsage).not.toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+    expect(
+      extractInboxActionableItems({
+        summaryMarkdown: '**结论**：已定位上游超时根因。',
+        fallbackReplyText: pureInvestigationReply,
+      }).filter((i) => i.kind === 'command'),
+    ).toEqual([]);
   });
 });

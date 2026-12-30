@@ -13,13 +13,12 @@ import {
 import {
   clipPreservingDeliverablesAndUsage,
   extractDeliverablesFromText,
+  extractUsageSectionFromRawText,
   formatDeliverableBullet,
   isNoiseArtifact,
   mergeDeliverables,
   sanitizeArtifacts,
   splitTopLevelArtifactList,
-  USAGE_SECTION_HEADER_RE,
-  USAGE_SECTION_STOP_RE,
 } from '../domain/handoff-content.js';
 import {
   buildSessionTaskTree,
@@ -2031,90 +2030,7 @@ export function extractUsageSectionFromText(text?: string): {
   readonly items: readonly string[];
   readonly textWithoutUsage: string;
 } {
-  if (!text || !text.trim()) {
-    return { items: [], textWithoutUsage: text ?? '' };
-  }
-  const lines = text.replace(/\r\n/gu, '\n').split('\n');
-  const keptLines: string[] = [];
-  const usageLines: string[] = [];
-  let inUsage = false;
-  let activeFenceChar: '`' | '~' | null = null;
-  let activeFenceLen = 0;
-
-  for (const line of lines) {
-    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]!;
-      const char = marker[0] as '`' | '~';
-      if (!activeFenceChar) {
-        activeFenceChar = char;
-        activeFenceLen = marker.length;
-      } else if (
-        activeFenceChar === char &&
-        marker.length >= activeFenceLen &&
-        /^\s{0,3}(?:`{3,}|~{3,})\s*$/u.test(line)
-      ) {
-        activeFenceChar = null;
-        activeFenceLen = 0;
-      }
-      if (inUsage) usageLines.push(line);
-      else keptLines.push(line);
-      continue;
-    }
-
-    if (!activeFenceChar) {
-      const usageMatch = USAGE_SECTION_HEADER_RE.exec(line);
-      if (usageMatch) {
-        inUsage = true;
-        const inlineRest = (usageMatch[1] ?? '').trim();
-        if (inlineRest) usageLines.push(inlineRest);
-        continue;
-      }
-      if (inUsage && USAGE_SECTION_STOP_RE.test(line)) {
-        inUsage = false;
-      }
-    }
-
-    if (inUsage) {
-      usageLines.push(line);
-    } else {
-      keptLines.push(line);
-    }
-  }
-
-  if (usageLines.length === 0) {
-    return { items: [], textWithoutUsage: text };
-  }
-
-  const rawBody = usageLines.join('\n').trim();
-  if (isPlaceholderSummaryText(rawBody)) {
-    return { items: [], textWithoutUsage: keptLines.join('\n').trim() };
-  }
-
-  // Keep fenced code blocks intact as a single block; otherwise split clean bullets
-  if (/```/u.test(rawBody)) {
-    return { items: [rawBody], textWithoutUsage: keptLines.join('\n').trim() };
-  }
-
-  const items: string[] = [];
-  for (const rawLine of usageLines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    const bullet = /^\s*[-*•]\s+(.+)$/u.exec(rawLine);
-    if (bullet?.[1]) {
-      const content = bullet[1].trim();
-      if (!isPlaceholderSummaryText(content)) items.push(content);
-    } else if (items.length > 0 && /^\s{2,}/u.test(rawLine)) {
-      items[items.length - 1] = `${items[items.length - 1]!} ${trimmed}`;
-    } else if (!isPlaceholderSummaryText(trimmed)) {
-      items.push(trimmed);
-    }
-  }
-
-  return {
-    items: items.slice(0, 8),
-    textWithoutUsage: keptLines.join('\n').trim(),
-  };
+  return extractUsageSectionFromRawText(text, { maxItems: 8 });
 }
 
 function isArtifactAlreadyMentioned(text: string, artifact: string): boolean {

@@ -549,6 +549,36 @@ export interface InboxActionableItem {
 const RUNNABLE_COMMAND_LEAD_RE =
   /^(?:(?:[A-Z_][A-Z0-9_]*=\S+\s+)*)(?:python3?|node|tsx|ts-node|npm|npx|pnpm|yarn|bun|uv|pip3?|pytest|vitest|go|cargo|make|just|mise|git|gh|glab|grepom|docker|docker-compose|kubectl|helm|kustomize|terraform|sops|curl|wget|bash|sh|zsh|orc|dotf|senv|systemctl|journalctl|ssh|scp|rsync|\.\/[\w./-]+|\$[a-z][a-z0-9_-]*)(?:\s|$)/iu;
 
+const PLAIN_RUNNABLE_COMMAND_RE =
+  /(?:^|[\s:：])((?:python3?|node|tsx|ts-node|npm|npx|pnpm|yarn|bun|uv|pip3?|pytest|vitest|go|cargo|make|just|mise|git|gh|glab|grepom|docker|docker-compose|kubectl|helm|kustomize|terraform|sops|orc|dotf|senv|\.\/[\w./-]+)\s+[^\n`（()）;；。，,]+)/gu;
+
+const PLACEHOLDER_USAGE_LINE_RE =
+  /^(?:无|暂无|没有|无变更|无新增|无新增用法|无新用法|无新功能|不适用|略|none|\(none\)|n\/a|na|null|nil|no\s+(?:usage|changes?)|not\s+applicable|-+|—+|–+)$/iu;
+
+function isPlaceholderUsageLine(line: string): boolean {
+  const cleaned = line
+    .trim()
+    .replace(/^\s*[-*•]\s+/u, '')
+    .replace(/^\*\*(.+)\*\*$/u, '$1')
+    .replace(/^`(.+)`$/u, '$1')
+    .trim()
+    .replace(/[。.!！;；\s]+$/u, '')
+    .trim();
+  if (!cleaned) return true;
+  return PLACEHOLDER_USAGE_LINE_RE.test(cleaned);
+}
+
+function isPlaceholderUsageBlock(text?: string): boolean {
+  if (!text) return true;
+  const nonEmpty = text
+    .replace(/\r\n/gu, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmpty.length === 0) return true;
+  return nonEmpty.every(isPlaceholderUsageLine);
+}
+
 function looksLikeRunnableCommand(raw: string): boolean {
   const trimmed = raw.trim();
   if (trimmed.length < 4 || trimmed.length > 260) return false;
@@ -559,6 +589,116 @@ function looksLikeRunnableCommand(raw: string): boolean {
   if (/^\.\/[\w./-]+/u.test(trimmed)) return true;
   if (!/\s/u.test(trimmed)) return false;
   return RUNNABLE_COMMAND_LEAD_RE.test(trimmed);
+}
+
+/**
+ * Extracts an explicit `Usage` / `使用方式` section (supporting `Usage：`, `**Usage**：`,
+ * `## Usage`, etc.) from raw assistant text along with the remaining text outside Usage.
+ * Returns empty `items` when no explicit Usage section exists or it is only a placeholder.
+ */
+export function extractUsageSectionFromRawText(
+  rawText?: string,
+  options?: { readonly maxItems?: number },
+): {
+  readonly items: readonly string[];
+  readonly textWithoutUsage: string;
+} {
+  if (!rawText || !rawText.trim()) {
+    return { items: [], textWithoutUsage: rawText ?? '' };
+  }
+  const maxItems = options?.maxItems ?? 8;
+  const lines = rawText.replace(/\r\n/gu, '\n').split('\n');
+  const keptLines: string[] = [];
+  const usageLines: string[] = [];
+  let inUsage = false;
+  let activeFenceChar: '`' | '~' | null = null;
+  let activeFenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const char = marker[0] as '`' | '~';
+      if (!activeFenceChar) {
+        activeFenceChar = char;
+        activeFenceLen = marker.length;
+      } else if (
+        activeFenceChar === char &&
+        marker.length >= activeFenceLen &&
+        /^\s{0,3}(?:`{3,}|~{3,})\s*$/u.test(line)
+      ) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      if (inUsage) usageLines.push(line);
+      else keptLines.push(line);
+      continue;
+    }
+
+    if (!activeFenceChar) {
+      const usageMatch = USAGE_SECTION_HEADER_RE.exec(line);
+      if (usageMatch) {
+        inUsage = true;
+        const inlineRest = (usageMatch[1] ?? '').trim();
+        if (inlineRest) usageLines.push(inlineRest);
+        continue;
+      }
+      if (inUsage && USAGE_SECTION_STOP_RE.test(line)) {
+        inUsage = false;
+      }
+    }
+
+    if (inUsage) {
+      usageLines.push(line);
+    } else {
+      keptLines.push(line);
+    }
+  }
+
+  if (usageLines.length === 0) {
+    return { items: [], textWithoutUsage: rawText };
+  }
+
+  const rawBody = usageLines.join('\n').trim();
+  if (isPlaceholderUsageBlock(rawBody)) {
+    return { items: [], textWithoutUsage: keptLines.join('\n').trim() };
+  }
+
+  // Keep fenced code blocks intact as a single block; otherwise split clean bullets
+  if (/```/u.test(rawBody)) {
+    return { items: [rawBody], textWithoutUsage: keptLines.join('\n').trim() };
+  }
+
+  const items: string[] = [];
+  for (const rawLine of usageLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const bullet = /^\s*[-*•]\s+(.+)$/u.exec(rawLine);
+    if (bullet?.[1]) {
+      const content = bullet[1].trim();
+      if (!isPlaceholderUsageLine(content)) items.push(content);
+    } else if (items.length > 0 && /^\s{2,}/u.test(rawLine)) {
+      items[items.length - 1] = `${items[items.length - 1]!} ${trimmed}`;
+    } else if (!isPlaceholderUsageLine(trimmed)) {
+      items.push(trimmed);
+    }
+  }
+
+  return {
+    items: items.slice(0, maxItems),
+    textWithoutUsage: keptLines.join('\n').trim(),
+  };
+}
+
+/**
+ * Shared helper to extract explicit Usage bullet items from raw text (`Usage：`, `**Usage**：`,
+ * `## Usage`, etc.). Returns an empty array for pure investigation / non-Usage text.
+ */
+export function extractUsageBulletsFromText(
+  rawText?: string,
+  options?: { readonly maxItems?: number },
+): string[] {
+  return [...extractUsageSectionFromRawText(rawText, options).items];
 }
 
 function extractUsageLinesFromRawText(rawText?: string): string[] {
@@ -616,16 +756,20 @@ function extractUsageCommandsFromSources(sources: readonly (string | undefined)[
   const seen = new Set<string>();
   const out: Array<{ readonly label: string; readonly command: string }> = [];
 
-  const pushCmd = (cmdRaw: string, contextLabel?: string): void => {
-    const cmd = cmdRaw.replace(/^\$\s+/u, '').trim();
-    if (!looksLikeRunnableCommand(cmd)) return;
+  const pushCmd = (cmdRaw: string, contextLabel?: string): boolean => {
+    const cmd = cmdRaw
+      .replace(/^\$\s+/u, '')
+      .replace(/[。，,；;:：\s]+$/u, '')
+      .trim();
+    if (!looksLikeRunnableCommand(cmd)) return false;
     const key = cmd.toLowerCase();
-    if (seen.has(key)) return;
+    if (seen.has(key)) return true;
     seen.add(key);
     const label = contextLabel && contextLabel.length >= 2
       ? contextLabel.slice(0, 48)
       : `Usage 命令 ${out.length + 1}`;
     out.push({ label, command: cmd });
+    return true;
   };
 
   for (const src of sources) {
@@ -645,7 +789,6 @@ function extractUsageCommandsFromSources(sources: readonly (string | undefined)[
         }
         continue;
       }
-      // Inline backticked commands on Usage bullet lines
       const leadLabel = line
         .replace(/^\s*[-*•]\s*/u, '')
         .split(/[:：]/u)[0]
@@ -657,11 +800,22 @@ function extractUsageCommandsFromSources(sources: readonly (string | undefined)[
           : leadLabel && leadLabel.length <= 36 && !looksLikeRunnableCommand(leadLabel)
             ? leadLabel
             : undefined;
+      let matchedBacktickCmd = false;
       const inlineCodeRe = /`([^`\n]{4,260})`/gu;
       let m: RegExpExecArray | null;
       while ((m = inlineCodeRe.exec(line)) !== null) {
-        if (m[1]) {
-          pushCmd(m[1], contextLabel);
+        if (m[1] && pushCmd(m[1], contextLabel)) {
+          matchedBacktickCmd = true;
+        }
+      }
+      // Fallback for un-backticked commands inside explicit Usage bullets (e.g. `执行 python3 scripts/sync_menu.py ...`)
+      if (!matchedBacktickCmd) {
+        PLAIN_RUNNABLE_COMMAND_RE.lastIndex = 0;
+        let pm: RegExpExecArray | null;
+        while ((pm = PLAIN_RUNNABLE_COMMAND_RE.exec(line)) !== null) {
+          if (pm[1]) {
+            pushCmd(pm[1], contextLabel);
+          }
         }
       }
     }
@@ -673,6 +827,7 @@ function extractUsageCommandsFromSources(sources: readonly (string | undefined)[
 /**
  * Aggregates all actionable links (Deliverables + body URLs + fallback full reply URLs) and
  * runnable Usage commands for the Task Inbox `Ctrl+L` Links & Commands panel.
+ * Falls back to `fallbackReplyText`'s explicit Usage section when `summaryMarkdown` yields no Usage commands.
  */
 export function extractInboxActionableItems(options: {
   readonly summaryMarkdown: string;
@@ -684,10 +839,11 @@ export function extractInboxActionableItems(options: {
     [options.summaryMarkdown, options.fallbackReplyText, ...(options.artifacts ?? [])],
     { maxItems: 20 },
   );
-  const commands = extractUsageCommandsFromSources([
-    options.summaryMarkdown,
-    options.fallbackReplyText,
-  ]);
+  const summaryCommands = extractUsageCommandsFromSources([options.summaryMarkdown]);
+  const commands =
+    summaryCommands.length > 0
+      ? summaryCommands
+      : extractUsageCommandsFromSources([options.fallbackReplyText]);
 
   const items: InboxActionableItem[] = [];
   for (const d of deliverables) {

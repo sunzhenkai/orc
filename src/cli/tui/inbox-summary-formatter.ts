@@ -5,6 +5,7 @@ import {
 } from '../../app/session-handoff-service.js';
 import {
   extractDeliverablesFromText,
+  extractUsageBulletsFromText,
   isNoiseArtifact,
   mergeDeliverables,
   sanitizeArtifacts,
@@ -836,6 +837,21 @@ export function renderInboxSummaryLines(options: {
       if (lines.length > 0) lines.push('');
       lines.push(...renderContextualQuickActionsSection(replyActions, width));
     }
+    if (
+      options.fallbackReplyText &&
+      extractUsageBulletsFromText(options.summaryMarkdown).length === 0
+    ) {
+      const fallbackUsage = extractUsageBulletsFromText(options.fallbackReplyText);
+      if (fallbackUsage.length > 0) {
+        const usageMarkdown =
+          fallbackUsage.length === 1 && fallbackUsage[0]!.includes('\n')
+            ? fallbackUsage[0]!
+            : fallbackUsage.map((item) => `- ${item}`).join('\n');
+        if (lines.length > 0) lines.push('');
+        lines.push(renderSectionHeader(t('tui.inboxFmt.secUsage'), palette.ok));
+        lines.push(...renderMarkdownBlock(usageMarkdown, width, 2, mdTheme));
+      }
+    }
     const unmentionedArtifacts = filterUnmentionedArtifacts(
       options.artifacts,
       options.summaryMarkdown,
@@ -1059,7 +1075,16 @@ export function renderInboxSummaryLines(options: {
     blocks.push([renderSectionHeader(t('tui.inboxFmt.secNextStep'), palette.stuck), ...bodyLines]);
   }
 
-  const usageText = stripPlaceholderSectionLines(byKind.get('usage') ?? []);
+  const explicitUsageText = stripPlaceholderSectionLines(byKind.get('usage') ?? []);
+  const fallbackUsageBullets =
+    !explicitUsageText && options.fallbackReplyText
+      ? extractUsageBulletsFromText(options.fallbackReplyText)
+      : [];
+  const usageText =
+    explicitUsageText ||
+    (fallbackUsageBullets.length === 1 && fallbackUsageBullets[0]!.includes('\n')
+      ? fallbackUsageBullets[0]!
+      : fallbackUsageBullets.map((item) => `- ${item}`).join('\n'));
   if (usageText) {
     blocks.push([
       renderSectionHeader(t('tui.inboxFmt.secUsage'), palette.ok),

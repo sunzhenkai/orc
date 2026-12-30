@@ -219,6 +219,8 @@ export {
   clipPreservingDeliverablesAndUsage,
   extractDeliverablesFromText,
   extractInboxActionableItems,
+  extractUsageBulletsFromText,
+  extractUsageSectionFromRawText,
   formatDeliverableBullet,
   isNoiseArtifact,
   mergeDeliverables,
