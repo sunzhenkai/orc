@@ -20,8 +20,11 @@ import {
 import {
   resolveContextBudgetEnabled,
   resolveEfficiencyFlags,
+  resolveHistoryCompactEnabled,
   resolvePromptSlimEnabled,
+  resolveShortTaskFastPathEnabled,
   resolveStablePromptPrefixEnabled,
+  resolveTieredToolsEnabled,
   resolveToolSchemaSlimEnabled,
   type EfficiencyFlags,
   type EfficiencyFlagsOverride,
@@ -133,6 +136,7 @@ export interface CreateOrcAppOptions {
   readonly healthInspectTimeoutMs?: number;
   readonly healthInspectCooldownMs?: number;
   readonly decisionTimeoutMs?: number;
+  readonly shortTaskPreflightTimeoutMs?: number;
   readonly recoverOnStart?: boolean;
   readonly staleLeaseTtlMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -312,7 +316,14 @@ export class OrcApp {
       this.issueLog,
       this.permissionApprovals,
       this.turnDangerGrants,
-      options.env ? { env: options.env } : undefined,
+      options.env || options.shortTaskPreflightTimeoutMs !== undefined
+        ? {
+            ...(options.env ? { env: options.env } : {}),
+            ...(options.shortTaskPreflightTimeoutMs !== undefined
+              ? { preflightTimeoutMs: options.shortTaskPreflightTimeoutMs }
+              : {}),
+          }
+        : undefined,
     );
     this.chat.setMcpClients(this.mcpClients);
     this.chat.setLifecycleHooks(this.lifecycleHooks);
@@ -358,6 +369,9 @@ export class OrcApp {
         efficiencyFlags: this.efficiencyFlags,
         issueLog: this.issueLog,
         ...(options.env ? { env: options.env } : {}),
+        ...(options.shortTaskPreflightTimeoutMs !== undefined
+          ? { preflightTimeoutMs: options.shortTaskPreflightTimeoutMs }
+          : {}),
         ...(options.standardCheckProcessRunner
           ? { standardCheckProcessRunner: options.standardCheckProcessRunner }
           : {}),
@@ -431,6 +445,9 @@ export class OrcApp {
         knowledgeRetrieval: this.knowledgeRetrieval,
         efficiencyFlags: this.efficiencyFlags,
         ...(options.env ? { env: options.env } : {}),
+        ...(options.shortTaskPreflightTimeoutMs !== undefined
+          ? { preflightTimeoutMs: options.shortTaskPreflightTimeoutMs }
+          : {}),
       },
     );
     this.handoffs.setIsSessionRunningProvider((wsId) => this.workSessionRunner.isRunning(wsId));
@@ -1010,6 +1027,18 @@ export class OrcApp {
 
   isContextBudgetEnabled(): boolean {
     return resolveContextBudgetEnabled(this.runtimeEnv ? { env: this.runtimeEnv } : undefined);
+  }
+
+  isTieredToolsEnabled(): boolean {
+    return resolveTieredToolsEnabled(this.runtimeEnv ? { env: this.runtimeEnv } : undefined);
+  }
+
+  isHistoryCompactEnabled(): boolean {
+    return resolveHistoryCompactEnabled(this.runtimeEnv ? { env: this.runtimeEnv } : undefined);
+  }
+
+  isShortTaskFastPathEnabled(): boolean {
+    return resolveShortTaskFastPathEnabled(this.runtimeEnv ? { env: this.runtimeEnv } : undefined);
   }
 
   isClosed(): boolean {

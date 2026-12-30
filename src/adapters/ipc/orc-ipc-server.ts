@@ -391,7 +391,7 @@ export class OrcIpcServer {
         this.sendJson(res, 200, {
           ok: true,
           mode: ctx.mode,
-          tools: bundle.tools.map((t) => ({
+          tools: bundle.wireTools.map((t) => ({
             name: t.name,
             description: t.description,
             inputSchema: t.parameters,

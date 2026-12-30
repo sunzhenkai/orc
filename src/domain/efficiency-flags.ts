@@ -377,3 +377,51 @@ export function resolveContextBudgetEnabled(options?: {
   const env = options?.env ?? process.env;
   return parseEnvBoolean(env['ORC_EXP_CONTEXT_BUDGET']) ?? true;
 }
+
+/**
+ * Phase 4 Batch 2 D5 rollback/disable switch for tiered tool exposure (omitting rarely-used
+ * administrative/diagnostic tools from routine `work_session` / `task_worker` wire tool schemas
+ * while preserving direct callability and permission metadata).
+ * Enabled by default; set `ORC_EXP_TIERED_TOOLS=0` (or `false`/`no`/`off`) to restore full
+ * wire tool exposure.
+ */
+export function resolveTieredToolsEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_TIERED_TOOLS']) ?? true;
+}
+
+/**
+ * Phase 4 Batch 2 D6 rollback/disable switch for multi-turn history & old tool-result compaction
+ * (pruning oversized non-error tool outputs from turns older than the most recent 2 turns
+ * without mutating persisted SQLite transcripts).
+ * Enabled by default; set `ORC_EXP_HISTORY_COMPACT=0` (or `false`/`no`/`off`) to disable pruning.
+ */
+export function resolveHistoryCompactEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_HISTORY_COMPACT']) ?? true;
+}
+
+/**
+ * Phase 4 Batch 2 D7 rollback/disable switch for short-task & direct-check low-latency
+ * fast-path (parallelizing independent read-only Turn 1 preflight lookups with tight optional
+ * timeout budgets and skipping unnecessary LLM `handoff_distill` on short deterministic
+ * completed runs while preserving all permission, dangerGuard, and verification gates).
+ * Enabled by default; set `ORC_EXP_SHORT_TASK_FASTPATH=0` (or `false`/`no`/`off`) to restore
+ * legacy sequential preflight and legacy handoff distillation thresholds.
+ */
+export function resolveShortTaskFastPathEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_SHORT_TASK_FASTPATH']) ?? true;
+}

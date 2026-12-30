@@ -44,7 +44,11 @@ import {
 import type { OrcApp } from '../app/orc-app.js';
 import { ReviewDisambiguationError, ReviewEmptyScopeError } from '../app/review-service.js';
 import { buildSageContextBrief, buildSageContextParts } from '../app/sage-context.js';
-import { slimToolSchema, type SlimToolSchemaOverride } from './registry.js';
+import {
+  WORK_SESSION_DEFERRED_TOOLS,
+  slimToolSchema,
+  type SlimToolSchemaOverride,
+} from './registry.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
 
 const READONLY_RESEARCH_EXCLUDED_SESSION_TOOLS = new Set<string>([
@@ -830,7 +834,7 @@ function buildWorkSessionPromptParts(
     const counts = summarizeWorkSessionTaskCounts(app, ws.id);
     const dynamicLines: string[] = [
       '## Dynamic Session State',
-      `- **Session**: ${ws.code} · **Session Title**: ${ws.title}`,
+      `- **WorkSession ${ws.code}** · **Session Title**: ${ws.title}`,
       `- **Session Status**: \`${ws.status}\` · **Tasks**: total=${counts.total} (pending=${counts.pending}, running=${counts.running}, done=${counts.done}, failed=${counts.failed})`,
       ...buildWorktreePolicyLines({
         session: ws,
@@ -953,7 +957,7 @@ function buildWorkSessionPromptParts(
     const counts = summarizeWorkSessionTaskCounts(app, ws.id);
     dynamicLines.push(
       '## Dynamic Session State',
-      `- **Session**: ${ws.code} · **Session Title**: ${ws.title}`,
+      `- **WorkSession ${ws.code}** · **Session Title**: ${ws.title}`,
       `- **Session Status**: \`${ws.status}\` · **Tasks**: total=${counts.total} (pending=${counts.pending}, running=${counts.running}, done=${counts.done}, failed=${counts.failed})${plan ? ` · **Plan**: v${plan.version} (${plan.status})` : ''}`,
       ...buildWorktreePolicyLines({
         session: ws,
@@ -3205,8 +3209,18 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
         });
       }
 
+      const taggedTools = tools.map((tool) =>
+        tool.exposureTier
+          ? tool
+          : {
+              ...tool,
+              exposureTier: WORK_SESSION_DEFERRED_TOOLS.has(tool.name.toLowerCase())
+                ? ('deferred' as const)
+                : ('core' as const),
+            },
+      );
       if (!app.isToolSchemaSlimEnabled()) {
-        return tools;
+        return taggedTools;
       }
       const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
       const wsForFilter =
@@ -3214,7 +3228,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           ? app.store.getWorkSessionById(activeWsId)
           : undefined;
       const isReadOnlyResearch = wsForFilter?.policy.phaseGate === 'readonly_only';
-      return tools
+      return taggedTools
         .filter((tool) => !isReadOnlyResearch || !READONLY_RESEARCH_EXCLUDED_SESSION_TOOLS.has(tool.name))
         .map((tool) => slimToolSchema(tool, WORK_SESSION_SLIM_SCHEMAS[tool.name]));
     },

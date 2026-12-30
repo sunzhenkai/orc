@@ -2,6 +2,7 @@ import {
   resolveContextBudgetEnabled,
   resolvePromptSlimEnabled,
   resolveStablePromptPrefixEnabled,
+  resolveTieredToolsEnabled,
   resolveToolSchemaSlimEnabled,
 } from '../domain/efficiency-flags.js';
 import { extractInternalOrcMcpToolName } from '../domain/internal-mcp.js';
@@ -21,7 +22,16 @@ export { createSymbolReadPlugin, type SymbolReadPluginOptions };
 
 export interface ResolvedPluginBundle {
   readonly plugins: readonly AgentPlugin[];
+  /** All callable tools for the mode (core + deferred), preserving direct callability & IPC/permission lookups. */
   readonly tools: readonly RegisteredPluginTool[];
+  /**
+   * Tools exposed in the LLM wire schema for this turn.
+   * When `ORC_EXP_TIERED_TOOLS` is enabled in `work_session` / `task_worker` modes,
+   * `deferred` tools are omitted from `wireTools` while remaining callable via `tools`.
+   */
+  readonly wireTools: readonly RegisteredPluginTool[];
+  /** Deferred tools omitted from `wireTools` for this bundle (empty when tiered exposure is disabled). */
+  readonly deferredTools: readonly RegisteredPluginTool[];
   readonly toolTierByName: ReadonlyMap<string, PluginToolTier>;
   readonly toolMetaByName: ReadonlyMap<string, RegisteredPluginTool>;
   readonly systemPrompt?: string;
@@ -67,6 +77,31 @@ const TASK_WORKER_DISALLOWED_TASK_TOOLS = new Set<string>([
   'task_wait',
   'task_retry',
   'task_get_output',
+]);
+
+/**
+ * Rarely-used administrative, diagnostic, council, and cross-session tools classified as
+ * `deferred` under Phase 4 D5 (`ORC_EXP_TIERED_TOOLS`). Omitted from routine `work_session`
+ * and `task_worker` wire tool schemas while remaining directly callable via `tools` / IPC
+ * and restored to wire schemas when `ORC_EXP_TIERED_TOOLS=0`.
+ */
+export const WORK_SESSION_DEFERRED_TOOLS: ReadonlySet<string> = new Set<string>([
+  'orc_update_config',
+  'orc_github_issue',
+  'orc_record_issue',
+  'orc_list_issues',
+  'orc_init_workspace',
+  'orc_get_config',
+  'orc_get_state',
+  'orc_exec_command',
+  'orch_get_review_prefs',
+  'orch_list_roles',
+  'session_list_wrapups',
+  'session_pause',
+  'session_resume',
+  'session_cancel',
+  'session_create',
+  'session_get_result',
 ]);
 
 function isToolAllowedInMode(mode: AgentMode, toolName: string): boolean {
@@ -208,6 +243,10 @@ export class AgentPluginRegistry {
     return resolveContextBudgetEnabled(this.envOverride ? { env: this.envOverride } : undefined);
   }
 
+  isTieredToolsEnabled(): boolean {
+    return resolveTieredToolsEnabled(this.envOverride ? { env: this.envOverride } : undefined);
+  }
+
   register(plugin: AgentPlugin): void {
     const idx = this.plugins.findIndex((p) => p.id === plugin.id);
     if (idx >= 0) {
@@ -233,7 +272,14 @@ export class AgentPluginRegistry {
     const activePlugins = this.listPlugins(ctx.mode);
     const slimSchemas = this.isToolSchemaSlimEnabled();
     const stablePrefix = this.isStablePromptPrefixEnabled();
+    const tieredTools = this.isTieredToolsEnabled();
+    const applyTieredExposure =
+      tieredTools &&
+      !ctx.includeDeferredTools &&
+      (ctx.mode === 'work_session' || ctx.mode === 'task_worker');
     const tools: RegisteredPluginTool[] = [];
+    const wireTools: RegisteredPluginTool[] = [];
+    const deferredTools: RegisteredPluginTool[] = [];
     const toolTierByName = new Map<string, PluginToolTier>();
     const toolMetaByName = new Map<string, RegisteredPluginTool>();
     const staticPromptParts: string[] = [];
@@ -257,11 +303,21 @@ export class AgentPluginRegistry {
         if (slimSchemas && !isToolAllowedInMode(ctx.mode, rawTool.name)) {
           continue;
         }
-        const tool = slimSchemas ? slimToolSchema(rawTool) : rawTool;
+        const slimmed = slimSchemas ? slimToolSchema(rawTool) : rawTool;
+        const key = slimmed.name.toLowerCase();
+        const isDeferred =
+          slimmed.exposureTier === 'deferred' || WORK_SESSION_DEFERRED_TOOLS.has(key);
+        const tool: RegisteredPluginTool = slimmed.exposureTier
+          ? slimmed
+          : { ...slimmed, exposureTier: isDeferred ? 'deferred' : 'core' };
         tools.push(tool);
-        const key = tool.name.toLowerCase();
         toolTierByName.set(key, tool.tier);
         toolMetaByName.set(key, tool);
+        if (applyTieredExposure && isDeferred) {
+          deferredTools.push(tool);
+        } else {
+          wireTools.push(tool);
+        }
       }
     }
 
@@ -276,6 +332,8 @@ export class AgentPluginRegistry {
     return {
       plugins: activePlugins,
       tools,
+      wireTools,
+      deferredTools,
       toolTierByName,
       toolMetaByName,
       ...(systemPrompt ? { systemPrompt } : {}),

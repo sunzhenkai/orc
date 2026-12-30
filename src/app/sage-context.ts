@@ -171,10 +171,14 @@ export function buildSageContextParts(
     const reqLabel = effectiveDomainPolicy?.review.requiredBeforeDelivery
       ? ', requiredBeforeDelivery=yes'
       : '';
+    const omitDeferredReviewPrefsTool =
+      ctx.mode === 'work_session' && !ctx.includeDeferredTools && app.isTieredToolsEnabled();
     staticLines.push(
-      contextBudget
-        ? `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel}${reqLabel} (\`orch_get_review_prefs\` / \`orch_run_review\`)`
-        : `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel}${reqLabel} (inspect via \`orch_get_review_prefs\`, execute via \`orch_run_review\`)`,
+      omitDeferredReviewPrefsTool
+        ? `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel}${reqLabel} (\`orch_run_review\`)`
+        : contextBudget
+          ? `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel}${reqLabel} (\`orch_get_review_prefs\` / \`orch_run_review\`)`
+          : `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel}${reqLabel} (inspect via \`orch_get_review_prefs\`, execute via \`orch_run_review\`)`,
     );
   } catch {
     // Non-fatal

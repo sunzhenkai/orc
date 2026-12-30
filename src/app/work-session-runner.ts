@@ -1,5 +1,6 @@
 import {
   DEFAULT_EFFICIENCY_FLAGS,
+  resolveShortTaskFastPathEnabled,
   resolveStablePromptPrefixEnabled,
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
@@ -175,6 +176,8 @@ function buildPermissionDenialRecoveryPrompt(
   ].join('\n');
 }
 
+export const DEFAULT_SHORT_TASK_PREFLIGHT_TIMEOUT_MS = 1200;
+
 export interface WorkSessionRunnerOptions {
   readonly healthInspectCooldownMs?: number;
   readonly instanceToken?: string;
@@ -186,6 +189,8 @@ export interface WorkSessionRunnerOptions {
   readonly knowledgeRetrieval?: KnowledgeRetrievalService;
   readonly efficiencyFlags?: EfficiencyFlags;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Optional tight timeout budget (ms) for non-blocking Turn 1 preflight lookups under D7. */
+  readonly preflightTimeoutMs?: number;
 }
 
 export interface ExplicitConfirmationMeta {
@@ -556,6 +561,7 @@ export class WorkSessionRunner {
   private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
+  private readonly preflightTimeoutMs: number;
 
   constructor(
     private readonly store: SqliteStore,
@@ -583,6 +589,10 @@ export class WorkSessionRunner {
     this.knowledgeRetrieval = options.knowledgeRetrieval;
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
     this.envOverride = options.env;
+    this.preflightTimeoutMs =
+      options.preflightTimeoutMs !== undefined
+        ? Math.max(10, Math.trunc(options.preflightTimeoutMs))
+        : DEFAULT_SHORT_TASK_PREFLIGHT_TIMEOUT_MS;
     this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
       if (this.closed || ev.kind !== 'title_updated') return;
       const run = this.activeRuns.get(ev.session.id);
@@ -599,6 +609,12 @@ export class WorkSessionRunner {
 
   isStablePromptPrefixEnabled(): boolean {
     return resolveStablePromptPrefixEnabled(
+      this.envOverride ? { env: this.envOverride } : undefined,
+    );
+  }
+
+  isShortTaskFastPathEnabled(): boolean {
+    return resolveShortTaskFastPathEnabled(
       this.envOverride ? { env: this.envOverride } : undefined,
     );
   }
@@ -1253,9 +1269,36 @@ export class WorkSessionRunner {
     let lastDenied: readonly DeniedPermissionRecord[] | undefined;
 
     try {
-      // On-demand worktree provisioning before the first turn if eligible
-      if (this.worktrees && !currentSession.worktree) {
-        const wtRes = await this.worktrees
+      // Turn 1 preflight: on-demand worktree provisioning + optional knowledge retrieval.
+      // Under D7 (ORC_EXP_SHORT_TASK_FASTPATH), run independent read-only KB retrieval in parallel
+      // with worktree setup under a tight timeout budget so slow optional lookups never stall Turn 1.
+      const sessionDomainSlug = this.store
+        .getDomainById(currentSession.domainId)
+        ?.slug?.trim()
+        .toLowerCase();
+      const existingSnap = currentSession.knowledgeRetrieval;
+      const existingSnapDomainSlug = existingSnap?.domainSlug?.trim().toLowerCase();
+      const hasTrustedExistingSnapshot = Boolean(
+        existingSnap && (!existingSnapDomainSlug || existingSnapDomainSlug === sessionDomainSlug),
+      );
+      const shouldRunWorktreePreflight = Boolean(this.worktrees && !currentSession.worktree);
+      const shouldRunKnowledgePreflight = Boolean(
+        this.knowledgeRetrieval &&
+          !hasTrustedExistingSnapshot &&
+          !run.controller.signal.aborted &&
+          !this.store
+            .listMessages(currentSession.transcriptSessionId)
+            .some((m) => m.role === 'assistant' && m.content.trim().length > 0),
+      );
+      const preflightDomainSlug = shouldRunKnowledgePreflight
+        ? (this.store.getDomainById(currentSession.domainId)?.slug ?? this.domains.getActive().slug)
+        : undefined;
+      const normalizedTargetDomainSlug =
+        sessionDomainSlug ?? preflightDomainSlug?.trim().toLowerCase();
+
+      const runWorktreePreflight = async () => {
+        if (!shouldRunWorktreePreflight || !this.worktrees) return undefined;
+        return this.worktrees
           .ensureSessionWorktree(currentSession.id, {
             ...(currentOptions.useWorktree !== undefined
               ? { useWorktree: currentOptions.useWorktree }
@@ -1266,63 +1309,94 @@ export class WorkSessionRunner {
             ...(currentOptions.baseRef ? { baseRef: currentOptions.baseRef } : {}),
           })
           .catch(() => undefined);
-        if (wtRes?.session) currentSession = wtRes.session;
-      }
+      };
 
-      // Turn 1 preflight knowledge & prior experience retrieval (once per session, non-blocking on KB failures)
-      const sessionDomainSlug = this.store
-        .getDomainById(currentSession.domainId)
-        ?.slug?.trim()
-        .toLowerCase();
-      const existingSnap = currentSession.knowledgeRetrieval;
-      const existingSnapDomainSlug = existingSnap?.domainSlug?.trim().toLowerCase();
-      const hasTrustedExistingSnapshot = Boolean(
-        existingSnap && (!existingSnapDomainSlug || existingSnapDomainSlug === sessionDomainSlug),
-      );
-      if (
-        this.knowledgeRetrieval &&
-        !hasTrustedExistingSnapshot &&
-        !run.controller.signal.aborted
-      ) {
-        const hasPriorAssistantReply = this.store
-          .listMessages(currentSession.transcriptSessionId)
-          .some((m) => m.role === 'assistant' && m.content.trim().length > 0);
-        if (!hasPriorAssistantReply) {
-          const domainSlug =
-            this.store.getDomainById(currentSession.domainId)?.slug ??
-            this.domains.getActive().slug;
-          const normalizedTargetDomainSlug = (sessionDomainSlug ?? domainSlug?.trim().toLowerCase());
-          const snapshot = await this.knowledgeRetrieval
-            .retrieveForWorkSession(currentSession, {
-              ...(domainSlug ? { domainSlug } : {}),
-              cwd: currentSession.cwd,
+      const runKnowledgePreflight = async (
+        targetSession: WorkSession,
+        timeoutBudgetMs?: number,
+      ) => {
+        if (!shouldRunKnowledgePreflight || !this.knowledgeRetrieval) return undefined;
+        if (timeoutBudgetMs === undefined) {
+          return this.knowledgeRetrieval
+            .retrieveForWorkSession(targetSession, {
+              ...(preflightDomainSlug ? { domainSlug: preflightDomainSlug } : {}),
+              cwd: targetSession.cwd,
               input: currentOptions.input,
               signal: run.controller.signal,
             })
             .catch(() => undefined);
-          const refreshedAfterRetrieval = this.store.getWorkSessionById(currentSession.id);
-          if (refreshedAfterRetrieval) currentSession = refreshedAfterRetrieval;
-          const snapshotDomainSlug = snapshot?.domainSlug?.trim().toLowerCase();
-          if (
-            snapshot &&
-            (!snapshotDomainSlug || snapshotDomainSlug === normalizedTargetDomainSlug) &&
-            (snapshot.wrapupHits.length > 0 ||
-              snapshot.kbHits.length > 0 ||
-              snapshot.warnings.length > 0)
-          ) {
-            const notes = run.view.stream.transitionNotes ?? [];
-            notes.push({
-              afterToolCount: run.view.stream.tools.length,
-              message: formatKnowledgeRetrievalTransitionNote(snapshot),
-            });
-            run.view.stream.transitionNotes = notes;
-            this.emit({
-              kind: 'updated',
-              workSessionId: run.workSessionId,
-              sessionCode: run.view.sessionCode,
-              view: this.snapshotView(run),
-            });
-          }
+        }
+
+        const kbController = new AbortController();
+        const onParentAbort = () => kbController.abort(run.controller.signal.reason);
+        if (run.controller.signal.aborted) {
+          kbController.abort(run.controller.signal.reason);
+          return undefined;
+        }
+        run.controller.signal.addEventListener('abort', onParentAbort, { once: true });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const kbPromise = this.knowledgeRetrieval
+            .retrieveForWorkSession(targetSession, {
+              ...(preflightDomainSlug ? { domainSlug: preflightDomainSlug } : {}),
+              cwd: targetSession.cwd,
+              input: currentOptions.input,
+              signal: kbController.signal,
+            })
+            .catch(() => undefined);
+          return await Promise.race([
+            kbPromise,
+            new Promise<undefined>((resolve) => {
+              timer = setTimeout(() => {
+                kbController.abort(new Error('D7 short-task preflight knowledge timeout'));
+                resolve(undefined);
+              }, timeoutBudgetMs);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+          run.controller.signal.removeEventListener('abort', onParentAbort);
+        }
+      };
+
+      let snapshot: Awaited<ReturnType<typeof runKnowledgePreflight>>;
+      if (this.isShortTaskFastPathEnabled()) {
+        const [wtRes, kbSnap] = await Promise.all([
+          runWorktreePreflight(),
+          runKnowledgePreflight(currentSession, this.preflightTimeoutMs),
+        ]);
+        if (wtRes?.session) currentSession = wtRes.session;
+        snapshot = kbSnap;
+      } else {
+        const wtRes = await runWorktreePreflight();
+        if (wtRes?.session) currentSession = wtRes.session;
+        snapshot = await runKnowledgePreflight(currentSession);
+      }
+
+      if (shouldRunKnowledgePreflight) {
+        const refreshedAfterRetrieval = this.store.getWorkSessionById(currentSession.id);
+        if (refreshedAfterRetrieval) currentSession = refreshedAfterRetrieval;
+        const snapshotDomainSlug = snapshot?.domainSlug?.trim().toLowerCase();
+        if (
+          snapshot &&
+          (!snapshotDomainSlug || snapshotDomainSlug === normalizedTargetDomainSlug) &&
+          (snapshot.wrapupHits.length > 0 ||
+            snapshot.kbHits.length > 0 ||
+            snapshot.warnings.length > 0)
+        ) {
+          const notes = run.view.stream.transitionNotes ?? [];
+          notes.push({
+            afterToolCount: run.view.stream.tools.length,
+            message: formatKnowledgeRetrievalTransitionNote(snapshot),
+          });
+          run.view.stream.transitionNotes = notes;
+          this.emit({
+            kind: 'updated',
+            workSessionId: run.workSessionId,
+            sessionCode: run.view.sessionCode,
+            view: this.snapshotView(run),
+          });
         }
       }
 
@@ -1983,6 +2057,7 @@ export class WorkSessionRunner {
               ? { interruptedReason: pauseReasonForHandoff }
               : {}),
           ...(lastDenied && lastDenied.length > 0 ? { deniedPermissions: lastDenied } : {}),
+          toolCallCount: run.view.stream.tools.length,
           durationMs,
           onDistillingStart: () => {
             (run.view as { distilling: boolean }).distilling = true;
@@ -2267,6 +2342,7 @@ export class WorkSessionRunner {
             ...(deliveryInfo.gitDelivery ? { gitDelivery: deliveryInfo.gitDelivery } : {}),
             ...(pauseReason ? { interruptedReason: pauseReason } : {}),
             ...(error ? { error } : {}),
+            toolCallCount: run.view.stream.tools.length,
             durationMs,
           })
           .catch(() => undefined);

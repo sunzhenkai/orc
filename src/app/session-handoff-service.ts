@@ -9,6 +9,7 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   DEFAULT_EFFICIENCY_FLAGS,
   resolveImmediateHandoffEnabled,
+  resolveShortTaskFastPathEnabled,
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
 import {
@@ -79,6 +80,8 @@ export function isAutoSummaryDisplayInput(text: string): boolean {
 const DEFAULT_DISTILL_TIMEOUT_MS = 25_000;
 const SHORT_PLAIN_REPLY_LIMIT = 260;
 const WAITING_SIMPLE_PLAIN_REPLY_LIMIT = 400;
+export const SHORT_TASK_DONE_FASTPATH_REPLY_LIMIT = 1200;
+export const SHORT_TASK_DONE_FASTPATH_MAX_TOOL_CALLS = 2;
 const HANDOFF_DISTILL_REPLY_MAX_CHARS = 2500;
 const HEURISTIC_MARKDOWN_MAX_CHARS = 2400;
 
@@ -166,6 +169,7 @@ export interface SessionHandoffServiceOptions {
   readonly efficiencyFlags?: EfficiencyFlags;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly immediateHandoffEnabled?: boolean;
+  readonly shortTaskFastPathEnabled?: boolean;
 }
 
 export type SessionHandoffEvent =
@@ -193,6 +197,7 @@ export interface RecordBackgroundFinishInput {
   readonly error?: string;
   readonly interruptedReason?: string;
   readonly deniedPermissions?: readonly DeniedPermissionRecord[];
+  readonly toolCallCount?: number;
   readonly durationMs: number;
   readonly deliveryState?: SessionHandoffDeliveryState;
   readonly onDistillingStart?: () => void;
@@ -2263,6 +2268,8 @@ function shouldUseLlmDistillation(
     readonly planGatePending?: boolean;
     readonly hasPendingGitDelivery?: boolean;
     readonly explicitNextStep?: string;
+    readonly shortTaskFastPath?: boolean;
+    readonly toolCallCount?: number;
   },
 ): boolean {
   const trimmed = rawText.trim();
@@ -2335,6 +2342,45 @@ function shouldUseLlmDistillation(
     ) {
       return false;
     }
+  }
+
+  // Phase 4 D7 short-task completed fast-path: skip unnecessary LLM handoff_distill on clean
+  // single-turn explicitly completed runs (<=2 tool calls, plain self-contained terminal reply
+  // with no headings/lists/code/tables/action offers, no multi-task DAG, no errors/denials/pending
+  // plans/approvals/git delivery) for 0ms LLM wait.
+  const hasActionableFollowupOffer =
+    /(?:如需|建议动作|后续建议|下一步可|请直接|请一并)/u.test(trimmed);
+  if (
+    options?.shortTaskFastPath === true &&
+    outcome === 'done' &&
+    options?.sessionStatus === 'done' &&
+    !hasPriorAssistantTurn &&
+    tasks.filter((t) => Boolean(t.key)).length <= 1 &&
+    (options.toolCallCount === undefined ||
+      options.toolCallCount <= SHORT_TASK_DONE_FASTPATH_MAX_TOOL_CALLS) &&
+    trimmed.length > 0 &&
+    trimmed.length <= SHORT_TASK_DONE_FASTPATH_REPLY_LIMIT &&
+    headingCount === 0 &&
+    listItemCount < 2 &&
+    !hasCodeBlock &&
+    !hasTable &&
+    !hasNestedList &&
+    !hasExplicitActionPrompt &&
+    !hasUnparsedMultiAltChoice &&
+    extractedChoiceCount === 0 &&
+    !hasActionableFollowupOffer &&
+    !options.errorText?.trim() &&
+    !options.hasInterruptedReason &&
+    !options.hasDeniedPermissions &&
+    !options.hasPendingDraftPlan &&
+    !options.isShapeAwaitingConfirm &&
+    !options.planGatePending &&
+    !options.hasPendingGitDelivery &&
+    !tasks.some(
+      (t) => t.status === 'failed' || t.status === 'blocked' || t.status === 'waiting_approval',
+    )
+  ) {
+    return false;
   }
 
   if (tasks.filter((t) => Boolean(t.key)).length >= 2) return true;
@@ -2591,6 +2637,7 @@ export class SessionHandoffService {
   private readonly efficiencyFlags: EfficiencyFlags;
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
   private readonly immediateHandoffEnabledOverride: boolean | undefined;
+  private readonly shortTaskFastPathEnabledOverride: boolean | undefined;
   private readonly handoffVersionBySession = new Map<string, number>();
   private readonly pendingEnrichmentsBySession = new Map<
     string,
@@ -2631,6 +2678,7 @@ export class SessionHandoffService {
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
     this.envOverride = options.env;
     this.immediateHandoffEnabledOverride = options.immediateHandoffEnabled;
+    this.shortTaskFastPathEnabledOverride = options.shortTaskFastPathEnabled;
   }
 
   isImmediateHandoffEnabled(): boolean {
@@ -2638,6 +2686,15 @@ export class SessionHandoffService {
       ...(this.envOverride ? { env: this.envOverride } : {}),
       ...(this.immediateHandoffEnabledOverride !== undefined
         ? { override: this.immediateHandoffEnabledOverride }
+        : {}),
+    });
+  }
+
+  isShortTaskFastPathEnabled(): boolean {
+    return resolveShortTaskFastPathEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.shortTaskFastPathEnabledOverride !== undefined
+        ? { override: this.shortTaskFastPathEnabledOverride }
         : {}),
     });
   }
@@ -3437,6 +3494,8 @@ export class SessionHandoffService {
         planGatePending: session.policy.phaseGate === 'plan_approval' && !confirmCtx.hasApprovedPlan,
         hasPendingGitDelivery: Boolean(input.gitDelivery?.hasPendingDelivery),
         explicitNextStep: heuristic.followUpHint,
+        shortTaskFastPath: this.isShortTaskFastPathEnabled(),
+        ...(input.toolCallCount !== undefined ? { toolCallCount: input.toolCallCount } : {}),
       },
     );
 
