@@ -542,19 +542,23 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       });
       expect(busyAgentPreset).toEqual({ kind: 'immediate', affectsNextTurn: true });
 
-      // 3. $role interactive picker: pick @explorer -> Role Binding Picker pins PRESET at very top (index 0)
+      // 3. $role interactive picker: pick @explorer -> Role Candidate Manager -> Set Primary Binding -> pins PRESET at very top (index 0)
       await ctrl.handleSubmit('$role');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       term.sendInput('explorer');
-      term.sendInput('\r'); // opens Bind @explorer picker
+      term.sendInput('\r'); // opens @explorer Primary & Fallbacks candidate manager
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\r'); // index 0 = Set Primary Binding -> opens Bind @explorer picker
       expect(ctrl.tui.hasOverlay()).toBe(true);
       rendered = await renderFrameWithOverlays(ctrl);
       expect(rendered).toContain('Bind @explorer');
       expect(rendered).toContain('PRESET');
       expect(rendered).toContain('codex-high');
       expect(rendered.indexOf('PRESET')).toBeLessThan(rendered.indexOf('DEFAULT'));
-      // Index 0 = codex-high (first preset) -> Enter immediately binds preset!
+      // Index 0 = codex-high (first preset) -> Enter immediately binds preset and returns to candidate manager
       term.sendInput('\r');
+      term.sendInput('\x1b'); // Esc closes candidate manager -> back to Role Studio
+      term.sendInput('\x1b'); // Esc closes Role Studio
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
       const explorerView = app.roles.getRoleView('explorer', app.domains.getActive());

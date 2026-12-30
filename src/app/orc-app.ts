@@ -336,6 +336,7 @@ export class OrcApp {
       this.bridge,
       this.decisions,
     );
+    this.delegations.setWorkSessions(this.workSessions);
     this.worktrees = new WorktreeService(
       this.store,
       this.domains,

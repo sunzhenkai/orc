@@ -72,6 +72,7 @@ export interface SettingsOverlayData {
   readonly defaultSessionStyle: SessionStyle;
   readonly roleTotalCount: number;
   readonly roleCustomCount: number;
+  readonly roleFallbackCount?: number;
   readonly presetCount: number;
   readonly activePresetId?: string;
   readonly providerCount: number;
@@ -418,10 +419,14 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
           ? sanitizeInlineText(d.activeProviderId)
           : t('tui.settings.none'),
       });
-      const roleSummary = t('tui.settings.item.role.summary', {
+      const baseRoleSummary = t('tui.settings.item.role.summary', {
         total: d.roleTotalCount,
         custom: d.roleCustomCount,
       });
+      const roleSummary =
+        (d.roleFallbackCount ?? 0) > 0
+          ? `${baseRoleSummary} · +${d.roleFallbackCount} fallback`
+          : baseRoleSummary;
 
       return [
         {
@@ -460,7 +465,7 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
           secondaryDetail: palette.info(t('tui.settings.actionOpen')),
           description: t('tui.settings.item.role.desc'),
           optionsHint: roleSummary,
-          cliHint: '$setting role [list|set|reset|council ...]',
+          cliHint: '$setting role [list|set|fallback|reset|council ...]',
         },
         {
           id: 'preset',

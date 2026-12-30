@@ -39,6 +39,7 @@ import {
   canTransitionWorkSession,
   detectEmptyOrInterruptedTurn,
   extractSuggestedSessionTitle,
+  formatBinding,
   formatKnowledgeRetrievalTransitionNote,
   inferTurnDangerGrantsFromUserConfirmation,
   isAbortError,
@@ -72,6 +73,7 @@ import {
   type DeniedPermissionRecord,
 } from './chat-service.js';
 import type { CheckpointService, SessionResumeSnapshot } from './checkpoint-service.js';
+import { classifyRoleFailoverError } from './decision-service.js';
 import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
@@ -1201,17 +1203,28 @@ export class WorkSessionRunner {
     const lease = this.acquireLease(session);
     const controller = new AbortController();
     const now = Date.now();
-    const quickHelperBinding =
-      session.policy.preset === 'quick' && !options.overrideBinding
-        ? this.roles?.getRoleBinding('helper')
-        : undefined;
-    const agentLabel =
-      options.agentLabel ??
-      this.agents.resolveBinding({
-        domain: this.store.getDomainById(session.domainId)!,
-        ...(quickHelperBinding ? { sessionBinding: quickHelperBinding } : {}),
-        ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
-      }).agentRef;
+    const turnDomainForLabel = this.store.getDomainById(session.domainId)!;
+    const layer2RoleIdForLabel = session.policy.preset === 'quick' ? 'helper' : 'orchestrator';
+    const layer2StickyOrConfiguredBinding = !options.overrideBinding
+      ? (session.roleFailoverState?.[layer2RoleIdForLabel]?.activeBinding ??
+          this.roles?.getRoleBinding(layer2RoleIdForLabel))
+      : undefined;
+    let agentLabel = options.agentLabel;
+    if (!agentLabel) {
+      try {
+        agentLabel = this.agents.resolveBinding({
+          domain: turnDomainForLabel,
+          ...(layer2StickyOrConfiguredBinding
+            ? { sessionBinding: layer2StickyOrConfiguredBinding }
+            : {}),
+          ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+        }).agentRef;
+      } catch {
+        agentLabel = layer2StickyOrConfiguredBinding
+          ? formatBinding(layer2StickyOrConfiguredBinding)
+          : layer2RoleIdForLabel;
+      }
+    }
 
     const liveView: WorkSessionLiveView = {
       workSessionId: session.id,
@@ -1313,7 +1326,9 @@ export class WorkSessionRunner {
       return {};
     }
     const roleId = session.policy.preset === 'quick' ? 'helper' : 'orchestrator';
-    if (this.roles?.getRoleBinding(roleId)?.reasoningEffort) {
+    const activeLayer2Binding =
+      session.roleFailoverState?.[roleId]?.activeBinding ?? this.roles?.getRoleBinding(roleId);
+    if (activeLayer2Binding?.reasoningEffort) {
       return {};
     }
     return options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {};
@@ -1690,51 +1705,133 @@ export class WorkSessionRunner {
 
         try {
           while (true) {
-            const res = await this.chat.sendMessage({
-              sessionId: currentSession.transcriptSessionId,
-              workSessionId: currentSession.id,
-              sessionCode: currentSession.code,
-              leaseToken: run.leaseToken,
-              agentMode: 'work_session',
-              turnDangerGrants: this.turnDangerGrants,
-              input: turnInput,
-              ...(currentOptions.displayInput && recoveries === 0
-                ? { displayInput: currentOptions.displayInput }
-                : {}),
-              ...(currentOptions.overrideBinding
-                ? { overrideBinding: currentOptions.overrideBinding }
-                : {}),
-              permissionMode: this.workSessions.resolvePermissionMode(
-                currentSession.id,
-                currentOptions.permissionMode,
-              ),
-              ...(effectiveDomainPolicy
-                ? { dangerGuard: effectiveDomainPolicy.safety.dangerGuard }
-                : {}),
-              ...(effectiveTurnEffort.reasoningEffort
-                ? { reasoningEffort: effectiveTurnEffort.reasoningEffort }
-                : {}),
-              ...(effectiveTurnEffort.explicitReasoningEffort
-                ? { explicitReasoningEffort: true }
-                : {}),
-              ...(currentOptions.outputMode ? { outputMode: currentOptions.outputMode } : {}),
-              ...(currentOptions.injectWorkspaceContext !== undefined
-                ? { injectWorkspaceContext: currentOptions.injectWorkspaceContext }
-                : {}),
-              ...(currentOptions.systemPromptOverride
-                ? { systemPromptOverride: currentOptions.systemPromptOverride }
-                : {}),
-              ...(currentOptions.processControl
-                ? { processControl: currentOptions.processControl }
-                : {}),
-              ...(mcp?.mcpServers ? { mcpServers: mcp.mcpServers } : {}),
-              ...(mcp?.extraEnvOverrides ? { extraEnvOverrides: mcp.extraEnvOverrides } : {}),
-              skipUserMessagePersist: skipUserPersist,
-              skipEmptyAssistantMessagePersist: true,
-              signal: run.controller.signal,
-              onEvent: (ev) => this.applyHarnessEvent(run, ev),
-              ...(onAskPermission ? { onAskPermission } : {}),
-            });
+            const layer2RoleId = currentSession.policy.preset === 'quick' ? 'helper' : 'orchestrator';
+            const msgCountBeforeTurn = this.store.listMessages(
+              currentSession.transcriptSessionId,
+            ).length;
+            let res: Awaited<ReturnType<ChatService['sendMessage']>>;
+            try {
+              res = await this.chat.sendMessage({
+                sessionId: currentSession.transcriptSessionId,
+                workSessionId: currentSession.id,
+                sessionCode: currentSession.code,
+                leaseToken: run.leaseToken,
+                agentMode: 'work_session',
+                turnDangerGrants: this.turnDangerGrants,
+                input: turnInput,
+                ...(currentOptions.displayInput && recoveries === 0
+                  ? { displayInput: currentOptions.displayInput }
+                  : {}),
+                ...(currentOptions.overrideBinding
+                  ? { overrideBinding: currentOptions.overrideBinding }
+                  : {}),
+                permissionMode: this.workSessions.resolvePermissionMode(
+                  currentSession.id,
+                  currentOptions.permissionMode,
+                ),
+                ...(effectiveDomainPolicy
+                  ? { dangerGuard: effectiveDomainPolicy.safety.dangerGuard }
+                  : {}),
+                ...(effectiveTurnEffort.reasoningEffort
+                  ? { reasoningEffort: effectiveTurnEffort.reasoningEffort }
+                  : {}),
+                ...(effectiveTurnEffort.explicitReasoningEffort
+                  ? { explicitReasoningEffort: true }
+                  : {}),
+                ...(currentOptions.outputMode ? { outputMode: currentOptions.outputMode } : {}),
+                ...(currentOptions.injectWorkspaceContext !== undefined
+                  ? { injectWorkspaceContext: currentOptions.injectWorkspaceContext }
+                  : {}),
+                ...(currentOptions.systemPromptOverride
+                  ? { systemPromptOverride: currentOptions.systemPromptOverride }
+                  : {}),
+                ...(currentOptions.processControl
+                  ? { processControl: currentOptions.processControl }
+                  : {}),
+                ...(mcp?.mcpServers ? { mcpServers: mcp.mcpServers } : {}),
+                ...(mcp?.extraEnvOverrides ? { extraEnvOverrides: mcp.extraEnvOverrides } : {}),
+                skipUserMessagePersist: skipUserPersist,
+                skipEmptyAssistantMessagePersist: true,
+                signal: run.controller.signal,
+                onEvent: (ev) => this.applyHarnessEvent(run, ev),
+                ...(onAskPermission ? { onAskPermission } : {}),
+              });
+            } catch (turnErr) {
+              const transcriptSession = this.store.getSession(currentSession.transcriptSessionId);
+              const failoverReason =
+                !currentOptions.overrideBinding &&
+                !transcriptSession?.binding &&
+                !run.controller.signal.aborted &&
+                this.roles &&
+                turnDomain
+                  ? classifyRoleFailoverError(turnErr)
+                  : undefined;
+              if (failoverReason && this.roles && turnDomain) {
+                const liveWs = this.store.getWorkSessionById(currentSession.id) ?? currentSession;
+                const candidates = this.roles.getRoleCandidateBindings(layer2RoleId, turnDomain);
+                const existingState = liveWs.roleFailoverState?.[layer2RoleId];
+                const currentIdx = existingState
+                  ? (() => {
+                      const stickyId = this.roles.getCanonicalRoleBindingIdentity(
+                        existingState.activeBinding,
+                        turnDomain,
+                      );
+                      const matched = candidates.findIndex(
+                        (c) =>
+                          this.roles!.getCanonicalRoleBindingIdentity(c, turnDomain) === stickyId,
+                      );
+                      return matched >= 0 ? matched : 0;
+                    })()
+                  : 0;
+                if (candidates.length > 1 && currentIdx + 1 < candidates.length) {
+                  const errMsg = turnErr instanceof Error ? turnErr.message : String(turnErr);
+                  const switched = this.workSessions.advanceRoleFailoverState(
+                    liveWs.id,
+                    layer2RoleId,
+                    currentIdx,
+                    candidates,
+                    failoverReason,
+                    errMsg,
+                    {
+                      getIdentity: (b) =>
+                        this.roles!.getCanonicalRoleBindingIdentity(b, turnDomain),
+                    },
+                  );
+                  currentSession = this.store.getWorkSessionById(liveWs.id) ?? liveWs;
+                  run.view.stream.agentLabel = formatBinding(switched.toBinding);
+                  skipUserPersist =
+                    skipUserPersist ||
+                    this.store.listMessages(currentSession.transcriptSessionId).length >
+                      msgCountBeforeTurn;
+                  this.issueLog?.recordRuntimeError({
+                    level: 'warn',
+                    source: 'chat',
+                    code: 'ROLE_FAILOVER_SWITCHED',
+                    message: `Layer 2 role @${layer2RoleId} failed over (${failoverReason}): ${formatBinding(switched.fromBinding)} -> ${formatBinding(switched.toBinding)}`,
+                    domainSlug: turnDomain.slug,
+                    workSessionId: currentSession.id,
+                    workSessionCode: currentSession.code,
+                    agentRef: formatBinding(switched.toBinding),
+                    metadata: {
+                      roleId: layer2RoleId,
+                      reason: failoverReason,
+                      fromBinding: formatBinding(switched.fromBinding),
+                      toBinding: formatBinding(switched.toBinding),
+                      error: errMsg,
+                      switchedNow: switched.switchedNow,
+                    },
+                  });
+                  this.emit({
+                    kind: 'updated',
+                    workSessionId: run.workSessionId,
+                    sessionCode: run.view.sessionCode,
+                    view: this.snapshotView(run),
+                  });
+                  continue;
+                }
+              }
+              throw turnErr;
+            }
 
             lastRunId = res.runId;
             lastReplyText = res.reply.content;
