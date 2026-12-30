@@ -117,7 +117,7 @@ describe('S-187 Phase 2 · Sync domain sanitization & secret-leak guardrails', (
       defaultModel: 'gpt-4.1',
       models: ['gpt-4.1'],
       enabled: true,
-      ...({ apiKey: 'sk-proj-must-be-stripped-1234567890abcdef' } as Record<string, unknown>),
+      ...({ apiKey: 'test-placeholder-api-key-stripped' } as Record<string, unknown>),
     });
     expect(sanitizedProvider.apiKeyEnv).toBe('OPENAI_API_KEY');
     expect(sanitizedProvider.secretRef).toBe('provider:openai');
