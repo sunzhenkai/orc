@@ -653,6 +653,7 @@ export class OrcApp {
     readonly recoveredDelegations: number;
     readonly recoveredWorkSessionIds: readonly string[];
     readonly recoveredTaskCount: number;
+    readonly recoveredRunCount: number;
   } {
     const recoveredDelegations = this.store.recoverStaleRoleDelegations({
       activeIds: this.delegations.getActiveDelegationIds(),
@@ -707,16 +708,23 @@ export class OrcApp {
       }
     }
 
-    if (recoveredDelegations > 0 || recoveredWorkSessionIds.length > 0) {
+    const recoveredRunCount = this.store.recoverStaleRuns({
+      activeWorkSessionIds,
+      selfOwnerToken: this.instanceToken,
+      staleTtlMs: this.staleLeaseTtlMs,
+    });
+
+    if (recoveredDelegations > 0 || recoveredWorkSessionIds.length > 0 || recoveredRunCount > 0) {
       this.issueLog.recordRuntimeError({
         level: 'warn',
         source: 'process',
         code: 'STALE_RUN_RECOVERED',
-        message: `Recovered stale runs after unexpected previous exit (sessions=${recoveredWorkSessionIds.length}, tasks=${recoveredTaskCount}, delegations=${recoveredDelegations})`,
+        message: `Recovered stale runs after unexpected previous exit (sessions=${recoveredWorkSessionIds.length}, tasks=${recoveredTaskCount}, delegations=${recoveredDelegations}, runs=${recoveredRunCount})`,
         metadata: {
           recoveredDelegations,
           recoveredWorkSessionIds,
           recoveredTaskCount,
+          recoveredRunCount,
         },
       });
     }
@@ -725,6 +733,7 @@ export class OrcApp {
       recoveredDelegations,
       recoveredWorkSessionIds,
       recoveredTaskCount,
+      recoveredRunCount,
     };
   }
 

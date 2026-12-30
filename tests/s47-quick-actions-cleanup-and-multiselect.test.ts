@@ -435,21 +435,13 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
           expect(plain).toContain(t('tui.inbox.quickBarSelectedIdle', { count: 2 }).trim());
         }
 
-        // Pressing Space on a system chip selects that single-select system action & clears multi-select (mutual exclusivity)
-        term.sendInput('\x1b[C'); // move right from 3 to done
-        term.sendInput(' ');
-        expect(overlay.getSelectedSystemActionId()).toBe('done');
+        // Pressing hotkey `d` focuses the separate System Action (`done`) & clears inferred multi-select (mutual exclusivity)
+        term.sendInput('d');
+        expect(overlay.getFocusedQuickAction()?.kind).toBe('complete');
         expect(overlay.getSelectedReplyIds()).toEqual([]);
 
-        // Pressing Esc clears active selection first WITHOUT closing modal
-        term.sendInput('\x1b');
-        expect(ctrl.isInboxOverlayOpen()).toBe(true);
-        expect(overlay.getSelectedSystemActionId()).toBeUndefined();
-        expect(overlay.getSelectedReplyIds()).toEqual([]);
-
-        // Re-select [1] and [3], press Enter -> submits ONE merged background turn!
-        term.sendInput('\x1b[D'); // 3
-        term.sendInput(' ');
+        // Move back to inferred reply [3], re-select [3] and [1], press Enter -> submits ONE merged background turn!
+        term.sendInput('3');
         term.sendInput('1');
         expect(overlay.getSelectedReplyIds().sort()).toEqual(['1', '3']);
         term.sendInput('\r');

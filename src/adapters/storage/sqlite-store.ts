@@ -6210,6 +6210,87 @@ export class SqliteStore {
     return count;
   }
 
+  /**
+   * Reclaims orphaned `runs` rows stuck in `status = 'running'` after a crashed or restarted process,
+   * including worker runs belonging to WorkSessions that have already transitioned out of `active`.
+   */
+  recoverStaleRuns(options?: {
+    readonly activeRunIds?: ReadonlySet<string>;
+    readonly activeWorkSessionIds?: ReadonlySet<string>;
+    readonly selfOwnerToken?: string;
+    readonly staleTtlMs?: number;
+  }): number {
+    const rows = this.db
+      .prepare(
+        `SELECT r.id AS run_id,
+                r.session_id AS session_id,
+                COALESCE(
+                  r.work_session_id,
+                  (SELECT st.scope_id FROM session_tasks st
+                   WHERE st.scope_type = 'work_session'
+                     AND st.worker_session_id = r.session_id
+                   ORDER BY st.updated_at DESC
+                   LIMIT 1)
+                ) AS resolved_ws_id,
+                ws.status AS ws_status,
+                ws.owner_pid AS owner_pid,
+                ws.owner_token AS owner_token,
+                ws.heartbeat_at AS heartbeat_at
+         FROM runs r
+         LEFT JOIN work_sessions ws
+           ON ws.id = COALESCE(
+             r.work_session_id,
+             (SELECT st.scope_id FROM session_tasks st
+              WHERE st.scope_type = 'work_session'
+                AND st.worker_session_id = r.session_id
+              ORDER BY st.updated_at DESC
+              LIMIT 1)
+           )
+         WHERE r.status = 'running'`,
+      )
+      .all() as Array<{
+      run_id: string;
+      session_id: string;
+      resolved_ws_id?: string | null;
+      ws_status?: string | null;
+      owner_pid?: number | null;
+      owner_token?: string | null;
+      heartbeat_at?: string | null;
+    }>;
+
+    const now = nowIso();
+    let count = 0;
+    for (const row of rows) {
+      if (options?.activeRunIds?.has(row.run_id)) continue;
+      const wsId = asOptString(row.resolved_ws_id);
+      if (wsId && options?.activeWorkSessionIds?.has(wsId)) continue;
+      if (row.ws_status === 'active') {
+        const ownerPid = typeof row.owner_pid === 'number' ? row.owner_pid : undefined;
+        const ownerToken = asOptString(row.owner_token);
+        const heartbeatAt = asOptString(row.heartbeat_at);
+        if (
+          isLeaseActive(ownerPid, ownerToken, heartbeatAt, {
+            ...(options?.selfOwnerToken ? { selfToken: options.selfOwnerToken } : {}),
+            ...(options?.staleTtlMs !== undefined ? { staleTtlMs: options.staleTtlMs } : {}),
+          })
+        ) {
+          continue;
+        }
+      }
+      const res = this.db
+        .prepare(`
+          UPDATE runs
+          SET status = 'cancelled',
+              error = COALESCE(error, 'Interrupted by process restart'),
+              finished_at = ?
+          WHERE id = ? AND status = 'running'
+        `)
+        .run(now, row.run_id);
+      count += Number(res.changes);
+    }
+    return count;
+  }
+
   // ---- Session Handoffs ----
 
   private parseQuickActions(raw: unknown): SessionQuickAction[] {

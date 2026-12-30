@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import type { HarnessEvent } from 'harnix';
 import {
   captureWorkspaceSnapshotSync,
@@ -193,11 +194,24 @@ export class WorkSessionService {
   }
 
   private resolveWorkspaceGitHeadSha(ws: WorkSession): string | undefined {
-    const effectiveCwd =
+    const primaryCwd =
       ws.worktree?.status === 'active' ? ws.worktree.worktreePath : ws.cwd;
-    if (!effectiveCwd?.trim()) return undefined;
+    if (!primaryCwd?.trim()) return undefined;
     if (this.verificationEvidenceProvider?.resolveGitHeadSha) {
-      return this.verificationEvidenceProvider.resolveGitHeadSha(effectiveCwd);
+      return this.verificationEvidenceProvider.resolveGitHeadSha(primaryCwd);
+    }
+    let effectiveCwd = primaryCwd;
+    if (!fs.existsSync(effectiveCwd)) {
+      const repoRoot = ws.worktree?.repoRoot?.trim();
+      const fallbackCwd = ws.cwd?.trim();
+      if (repoRoot && repoRoot !== effectiveCwd && fs.existsSync(repoRoot)) {
+        effectiveCwd = repoRoot;
+      } else if (fallbackCwd && fallbackCwd !== effectiveCwd && fs.existsSync(fallbackCwd)) {
+        effectiveCwd = fallbackCwd;
+      } else {
+        // Worktree directory has already been cleaned up; do not emit a synthetic proof_incomplete blocker.
+        return undefined;
+      }
     }
     const snap = captureWorkspaceSnapshotSync({ cwd: effectiveCwd });
     if (!snap.ok) {

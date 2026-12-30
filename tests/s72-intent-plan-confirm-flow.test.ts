@@ -475,15 +475,11 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
     expect(inboxRendered).toContain(t('task.outcome.intentConfirm'));
     expect(inboxRendered).toContain('p:批准方案并执行');
 
-    // Switch focus to actions bar via Tab; recommended `p` is pre-selected -> clear with Esc then press `p` to select without submitting until Enter
+    // Switch focus to actions bar via Tab; recommended `p` is focused in System Actions; pressing `p` keeps focus until Enter
     overlay.handleInput('\t');
-    expect(overlay.getSelectedSystemActionId()).toBe('approve');
-    overlay.handleInput('\x1b');
+    expect(overlay.getFocusedQuickAction()?.kind).toBe('approve_plan');
     overlay.handleInput('p');
-    expect(overlay.getSelectedSystemActionId()).toBe('approve');
-    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe(
-      'approve_plan',
-    );
+    expect(overlay.getFocusedQuickAction()?.kind).toBe('approve_plan');
     expect(capturedInboxActions).toHaveLength(0);
     overlay.handleInput('\r');
     expect(capturedInboxActions).toContainEqual({

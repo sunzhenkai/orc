@@ -496,7 +496,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private focusArea: TaskInboxFocusArea = 'composer';
   private selectedActionIdx = 0;
   private readonly selectedReplyIds = new Set<string>();
-  private selectedSystemActionId: string | undefined;
   private customInputSelected = false;
   private secondaryCollapsed = false;
   private linksPanelOpen = false;
@@ -700,12 +699,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     return this.selectedActionIdx;
   }
 
-  getSelectedReplyIds(): readonly string[] {
-    return [...this.selectedReplyIds];
+  getFocusedQuickAction(): SessionQuickAction | undefined {
+    const slot = this.resolveSlotAt(this.getSelectedQuickActions(), this.selectedActionIdx);
+    if (!slot || slot.kind === 'custom_input') return undefined;
+    return slot.action;
   }
 
-  getSelectedSystemActionId(): string | undefined {
-    return this.selectedSystemActionId;
+  getSelectedReplyIds(): readonly string[] {
+    return [...this.selectedReplyIds];
   }
 
   isCustomInputSelected(): boolean {
@@ -908,16 +909,71 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     return false;
   }
 
+  private partitionQuickActions(actions: readonly SessionQuickAction[]): {
+    readonly suggestions: readonly SessionQuickAction[];
+    readonly systemActions: readonly SessionQuickAction[];
+    readonly hasCustomInput: boolean;
+    readonly customInputIdx: number;
+    readonly systemOffset: number;
+    readonly slotCount: number;
+  } {
+    const suggestions: SessionQuickAction[] = [];
+    const systemActions: SessionQuickAction[] = [];
+    for (const action of actions) {
+      if (getQuickActionMultiSelectGroup(action) !== undefined) {
+        suggestions.push(action);
+      } else {
+        systemActions.push(action);
+      }
+    }
+    const hasCustomInput = suggestions.length > 0;
+    const customInputIdx = hasCustomInput ? suggestions.length : -1;
+    const systemOffset = hasCustomInput ? suggestions.length + 1 : 0;
+    const slotCount = systemOffset + systemActions.length;
+    return {
+      suggestions,
+      systemActions,
+      hasCustomInput,
+      customInputIdx,
+      systemOffset,
+      slotCount,
+    };
+  }
+
+  private resolveSlotAt(
+    actions: readonly SessionQuickAction[],
+    index: number,
+  ):
+    | { readonly kind: 'suggestion'; readonly action: SessionQuickAction }
+    | { readonly kind: 'custom_input' }
+    | { readonly kind: 'system'; readonly action: SessionQuickAction }
+    | undefined {
+    if (index < 0) return undefined;
+    const parts = this.partitionQuickActions(actions);
+    if (index < parts.suggestions.length) {
+      return { kind: 'suggestion', action: parts.suggestions[index]! };
+    }
+    if (parts.hasCustomInput && index === parts.customInputIdx) {
+      return { kind: 'custom_input' };
+    }
+    const sysIdx = index - parts.systemOffset;
+    if (sysIdx >= 0 && sysIdx < parts.systemActions.length) {
+      return { kind: 'system', action: parts.systemActions[sysIdx]! };
+    }
+    return undefined;
+  }
+
   private hasCustomInputSlot(actions: readonly SessionQuickAction[]): boolean {
-    return actions.some((a) => getQuickActionMultiSelectGroup(a) !== undefined);
+    return this.partitionQuickActions(actions).hasCustomInput;
   }
 
   private getQuickBarSlotCount(actions: readonly SessionQuickAction[]): number {
-    return actions.length + (this.hasCustomInputSlot(actions) ? 1 : 0);
+    return this.partitionQuickActions(actions).slotCount;
   }
 
   private isCustomInputSlotIndex(actions: readonly SessionQuickAction[], index: number): boolean {
-    return this.hasCustomInputSlot(actions) && index === actions.length;
+    const parts = this.partitionQuickActions(actions);
+    return parts.hasCustomInput && index === parts.customInputIdx;
   }
 
   private isReadOnlyViewSwitchCommand(trimmed: string): boolean {
@@ -950,16 +1006,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   private clearAllSelections(): void {
     this.selectedReplyIds.clear();
-    this.selectedSystemActionId = undefined;
     this.customInputSelected = false;
   }
 
   private hasAnySelection(): boolean {
-    return (
-      this.selectedReplyIds.size > 0 ||
-      this.selectedSystemActionId !== undefined ||
-      this.customInputSelected
-    );
+    return this.selectedReplyIds.size > 0 || this.customInputSelected;
   }
 
   private setFocusArea(
@@ -989,98 +1040,81 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private applyDefaultRecommendedSelection(): void {
     this.clearAllSelections();
     const actions = this.getSelectedQuickActions();
-    const { focusIndex, checkedActionIds } = resolveDefaultRecommendedSelection(actions);
-    this.selectedActionIdx = focusIndex;
+    const parts = this.partitionQuickActions(actions);
+    const { checkedActionIds } = resolveDefaultRecommendedSelection(actions);
     if (checkedActionIds.length > 0) {
       for (const id of checkedActionIds) {
         this.selectedReplyIds.add(id);
       }
+      const firstIdx = parts.suggestions.findIndex((a) => this.selectedReplyIds.has(a.id));
+      this.selectedActionIdx = firstIdx >= 0 ? firstIdx : 0;
       return;
     }
-    const focused = actions[focusIndex];
-    if (focused?.recommended && getQuickActionMultiSelectGroup(focused) === undefined) {
-      this.selectedSystemActionId = focused.id;
+    const recSysIdx = parts.systemActions.findIndex((a) => a.recommended);
+    if (recSysIdx >= 0) {
+      this.selectedActionIdx = parts.systemOffset + recSysIdx;
+      return;
     }
+    this.selectedActionIdx = 0;
   }
 
   private resetSelectedActionToRecommended(): void {
     const actions = this.getSelectedQuickActions();
-    if (actions.length === 0) {
+    const parts = this.partitionQuickActions(actions);
+    if (parts.slotCount === 0) {
       this.selectedActionIdx = 0;
       return;
     }
     if (this.selectedReplyIds.size > 0) {
-      const checkedIdx = actions.findIndex((a) => this.selectedReplyIds.has(a.id));
+      const checkedIdx = parts.suggestions.findIndex((a) => this.selectedReplyIds.has(a.id));
       if (checkedIdx >= 0) {
         this.selectedActionIdx = checkedIdx;
         return;
       }
     }
-    if (this.customInputSelected && this.hasCustomInputSlot(actions)) {
-      this.selectedActionIdx = actions.length;
+    if (this.customInputSelected && parts.hasCustomInput) {
+      this.selectedActionIdx = parts.customInputIdx;
       return;
     }
-    if (this.selectedSystemActionId !== undefined) {
-      const sysIdx = actions.findIndex((a) => a.id === this.selectedSystemActionId);
-      if (sysIdx >= 0) {
-        this.selectedActionIdx = sysIdx;
-        return;
-      }
+    const recSugIdx = parts.suggestions.findIndex((a) => a.recommended);
+    if (recSugIdx >= 0) {
+      this.selectedActionIdx = recSugIdx;
+      return;
     }
-    const recIdx = actions.findIndex((a) => a.recommended);
-    this.selectedActionIdx = recIdx >= 0 ? recIdx : 0;
+    const recSysIdx = parts.systemActions.findIndex((a) => a.recommended);
+    if (recSysIdx >= 0) {
+      this.selectedActionIdx = parts.systemOffset + recSysIdx;
+      return;
+    }
+    this.selectedActionIdx = 0;
   }
 
   private pruneSelections(actions: readonly SessionQuickAction[]): void {
+    const parts = this.partitionQuickActions(actions);
     if (this.selectedReplyIds.size > 0) {
-      const validIds = new Set(
-        actions.filter((a) => getQuickActionMultiSelectGroup(a) !== undefined).map((a) => a.id),
-      );
+      const validIds = new Set(parts.suggestions.map((a) => a.id));
       for (const id of [...this.selectedReplyIds]) {
         if (!validIds.has(id)) {
           this.selectedReplyIds.delete(id);
         }
       }
     }
-    if (this.selectedSystemActionId !== undefined) {
-      const validSystem = actions.some(
-        (a) =>
-          a.id === this.selectedSystemActionId &&
-          getQuickActionMultiSelectGroup(a) === undefined,
-      );
-      if (!validSystem) {
-        this.selectedSystemActionId = undefined;
-      }
-    }
-    if (this.customInputSelected && !this.hasCustomInputSlot(actions)) {
+    if (this.customInputSelected && !parts.hasCustomInput) {
       this.customInputSelected = false;
     }
-    const slotCount = this.getQuickBarSlotCount(actions);
-    if (slotCount === 0) {
+    if (parts.slotCount === 0) {
       this.selectedActionIdx = 0;
-    } else if (this.selectedActionIdx >= slotCount) {
-      this.selectedActionIdx = slotCount - 1;
+    } else if (this.selectedActionIdx >= parts.slotCount) {
+      this.selectedActionIdx = parts.slotCount - 1;
     }
-  }
-
-  private toggleSystemActionSelection(action: SessionQuickAction): void {
-    if (this.selectedSystemActionId === action.id) {
-      this.selectedSystemActionId = undefined;
-    } else {
-      this.selectedReplyIds.clear();
-      this.customInputSelected = false;
-      this.selectedSystemActionId = action.id;
-    }
-    this.feedback = undefined;
-    this.onChange();
   }
 
   private toggleCustomInputSelection(actions: readonly SessionQuickAction[]): void {
-    if (!this.hasCustomInputSlot(actions)) return;
-    this.selectedActionIdx = actions.length;
+    const parts = this.partitionQuickActions(actions);
+    if (!parts.hasCustomInput) return;
+    this.selectedActionIdx = parts.customInputIdx;
     if (!this.customInputSelected) {
       this.customInputSelected = true;
-      this.selectedSystemActionId = undefined;
       this.feedback = undefined;
       this.setFocusArea('composer');
     } else {
@@ -1096,7 +1130,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   ): void {
     const group = getQuickActionMultiSelectGroup(action);
     if (!group) {
-      this.toggleSystemActionSelection(action);
       return;
     }
     if (this.selectedReplyIds.size > 0 && !this.selectedReplyIds.has(action.id)) {
@@ -1114,7 +1147,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
     }
-    this.selectedSystemActionId = undefined;
     if (this.selectedReplyIds.has(action.id)) {
       this.selectedReplyIds.delete(action.id);
     } else {
@@ -1638,7 +1670,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         });
         return;
       }
-      if (cmd === 'done' || cmd === 'complete') {
+      if (cmd === 'done' || cmd === 'complete' || cmd === '验收完成') {
         this.clearAllSelections();
         const summary = stripOptionalLeadingSeparator(rest);
         this.onAction({
@@ -1785,6 +1817,18 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         rawInput: trimmed,
       });
       return;
+    }
+
+    if (!this.customInputSelected && this.selectedReplyIds.size === 0) {
+      const actions = resolveEffectiveQuickActions(selected, {
+        includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+      });
+      const { systemActions } = this.partitionQuickActions(actions);
+      const exactSystemMatch = systemActions.find((a) => a.label.trim() === trimmed);
+      if (exactSystemMatch) {
+        this.executeQuickAction(selected, exactSystemMatch);
+        return;
+      }
     }
 
     this.clearAllSelections();
@@ -2103,28 +2147,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (data === ' ') {
-        if (this.isCustomInputSlotIndex(actions, this.selectedActionIdx)) {
+        const slot = this.resolveSlotAt(actions, this.selectedActionIdx);
+        if (slot?.kind === 'custom_input') {
           this.toggleCustomInputSelection(actions);
           return;
         }
-        const picked = actions[this.selectedActionIdx];
-        if (picked) {
-          this.toggleReplySelection(picked, actions);
+        if (slot?.kind === 'suggestion') {
+          this.toggleReplySelection(slot.action, actions);
         }
         return;
       }
       if (matchesKey(data, 'enter')) {
-        if (this.selectedSystemActionId !== undefined) {
-          const sysAction = actions.find(
-            (a) =>
-              a.id === this.selectedSystemActionId &&
-              getQuickActionMultiSelectGroup(a) === undefined,
-          );
-          if (sysAction) {
-            this.executeQuickAction(selected, sysAction);
-            return;
-          }
-          this.selectedSystemActionId = undefined;
+        const focusedSlot = this.resolveSlotAt(actions, this.selectedActionIdx);
+        if (focusedSlot?.kind === 'system') {
+          this.executeQuickAction(selected, focusedSlot.action);
+          return;
         }
         if (this.customInputSelected) {
           const note = this.getExpandedEditorText().trim();
@@ -2160,6 +2197,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           this.submitSelectedReplies(selected, actions);
           return;
         }
+        if (focusedSlot?.kind === 'custom_input') {
+          this.toggleCustomInputSelection(actions);
+          return;
+        }
         this.feedback = {
           level: 'warn',
           message: t('tui.inbox.noSelectionPaused'),
@@ -2189,21 +2230,27 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
       if (data.length === 1) {
         const lower = data.toLowerCase();
-        if (lower === 'c' && this.hasCustomInputSlot(actions)) {
+        const parts = this.partitionQuickActions(actions);
+        if (lower === 'c' && parts.hasCustomInput) {
           this.toggleCustomInputSelection(actions);
           return;
         }
-        const matchedIdx = actions.findIndex(
+        const sugIdx = parts.suggestions.findIndex(
           (act) => actionKeyHint(act).toLowerCase() === lower,
         );
-        if (matchedIdx >= 0) {
-          const matched = actions[matchedIdx]!;
-          this.selectedActionIdx = matchedIdx;
-          if (getQuickActionMultiSelectGroup(matched) !== undefined) {
-            this.toggleReplySelection(matched, actions);
-          } else {
-            this.toggleSystemActionSelection(matched);
-          }
+        if (sugIdx >= 0) {
+          this.selectedActionIdx = sugIdx;
+          this.toggleReplySelection(parts.suggestions[sugIdx]!, actions);
+          return;
+        }
+        const sysIdx = parts.systemActions.findIndex(
+          (act) => actionKeyHint(act).toLowerCase() === lower,
+        );
+        if (sysIdx >= 0) {
+          this.clearAllSelections();
+          this.selectedActionIdx = parts.systemOffset + sysIdx;
+          this.feedback = undefined;
+          this.onChange();
         }
       }
       return;
@@ -2303,95 +2350,29 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       !this.customInputSelected &&
       textAfter !== textBefore &&
       textAfter.length > 0 &&
-      (this.selectedReplyIds.size > 0 || this.selectedSystemActionId !== undefined)
+      this.selectedReplyIds.size > 0
     ) {
       this.selectedReplyIds.clear();
-      this.selectedSystemActionId = undefined;
     }
     this.onChange();
   }
 
-  private renderQuickActionBarLine(
-    selected: SessionHandoffView,
+  private renderChipRow(
+    prefix: string,
+    chips: readonly string[],
+    hintSuffix: string,
     innerWidth: number,
+    focusChipIdx: number,
   ): string {
-    const actions = resolveEffectiveQuickActions(selected, {
-      includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
-    });
-    this.pruneSelections(actions);
-    const barFocused = this.focusArea === 'actions';
-    const hasCustomInput = this.hasCustomInputSlot(actions);
-    const checkedCount = this.selectedReplyIds.size + (this.customInputSelected ? 1 : 0);
-    const replyCount = actions.filter((a) => a.kind === 'reply').length;
-    const postCount = actions.filter(isPostCompletionQuickAction).length;
-    const hasMultiSelectable = replyCount >= 2 || postCount >= 2 || hasCustomInput;
-
-    let prefix: string;
-    let hintSuffix: string;
-    if (this.customInputSelected && !barFocused) {
-      if (this.selectedReplyIds.size > 0) {
-        prefix = palette.bold(
-          palette.ok(
-            t('tui.inbox.quickBarCustomInputCombo', { count: this.selectedReplyIds.size }),
-          ),
-        );
-        hintSuffix = palette.info(t('tui.inbox.quickBarHintCustomInput'));
-      } else {
-        prefix = palette.bold(palette.ok(t('tui.inbox.quickBarCustomInputOnly')));
-        hintSuffix = palette.info(t('tui.inbox.quickBarHintCustomInputOnly'));
-      }
-    } else if (checkedCount > 0) {
-      prefix = barFocused
-        ? palette.bold(palette.ok(t('tui.inbox.quickBarSelectedActive', { count: checkedCount })))
-        : palette.ok(t('tui.inbox.quickBarSelectedIdle', { count: checkedCount }));
-      hintSuffix = barFocused
-        ? palette.subtle(t('tui.inbox.quickBarHintSelected'))
-        : palette.subtle(t('tui.inbox.quickBarHintSelectedIdle'));
-    } else {
-      prefix = barFocused
-        ? palette.bold(palette.task(t('tui.inbox.quickBarActive')))
-        : palette.muted(t('tui.inbox.quickBarIdle'));
-      hintSuffix = barFocused
-        ? hasMultiSelectable
-          ? palette.subtle(t('tui.inbox.quickBarHintMulti'))
-          : palette.subtle(t('tui.inbox.quickBarHint'))
-        : palette.subtle('  (Shift+Tab)');
-    }
-
-    const chips = actions.map((action, idx) => {
-      const checked =
-        getQuickActionMultiSelectGroup(action) !== undefined
-          ? this.selectedReplyIds.has(action.id)
-          : this.selectedSystemActionId === action.id;
-      return formatActionChip(action, idx === this.selectedActionIdx, barFocused, checked);
-    });
-    if (hasCustomInput) {
-      chips.push(
-        formatCustomInputChip(
-          this.selectedActionIdx === actions.length,
-          barFocused,
-          this.customInputSelected,
-        ),
-      );
-    }
-
     const hintW = visibleWidth(hintSuffix);
     const prefixW = visibleWidth(prefix);
     const includeHint = innerWidth >= 56;
     const chipBudget = Math.max(12, innerWidth - prefixW - (includeHint ? hintW : 0));
 
-    // Keep the focused (or active custom-input) chip visible if narrow terminals must clip chips
     const renderedChips: string[] = [];
     let used = 0;
     let startIdx = 0;
-    const focusChipIdx =
-      barFocused
-        ? this.selectedActionIdx
-        : this.customInputSelected && hasCustomInput
-          ? actions.length
-          : -1;
     if (focusChipIdx > 0 && focusChipIdx < chips.length) {
-      // Ensure target chip fits within chipBudget while keeping as many preceding chips visible as possible
       let windowWidth = visibleWidth(chips[focusChipIdx]!);
       startIdx = focusChipIdx;
       while (startIdx > 0) {
@@ -2422,6 +2403,108 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       : fitWidth(leftPart, innerWidth);
   }
 
+  private renderQuickActionBarLines(
+    selected: SessionHandoffView,
+    innerWidth: number,
+  ): string[] {
+    const actions = resolveEffectiveQuickActions(selected, {
+      includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+    });
+    this.pruneSelections(actions);
+    const parts = this.partitionQuickActions(actions);
+    const barFocused = this.focusArea === 'actions';
+    const focusedSlot = barFocused ? this.resolveSlotAt(actions, this.selectedActionIdx) : undefined;
+    const rows: string[] = [];
+
+    // Row 1 (conditional): Inferred disposition / post-completion choices + Custom input
+    if (parts.suggestions.length > 0) {
+      const sugRowFocused =
+        barFocused &&
+        (focusedSlot?.kind === 'suggestion' || focusedSlot?.kind === 'custom_input');
+      const checkedCount = this.selectedReplyIds.size + (this.customInputSelected ? 1 : 0);
+
+      let prefix: string;
+      let hintSuffix: string;
+      if (this.customInputSelected && !barFocused) {
+        if (this.selectedReplyIds.size > 0) {
+          prefix = palette.bold(
+            palette.ok(
+              t('tui.inbox.quickBarCustomInputCombo', { count: this.selectedReplyIds.size }),
+            ),
+          );
+          hintSuffix = palette.info(t('tui.inbox.quickBarHintCustomInput'));
+        } else {
+          prefix = palette.bold(palette.ok(t('tui.inbox.quickBarCustomInputOnly')));
+          hintSuffix = palette.info(t('tui.inbox.quickBarHintCustomInputOnly'));
+        }
+      } else if (checkedCount > 0) {
+        prefix = sugRowFocused
+          ? palette.bold(palette.ok(t('tui.inbox.quickBarSelectedActive', { count: checkedCount })))
+          : palette.ok(t('tui.inbox.quickBarSelectedIdle', { count: checkedCount }));
+        hintSuffix = sugRowFocused
+          ? palette.subtle(t('tui.inbox.quickBarHintSelected'))
+          : palette.subtle(t('tui.inbox.quickBarHintSelectedIdle'));
+      } else {
+        prefix = sugRowFocused
+          ? palette.bold(palette.task(t('tui.inbox.quickBarActive')))
+          : palette.muted(t('tui.inbox.quickBarIdle'));
+        hintSuffix = sugRowFocused
+          ? palette.subtle(t('tui.inbox.quickBarHintMulti'))
+          : palette.subtle('  (Shift+Tab)');
+      }
+
+      const sugChips = parts.suggestions.map((action, idx) =>
+        formatActionChip(
+          action,
+          idx === this.selectedActionIdx,
+          sugRowFocused,
+          this.selectedReplyIds.has(action.id),
+        ),
+      );
+      if (parts.hasCustomInput) {
+        sugChips.push(
+          formatCustomInputChip(
+            this.selectedActionIdx === parts.customInputIdx,
+            sugRowFocused,
+            this.customInputSelected,
+          ),
+        );
+      }
+
+      const focusChipIdx = sugRowFocused
+        ? this.selectedActionIdx
+        : this.customInputSelected && parts.hasCustomInput
+          ? parts.customInputIdx
+          : -1;
+      rows.push(this.renderChipRow(prefix, sugChips, hintSuffix, innerWidth, focusChipIdx));
+    }
+
+    // Row 2 (always independent): System / Session Actions (never mixed with inferred dispositions)
+    if (parts.systemActions.length > 0) {
+      const sysRowFocused = barFocused && focusedSlot?.kind === 'system';
+      const prefix = sysRowFocused
+        ? palette.bold(palette.task(t('tui.inbox.systemBarActive')))
+        : palette.muted(t('tui.inbox.systemBarIdle'));
+      const hintSuffix = sysRowFocused
+        ? palette.subtle(t('tui.inbox.systemBarHint'))
+        : parts.suggestions.length === 0
+          ? palette.subtle('  (Shift+Tab)')
+          : '';
+      const sysChips = parts.systemActions.map((action, idx) =>
+        formatActionChip(
+          action,
+          parts.systemOffset + idx === this.selectedActionIdx,
+          sysRowFocused,
+          false,
+        ),
+      );
+      const focusChipIdx = sysRowFocused ? this.selectedActionIdx - parts.systemOffset : -1;
+      rows.push(this.renderChipRow(prefix, sysChips, hintSuffix, innerWidth, focusChipIdx));
+    }
+
+    return rows;
+  }
+
   private renderQuickActionPreviewLine(
     selected: SessionHandoffView,
     innerWidth: number,
@@ -2432,6 +2515,25 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.pruneSelections(actions);
     if (actions.length === 0) return '';
 
+    const focusedSlot = this.resolveSlotAt(actions, this.selectedActionIdx);
+    if (focusedSlot?.kind === 'system') {
+      const desc = sanitizeInlineText(focusedSlot.action.description ?? focusedSlot.action.label);
+      return fitWidth(
+        palette.muted(
+          t('tui.inbox.actionPreviewRun', { label: focusedSlot.action.label, preview: desc }),
+        ),
+        innerWidth,
+      );
+    }
+
+    if (focusedSlot?.kind === 'custom_input') {
+      const customNote = sanitizeInlineText(this.getExpandedEditorText().trim());
+      const preview = customNote
+        ? t('tui.inbox.actionPreviewSend', { preview: customNote })
+        : t('tui.inbox.customInputEmptyPrompt');
+      return fitWidth(palette.info(preview), innerWidth);
+    }
+
     if (this.selectedReplyIds.size > 0) {
       const pickedReplies = actions.filter(
         (a) => a.kind === 'reply' && this.selectedReplyIds.has(a.id),
@@ -2441,7 +2543,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           pickedReplies,
           this.customInputSelected ? this.getExpandedEditorText().trim() || undefined : undefined,
         );
-        const rawPreview = sanitizeInlineText(composed?.prompt ?? pickedReplies.map((a) => a.label).join(' + '));
+        const rawPreview = sanitizeInlineText(
+          composed?.prompt ?? pickedReplies.map((a) => a.label).join(' + '),
+        );
         const label =
           pickedReplies.length === 1
             ? t('tui.inbox.actionPreviewSend', { preview: rawPreview })
@@ -2463,24 +2567,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
     }
 
-    if (this.isCustomInputSlotIndex(actions, this.selectedActionIdx)) {
-      const customNote = sanitizeInlineText(this.getExpandedEditorText().trim());
-      const preview = customNote
-        ? t('tui.inbox.actionPreviewSend', { preview: customNote })
-        : t('tui.inbox.customInputEmptyPrompt');
-      return fitWidth(palette.info(preview), innerWidth);
-    }
-
-    const focused = actions[this.selectedActionIdx] ?? actions[0]!;
-    if (focused.kind === 'reply') {
-      const preview = sanitizeInlineText(focused.prompt ?? focused.label);
-      return fitWidth(palette.info(t('tui.inbox.actionPreviewSend', { preview })), innerWidth);
-    }
-    const desc = sanitizeInlineText(focused.description ?? focused.label);
-    return fitWidth(
-      palette.muted(t('tui.inbox.actionPreviewRun', { label: focused.label, preview: desc })),
-      innerWidth,
-    );
+    return fitWidth(palette.subtle(t('tui.inbox.actionPreviewSelectHint')), innerWidth);
   }
 
   private buildComposerSectionLines(
@@ -2785,23 +2872,23 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
     }
 
-    // Build bottom chrome (divider + Quick Action Bar + optional 1-line action preview + Always-On Composer)
+    // Build bottom chrome (divider + separated Quick/System Action Bars + optional 1-line action preview + Always-On Composer)
     const minDetailRows = acOpen ? 2 : 4;
     const headerReserve = acOpen && innerBudget < 22 ? 1 : 2;
     const showActionPreview = this.focusArea === 'actions';
-    const actionBarRows = showActionPreview ? 3 : 2;
+    const quickBarLines = this.renderQuickActionBarLines(selected, innerWidth);
+    const actionBarRows = 1 + quickBarLines.length + (showActionPreview ? 1 : 0);
     const maxComposerRows = Math.max(
       3,
       innerBudget - lines.length - headerReserve - minDetailRows - actionBarRows,
     );
-    const quickBarLine = this.renderQuickActionBarLine(selected, innerWidth);
     const actionPreviewLine = showActionPreview
       ? this.renderQuickActionPreviewLine(selected, innerWidth)
       : '';
     const composerLines = this.buildComposerSectionLines(selected, innerWidth, maxComposerRows);
     const bottomBlock = [
       palette.border('─'.repeat(innerWidth)),
-      quickBarLine,
+      ...quickBarLines,
       ...(actionPreviewLine ? [actionPreviewLine] : []),
       ...composerLines,
     ];

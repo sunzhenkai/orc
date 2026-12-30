@@ -89,6 +89,7 @@ import type {
   WorkSessionRunnerEvent,
 } from '../../app/work-session-runner.js';
 import type { WorkSessionServiceEvent } from '../../app/work-session-service.js';
+import { VerificationGateError } from '../../domain/verification-gate.js';
 import {
   formatDomainDetailLines,
   parseDomainDeleteSlashArgs,
@@ -7749,14 +7750,29 @@ export class OrcTuiController {
 
       case 'complete_session': {
         const overlay = this.activeInboxOverlay;
-        const res = this.completeSessionInUi(action.sessionCode, action.summary, { keepFocus: true });
+        const allowIncompleteClosure =
+          this.pendingForceCompleteSessionCode === action.sessionCode;
+        this.pendingForceCompleteSessionCode = undefined;
+        const res = this.completeSessionInUi(action.sessionCode, action.summary, {
+          keepFocus: true,
+          ...(allowIncompleteClosure ? { allowIncompleteClosure: true } : {}),
+        });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback(
-            res.ok
-              ? { level: 'ok', message: `已完成工作会话 ${res.session.code}` }
-              : { level: 'err', message: res.error },
-          );
+          if (res.ok) {
+            overlay?.setFeedback({
+              level: 'ok',
+              message: `已完成工作会话 ${res.session.code}`,
+            });
+          } else if (res.gateBlocked && !allowIncompleteClosure) {
+            this.pendingForceCompleteSessionCode = action.sessionCode;
+            overlay?.setFeedback({
+              level: 'warn',
+              message: `${res.error} — 再次按 Enter / d 强制结束（标为未完成验收）`,
+            });
+          } else {
+            overlay?.setFeedback({ level: 'err', message: res.error });
+          }
         }
         return;
       }
@@ -8343,21 +8359,31 @@ export class OrcTuiController {
       const message = err instanceof Error ? err.message : String(err);
       this.feed.addNotice('err', message);
       this.refreshUi();
-      return { ok: false, error: message };
+      return {
+        ok: false,
+        error: message,
+        ...(err instanceof VerificationGateError ? { gateBlocked: true } : {}),
+      };
     }
   }
+
+  private pendingForceCompleteSessionCode: string | undefined;
 
   private completeSessionInUi(
     sessionRef: string,
     verificationSummary?: string,
-    options?: { readonly keepFocus?: boolean },
+    options?: {
+      readonly keepFocus?: boolean;
+      readonly allowIncompleteClosure?: boolean;
+    },
   ):
     | { readonly ok: true; readonly session: WorkSession }
-    | { readonly ok: false; readonly error: string } {
+    | { readonly ok: false; readonly error: string; readonly gateBlocked?: boolean } {
     try {
       const completed = this.app.handoffs.completeSessionFromMain(sessionRef, {
         ...(verificationSummary ? { verificationSummary } : {}),
         actor: 'user',
+        ...(options?.allowIncompleteClosure ? { allowIncompleteClosure: true } : {}),
       });
       if (this.activeWorkSession?.id === completed.id) {
         this.activeWorkSession = completed;
@@ -8392,7 +8418,11 @@ export class OrcTuiController {
       const message = err instanceof Error ? err.message : String(err);
       this.feed.addNotice('err', message);
       this.refreshUi();
-      return { ok: false, error: message };
+      return {
+        ok: false,
+        error: message,
+        ...(err instanceof VerificationGateError ? { gateBlocked: true } : {}),
+      };
     }
   }
 

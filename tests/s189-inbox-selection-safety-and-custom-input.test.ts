@@ -95,7 +95,6 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
 
     const { overlay, emitted } = makeOverlay([multiRecHandoff, sysRecHandoff]);
     expect(overlay.getSelectedReplyIds()).toEqual(['1', '3']);
-    expect(overlay.getSelectedSystemActionId()).toBeUndefined();
     expect(overlay.isCustomInputSelected()).toBe(false);
 
     // Shift+Tab -> Enter executes default recommended multi-select
@@ -110,12 +109,12 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     });
     expect(overlay.getSelectedReplyIds()).toEqual([]);
 
-    // Switch to sysRecHandoff -> default recommended single-select system action `approve` is pre-selected & rendered with ☑
+    // Switch to sysRecHandoff -> default recommended system action `approve` is focused directly in System Actions (no ☑ checkbox state)
     overlay.handleInput('\x1b[1;5B'); // Ctrl+Down
     expect(overlay.getSelectedHandoff()?.id).toBe('hof_sys_rec');
     expect(overlay.getSelectedReplyIds()).toEqual([]);
-    expect(overlay.getSelectedSystemActionId()).toBe('approve');
-    expect(stripAnsi(overlay.render(120).join('\n'))).toContain('☑ p:批准方案并执行');
+    expect(overlay.getFocusedQuickAction()?.kind).toBe('approve_plan');
+    expect(stripAnsi(overlay.render(120).join('\n'))).toContain('p:批准方案并执行');
 
     overlay.handleInput('\r');
     expect(emitted).toHaveLength(2);
@@ -124,11 +123,10 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
       handoffId: 'hof_sys_rec',
       sessionCode: 'S-2',
     });
-    expect(overlay.getSelectedSystemActionId()).toBeUndefined();
   });
 
-  it('pauses execution on Enter when nothing is selected (no recommended, unchecked via hotkey/Space, Esc cleared, or cursor-only navigation)', () => {
-    // 1. Handoff with NO recommended action -> all selections start empty -> Enter pauses
+  it('pauses execution on Enter for unselected inferred replies while executing focused System Actions directly on Enter', () => {
+    // 1. Handoff with NO recommended reply -> inferred reply starts unselected -> Enter pauses on reply slot
     const noRecHandoff = makeHandoff({
       id: 'hof_no_rec',
       quickActions: [
@@ -140,22 +138,26 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     });
     const noRec = makeOverlay([noRecHandoff]);
     expect(noRec.overlay.getSelectedReplyIds()).toEqual([]);
-    expect(noRec.overlay.getSelectedSystemActionId()).toBeUndefined();
     expect(noRec.overlay.isCustomInputSelected()).toBe(false);
 
-    noRec.overlay.handleInput('\x1b[Z'); // Shift+Tab -> actions
+    noRec.overlay.handleInput('\x1b[Z'); // Shift+Tab -> actions (index 0: reply 1)
     noRec.overlay.handleInput('\r');
     expect(noRec.emitted).toHaveLength(0);
     expect(noRec.overlay.getFeedback()?.level).toBe('warn');
 
-    // Moving cursor with arrows/h/l/Tab/Shift+Tab NEVER selects an item -> Enter still pauses
-    noRec.overlay.handleInput('\x1b[C'); // Right -> index 1
-    noRec.overlay.handleInput('l'); // index 2 (done)
-    noRec.overlay.handleInput('h'); // index 1
-    noRec.overlay.handleInput('\t'); // index 2 (done)
+    // Moving cursor between inferred replies does not auto-select them -> Enter still pauses on reply slots
+    noRec.overlay.handleInput('\x1b[C'); // Right -> index 1 (reply 2)
     noRec.overlay.handleInput('\r');
     expect(noRec.emitted).toHaveLength(0);
     expect(noRec.overlay.getFeedback()?.level).toBe('warn');
+
+    // Moving cursor into separate System Actions (`d:验收完成`) -> Enter executes directly!
+    noRec.overlay.handleInput('d');
+    expect(noRec.overlay.getFocusedQuickAction()?.kind).toBe('complete');
+    noRec.overlay.handleInput('\r');
+    expect(noRec.emitted).toEqual([
+      { type: 'complete_session', handoffId: 'hof_no_rec', sessionCode: 'S-189' },
+    ]);
 
     // 2. Unchecking a pre-selected recommended reply via its own hotkey ('1') -> Enter pauses
     const recReplyHandoff = makeHandoff({
@@ -175,37 +177,12 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(recReply.emitted).toHaveLength(0);
     expect(recReply.overlay.getFeedback()?.level).toBe('warn');
 
-    // Selecting system action 'd' via hotkey, then pressing 'd' again toggles it OFF -> Enter pauses
-    recReply.overlay.handleInput('d');
-    expect(recReply.overlay.getSelectedSystemActionId()).toBe('done');
-    recReply.overlay.handleInput('d');
-    expect(recReply.overlay.getSelectedSystemActionId()).toBeUndefined();
-    recReply.overlay.handleInput('\r');
-    expect(recReply.emitted).toHaveLength(0);
-    expect(recReply.overlay.getFeedback()?.level).toBe('warn');
-
-    // Space toggles single-select system action ON/OFF and maintains mutual exclusivity with replies
+    // Pressing system hotkey 'd' clears inferred multi-select and focuses System Action 'done'; Esc when nothing checked closes
     recReply.overlay.handleInput('1');
     expect(recReply.overlay.getSelectedReplyIds()).toEqual(['1']);
-    recReply.overlay.handleInput('\x1b[C'); // index 1
-    recReply.overlay.handleInput('\x1b[C'); // index 2 ('done')
-    recReply.overlay.handleInput(' '); // selects system action 'done' & clears replies
-    expect(recReply.overlay.getSelectedSystemActionId()).toBe('done');
-    expect(recReply.overlay.getSelectedReplyIds()).toEqual([]);
-    recReply.overlay.handleInput(' '); // toggles 'done' OFF
-    expect(recReply.overlay.getSelectedSystemActionId()).toBeUndefined();
-    recReply.overlay.handleInput('\r');
-    expect(recReply.emitted).toHaveLength(0);
-
-    // 3. Clearing system selection with Esc stays in actions (does NOT close); second Esc closes
     recReply.overlay.handleInput('d');
-    expect(recReply.overlay.getSelectedSystemActionId()).toBe('done');
-    recReply.overlay.handleInput('\x1b');
-    expect(recReply.overlay.getSelectedSystemActionId()).toBeUndefined();
-    expect(recReply.emitted).toHaveLength(0);
-    expect(recReply.overlay.getFocusArea()).toBe('actions');
-    recReply.overlay.handleInput('\r');
-    expect(recReply.emitted).toHaveLength(0);
+    expect(recReply.overlay.getFocusedQuickAction()?.kind).toBe('complete');
+    expect(recReply.overlay.getSelectedReplyIds()).toEqual([]);
     recReply.overlay.handleInput('\x1b');
     expect(recReply.emitted).toEqual([{ type: 'close' }]);
   });
@@ -229,7 +206,6 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     overlay.handleInput('c');
     expect(overlay.isCustomInputSelected()).toBe(true);
     expect(overlay.getSelectedReplyIds()).toEqual(['1', '2']);
-    expect(overlay.getSelectedSystemActionId()).toBeUndefined();
     expect(overlay.getFocusArea()).toBe('composer');
     expect(overlay.getComposerEditor().focused).toBe(true);
 
@@ -255,14 +231,13 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(overlay.isCustomInputSelected()).toBe(false);
     expect(overlay.getSelectedReplyIds()).toEqual([]);
 
-    // 2. Selecting custom input via cursor navigation + Space on virtual custom-input slot
+    // 2. Selecting custom input via cursor navigation + Space on custom-input slot at end of inferred suggestions row
     emitted.length = 0;
     overlay.handleInput('\t'); // actions
-    overlay.handleInput('1'); // check '1'
-    // Navigate to virtual custom-input slot at index = actions.length (3)
-    const actionsLen = overlay.getSelectedQuickActions().length;
-    overlay.handleInput('\x1b[D'); // from index 0 wraps to actionsLen (custom input slot)
-    expect(overlay.getSelectedActionIndex()).toBe(actionsLen);
+    overlay.handleInput('1'); // check '1' (index 0)
+    overlay.handleInput('\x1b[C'); // index 1 ('2')
+    overlay.handleInput('\x1b[C'); // index 2 (custom input slot at end of suggestions row)
+    expect(overlay.getSelectedActionIndex()).toBe(2);
     overlay.handleInput(' '); // toggle custom input ON -> focuses composer
     expect(overlay.isCustomInputSelected()).toBe(true);
     expect(overlay.getFocusArea()).toBe('composer');
@@ -510,21 +485,10 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
       }),
     });
     const sHarness = makeOverlay([sysHandoff]);
-    expect(sHarness.overlay.getSelectedSystemActionId()).toBe('approve');
-    expect(stripAnsi(sHarness.overlay.render(120).join('\n'))).toContain('☑ p:批准方案并执行');
+    expect(sHarness.overlay.getFocusedQuickAction()?.kind).toBe('approve_plan');
+    expect(stripAnsi(sHarness.overlay.render(120).join('\n'))).toContain('p:批准方案并执行');
 
     sHarness.overlay.handleInput('先补充回滚步骤');
-    expect(sHarness.overlay.getSelectedSystemActionId()).toBeUndefined();
-    expect(stripAnsi(sHarness.overlay.render(120).join('\n'))).not.toContain('☑ p:批准方案并执行');
-
-    // Even if user jumps to actions after typing, nothing is selected -> Enter pauses safely
-    sHarness.overlay.handleInput('\x1b[Z');
-    sHarness.overlay.handleInput('\r');
-    expect(sHarness.emitted).toHaveLength(0);
-    expect(sHarness.overlay.getFeedback()?.level).toBe('warn');
-
-    // Return to composer & submit -> submits ONLY the typed reply
-    sHarness.overlay.handleInput('i');
     sHarness.overlay.handleInput('\r');
     expect(sHarness.emitted).toEqual([
       {
@@ -536,7 +500,7 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     ]);
   });
 
-  it('prunes stale selectedSystemActionId and customInputSelected on updateData refresh and renders zh-CN / en-US cleanly within bounds', () => {
+  it('prunes stale customInputSelected on updateData refresh and renders zh-CN / en-US cleanly within bounds', () => {
     const withReplies = makeHandoff({
       id: 'hof_prune',
       quickActions: [
@@ -560,7 +524,7 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(overlay.isCustomInputSelected()).toBe(false);
     expect(overlay.getSelectedReplyIds()).toEqual([]);
 
-    // Refresh removes previously selected system action (`done`) -> prunes selectedSystemActionId
+    // Refresh removes previously focused system action (`done`) -> clamps focus cleanly to remaining action (`open`)
     const withDone = makeHandoff({
       id: 'hof_prune',
       quickActions: [
@@ -571,9 +535,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     overlay.updateData({ domainSlug: 'personal', handoffs: [withDone], busy: false });
     overlay.handleInput('\x1b[Z');
     overlay.handleInput('d');
-    expect(overlay.getSelectedSystemActionId()).toBe('done');
+    expect(overlay.getFocusedQuickAction()?.kind).toBe('complete');
     overlay.updateData({ domainSlug: 'personal', handoffs: [withoutMulti], busy: false });
-    expect(overlay.getSelectedSystemActionId()).toBeUndefined();
+    expect(overlay.getFocusedQuickAction()?.kind).toBe('inspect');
 
     // Render check across zh-CN & en-US and narrow/wide viewports
     for (const locale of ['zh-CN', 'en-US'] as const) {
@@ -656,21 +620,19 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     overlay.handleInput('S-1 未提交草稿');
     expect(overlay.getSelectedReplyIds()).toEqual([]);
 
-    // 2. Switch to S-2 (no draft yet) -> applies S-2 default recommended system action ('approve')
+    // 2. Switch to S-2 (no draft yet) -> focuses S-2 default recommended system action ('approve')
     overlay.handleInput('\x1b[1;5B'); // Ctrl+Down -> S-2
     expect(overlay.getSelectedHandoff()?.id).toBe('hof_draft_2');
-    expect(overlay.getSelectedSystemActionId()).toBe('approve');
+    expect(overlay.getFocusedQuickAction()?.kind).toBe('approve_plan');
 
-    // Type plain-text draft on S-2 -> clears 'approve'
+    // Type plain-text draft on S-2
     overlay.handleInput('S-2 修订意见');
-    expect(overlay.getSelectedSystemActionId()).toBeUndefined();
 
     // 3. Switch back to S-1 via selectIndex (Ctrl+Up): restores S-1 draft, does NOT resurrect ['2'], positions cursor at recommended index 1
     overlay.handleInput('\x1b[1;5A'); // Ctrl+Up -> S-1
     expect(overlay.getSelectedHandoff()?.id).toBe('hof_draft_1');
     expect(overlay.getComposerEditor().getText()).toBe('S-1 未提交草稿');
     expect(overlay.getSelectedReplyIds()).toEqual([]);
-    expect(overlay.getSelectedSystemActionId()).toBeUndefined();
     expect(overlay.isCustomInputSelected()).toBe(false);
     expect(overlay.getSelectedActionIndex()).toBe(1);
 
@@ -686,7 +648,7 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(overlay.getComposerEditor().getText()).toBe('');
     expect(overlay.getSelectedReplyIds()).toEqual(['1']);
 
-    // 5. updateData removes S-3 and lands on S-2 (which has a saved draft) -> restores S-2 draft WITHOUT resurrecting 'approve'
+    // 5. updateData removes S-3 and lands on S-2 (which has a saved draft) -> restores S-2 draft cleanly
     overlay.updateData({
       domainSlug: 'personal',
       handoffs: [hofReplyRec, hofSysRec],
@@ -694,7 +656,6 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     });
     expect(overlay.getSelectedHandoff()?.id).toBe('hof_draft_2');
     expect(overlay.getComposerEditor().getText()).toBe('S-2 修订意见');
-    expect(overlay.getSelectedSystemActionId()).toBeUndefined();
     expect(overlay.getSelectedReplyIds()).toEqual([]);
     expect(overlay.isCustomInputSelected()).toBe(false);
     expect(overlay.getSelectedActionIndex()).toBe(0);

@@ -99,7 +99,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
       emitted.length = 0;
       overlay.handleInput(key);
       expect(emitted).toHaveLength(0);
-      expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.id).toBe(key);
+      expect(overlay.getFocusedQuickAction()?.id).toBe(key);
 
       overlay.handleInput('\r');
       expect(emitted).toHaveLength(1);
@@ -141,7 +141,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
         overlay.handleInput(key);
         expect(emitted).toHaveLength(0);
         expect(overlay.getFeedback()).toBeUndefined();
-        expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe(
+        expect(overlay.getFocusedQuickAction()?.kind).toBe(
           tc.expectedKind,
         );
 
@@ -246,10 +246,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
       doneHarness.overlay.handleInput('m');
       doneHarness.overlay.handleInput(key);
       expect(doneHarness.emitted).toHaveLength(0);
-      expect(
-        doneHarness.overlay.getSelectedQuickActions()[doneHarness.overlay.getSelectedActionIndex()]
-          ?.kind,
-      ).toBe('wrap');
+      expect(doneHarness.overlay.getFocusedQuickAction()?.kind).toBe('wrap');
       doneHarness.overlay.handleInput('\r');
       expect(doneHarness.emitted).toEqual([
         {
@@ -311,7 +308,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     }
     expect(emitted).toHaveLength(0);
     expect(overlay.getFeedback()).toBeUndefined();
-    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe(
+    expect(overlay.getFocusedQuickAction()?.kind).toBe(
       'dismiss',
     );
 
@@ -333,11 +330,11 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     overlay.handleInput('k');
     expect(overlay.getDetailScrollOffset()).toBe(0);
     overlay.handleInput('h'); // left from dismiss -> inspect
-    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe(
+    expect(overlay.getFocusedQuickAction()?.kind).toBe(
       'inspect',
     );
     overlay.handleInput('l'); // right back to dismiss
-    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe(
+    expect(overlay.getFocusedQuickAction()?.kind).toBe(
       'dismiss',
     );
     expect(emitted).toHaveLength(0);
@@ -404,11 +401,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     waitingHarness.overlay.handleInput('d');
     expect(waitingHarness.overlay.getSelectedReplyIds()).toEqual([]);
     expect(waitingHarness.overlay.getFeedback()).toBeUndefined();
-    expect(
-      waitingHarness.overlay.getSelectedQuickActions()[
-        waitingHarness.overlay.getSelectedActionIndex()
-      ]?.kind,
-    ).toBe('complete');
+    expect(waitingHarness.overlay.getFocusedQuickAction()?.kind).toBe('complete');
     expect(waitingHarness.emitted).toHaveLength(0);
 
     waitingHarness.overlay.handleInput('\r');
@@ -468,10 +461,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     // Switch to single system action 'a' -> clears multi-select & waits for Enter
     doneHarness.overlay.handleInput('a');
     expect(doneHarness.overlay.getSelectedReplyIds()).toEqual([]);
-    expect(
-      doneHarness.overlay.getSelectedQuickActions()[doneHarness.overlay.getSelectedActionIndex()]
-        ?.kind,
-    ).toBe('archive');
+    expect(doneHarness.overlay.getFocusedQuickAction()?.kind).toBe('archive');
     expect(doneHarness.emitted).toHaveLength(0);
     doneHarness.overlay.handleInput('\r');
     expect(doneHarness.emitted).toEqual([
