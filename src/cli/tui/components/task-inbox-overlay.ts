@@ -495,8 +495,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private viewMode: TaskInboxDetailView = 'summary';
   private focusArea: TaskInboxFocusArea = 'composer';
   private selectedActionIdx = 0;
+  private readonly actionTabVisited = new Set<number>();
   private readonly selectedReplyIds = new Set<string>();
   private customInputSelected = false;
+  private readonly frozenSummaryByHandoffId = new Map<
+    string,
+    Pick<SessionHandoffView, 'headline' | 'summaryMarkdown' | 'followUpHint' | 'summarySource'>
+  >();
+  private readonly pendingEnrichedHandoffIds = new Set<string>();
   private secondaryCollapsed = false;
   private linksPanelOpen = false;
   private selectedLinkIdx = 0;
@@ -683,8 +689,46 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     return this.viewMode;
   }
 
+  private resolveDisplayedHandoff(
+    handoff: SessionHandoffView | undefined,
+  ): SessionHandoffView | undefined {
+    if (!handoff) return undefined;
+    const frozen = this.frozenSummaryByHandoffId.get(handoff.id);
+    if (!frozen) return handoff;
+    const { followUpHint: _liveFollowUpHint, ...rest } = handoff;
+    return {
+      ...rest,
+      headline: frozen.headline,
+      summaryMarkdown: frozen.summaryMarkdown,
+      ...(frozen.followUpHint !== undefined ? { followUpHint: frozen.followUpHint } : {}),
+      summarySource: frozen.summarySource,
+    };
+  }
+
   getSelectedHandoff(): SessionHandoffView | undefined {
-    return this.data.handoffs[this.selectedIdx];
+    return this.resolveDisplayedHandoff(this.data.handoffs[this.selectedIdx]);
+  }
+
+  hasPendingSummaryUpdate(): boolean {
+    const raw = this.data.handoffs[this.selectedIdx];
+    return Boolean(raw && this.pendingEnrichedHandoffIds.has(raw.id));
+  }
+
+  applyPendingSummaryUpdate(): boolean {
+    const raw = this.data.handoffs[this.selectedIdx];
+    if (!raw || !this.pendingEnrichedHandoffIds.has(raw.id)) {
+      return false;
+    }
+    this.frozenSummaryByHandoffId.delete(raw.id);
+    this.pendingEnrichedHandoffIds.delete(raw.id);
+    this.detailScrollOffset = 0;
+    this.saveScrollPosition(raw.id, 'summary', 0);
+    this.summaryLinesCache = undefined;
+    this.mdCache = undefined;
+    this.lastMaxDetailScrollOffset = undefined;
+    this.feedback = undefined;
+    this.onChange();
+    return true;
   }
 
   getSelectedQuickActions(): readonly SessionQuickAction[] {
@@ -1024,14 +1068,20 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
     this.focusArea = next;
     if (next === 'actions') {
+      const actions = this.getSelectedQuickActions();
+      const slotCount = this.getQuickBarSlotCount(actions);
       if (options?.initialActionIndex !== undefined) {
-        const actions = this.getSelectedQuickActions();
-        const slotCount = this.getQuickBarSlotCount(actions);
         this.selectedActionIdx =
           slotCount > 0 ? Math.max(0, Math.min(options.initialActionIndex, slotCount - 1)) : 0;
       } else {
         this.resetSelectedActionToRecommended();
       }
+      this.actionTabVisited.clear();
+      if (slotCount > 0) {
+        this.actionTabVisited.add(this.selectedActionIdx);
+      }
+    } else {
+      this.actionTabVisited.clear();
     }
     this.syncEditorFocus();
     this.onChange();
@@ -1104,8 +1154,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
     if (parts.slotCount === 0) {
       this.selectedActionIdx = 0;
-    } else if (this.selectedActionIdx >= parts.slotCount) {
-      this.selectedActionIdx = parts.slotCount - 1;
+      this.actionTabVisited.clear();
+    } else {
+      if (this.selectedActionIdx >= parts.slotCount) {
+        this.selectedActionIdx = parts.slotCount - 1;
+      }
+      for (const idx of [...this.actionTabVisited]) {
+        if (idx < 0 || idx >= parts.slotCount) {
+          this.actionTabVisited.delete(idx);
+        }
+      }
+      if (this.focusArea === 'actions') {
+        this.actionTabVisited.add(this.selectedActionIdx);
+      }
     }
   }
 
@@ -1215,7 +1276,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   }
 
   updateData(next: TaskInboxData): void {
-    const prevSelected = this.data.handoffs[this.selectedIdx];
+    const prevSelected = this.getSelectedHandoff();
     const prevSelectedId = prevSelected?.id;
     const prevWorkSessionId = prevSelected?.workSessionId;
     if (prevWorkSessionId) {
@@ -1224,6 +1285,39 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         this.draftByWorkSessionId.set(prevWorkSessionId, currentDraft);
       } else {
         this.draftByWorkSessionId.delete(prevWorkSessionId);
+      }
+    }
+
+    // Freeze the currently displayed summary if an async LLM enrichment (`heuristic` -> `llm`)
+    // arrives while the user is actively reading this handoff, so the text doesn't jump mid-read.
+    const nextIds = new Set(next.handoffs.map((h) => h.id));
+    for (const id of [...this.frozenSummaryByHandoffId.keys()]) {
+      if (!nextIds.has(id)) {
+        this.frozenSummaryByHandoffId.delete(id);
+        this.pendingEnrichedHandoffIds.delete(id);
+      }
+    }
+    if (prevSelected) {
+      const nextSame = next.handoffs.find((h) => h.id === prevSelected.id);
+      if (
+        nextSame &&
+        prevSelected.summarySource !== 'llm' &&
+        nextSame.summarySource === 'llm' &&
+        (prevSelected.summaryMarkdown !== nextSame.summaryMarkdown ||
+          prevSelected.headline !== nextSame.headline ||
+          prevSelected.followUpHint !== nextSame.followUpHint)
+      ) {
+        if (!this.frozenSummaryByHandoffId.has(prevSelected.id)) {
+          this.frozenSummaryByHandoffId.set(prevSelected.id, {
+            headline: prevSelected.headline,
+            summaryMarkdown: prevSelected.summaryMarkdown,
+            ...(prevSelected.followUpHint !== undefined
+              ? { followUpHint: prevSelected.followUpHint }
+              : {}),
+            summarySource: prevSelected.summarySource,
+          });
+        }
+        this.pendingEnrichedHandoffIds.add(prevSelected.id);
       }
     }
 
@@ -1314,6 +1408,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       } else {
         this.draftByWorkSessionId.delete(prev.workSessionId);
       }
+      // Leaving this handoff releases any deferred summary freeze so returning shows the latest version.
+      this.frozenSummaryByHandoffId.delete(prev.id);
+      this.pendingEnrichedHandoffIds.delete(prev.id);
     }
     this.selectedIdx = nextIdx;
     this.viewMode = 'summary';
@@ -1948,7 +2045,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       return;
     }
 
-    const selected = this.data.handoffs[this.selectedIdx]!;
+    const selected = this.getSelectedHandoff()!;
 
     // Always-on Links & Commands panel (`Ctrl+L`)
     if (matchesKey(data, 'ctrl+l')) {
@@ -2037,6 +2134,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
       return;
     }
+    if (matchesKey(data, 'ctrl+r')) {
+      if (!isKeyRepeat(data)) {
+        this.applyPendingSummaryUpdate();
+      }
+      return;
+    }
 
     // Always-on detail scrolling (`Shift+↑/↓` anytime; `PgUp/PgDn` whenever autocomplete is closed)
     if (matchesKey(data, 'shift+down')) {
@@ -2113,21 +2216,23 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.pruneSelections(actions);
       const slotCount = this.getQuickBarSlotCount(actions);
       if (matchesKey(data, 'tab')) {
-        if (slotCount === 0 || this.selectedActionIdx >= slotCount - 1) {
+        if (slotCount === 0 || this.actionTabVisited.size >= slotCount) {
           this.clearAllSelections();
           this.setFocusArea('composer');
         } else {
-          this.selectedActionIdx += 1;
+          this.selectedActionIdx = (this.selectedActionIdx + 1) % slotCount;
+          this.actionTabVisited.add(this.selectedActionIdx);
           this.onChange();
         }
         return;
       }
       if (matchesKey(data, 'shift+tab')) {
-        if (slotCount === 0 || this.selectedActionIdx <= 0) {
+        if (slotCount === 0 || this.actionTabVisited.size >= slotCount) {
           this.clearAllSelections();
           this.setFocusArea('composer');
         } else {
-          this.selectedActionIdx -= 1;
+          this.selectedActionIdx = (this.selectedActionIdx - 1 + slotCount) % slotCount;
+          this.actionTabVisited.add(this.selectedActionIdx);
           this.onChange();
         }
         return;
@@ -2135,6 +2240,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (matchesKey(data, 'left') || data === 'h') {
         if (slotCount > 0) {
           this.selectedActionIdx = (this.selectedActionIdx - 1 + slotCount) % slotCount;
+          this.actionTabVisited.add(this.selectedActionIdx);
           this.onChange();
         }
         return;
@@ -2142,6 +2248,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (matchesKey(data, 'right') || data === 'l') {
         if (slotCount > 0) {
           this.selectedActionIdx = (this.selectedActionIdx + 1) % slotCount;
+          this.actionTabVisited.add(this.selectedActionIdx);
           this.onChange();
         }
         return;
@@ -2240,6 +2347,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         );
         if (sugIdx >= 0) {
           this.selectedActionIdx = sugIdx;
+          this.actionTabVisited.add(this.selectedActionIdx);
           this.toggleReplySelection(parts.suggestions[sugIdx]!, actions);
           return;
         }
@@ -2249,6 +2357,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         if (sysIdx >= 0) {
           this.clearAllSelections();
           this.selectedActionIdx = parts.systemOffset + sysIdx;
+          this.actionTabVisited.add(this.selectedActionIdx);
           this.feedback = undefined;
           this.onChange();
         }
@@ -2785,9 +2894,16 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
     } else if (this.feedback) {
       lines.push(fitWidth(formatFeedbackLine(this.feedback), innerWidth));
+    } else if (this.hasPendingSummaryUpdate()) {
+      lines.push(
+        fitWidth(
+          `${palette.info('✦')} ${palette.info(t('tui.inbox.enrichedReadyHint'))}`,
+          innerWidth,
+        ),
+      );
     }
 
-    const selected = this.data.handoffs[this.selectedIdx]!;
+    const selected = this.getSelectedHandoff()!;
     const detail = this.resolveDetailMarkdown(selected);
     this.tabHitZones = [];
     this.linkHitZones = [];

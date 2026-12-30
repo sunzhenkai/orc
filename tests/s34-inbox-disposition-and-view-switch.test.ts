@@ -839,7 +839,10 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       overlay.handleInput('\t');
       expect(overlay.getSelectedActionIndex()).toBe(idx);
     }
-    overlay.handleInput('\t'); // past last -> back to composer with draft intact
+    overlay.handleInput('\t'); // wraps to index 0 so earlier Quick slots remain reachable via Tab
+    expect(overlay.getFocusArea()).toBe('actions');
+    expect(overlay.getSelectedActionIndex()).toBe(0);
+    overlay.handleInput('\t'); // full cycle completed -> back to composer with draft intact
     expect(overlay.getFocusArea()).toBe('composer');
     expect(overlay.getComposerEditor().getText()).toBe('保留草稿');
 

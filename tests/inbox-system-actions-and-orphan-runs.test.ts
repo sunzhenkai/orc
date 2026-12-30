@@ -245,4 +245,114 @@ describe('Inbox System Actions separation, composer exact label match, and orpha
       app.close();
     }
   });
+
+  it('Tab and Shift+Tab cycle across both Actions and Quick rows when recommended action is in Actions', () => {
+    const doneHandoff = makeHandoff({
+      workSessionStatus: 'done',
+      currentSessionStatus: 'done',
+      outcome: 'done',
+      quickActions: [
+        { id: 'wrap', label: '统一收尾', kind: 'wrap' },
+        { id: 'ack', label: '标已读', kind: 'dismiss', recommended: true },
+        { id: 'archive', label: '归档', kind: 'archive' },
+        { id: 'open', label: '进会话', kind: 'inspect' },
+      ],
+    });
+    const { overlay } = makeOverlay(doneHandoff);
+
+    // Slots: 0=w:统一收尾 (Quick), 1=c:Custom input (Quick), 2=m:标已读 (Actions, recommended), 3=a:归档, 4=v:进会话
+    overlay.handleInput('\t');
+    expect(overlay.getFocusArea()).toBe('actions');
+    expect(overlay.getSelectedActionIndex()).toBe(2);
+    expect(overlay.getFocusedQuickAction()?.kind).toBe('dismiss');
+
+    const visitedByTab: number[] = [overlay.getSelectedActionIndex()];
+    for (let i = 0; i < 4; i += 1) {
+      overlay.handleInput('\t');
+      expect(overlay.getFocusArea()).toBe('actions');
+      visitedByTab.push(overlay.getSelectedActionIndex());
+    }
+    expect(visitedByTab).toEqual([2, 3, 4, 0, 1]);
+
+    // Next Tab after visiting all 5 slots returns to composer
+    overlay.handleInput('\t');
+    expect(overlay.getFocusArea()).toBe('composer');
+
+    // Shift+Tab from composer enters at recommended (2) and visits 2 -> 1 -> 0 -> 4 -> 3 -> composer
+    overlay.handleInput('\x1b[Z');
+    expect(overlay.getFocusArea()).toBe('actions');
+    const visitedByShiftTab: number[] = [overlay.getSelectedActionIndex()];
+    for (let i = 0; i < 4; i += 1) {
+      overlay.handleInput('\x1b[Z');
+      expect(overlay.getFocusArea()).toBe('actions');
+      visitedByShiftTab.push(overlay.getSelectedActionIndex());
+    }
+    expect(visitedByShiftTab).toEqual([2, 1, 0, 4, 3]);
+    overlay.handleInput('\x1b[Z');
+    expect(overlay.getFocusArea()).toBe('composer');
+  });
+
+  it('defers async heuristic->llm summary enrichment while reading until Ctrl+R or switching handoffs', () => {
+    const h1Initial = makeHandoff({
+      id: 'hof_1',
+      workSessionId: 'wses_1',
+      sessionCode: 'S-1',
+      headline: '初版启发式标题',
+      summaryMarkdown: '**结论**：初版启发式正文内容。',
+      summarySource: 'heuristic',
+    });
+    const h2 = makeHandoff({
+      id: 'hof_2',
+      workSessionId: 'wses_2',
+      sessionCode: 'S-2',
+      headline: '第二个任务',
+      summaryMarkdown: '**结论**：第二个任务正文。',
+      summarySource: 'llm',
+    });
+
+    const overlay = new TaskInboxOverlayComponent(
+      { domainSlug: 'personal', handoffs: [h1Initial, h2], busy: false },
+      () => {},
+      () => {},
+    );
+    overlay.focused = true;
+
+    const h1Enriched: SessionHandoffView = {
+      ...h1Initial,
+      headline: 'LLM 精炼标题',
+      summaryMarkdown: '**结论**：LLM 异步提炼后的精炼正文。',
+      summarySource: 'llm',
+    };
+
+    // Async enrichment arrives while user is viewing h1 -> content stays frozen and Ctrl+R hint appears
+    overlay.updateData({ domainSlug: 'personal', handoffs: [h1Enriched, h2], busy: false });
+    expect(overlay.hasPendingSummaryUpdate()).toBe(true);
+    expect(overlay.getSelectedHandoff()?.summaryMarkdown).toContain('初版启发式正文内容');
+    const renderedWhileFrozen = stripAnsi(overlay.render(120).join('\n'));
+    expect(renderedWhileFrozen).toContain('初版启发式正文内容');
+    expect(renderedWhileFrozen).not.toContain('LLM 异步提炼后的精炼正文');
+    expect(renderedWhileFrozen).toContain('Ctrl+R');
+
+    // Pressing Ctrl+R applies the refined summary immediately and clears the hint
+    overlay.handleInput('\x12'); // Ctrl+R
+    expect(overlay.hasPendingSummaryUpdate()).toBe(false);
+    expect(overlay.getSelectedHandoff()?.summaryMarkdown).toContain('LLM 异步提炼后的精炼正文');
+    const renderedAfterRefresh = stripAnsi(overlay.render(120).join('\n'));
+    expect(renderedAfterRefresh).toContain('LLM 异步提炼后的精炼正文');
+
+    // Switching away and back also picks up deferred enrichment without requiring Ctrl+R
+    const overlay2 = new TaskInboxOverlayComponent(
+      { domainSlug: 'personal', handoffs: [h1Initial, h2], busy: false },
+      () => {},
+      () => {},
+    );
+    overlay2.focused = true;
+    overlay2.updateData({ domainSlug: 'personal', handoffs: [h1Enriched, h2], busy: false });
+    expect(overlay2.hasPendingSummaryUpdate()).toBe(true);
+    overlay2.handleInput('\x1b[1;5B'); // Ctrl+Down -> S-2
+    expect(overlay2.getSelectedHandoff()?.id).toBe('hof_2');
+    overlay2.handleInput('\x1b[1;5A'); // Ctrl+Up -> back to S-1
+    expect(overlay2.hasPendingSummaryUpdate()).toBe(false);
+    expect(overlay2.getSelectedHandoff()?.summaryMarkdown).toContain('LLM 异步提炼后的精炼正文');
+  });
 });
