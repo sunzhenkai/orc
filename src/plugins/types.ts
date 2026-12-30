@@ -104,6 +104,7 @@ export interface AgentPluginContext {
   readonly cwd: string;
   readonly permissionMode: PermissionMode;
   readonly outputMode?: OutputMode;
+  readonly activeMcpProfiles?: readonly string[];
   readonly processControl?: OrcProcessControlPort;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly onAskPermission?: InteractivePermissionPrompt;
@@ -116,9 +117,24 @@ export interface AgentPluginContext {
   readonly onStateChanged?: () => void;
 }
 
+export interface RegisteredPluginToolAnnotations {
+  readonly title?: string;
+  readonly readOnlyHint?: boolean;
+  readonly destructiveHint?: boolean;
+  readonly idempotentHint?: boolean;
+  readonly openWorldHint?: boolean;
+}
+
 export interface RegisteredPluginTool extends HarnessTool {
   readonly pluginId: string;
   readonly tier: PluginToolTier;
+  /** External MCP server identifier when proxied via `external-mcp` plugin. */
+  readonly externalServerId?: string;
+  /** Server-isolated SessionApprovalStore key (e.g. `mcp:<serverId>:<tier>`). */
+  readonly approvalKind?: string;
+  /** True when destructiveHint or local policy forces per-call dangerGuard confirmation. */
+  readonly destructive?: boolean;
+  readonly annotations?: RegisteredPluginToolAnnotations;
 }
 
 export interface AgentPlugin {

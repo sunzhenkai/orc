@@ -10,6 +10,7 @@ import type { HarnessKind } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { callLiveOrcCommand, runOrcMcpBridge } from '../adapters/ipc/mcp-bridge.js';
 import { OrcIpcServer, type IpcContextScope } from '../adapters/ipc/orc-ipc-server.js';
+import { resolveScopedActiveMcpProfiles } from '../app/active-turn-hooks.js';
 import {
   createIpcGreyZoneDangerAssessor,
   isReadOnlyTaskRunInvocation,
@@ -43,6 +44,31 @@ import {
   formatWorkSessionRunningSummary,
   inspectWorkSessionRunningState,
 } from '../app/archive-guard.js';
+import {
+  LOCAL_SQLITE_LEDGER_PROVIDER_ID,
+} from '../app/capability-service.js';
+import {
+  LEDGER_V1_CONTRACT,
+  TRACKER_V1_CONTRACT,
+} from '../domain/capability-contracts.js';
+import {
+  LEDGER_DEFAULT_HISTORY_LIMIT,
+  LEDGER_V1_OPERATIONS,
+} from '../domain/capability-ledger.js';
+import { TRACKER_V1_OPERATIONS } from '../domain/capability-tracker.js';
+import {
+  isSensitiveExternalReadTool,
+  mapExternalMcpToolPolicy,
+  resolveExposedExternalMcpTools,
+  type ExternalMcpTransportKind,
+} from '../domain/external-mcp.js';
+import {
+  parseLifecycleHookEventStrict,
+  type LifecycleHookTransportKind,
+} from '../domain/lifecycle-hooks.js';
+import {
+  parseSkillLoadModeStrict,
+} from '../domain/skill-policy.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -208,8 +234,14 @@ async function withCliIpcServer<T>(
           const scopedSessionId = scope?.sessionId ?? scopedWs.transcriptSessionId;
           const hook = app.turnHooks.get(scopedSessionId);
           const taskKey = scope?.taskKey ?? options.taskKey;
+          const wsMode: AgentMode = taskKey ? 'task_worker' : 'work_session';
+          const activeMcpProfiles = resolveScopedActiveMcpProfiles(
+            app.getSkillPoliciesConfig(),
+            { domainSlug: scopedDomain.slug, mode: wsMode },
+            hook,
+          );
           return {
-            mode: taskKey ? 'task_worker' : 'work_session',
+            mode: wsMode,
             domainId: scopedDomain.id,
             domainSlug: scopedDomain.slug,
             sessionId: scopedSessionId,
@@ -229,6 +261,7 @@ async function withCliIpcServer<T>(
               options.permissionMode,
             ),
             ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+            ...(activeMcpProfiles ? { activeMcpProfiles } : {}),
             ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
             ...(hook?.onWorkSessionDispatched
               ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
@@ -251,6 +284,11 @@ async function withCliIpcServer<T>(
             ? app.store.getWorkSessionById(scopedSession.workSessionId)
             : undefined;
           const hook = app.turnHooks.get(scopedSession.id);
+          const activeMcpProfiles = resolveScopedActiveMcpProfiles(
+            app.getSkillPoliciesConfig(),
+            { domainSlug: scopedDomain.slug, mode: scopedMode },
+            hook,
+          );
           return {
             mode: scopedMode,
             domainId: scopedDomain.id,
@@ -271,6 +309,7 @@ async function withCliIpcServer<T>(
                 scopedSession.binding?.permissionMode ??
                 defaultPermissionMode,
             ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+            ...(activeMcpProfiles ? { activeMcpProfiles } : {}),
             ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
             ...(hook?.onWorkSessionDispatched
               ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
@@ -279,8 +318,15 @@ async function withCliIpcServer<T>(
           };
         }
       }
+      const fallbackMode: AgentMode = options.taskKey ? 'task_worker' : 'work_session';
+      const fallbackHook = scope?.sessionId ? app.turnHooks.get(scope.sessionId) : undefined;
+      const fallbackActiveMcpProfiles = resolveScopedActiveMcpProfiles(
+        app.getSkillPoliciesConfig(),
+        { domainSlug: fallbackDomain.slug, mode: fallbackMode },
+        fallbackHook,
+      );
       return {
-        mode: options.taskKey ? 'task_worker' : 'work_session',
+        mode: fallbackMode,
         domainId: fallbackDomain.id,
         domainSlug: fallbackDomain.slug,
         sessionId: scope?.sessionId ?? '',
@@ -288,6 +334,13 @@ async function withCliIpcServer<T>(
         cwd: fallbackDomain.defaultCwd ?? process.cwd(),
         permissionMode: defaultPermissionMode,
         ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+        ...(fallbackActiveMcpProfiles ? { activeMcpProfiles: fallbackActiveMcpProfiles } : {}),
+        ...(fallbackHook?.mainReadonlyGuard
+          ? { mainReadonlyGuard: fallbackHook.mainReadonlyGuard }
+          : {}),
+        ...(fallbackHook?.onWorkSessionDispatched
+          ? { onWorkSessionDispatched: fallbackHook.onWorkSessionDispatched }
+          : {}),
         ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
       };
     },
@@ -760,10 +813,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
   kbCmd
     .command('add <id>')
     .description('Register a knowledge base source (stored locally in ~/.orc/orc.db)')
-    .requiredOption('-k, --kind <kind>', 'Adapter kind: llmwiki | local-markdown')
+    .requiredOption('-k, --kind <kind>', 'Adapter kind: llmwiki | local-markdown | http-kb | mcp-kb | <custom>')
     .option('--name <name>', 'Display name')
-    .option('--url <baseUrl>', 'Base URL (for llmwiki, e.g. https://wiki.example.com)')
+    .option('--url <baseUrl>', 'Base URL (for llmwiki or http-kb, e.g. https://wiki.example.com)')
     .option('--dir <rootDir>', 'Root directory (for local-markdown, e.g. ./docs/wiki)')
+    .option('--server-id <id>', 'MCP server ID (for mcp-kb)')
+    .option('--config-json <json>', 'Adapter-specific declarative JSON configuration object')
     .option('--api-key-env <envVar>', 'Environment variable holding API key')
     .option('--secret-ref <ref>', 'Secret reference (e.g. senv:env:<group>/<key> or local ref)')
     .option('--api-key <key>', 'Store API key in local 0600 ~/.orc/secrets.json')
@@ -787,6 +842,8 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         if (opts.name) parts.push('--name', String(opts.name));
         if (opts.url) parts.push('--url', String(opts.url));
         if (opts.dir) parts.push('--dir', String(opts.dir));
+        if (opts.serverId) parts.push('--server-id', String(opts.serverId));
+        if (opts.configJson) parts.push('--config-json', String(opts.configJson));
         if (opts.apiKeyEnv) parts.push('--api-key-env', String(opts.apiKeyEnv));
         if (opts.secretRef) parts.push('--secret-ref', String(opts.secretRef));
         if (opts.apiKey) parts.push('--api-key', String(opts.apiKey));
@@ -802,7 +859,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         if (opts.readonly) parts.push('--readonly');
 
         const domain = app.domains.getActive();
-        const quoted = parts.map((p) => (/\s/u.test(p) ? JSON.stringify(p) : p)).join(' ');
+        const quoted = parts.map((p) => (/\s|["'\\]/u.test(p) ? JSON.stringify(p) : p)).join(' ');
         const res = await executeKbSlashCommand(app, {
           domainSlug: domain.slug,
           cwd: domain.defaultCwd ?? process.cwd(),
@@ -838,6 +895,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
 
   kbCmd
     .command('probe [id]')
+    .alias('check')
     .description('Check connectivity and credentials for configured knowledge source(s)')
     .option('-d, --domain <slug>', 'Target domain slug')
     .option('--json', 'Output JSON')
@@ -5048,6 +5106,1337 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             `${fmt.red('FAIL')} scheme=${result.scheme || '(none)'} latency=${result.latencyMs}ms error=${result.error ?? 'Unknown error'}\n`,
           );
         }
+      });
+    });
+
+  // ---- capability ----
+  const capabilityCmd = program
+    .command('capability')
+    .description('Manage capability bindings and inspect or append local ledger events');
+
+  const capabilityBindingsCmd = capabilityCmd
+    .command('bindings')
+    .description('Inspect or manage per-domain capability bindings');
+
+  const collectCsvOrRepeated = (val: string, prev: string[]): string[] => {
+    const parts = val
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    return [...prev, ...parts];
+  };
+
+  capabilityBindingsCmd
+    .command('list')
+    .description('List configured capability bindings')
+    .option('-d, --domain <slug>', 'Filter by domain slug')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const items = app.capabilities.listDomainBindings(
+          opts.domain ? String(opts.domain) : undefined,
+        );
+        if (opts.json) {
+          printJson({
+            version: app.capabilities.getBindingsConfig().version,
+            adapters: app.capabilities.listLedgerAdapters(),
+            items,
+          });
+          return;
+        }
+        if (items.length === 0) {
+          process.stdout.write(
+            `${fmt.dim('(No capability bindings configured — add one via `orc capability bindings set --domain <slug> --entity <entity>`)')}\n`,
+          );
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Domain', 'Slot', 'Contract', 'Target', 'Enabled', 'Entities', 'Operations', 'Version'],
+            items.flatMap((entry) => {
+              const rows: string[][] = [];
+              if (entry.bindings.ledger) {
+                const b = entry.bindings.ledger;
+                const ops =
+                  b.operations ?? (b.tools ? Object.keys(b.tools) : []);
+                rows.push([
+                  entry.domain,
+                  'ledger',
+                  b.contract,
+                  b.provider ?? (b.profileId ? `profile:${b.profileId}` : '-'),
+                  b.enabled === false ? 'no' : 'yes',
+                  b.entities.join(', ') || '-',
+                  ops.join(', ') || '-',
+                  entry.ledgerBindingVersion ?? '-',
+                ]);
+              }
+              if (entry.bindings.knowledge) {
+                const kb = entry.bindings.knowledge;
+                rows.push([
+                  entry.domain,
+                  'knowledge',
+                  'knowledge',
+                  kb.sourceId,
+                  kb.enabled === false ? 'no' : 'yes',
+                  `read=[${kb.readSpaces.join(',')}] write=[${kb.writeSpaces.join(',')}]`,
+                  kb.writeSpaces.length > 0 ? 'read,write' : 'read',
+                  entry.knowledgeBindingVersion ?? '-',
+                ]);
+              }
+              if (entry.bindings.tracker) {
+                const tr = entry.bindings.tracker;
+                const ops = tr.operations ?? (tr.tools ? Object.keys(tr.tools) : []);
+                rows.push([
+                  entry.domain,
+                  'tracker',
+                  tr.contract,
+                  tr.provider ?? (tr.profileId ? `profile:${tr.profileId}` : '-'),
+                  tr.enabled === false ? 'no' : 'yes',
+                  tr.projects.join(', ') || '-',
+                  ops.join(', ') || '-',
+                  entry.trackerBindingVersion ?? '-',
+                ]);
+              }
+              return rows;
+            }),
+          )}\n`,
+        );
+      });
+    });
+
+  capabilityBindingsCmd
+    .command('set')
+    .description('Create or update a domain ledger capability binding')
+    .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
+    .option(
+      '-e, --entity <name>',
+      'Allowlisted ledger entity (repeatable or comma-separated)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--provider <id>', 'Ledger provider ID (defaults to local-sqlite when --profile-id is omitted)')
+    .option('--profile-id <id>', 'Trusted external MCP profile ID')
+    .option(
+      '--tool <mapping>',
+      'Operation-to-tool mapping <op=toolName> for MCP profile bindings (repeatable)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--contract <id>', 'Capability contract identifier', LEDGER_V1_CONTRACT)
+    .option(
+      '--op <operation>',
+      'Allowed ledger operation (repeatable or comma-separated; defaults to ledger.get,ledger.history,ledger.append or mapped tools)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--disabled', 'Save binding in disabled state')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domainSlug = opts.domain
+          ? String(opts.domain).trim()
+          : app.domains.resolve().slug;
+        const entities: string[] = Array.isArray(opts.entity) ? opts.entity : [];
+        const rawOps: string[] = Array.isArray(opts.op) ? opts.op : [];
+        const rawTools: string[] = Array.isArray(opts.tool) ? opts.tool : [];
+        const tools: Record<string, string> = {};
+        for (const item of rawTools) {
+          const idx = item.indexOf('=');
+          if (idx <= 0) {
+            throw new Error(`Invalid --tool mapping '${item}'. Expected '<op>=<toolName>'.`);
+          }
+          tools[item.slice(0, idx).trim()] = item.slice(idx + 1).trim();
+        }
+        const hasTools = Object.keys(tools).length > 0;
+        const profileId = opts.profileId ? String(opts.profileId).trim() : undefined;
+        const provider = opts.provider
+          ? String(opts.provider).trim()
+          : profileId
+            ? undefined
+            : LOCAL_SQLITE_LEDGER_PROVIDER_ID;
+        const operations =
+          rawOps.length > 0 ? rawOps : hasTools ? undefined : [...LEDGER_V1_OPERATIONS];
+
+        const saved = app.capabilities.setLedgerBinding(domainSlug, {
+          contract: String(opts.contract ?? LEDGER_V1_CONTRACT),
+          ...(provider ? { provider } : {}),
+          ...(profileId ? { profileId } : {}),
+          ...(opts.disabled ? { enabled: false } : { enabled: true }),
+          entities,
+          ...(operations ? { operations } : {}),
+          ...(hasTools ? { tools } : {}),
+        });
+
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved ledger binding for domain '${saved.domain}'`)} (${saved.binding.contract} · target=${saved.binding.provider ?? `profile:${saved.binding.profileId ?? '-'}`} · entities=[${saved.binding.entities.join(', ')}] · version=${saved.bindingVersion})\n`,
+        );
+      });
+    });
+
+  capabilityBindingsCmd
+    .command('set-knowledge')
+    .description('Create or update a domain knowledge capability binding (sourceId, readSpaces, writeSpaces)')
+    .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
+    .requiredOption('--source <id>', 'Bound knowledge source ID')
+    .option(
+      '--read-space <space>',
+      'Allowed readable space (repeatable or comma-separated)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option(
+      '--write-space <space>',
+      'Allowed writable space (repeatable or comma-separated; omit for read-only)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--disabled', 'Save binding in disabled state')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domainSlug = opts.domain
+          ? String(opts.domain).trim()
+          : app.domains.resolve().slug;
+        const readSpaces: string[] = Array.isArray(opts.readSpace) ? opts.readSpace : [];
+        const writeSpaces: string[] = Array.isArray(opts.writeSpace) ? opts.writeSpace : [];
+        const saved = app.capabilities.setKnowledgeBinding(domainSlug, {
+          sourceId: String(opts.source),
+          readSpaces,
+          writeSpaces,
+          enabled: !opts.disabled,
+        });
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved knowledge binding for domain '${saved.domain}'`)} (source=${saved.binding.sourceId} · readSpaces=[${saved.binding.readSpaces.join(', ')}] · writeSpaces=[${saved.binding.writeSpaces.join(', ')}] · version=${saved.bindingVersion})\n`,
+        );
+      });
+    });
+
+  capabilityBindingsCmd
+    .command('set-tracker')
+    .description('Create or update a domain tracker/v1 capability binding')
+    .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
+    .option(
+      '-p, --project <name>',
+      'Allowlisted tracker project (repeatable or comma-separated)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--provider <id>', 'Tracker provider ID')
+    .option('--profile-id <id>', 'Trusted external MCP profile ID')
+    .option(
+      '--tool <mapping>',
+      'Operation-to-tool mapping <op=toolName> for MCP profile bindings (repeatable)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option(
+      '--op <operation>',
+      'Allowed tracker operation (repeatable or comma-separated)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--conditional-update', 'Declare backend supports conditional updates for tracker.update')
+    .option('--disabled', 'Save binding in disabled state')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domainSlug = opts.domain
+          ? String(opts.domain).trim()
+          : app.domains.resolve().slug;
+        const projects: string[] = Array.isArray(opts.project) ? opts.project : [];
+        const rawOps: string[] = Array.isArray(opts.op) ? opts.op : [];
+        const rawTools: string[] = Array.isArray(opts.tool) ? opts.tool : [];
+        const tools: Record<string, string> = {};
+        for (const item of rawTools) {
+          const idx = item.indexOf('=');
+          if (idx <= 0) {
+            throw new Error(`Invalid --tool mapping '${item}'. Expected '<op>=<toolName>'.`);
+          }
+          tools[item.slice(0, idx).trim()] = item.slice(idx + 1).trim();
+        }
+        const hasTools = Object.keys(tools).length > 0;
+        const operations =
+          rawOps.length > 0
+            ? rawOps
+            : hasTools
+              ? undefined
+              : opts.conditionalUpdate
+                ? [...TRACKER_V1_OPERATIONS]
+                : ['tracker.get', 'tracker.create'];
+        const saved = app.capabilities.setTrackerBinding(domainSlug, {
+          contract: TRACKER_V1_CONTRACT,
+          ...(opts.provider ? { provider: String(opts.provider).trim() } : {}),
+          ...(opts.profileId ? { profileId: String(opts.profileId).trim() } : {}),
+          enabled: !opts.disabled,
+          projects,
+          ...(operations ? { operations } : {}),
+          ...(hasTools ? { tools } : {}),
+          ...(opts.conditionalUpdate ? { supportsConditionalUpdate: true } : {}),
+        });
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved tracker binding for domain '${saved.domain}'`)} (${saved.binding.contract} · target=${saved.binding.provider ?? `profile:${saved.binding.profileId ?? '-'}`} · projects=[${saved.binding.projects.join(', ')}] · version=${saved.bindingVersion})\n`,
+        );
+      });
+    });
+
+  capabilityBindingsCmd
+    .command('remove')
+    .alias('rm')
+    .description('Remove the ledger capability binding for a domain (preserves other slots)')
+    .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const domainSlug = opts.domain
+          ? String(opts.domain).trim().toLowerCase()
+          : app.domains.resolve().slug;
+        const removed = app.capabilities.removeLedgerBinding(domainSlug);
+        if (opts.json) {
+          printJson({ domain: domainSlug, removed });
+          return;
+        }
+        process.stdout.write(
+          `${removed ? fmt.green(`Removed ledger binding for domain '${domainSlug}'`) : fmt.yellow(`No ledger binding found for domain '${domainSlug}'`)}\n`,
+        );
+      });
+    });
+
+  const capabilityLedgerCmd = capabilityCmd
+    .command('ledger')
+    .description('Query or append events in a bound ledger/v1 capability');
+
+  const capabilityTrackerCmd = capabilityCmd
+    .command('tracker')
+    .description('Inspect external tracker/v1 issues, many-to-one links, and cross-machine resume');
+
+  capabilityTrackerCmd
+    .command('get <ref>')
+    .description('Read a bound external tracker issue by external ref or scoped ref (trk1_...)')
+    .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
+    .option('--json', 'Output JSON')
+    .action(async (ref: string, opts) => {
+      await withApp(async (app) => {
+        const isScoped = ref.trim().startsWith('trk1_');
+        const domainSlug = opts.domain
+          ? String(opts.domain).trim()
+          : isScoped
+            ? undefined
+            : app.domains.resolve().slug;
+        const result = await app.capabilities.trackerGet({
+          ...(domainSlug ? { domain: domainSlug } : {}),
+          ...(isScoped ? { scopedRef: ref } : { ref }),
+          role: 'operator',
+        });
+        if (!result.ok) process.exitCode = 1;
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        if (!result.ok) {
+          process.stderr.write(
+            `${fmt.yellow(`tracker.get [${result.reason}]`)} ref=${result.ref}${result.detail ? ` — ${result.detail}` : ''}\n`,
+          );
+          return;
+        }
+        const i = result.issue;
+        process.stdout.write(
+          `${fmt.bold(i.ref)} [${i.project}] status=${i.status} rev=${i.revision}\n` +
+            `  title: ${i.title}\n` +
+            `  scopedRef: ${i.scopedRef}\n`,
+        );
+      });
+    });
+
+  capabilityTrackerCmd
+    .command('links')
+    .description('List local execution attempts linked to external tracker references')
+    .option('-d, --domain <slug>', 'Filter by domain slug')
+    .option('--session <workSessionId>', 'Filter by WorkSession ID')
+    .option('--scoped-ref <ref>', 'Filter by scoped tracker reference (trk1_...)')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const links = app.capabilities.listTrackerLinks({
+          ...(opts.domain ? { domain: String(opts.domain) } : {}),
+          ...(opts.session ? { workSessionId: String(opts.session) } : {}),
+          ...(opts.scopedRef ? { scopedRef: String(opts.scopedRef) } : {}),
+        });
+        if (opts.json) {
+          printJson({ links });
+          return;
+        }
+        if (links.length === 0) {
+          process.stdout.write(`${fmt.dim('(No tracker links found)')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Ref', 'Project', 'Session', 'Attempt', 'Machine', 'Status', 'Rev'],
+            links.map((l) => [
+              l.externalRef,
+              l.project,
+              l.sessionCode ?? l.workSessionId,
+              l.attemptId,
+              l.machineId ?? '-',
+              l.lastKnownStatus ?? '-',
+              l.lastKnownRevision ?? '-',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  capabilityTrackerCmd
+    .command('resume <scopedRef>')
+    .description('Resume/link a local WorkSession from a portable scoped tracker reference (trk1_...)')
+    .requiredOption('--session <workSessionId>', 'Local WorkSession ID to link')
+    .option('--attempt <id>', 'Execution attempt identifier')
+    .option('--machine <id>', 'Machine identifier')
+    .option('--json', 'Output JSON')
+    .action(async (scopedRef: string, opts) => {
+      await withApp(async (app) => {
+        const res = await app.capabilities.resumeFromScopedTrackerRef({
+          scopedRef,
+          workSessionId: String(opts.session),
+          ...(opts.attempt ? { attemptId: String(opts.attempt) } : {}),
+          ...(opts.machine ? { machineId: String(opts.machine) } : {}),
+        });
+        if (!res.ok) process.exitCode = 1;
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        if (!res.ok) {
+          process.stderr.write(`${fmt.yellow(`tracker.resume [${res.reason}]`)} ${res.detail}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Linked ${res.issue.ref}`)} (status=${res.issue.status} rev=${res.issue.revision}) -> session=${res.link.workSessionId} attempt=${res.link.attemptId}\n`,
+        );
+      });
+    });
+
+  const capabilityIntentsCmd = capabilityCmd
+    .command('intents')
+    .description('Inspect or reconcile durable capability write intents');
+
+  capabilityIntentsCmd
+    .command('list')
+    .description('List durable capability write intents and their delivery/reconciliation state')
+    .option('-d, --domain <slug>', 'Filter by domain slug')
+    .option('--session <workSessionId>', 'Filter by WorkSession ID')
+    .option('--status <status>', 'Filter by status (prepared|approved|dispatched|pending|applied|conflict|unresolved|rejected|cancelled)')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const items = app.capabilities.listWriteIntents({
+          ...(opts.domain ? { domain: String(opts.domain) } : {}),
+          ...(opts.session ? { workSessionId: String(opts.session) } : {}),
+          ...(opts.status ? { status: String(opts.status) as never } : {}),
+        });
+        if (opts.json) {
+          printJson({ items });
+          return;
+        }
+        if (items.length === 0) {
+          process.stdout.write(`${fmt.dim('(No capability write intents found)')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Intent', 'Domain', 'Target', 'OperationId', 'Status', 'Receipt / Job', 'Required', 'Error'],
+            items.map((item) => [
+              item.intentId,
+              item.domain,
+              item.destination,
+              item.operationId,
+              item.status,
+              item.receipt ?? (item.jobRef ? `job:${item.jobRef}` : '-'),
+              item.requiredForCloseout ? 'yes' : 'no',
+              item.lastError ? item.lastError.slice(0, 60) : '-',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  capabilityIntentsCmd
+    .command('reconcile')
+    .description('Reconcile approved, dispatched, or pending durable capability write intents')
+    .option('-d, --domain <slug>', 'Filter by domain slug')
+    .option('--session <workSessionId>', 'Filter by WorkSession ID')
+    .option('--intent <intentId>', 'Reconcile a specific write intent ID')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const res = await app.capabilities.reconcilePendingIntents({
+          ...(opts.domain ? { domain: String(opts.domain) } : {}),
+          ...(opts.session ? { workSessionId: String(opts.session) } : {}),
+          ...(opts.intent ? { intentId: String(opts.intent) } : {}),
+        });
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        if (res.checked === 0) {
+          process.stdout.write(`${fmt.dim('No pending or uncertain capability write intents to reconcile.')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Intent', 'From', 'To', 'Action', 'Receipt / Job', 'Detail'],
+            res.results.map((r) => [
+              r.intentId,
+              r.previousStatus,
+              r.finalStatus,
+              r.action,
+              r.intent.receipt ?? (r.intent.jobRef ? `job:${r.intent.jobRef}` : '-'),
+              r.detail ? r.detail.slice(0, 70) : '-',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  capabilityLedgerCmd
+    .command('get <entity>')
+    .description('Read the current bounded view of a bound ledger entity')
+    .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
+    .option('--json', 'Output JSON')
+    .action(async (entity: string, opts) => {
+      await withApp(async (app) => {
+        const domainSlug = opts.domain
+          ? String(opts.domain).trim()
+          : app.domains.resolve().slug;
+        const result = await app.capabilities.ledgerGet({
+          domain: domainSlug,
+          entity,
+          role: 'operator',
+        });
+        if (!result.ok) {
+          process.exitCode = 1;
+        }
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        if (!result.ok) {
+          process.stderr.write(
+            `${fmt.yellow(`ledger.get [${result.reason}]`)} entity=${result.entity}${result.detail ? ` — ${result.detail}` : ''}\n`,
+          );
+          return;
+        }
+        const e = result.entity;
+        process.stdout.write(
+          [
+            `${fmt.green(e.entity)} (rev=${e.revision}, events=${e.eventCount}, provider=${e.scope.provider})`,
+            `  latestReceipt:  ${e.latestReceipt}`,
+            `  latestEventId:  ${e.latestEventId}`,
+            `  occurredAt:     ${e.latestOccurredAt}`,
+            `  evidenceRef:    ${e.latestEvidenceRef}`,
+            ...(e.latestCorrects ? [`  corrects:       ${e.latestCorrects}`] : []),
+            `  summary:        ${e.latestSummary}`,
+          ].join('\n') + '\n',
+        );
+      });
+    });
+
+  capabilityLedgerCmd
+    .command('history <entity>')
+    .description('Page through append-only events for a bound ledger entity')
+    .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
+    .option('--cursor <cursor>', 'Opaque pagination cursor from a previous history call')
+    .option('--limit <n>', 'Maximum events to return (1..200)', String(LEDGER_DEFAULT_HISTORY_LIMIT))
+    .option('--json', 'Output JSON')
+    .action(async (entity: string, opts) => {
+      await withApp(async (app) => {
+        const domainSlug = opts.domain
+          ? String(opts.domain).trim()
+          : app.domains.resolve().slug;
+        const limit = parseStrictIntegerFlag(
+          String(opts.limit ?? LEDGER_DEFAULT_HISTORY_LIMIT),
+          '--limit',
+        );
+        const result = await app.capabilities.ledgerHistory({
+          domain: domainSlug,
+          entity,
+          limit,
+          ...(opts.cursor ? { cursor: String(opts.cursor) } : {}),
+          role: 'operator',
+        });
+        if (!result.ok) {
+          process.exitCode = 1;
+        }
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        if (!result.ok) {
+          process.stderr.write(
+            `${fmt.yellow(`ledger.history [${result.reason}]`)} entity=${result.entity}${result.detail ? ` — ${result.detail}` : ''}\n`,
+          );
+          return;
+        }
+        if (result.events.length === 0) {
+          process.stdout.write(`${fmt.dim(`(No events recorded for '${result.entity}')`)}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Seq', 'Receipt', 'Event ID', 'Occurred At', 'Corrects', 'Evidence', 'Summary'],
+            result.events.map((ev) => [
+              String(ev.seq),
+              ev.receipt,
+              ev.eventId,
+              ev.occurredAt,
+              ev.corrects ?? '-',
+              ev.evidenceRef,
+              ev.summary,
+            ]),
+          )}\n`,
+        );
+        if (result.hasMore && result.nextCursor) {
+          process.stdout.write(`${fmt.dim(`nextCursor: ${result.nextCursor}`)}\n`);
+        }
+      });
+    });
+
+  capabilityLedgerCmd
+    .command('append <entity>')
+    .description('Append a verified event (or correction) to a bound ledger entity')
+    .option('-d, --domain <slug>', 'Target domain slug (defaults to active domain)')
+    .requiredOption('--event-id <id>', 'Unique event identifier within domain + binding')
+    .requiredOption('--summary <text>', 'Concise event summary (redacted, no secrets)')
+    .requiredOption('--evidence-ref <ref>', 'Opaque evidence reference')
+    .option('--occurred-at <iso>', 'ISO-8601 UTC/offset timestamp (defaults to now)')
+    .option('--corrects <receipt>', 'Optional earlier receipt this event corrects')
+    .option('--operation-id <id>', 'Optional stable idempotency key across retries')
+    .option('--json', 'Output JSON')
+    .action(async (entity: string, opts) => {
+      await withApp(async (app) => {
+        const domainSlug = opts.domain
+          ? String(opts.domain).trim()
+          : app.domains.resolve().slug;
+        const occurredAt = opts.occurredAt
+          ? String(opts.occurredAt)
+          : new Date().toISOString();
+        const result = await app.capabilities.ledgerAppend({
+          domain: domainSlug,
+          entity,
+          eventId: String(opts.eventId),
+          occurredAt,
+          summary: String(opts.summary),
+          evidenceRef: String(opts.evidenceRef),
+          ...(opts.corrects ? { corrects: String(opts.corrects) } : {}),
+          ...(opts.operationId ? { operationId: String(opts.operationId) } : {}),
+          role: 'operator',
+        });
+        if (result.state !== 'applied' && result.state !== 'pending') {
+          process.exitCode = 1;
+        }
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        if (result.state === 'applied') {
+          process.stdout.write(
+            `${fmt.green('APPLIED')} receipt=${result.receipt}${result.revision ? ` revision=${result.revision}` : ''}\n`,
+          );
+        } else if (result.state === 'conflict') {
+          process.stderr.write(
+            `${fmt.red('CONFLICT')}${result.currentRevision ? ` currentRevision=${result.currentRevision}` : ''}${result.detail ? ` — ${result.detail}` : ''}\n`,
+          );
+        } else if (result.state === 'rejected') {
+          process.stderr.write(
+            `${fmt.red(`REJECTED [${result.reason}]`)}${result.detail ? ` — ${result.detail}` : ''}\n`,
+          );
+        } else if (result.state === 'pending') {
+          process.stdout.write(`${fmt.yellow('PENDING')} jobRef=${result.jobRef}\n`);
+        } else {
+          process.stderr.write(
+            `${fmt.yellow('UNKNOWN')} correlationId=${result.correlationId}${result.detail ? ` — ${result.detail}` : ''}\n`,
+          );
+        }
+      });
+    });
+
+  // ---- mcp (External MCP Client Proxy) ----
+  const mcpCmd = program
+    .command('mcp')
+    .description('Manage external MCP client proxy servers, tool allowlists, and curated profiles');
+
+  mcpCmd
+    .command('list')
+    .description('List configured external MCP servers and profiles')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const cfg = app.getExternalMcpConfig();
+        if (opts.json) {
+          printJson(cfg);
+          return;
+        }
+        if (cfg.servers.length === 0) {
+          process.stdout.write(
+            `${fmt.dim('(No external MCP servers configured — add one via `orc mcp add <id> --transport stdio|http ...`)')}\n`,
+          );
+        } else {
+          process.stdout.write(
+            `${renderTable(
+              ['ID', 'Transport', 'Target', 'Enabled', 'Allowlist', 'Domains', 'Timeout'],
+              cfg.servers.map((s) => [
+                s.id,
+                s.transport,
+                s.transport === 'stdio' ? `${s.command ?? ''} ${(s.args ?? []).join(' ')}`.trim() : (s.url ?? '-'),
+                s.enabled ? 'yes' : 'no',
+                s.allowTools.length > 0 ? s.allowTools.join(', ') : '(none: deny-by-default)',
+                s.domains?.join(', ') || '*',
+                `${s.timeoutMs}ms`,
+              ]),
+            )}\n`,
+          );
+        }
+        if (cfg.profiles.length > 0) {
+          process.stdout.write(
+            `\n${renderTable(
+              ['Profile', 'Enabled', 'Servers / Tools', 'Domains'],
+              cfg.profiles.map((p) => [
+                p.id,
+                p.enabled ? 'yes' : 'no',
+                Object.entries(p.serverTools)
+                  .map(([sid, tools]) => `${sid}:[${tools.join(',')}]`)
+                  .join('; ') || '-',
+                p.domains?.join(', ') || '*',
+              ]),
+            )}\n`,
+          );
+        }
+      });
+    });
+
+  mcpCmd
+    .command('add <id> [passthroughArgs...]')
+    .description('Add or update an external MCP server (stored in user-global ~/.orc/orc.db)')
+    .requiredOption('--transport <kind>', 'Transport kind: stdio | http')
+    .option('--command <bin>', 'Executable path/name for stdio transport (shell: false)')
+    .option(
+      '--arg <value>',
+      'Repeatable stdio argument',
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option('--url <url>', 'Endpoint URL for Streamable HTTP transport')
+    .option('--api-key-env <var>', 'Environment variable holding bearer/API token (http)')
+    .option('--secret-ref <ref>', 'Secret reference resolved via async SecretStore (http)')
+    .option('--auth-header <name>', 'HTTP auth header name (default Authorization)')
+    .option('--auth-scheme <scheme>', 'HTTP auth scheme prefix (default Bearer)')
+    .option('--ca-cert <path>', 'Custom Root CA PEM path (merged with tls.rootCertificates)')
+    .option('--ca-cert-env <var>', 'Env var holding custom Root CA PEM path')
+    .option(
+      '--allow-tool <name>',
+      'Explicitly allowlisted tool name (repeatable/csv; empty = 0 tools exposed)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option(
+      '--deny-tool <name>',
+      'Explicitly denied tool name (repeatable/csv)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option(
+      '--force-destructive <name>',
+      'Force tool to require per-call dangerGuard confirmation (repeatable/csv)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--no-allow-readonly', 'Treat even readOnlyHint tools as side_effect')
+    .option(
+      '--domain <slug>',
+      'Restrict server to domain slug(s) (repeatable/csv)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--timeout-ms <ms>', 'Request timeout in ms (500..120000, default 15000)')
+    .option('--disabled', 'Save server in disabled state')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, passthroughArgs: string[], opts) => {
+      await withApp(async (app) => {
+        const transportRaw = String(opts.transport).trim().toLowerCase();
+        if (transportRaw !== 'stdio' && transportRaw !== 'http') {
+          throw new Error(`Invalid transport '${opts.transport}'. Expected 'stdio' or 'http'.`);
+        }
+        const transport: ExternalMcpTransportKind = transportRaw;
+        const args = [
+          ...(Array.isArray(opts.arg) ? (opts.arg as string[]) : []),
+          ...(Array.isArray(passthroughArgs) ? passthroughArgs : []),
+        ];
+        const timeoutMs =
+          opts.timeoutMs !== undefined
+            ? parseStrictIntegerFlag(String(opts.timeoutMs), '--timeout-ms')
+            : undefined;
+
+        const saved = await app.upsertExternalMcpServer({
+          id,
+          transport,
+          enabled: !opts.disabled,
+          ...(opts.command ? { command: String(opts.command) } : {}),
+          ...(transport === 'stdio' ? { args } : {}),
+          ...(opts.url ? { url: String(opts.url) } : {}),
+          ...(opts.apiKeyEnv ? { apiKeyEnv: String(opts.apiKeyEnv) } : {}),
+          ...(opts.secretRef ? { secretRef: String(opts.secretRef) } : {}),
+          ...(opts.authHeader ? { authHeader: String(opts.authHeader) } : {}),
+          ...(opts.authScheme !== undefined ? { authScheme: String(opts.authScheme) } : {}),
+          ...(opts.caCert ? { caCertPath: String(opts.caCert) } : {}),
+          ...(opts.caCertEnv ? { caCertEnv: String(opts.caCertEnv) } : {}),
+          allowTools: Array.isArray(opts.allowTool) ? (opts.allowTool as string[]) : [],
+          ...(Array.isArray(opts.denyTool) && opts.denyTool.length > 0
+            ? { denyTools: opts.denyTool as string[] }
+            : {}),
+          ...(Array.isArray(opts.forceDestructive) && opts.forceDestructive.length > 0
+            ? { forceDestructiveTools: opts.forceDestructive as string[] }
+            : {}),
+          ...(opts.allowReadonly === false ? { allowReadonlyTools: false } : {}),
+          ...(Array.isArray(opts.domain) && opts.domain.length > 0
+            ? { domains: opts.domain as string[] }
+            : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved external MCP server '${saved.id}'`)} (${saved.transport}, allowTools=${saved.allowTools.length}, enabled=${saved.enabled ? 'yes' : 'no'})\n`,
+        );
+      });
+    });
+
+  mcpCmd
+    .command('remove <id>')
+    .alias('rm')
+    .description('Remove an external MCP server configuration')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const normalized = id.trim().toLowerCase();
+        const removed = await app.removeExternalMcpServer(normalized);
+        if (opts.json) {
+          printJson({ id: normalized, removed });
+          return;
+        }
+        process.stdout.write(
+          `${removed ? fmt.green(`Removed external MCP server '${normalized}'`) : fmt.yellow(`External MCP server '${normalized}' not found`)}\n`,
+        );
+      });
+    });
+
+  mcpCmd
+    .command('probe <id>')
+    .description('Connect to an external MCP server and refresh its discovered tool snapshot')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const res = await app.mcpClients.probeServer(id);
+        if (!res.ok) process.exitCode = 1;
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        if (res.ok) {
+          process.stdout.write(
+            `${fmt.green('OK')} ${res.serverId} (${res.transport}) tools=${res.toolCount} latency=${res.latencyMs}ms\n`,
+          );
+        } else {
+          process.stderr.write(
+            `${fmt.red('FAIL')} ${res.serverId} (${res.transport}) latency=${res.latencyMs}ms error=${res.error ?? 'Unknown error'}\n`,
+          );
+        }
+      });
+    });
+
+  mcpCmd
+    .command('tools [id]')
+    .description('Probe and inspect discovered vs allowlisted external MCP tools and effective tiers')
+    .option('-d, --domain <slug>', 'Evaluate exposure under domain slug')
+    .option('--profile <id>', 'Activate profile(s) for preview', collectCsvOrRepeated, [] as string[])
+    .option('--json', 'Output JSON')
+    .action(async (id: string | undefined, opts) => {
+      await withApp(async (app) => {
+        const cfg = app.getExternalMcpConfig();
+        const targets = id
+          ? cfg.servers.filter((s) => s.id === id.trim().toLowerCase())
+          : cfg.servers.filter((s) => s.enabled);
+
+        const probes = await Promise.all(
+          targets.map((s) => app.mcpClients.probeServer(s.id)),
+        );
+        const snapshots = app.mcpClients.getAllSnapshots();
+        const domainSlug = opts.domain ? String(opts.domain).trim().toLowerCase() : undefined;
+        const activeProfiles: string[] = Array.isArray(opts.profile) ? opts.profile : [];
+        const exposed = resolveExposedExternalMcpTools({
+          config: cfg,
+          snapshotsByServer: snapshots,
+          ...(domainSlug ? { domainSlug } : {}),
+          ...(activeProfiles.length > 0 ? { activeProfileIds: activeProfiles } : {}),
+        });
+        const exposedSet = new Set(exposed.tools.map((t) => `${t.serverId}:${t.descriptor.name}`));
+
+        if (opts.json) {
+          printJson({
+            probes,
+            exposed: exposed.tools.map((t) => ({
+              namespacedName: t.namespacedName,
+              serverId: t.serverId,
+              toolName: t.descriptor.name,
+              tier: t.tier,
+              destructive: t.destructive,
+              approvalKind: t.approvalKind,
+            })),
+            truncatedCount: exposed.truncatedCount,
+            blockedSensitiveTools: exposed.blockedSensitiveTools,
+          });
+          return;
+        }
+
+        const rows: string[][] = [];
+        for (const p of probes) {
+          const srv = cfg.servers.find((s) => s.id === p.serverId);
+          for (const tool of p.tools) {
+            const sensitive = isSensitiveExternalReadTool(tool.name, tool.description);
+            const isExposed = exposedSet.has(`${p.serverId}:${tool.name}`);
+            const policy = srv ? mapExternalMcpToolPolicy(tool, srv) : undefined;
+            rows.push([
+              p.serverId,
+              tool.name,
+              sensitive ? 'blocked-sensitive' : isExposed ? 'exposed' : 'hidden',
+              policy?.tier ?? 'side_effect',
+              policy?.destructive ? 'yes' : 'no',
+              policy?.approvalKind ?? '-',
+            ]);
+          }
+        }
+        if (rows.length === 0) {
+          process.stdout.write(`${fmt.dim('(No external MCP tools discovered)')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(['Server', 'Tool', 'Status', 'Tier', 'Destructive', 'Approval Key'], rows)}\n`,
+        );
+      });
+    });
+
+  const mcpProfileCmd = mcpCmd
+    .command('profile')
+    .description('Manage curated external MCP tool profiles');
+
+  mcpProfileCmd
+    .command('list')
+    .description('List external MCP profiles')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const profiles = app.listExternalMcpProfiles();
+        if (opts.json) {
+          printJson({ profiles });
+          return;
+        }
+        if (profiles.length === 0) {
+          process.stdout.write(`${fmt.dim('(No external MCP profiles configured)')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Profile', 'Enabled', 'Server Tools', 'Domains', 'Description'],
+            profiles.map((p) => [
+              p.id,
+              p.enabled ? 'yes' : 'no',
+              Object.entries(p.serverTools)
+                .map(([sid, tools]) => `${sid}:[${tools.join(',')}]`)
+                .join('; ') || '-',
+              p.domains?.join(', ') || '*',
+              p.description ?? '-',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  mcpProfileCmd
+    .command('set <id>')
+    .description('Create or update a curated external MCP tool profile')
+    .requiredOption(
+      '--server-tool <spec>',
+      'Server tool binding in <serverId>:<tool1,tool2> format (repeatable)',
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option('--description <text>', 'Optional profile description')
+    .option('--domain <slug>', 'Restrict profile to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option('--disabled', 'Save profile in disabled state')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const specs: string[] = Array.isArray(opts.serverTool) ? opts.serverTool : [];
+        const serverTools: Record<string, string[]> = {};
+        for (const spec of specs) {
+          const idx = spec.indexOf(':');
+          if (idx <= 0 || idx === spec.length - 1) {
+            throw new Error(`Invalid --server-tool '${spec}'. Expected '<serverId>:<tool1,tool2>'.`);
+          }
+          const sid = spec.slice(0, idx).trim().toLowerCase();
+          const tools = spec
+            .slice(idx + 1)
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean);
+          if (tools.length === 0) continue;
+          serverTools[sid] = [...new Set([...(serverTools[sid] ?? []), ...tools])];
+        }
+        const saved = app.upsertExternalMcpProfile({
+          id,
+          ...(opts.description ? { description: String(opts.description) } : {}),
+          serverTools,
+          ...(Array.isArray(opts.domain) && opts.domain.length > 0
+            ? { domains: opts.domain as string[] }
+            : {}),
+          enabled: !opts.disabled,
+        });
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved external MCP profile '${saved.id}'`)} (${Object.keys(saved.serverTools).length} server(s))\n`,
+        );
+      });
+    });
+
+  mcpProfileCmd
+    .command('remove <id>')
+    .alias('rm')
+    .description('Remove an external MCP profile')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const normalized = id.trim().toLowerCase();
+        const removed = app.removeExternalMcpProfile(normalized);
+        if (opts.json) {
+          printJson({ id: normalized, removed });
+          return;
+        }
+        process.stdout.write(
+          `${removed ? fmt.green(`Removed external MCP profile '${normalized}'`) : fmt.yellow(`External MCP profile '${normalized}' not found`)}\n`,
+        );
+      });
+    });
+
+  // ---- hook (Declarative Lifecycle Hooks) ----
+  const hookCmd = program
+    .command('hook')
+    .description('Manage declarative lifecycle hooks (Webhook & Exec notifications)');
+
+  hookCmd
+    .command('list')
+    .description('List configured lifecycle hooks')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const hooks = app.lifecycleHooks.listHooks();
+        if (opts.json) {
+          printJson({ hooks });
+          return;
+        }
+        if (hooks.length === 0) {
+          process.stdout.write(
+            `${fmt.dim('(No lifecycle hooks configured — add one via `orc hook add <id> --transport webhook|exec --event handoff.created ...`)')}\n`,
+          );
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['ID', 'Transport', 'Events', 'Target', 'Enabled', 'Domains', 'Timeout'],
+            hooks.map((h) => [
+              h.id,
+              h.transport,
+              h.events.join(', '),
+              h.transport === 'webhook'
+                ? (h.url ?? '-')
+                : `${h.command ?? ''} ${(h.args ?? []).join(' ')}`.trim(),
+              h.enabled ? 'yes' : 'no',
+              h.domains?.join(', ') || '*',
+              `${h.timeoutMs}ms`,
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  hookCmd
+    .command('add <id> [passthroughArgs...]')
+    .description('Add or update a declarative lifecycle hook (stored in user-global ~/.orc/orc.db)')
+    .requiredOption('--transport <kind>', 'Transport kind: webhook | exec')
+    .option(
+      '-e, --event <event>',
+      'Lifecycle event: handoff.created | session.finished | session.waiting | permission.waiting (repeatable/csv)',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--url <url>', 'Webhook endpoint URL (http or https)')
+    .option('--api-key-env <var>', 'Environment variable holding bearer/API token (webhook)')
+    .option('--secret-ref <ref>', 'Secret reference resolved via async SecretStore (webhook)')
+    .option('--auth-header <name>', 'HTTP auth header name (default Authorization)')
+    .option('--auth-scheme <scheme>', 'HTTP auth scheme prefix (default Bearer)')
+    .option('--ca-cert <path>', 'Custom Root CA PEM path (merged with tls.rootCertificates)')
+    .option('--ca-cert-env <var>', 'Env var holding custom Root CA PEM path')
+    .option('--command <bin>', 'Executable path/name for exec transport (shell: false)')
+    .option(
+      '--arg <value>',
+      'Repeatable exec argument',
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option('--domain <slug>', 'Restrict hook to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option('--timeout-ms <ms>', 'Per-hook timeout in ms (100..30000, default 5000)')
+    .option('--disabled', 'Register hook in disabled state')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, passthroughArgs: string[], opts) => {
+      await withApp(async (app) => {
+        const transportRaw = String(opts.transport).trim().toLowerCase();
+        if (transportRaw !== 'webhook' && transportRaw !== 'exec') {
+          throw new Error(`Invalid transport '${opts.transport}'. Expected 'webhook' or 'exec'.`);
+        }
+        const transport: LifecycleHookTransportKind = transportRaw;
+        const events: string[] = Array.isArray(opts.event) ? opts.event : [];
+        const args = [
+          ...(Array.isArray(opts.arg) ? (opts.arg as string[]) : []),
+          ...(Array.isArray(passthroughArgs) ? passthroughArgs : []),
+        ];
+        const timeoutMs =
+          opts.timeoutMs !== undefined
+            ? parseStrictIntegerFlag(String(opts.timeoutMs), '--timeout-ms')
+            : undefined;
+
+        const saved = app.lifecycleHooks.upsertHook({
+          id,
+          transport,
+          events,
+          enabled: !opts.disabled,
+          ...(opts.url ? { url: String(opts.url) } : {}),
+          ...(opts.apiKeyEnv ? { apiKeyEnv: String(opts.apiKeyEnv) } : {}),
+          ...(opts.secretRef ? { secretRef: String(opts.secretRef) } : {}),
+          ...(opts.authHeader ? { authHeader: String(opts.authHeader) } : {}),
+          ...(opts.authScheme !== undefined ? { authScheme: String(opts.authScheme) } : {}),
+          ...(opts.caCert ? { caCertPath: String(opts.caCert) } : {}),
+          ...(opts.caCertEnv ? { caCertEnv: String(opts.caCertEnv) } : {}),
+          ...(opts.command ? { command: String(opts.command) } : {}),
+          ...(transport === 'exec' ? { args } : {}),
+          ...(Array.isArray(opts.domain) && opts.domain.length > 0
+            ? { domains: opts.domain as string[] }
+            : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved lifecycle hook '${saved.id}'`)} (${saved.transport}, events=[${saved.events.join(', ')}], enabled=${saved.enabled ? 'yes' : 'no'})\n`,
+        );
+      });
+    });
+
+  hookCmd
+    .command('remove <id>')
+    .alias('rm')
+    .description('Remove a configured lifecycle hook')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const normalized = id.trim().toLowerCase();
+        const removed = app.lifecycleHooks.removeHook(normalized);
+        if (opts.json) {
+          printJson({ id: normalized, removed });
+          return;
+        }
+        process.stdout.write(
+          `${removed ? fmt.green(`Removed lifecycle hook '${normalized}'`) : fmt.yellow(`Lifecycle hook '${normalized}' not found`)}\n`,
+        );
+      });
+    });
+
+  hookCmd
+    .command('enable <id>')
+    .description('Enable a configured lifecycle hook')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const updated = app.lifecycleHooks.setHookEnabled(id, true);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.green(`Enabled lifecycle hook '${updated.id}'`)}\n`);
+      });
+    });
+
+  hookCmd
+    .command('disable <id>')
+    .description('Disable a configured lifecycle hook')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const updated = app.lifecycleHooks.setHookEnabled(id, false);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(`${fmt.yellow(`Disabled lifecycle hook '${updated.id}'`)}\n`);
+      });
+    });
+
+  hookCmd
+    .command('test <id>')
+    .description('Send a synthetic redacted test event to a configured lifecycle hook')
+    .option('-e, --event <event>', 'Event to simulate (defaults to hook first configured event)')
+    .option('--json', 'Output JSON')
+    .action(async (id: string, opts) => {
+      await withApp(async (app) => {
+        const ev = opts.event ? parseLifecycleHookEventStrict(String(opts.event)) : undefined;
+        const result = await app.lifecycleHooks.testHook(id, ev);
+        if (!result.ok) process.exitCode = 1;
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        if (result.ok) {
+          process.stdout.write(
+            `${fmt.green('OK')} hook=${result.hookId} transport=${result.transport} event=${result.event} latency=${result.latencyMs}ms\n`,
+          );
+        } else {
+          process.stderr.write(
+            `${fmt.red('FAIL')} hook=${result.hookId} transport=${result.transport} event=${result.event} latency=${result.latencyMs}ms error=${result.error ?? 'Unknown error'}\n`,
+          );
+        }
+      });
+    });
+
+  // ---- skill (Progressive Skill Activation Policies) ----
+  const skillCmd = program
+    .command('skill')
+    .description('Manage progressive skill activation policies and MCP profile bindings');
+
+  const skillPolicyCmd = skillCmd
+    .command('policy')
+    .description('Inspect or configure global skill activation policies (stored in ~/.orc/orc.db)');
+
+  skillPolicyCmd
+    .command('list')
+    .description('List configured global skill activation policies')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const policies = app.listSkillPolicies();
+        if (opts.json) {
+          printJson({ policies });
+          return;
+        }
+        if (policies.length === 0) {
+          process.stdout.write(
+            `${fmt.dim('(No global skill policies configured — skills default to on-demand)')}\n`,
+          );
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Skill', 'Load Mode', 'Enabled', 'Domains', 'Modes', 'MCP Profile'],
+            policies.map((p) => [
+              p.skillName,
+              p.loadMode,
+              p.enabled ? 'yes' : 'no',
+              p.domains?.join(', ') || '*',
+              p.modes?.join(', ') || '*',
+              p.mcpProfile ?? '-',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  skillPolicyCmd
+    .command('set <skillName>')
+    .description('Create or update a global skill activation policy')
+    .option('--load-mode <mode>', 'Activation mode: on-demand | eager', 'on-demand')
+    .option('--domain <slug>', 'Restrict policy to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option(
+      '--mode <agentMode>',
+      'Restrict policy to agent mode(s): main | work_session | task_worker',
+      collectCsvOrRepeated,
+      [] as string[],
+    )
+    .option('--mcp-profile <id>', 'Bind a trusted external MCP profile ID (use "none" to clear)')
+    .option('--disabled', 'Save policy in disabled state')
+    .option('--json', 'Output JSON')
+    .action(async (skillName: string, opts) => {
+      await withApp(async (app) => {
+        const loadMode = parseSkillLoadModeStrict(String(opts.loadMode ?? 'on-demand'));
+        const rawProfile = opts.mcpProfile !== undefined ? String(opts.mcpProfile).trim() : undefined;
+        const mcpProfile =
+          rawProfile && rawProfile.toLowerCase() !== 'none' && rawProfile !== '-'
+            ? rawProfile
+            : undefined;
+        const saved = app.upsertSkillPolicy({
+          skillName,
+          loadMode,
+          ...(Array.isArray(opts.domain) && opts.domain.length > 0
+            ? { domains: opts.domain as string[] }
+            : {}),
+          ...(Array.isArray(opts.mode) && opts.mode.length > 0
+            ? { modes: opts.mode as string[] }
+            : {}),
+          ...(mcpProfile ? { mcpProfile } : {}),
+          enabled: !opts.disabled,
+        });
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved skill policy '${saved.skillName}'`)} (loadMode=${saved.loadMode}, mcpProfile=${saved.mcpProfile ?? '-'}, enabled=${saved.enabled ? 'yes' : 'no'})\n`,
+        );
+      });
+    });
+
+  skillPolicyCmd
+    .command('remove <skillName>')
+    .alias('rm')
+    .description('Remove a global skill activation policy')
+    .option('--json', 'Output JSON')
+    .action(async (skillName: string, opts) => {
+      await withApp(async (app) => {
+        const trimmed = skillName.trim();
+        const removed = app.removeSkillPolicy(trimmed);
+        if (opts.json) {
+          printJson({ skillName: trimmed, removed });
+          return;
+        }
+        process.stdout.write(
+          `${removed ? fmt.green(`Removed skill policy '${trimmed}'`) : fmt.yellow(`Skill policy '${trimmed}' not found`)}\n`,
+        );
       });
     });
 

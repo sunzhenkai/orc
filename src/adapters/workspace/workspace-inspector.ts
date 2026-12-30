@@ -45,8 +45,8 @@ const IGNORED_DIRS = new Set([
 
 const MAX_AT_FILE_BYTES = 32 * 1024;
 const MAX_AT_TOTAL_BYTES = 64 * 1024;
-const MAX_SKILL_FILE_BYTES = 32 * 1024;
-const MAX_SKILL_TOTAL_BYTES = 64 * 1024;
+export const MAX_SKILL_FILE_BYTES = 32 * 1024;
+export const MAX_SKILL_TOTAL_BYTES = 64 * 1024;
 const MAX_SKILLS_INDEX_BYTES = 12 * 1024;
 const MAX_ANCESTOR_DEPTH = 6;
 
@@ -649,6 +649,100 @@ export async function resolveSkillReferences(
     'The user explicitly invoked the following skill(s). Follow their instructions strictly and resolve relative references inside each skill against its base_dir:';
   const augmentedInput = `${input}\n\n${guidance}\n\n${skillBlocks.join('\n\n')}`;
   return { references, warnings, augmentedInput };
+}
+
+export interface LoadEagerSkillsResult {
+  readonly references: readonly ResolvedSkillReference[];
+  readonly warnings: readonly string[];
+  readonly prompt?: string;
+}
+
+/**
+ * Loads bounded full SKILL.md content for skills promoted to `loadMode: 'eager'` by
+ * trusted user-global `skill_policies`, strictly honoring `MAX_SKILL_FILE_BYTES` and
+ * `MAX_SKILL_TOTAL_BYTES`.
+ */
+export async function loadEagerSkillsPrompt(
+  skills: readonly DiscoveredSkill[],
+  eagerSkillNames: readonly string[],
+  options?: {
+    readonly maxFileBytes?: number;
+    readonly maxTotalBytes?: number;
+  },
+): Promise<LoadEagerSkillsResult> {
+  if (skills.length === 0 || eagerSkillNames.length === 0) {
+    return { references: [], warnings: [] };
+  }
+
+  const maxFileBytes = Math.max(
+    256,
+    Math.min(MAX_SKILL_FILE_BYTES, options?.maxFileBytes ?? MAX_SKILL_FILE_BYTES),
+  );
+  const maxTotalBytes = Math.max(
+    maxFileBytes,
+    Math.min(MAX_SKILL_TOTAL_BYTES, options?.maxTotalBytes ?? MAX_SKILL_TOTAL_BYTES),
+  );
+
+  const byName = new Map(skills.map((s) => [s.name, s]));
+  const orderedNames = [...new Set(eagerSkillNames)].sort((a, b) => a.localeCompare(b));
+  const references: ResolvedSkillReference[] = [];
+  const warnings: string[] = [];
+  let totalBytes = 0;
+
+  for (const name of orderedNames) {
+    const skill = byName.get(name);
+    if (!skill) continue;
+
+    if (totalBytes >= maxTotalBytes) {
+      warnings.push(
+        `Skipped eager skill ${skill.name}: total eager skill budget (${maxTotalBytes} bytes) reached`,
+      );
+      continue;
+    }
+
+    try {
+      const buf = await fs.readFile(skill.path);
+      const allowedBytes = Math.min(maxFileBytes, maxTotalBytes - totalBytes);
+      const truncated = buf.byteLength > allowedBytes;
+      const slice = buf.subarray(0, allowedBytes);
+      const content = slice.toString('utf8');
+      totalBytes += slice.byteLength;
+      if (truncated) {
+        warnings.push(
+          `Eager skill ${skill.name} truncated from ${buf.byteLength} to ${allowedBytes} bytes`,
+        );
+      }
+      references.push({
+        rawToken: `${SKILL_INVOKE_PREFIX}${skill.name}`,
+        skill,
+        bytes: buf.byteLength,
+        truncated,
+        content,
+      });
+    } catch (err) {
+      warnings.push(
+        `Failed to load eager skill ${skill.name} (${skill.displayPath}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  if (references.length === 0) {
+    return { references, warnings };
+  }
+
+  const blocks = references.map((ref) => {
+    const truncAttr = ref.truncated ? ` truncated="true" original_bytes="${ref.bytes}"` : '';
+    return `<eager_skill name="${ref.skill.name}" path="${ref.skill.path}" base_dir="${ref.skill.dir}"${truncAttr}>\n${ref.content.trim()}\n</eager_skill>`;
+  });
+
+  const prompt = [
+    'Eagerly Activated Agent Skills (configured in user-global skill policies; resolve relative paths inside each skill against its base_dir):',
+    ...blocks,
+  ].join('\n\n');
+
+  return { references, warnings, prompt };
 }
 
 async function scanPromptDir(

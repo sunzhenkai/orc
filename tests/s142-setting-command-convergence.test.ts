@@ -379,12 +379,15 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       expect(inboxNames).not.toContain(cmd);
     }
 
-    // $setting <empty> lists all 15 subcommands (including delivery)
+    // $setting <empty> lists all subcommands (including delivery, mcp, hook & skill)
     const subSugg = await mainAc.getSuggestions(['$setting '], 0, 9, { signal });
     const subLabels = (subSugg?.items ?? []).map((i) => i.label);
     expect(subLabels).toEqual(SETTING_SUBCOMMANDS.map((s) => s.id));
-    expect(subLabels).toHaveLength(15);
+    expect(subLabels).toHaveLength(18);
     expect(subLabels).toContain('delivery');
+    expect(subLabels).toContain('mcp');
+    expect(subLabels).toContain('hook');
+    expect(subLabels).toContain('skill');
 
     // 2-level completions
     const showSugg = await mainAc.getSuggestions(['$setting show '], 0, 14, { signal });
@@ -498,6 +501,9 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       '$setting main',
       '$setting decision stats',
       '$setting kb list',
+      '$setting mcp list',
+      '$setting hook list',
+      '$setting skill policy list',
       '$setting preset list',
       '$setting review',
       '$setting review show',
@@ -519,6 +525,8 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       '$setting decision off',
       '$setting review engine acp',
       '$setting wrap quick off',
+      '$setting hook enable alerts',
+      '$setting skill policy set foo --load-mode eager',
       '$setting worktree off',
       '$setting context off',
       '$setting unknown',
@@ -536,6 +544,18 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       command: '$setting',
     });
     expect(classifyBusySubmission('$setting show', busyCtx)).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: false,
+    });
+    expect(classifyBusySubmission('$setting mcp list', busyCtx)).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: false,
+    });
+    expect(classifyBusySubmission('$setting hook list', busyCtx)).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: false,
+    });
+    expect(classifyBusySubmission('$setting skill policy list', busyCtx)).toEqual({
       kind: 'immediate',
       affectsNextTurn: false,
     });
@@ -637,6 +657,39 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
         const wtStatus = await sendAndReadDelta('$setting worktree status');
         expect(wtStatus).toMatch(/worktree/i);
 
+        // $setting mcp | hook | skill live REPL handlers
+        const mcpList = await sendAndReadDelta('$setting mcp list');
+        expect(mcpList).toContain('External MCP (0 server(s), 0 profile(s))');
+
+        const mcpProfSet = await sendAndReadDelta(
+          '$setting mcp profile set ops --server-tool demo:status',
+        );
+        expect(mcpProfSet).toContain("Saved external MCP profile 'ops'");
+        expect(app.listExternalMcpProfiles().map((p) => p.id)).toEqual(['ops']);
+
+        app.lifecycleHooks.upsertHook({
+          id: 'notify',
+          transport: 'webhook',
+          events: ['session.finished'],
+          url: 'https://hooks.example.invalid/notify',
+        });
+        const hookList = await sendAndReadDelta('$setting hook list');
+        expect(hookList).toContain('Lifecycle Hooks (1)');
+        expect(hookList).toContain('notify');
+        const hookDisable = await sendAndReadDelta('$setting hook disable notify');
+        expect(hookDisable).toContain("Lifecycle hook 'notify' disabled");
+        expect(app.lifecycleHooks.getHook('notify')?.enabled).toBe(false);
+
+        const skillSet = await sendAndReadDelta(
+          '$setting skill policy set release-check --load-mode eager --domain personal --mcp-profile ops',
+        );
+        expect(skillSet).toContain("Saved skill policy 'release-check'");
+        const skillList = await sendAndReadDelta('$setting skill policy list');
+        expect(skillList).toContain('release-check');
+        const skillRm = await sendAndReadDelta('$setting skill policy remove release-check');
+        expect(skillRm).toContain("Removed skill policy 'release-check'");
+        expect(app.listSkillPolicies()).toHaveLength(0);
+
         const unknown = await sendAndReadDelta('$setting unknown');
         expect(unknown).toContain("Unknown setting 'unknown'");
 
@@ -737,6 +790,28 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
         await ctrl.handleSubmit('$output standard');
         expect(ctrl.getOutputMode()).toBe('standard');
         expect(app.getUiPreferences().outputMode).toBe('standard');
+
+        // $setting mcp | hook | skill live TUI handlers
+        const beforeExt = ctrl.feed.getItems().length;
+        await ctrl.handleSubmit('$setting mcp list');
+        await ctrl.handleSubmit('$setting hook list');
+        await ctrl.handleSubmit(
+          '$setting skill policy set tui-skill --load-mode eager --mcp-profile ops',
+        );
+        await ctrl.handleSubmit('$setting skill policy list');
+        const extNotices = ctrl.feed
+          .getItems()
+          .slice(beforeExt)
+          .filter((it) => it.kind === 'notice');
+        expect(extNotices.some((n) => n.title.includes('External MCP'))).toBe(true);
+        expect(extNotices.some((n) => n.title.includes('Lifecycle Hooks'))).toBe(true);
+        expect(extNotices.some((n) => n.title.includes("Saved skill policy 'tui-skill'"))).toBe(
+          true,
+        );
+        expect(extNotices.some((n) => n.title.includes('Skill Activation Policies (1)'))).toBe(
+          true,
+        );
+        expect(app.listSkillPolicies().map((p) => p.skillName)).toEqual(['tui-skill']);
       } finally {
         ctrl.stop();
       }

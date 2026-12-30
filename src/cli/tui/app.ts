@@ -33,6 +33,7 @@ import {
   type HerdrAgentReporter,
 } from '../../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer, type IpcContextScope } from '../../adapters/ipc/orc-ipc-server.js';
+import { resolveScopedActiveMcpProfiles } from '../../app/active-turn-hooks.js';
 import {
   createIpcGreyZoneDangerAssessor,
   isReadOnlyTaskRunInvocation,
@@ -55,6 +56,11 @@ import {
   parsePostCompletionCommand,
   resolveParsedPostCompletionActions,
 } from '../kb-wrap-commands.js';
+import {
+  executeHookSlashCommand,
+  executeMcpSlashCommand,
+  executeSkillSlashCommand,
+} from '../extension-commands.js';
 import {
   formatIssueList,
   formatIssuePathsReport,
@@ -815,6 +821,9 @@ export function classifyBusySubmission(
     }
 
     case 'kb':
+    case 'mcp':
+    case 'hook':
+    case 'skill':
     case 'wrap':
       return { kind: 'immediate', affectsNextTurn: false };
 
@@ -5461,6 +5470,16 @@ export class OrcTuiController {
           resolve('deny');
           return;
         }
+        this.app.lifecycleHooks.notifyPermissionWaiting({
+          requestId: request.requestId,
+          toolName: request.toolName,
+          inferredKind,
+          ...(request.title ? { title: request.title } : {}),
+          domainSlug: this.domain.slug,
+          ...(source?.workSessionId ? { workSessionId: source.workSessionId } : {}),
+          ...(source?.sessionCode ? { sessionCode: source.sessionCode } : {}),
+          ...(source?.sessionId ? { sessionId: source.sessionId } : {}),
+        });
         if (source?.workSessionId) {
           this.app.workSessionRunner.setWaitingApproval(source.workSessionId, true);
         } else if (source?.sessionId === this.mainSession.id) {
@@ -5899,6 +5918,10 @@ export class OrcTuiController {
         }
       }
       this.renderLiveTick();
+      return;
+    }
+
+    if (ev.kind === 'waiting') {
       return;
     }
 
@@ -7629,6 +7652,42 @@ export class OrcTuiController {
     }
   }
 
+  private async handleMcpCommandInUi(rest: string): Promise<void> {
+    try {
+      const res = await executeMcpSlashCommand(this.app, {
+        domainSlug: this.domain.slug,
+        rest,
+      });
+      this.feed.addNotice(res.ok ? 'ok' : 'warn', res.title, res.body);
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private async handleHookCommandInUi(rest: string): Promise<void> {
+    try {
+      const res = await executeHookSlashCommand(this.app, { rest });
+      this.feed.addNotice(res.ok ? 'ok' : 'warn', res.title, res.body);
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
+  private handleSkillCommandInUi(rest: string): void {
+    try {
+      const res = executeSkillSlashCommand(this.app, { rest });
+      this.feed.addNotice(res.ok ? 'ok' : 'warn', res.title, res.body);
+      this.refreshUi();
+    } catch (err) {
+      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.refreshUi();
+    }
+  }
+
   private async handlePostCompletionCommandInUi(rest: string): Promise<void> {
     try {
       const parsed = parsePostCompletionCommand(rest);
@@ -7924,8 +7983,15 @@ export class OrcTuiController {
                 const wsHooks =
                   this.app.turnHooks.get(scope.sessionId ?? scopedWs.transcriptSessionId) ??
                   liveHooks;
+                const { activeMcpProfiles: _wsIgnoredProfiles, ...wsRestHooks } = wsHooks ?? {};
+                const wsMode: AgentMode = scope.taskKey ? 'task_worker' : 'work_session';
+                const wsActiveMcpProfiles = resolveScopedActiveMcpProfiles(
+                  this.app.getSkillPoliciesConfig(),
+                  { domainSlug: scopedDomain.slug, mode: wsMode },
+                  wsHooks,
+                );
                 return {
-                  mode: scope.taskKey ? 'task_worker' : 'work_session',
+                  mode: wsMode,
                   domainId: scopedDomain.id,
                   domainSlug: scopedDomain.slug,
                   sessionId: scope.sessionId ?? scopedWs.transcriptSessionId,
@@ -7942,10 +8008,12 @@ export class OrcTuiController {
                   outputMode: this.outputMode,
                   processControl: bgProcessControl,
                   onAskPermission: resolveScopedPrompt(scope),
-                  ...(wsHooks ?? {}),
+                  ...wsRestHooks,
+                  ...(wsActiveMcpProfiles ? { activeMcpProfiles: wsActiveMcpProfiles } : {}),
                 };
               }
             }
+            const { activeMcpProfiles: _liveIgnoredProfiles, ...liveRestHooks } = liveHooks ?? {};
             if (scope?.sessionId) {
               const scopedSession = this.app.store.getSession(scope.sessionId);
               if (scopedSession) {
@@ -7960,6 +8028,11 @@ export class OrcTuiController {
                 const linkedWs = scopedSession.workSessionId
                   ? this.app.store.getWorkSessionById(scopedSession.workSessionId)
                   : undefined;
+                const sessionActiveMcpProfiles = resolveScopedActiveMcpProfiles(
+                  this.app.getSkillPoliciesConfig(),
+                  { domainSlug: scopedDomain.slug, mode: scopedMode },
+                  liveHooks,
+                );
                 return {
                   mode: scopedMode,
                   domainId: scopedDomain.id,
@@ -7978,12 +8051,21 @@ export class OrcTuiController {
                   outputMode: this.outputMode,
                   processControl: this.buildProcessControlPort(),
                   onAskPermission: resolveScopedPrompt(scope),
-                  ...(liveHooks ?? {}),
+                  ...liveRestHooks,
+                  ...(sessionActiveMcpProfiles
+                    ? { activeMcpProfiles: sessionActiveMcpProfiles }
+                    : {}),
                 };
               }
             }
+            const currentMode = this.currentAgentMode();
+            const currentActiveMcpProfiles = resolveScopedActiveMcpProfiles(
+              this.app.getSkillPoliciesConfig(),
+              { domainSlug: this.domain.slug, mode: currentMode },
+              liveHooks,
+            );
             return {
-              mode: this.currentAgentMode(),
+              mode: currentMode,
               domainId: this.domain.id,
               domainSlug: this.domain.slug,
               sessionId: resolvedSessionId,
@@ -7999,7 +8081,10 @@ export class OrcTuiController {
               outputMode: this.outputMode,
               processControl: this.buildProcessControlPort(),
               onAskPermission: resolveScopedPrompt(scope),
-              ...(liveHooks ?? {}),
+              ...liveRestHooks,
+              ...(currentActiveMcpProfiles
+                ? { activeMcpProfiles: currentActiveMcpProfiles }
+                : {}),
             };
           },
           onAskPermission: (scope?: IpcContextScope) => resolveScopedPrompt(scope),
@@ -12791,6 +12876,9 @@ export class OrcTuiController {
     const providerCount = this.app.agents.listProviders().length;
     const decisionCfg = this.app.decisions.getEffectiveStatus(this.domain.slug).config;
     const kbCount = this.app.knowledge.getRegistryConfig().sources.length;
+    const mcpCfg = this.app.getExternalMcpConfig();
+    const hookCount = this.app.lifecycleHooks.listHooks().length;
+    const skillPolicyCount = this.app.listSkillPolicies().length;
     const reviewPrefs = this.app.review.getPreferences();
     const wrapCfg = this.app.postCompletion.getConfig();
 
@@ -12807,6 +12895,9 @@ export class OrcTuiController {
       | 'main'
       | 'decision'
       | 'kb'
+      | 'mcp'
+      | 'hook'
+      | 'skill'
       | 'review'
       | 'wrap'
       | 'show';
@@ -12895,6 +12986,27 @@ export class OrcTuiController {
         label: 'kb',
         description: `${kbCount} source(s) configured`,
         value: 'kb',
+      },
+      {
+        id: 'setting:mcp',
+        group: 'WORKFLOWS & KB',
+        label: 'mcp',
+        description: `${mcpCfg.servers.length} server(s) · ${mcpCfg.profiles.length} profile(s)`,
+        value: 'mcp',
+      },
+      {
+        id: 'setting:hook',
+        group: 'WORKFLOWS & KB',
+        label: 'hook',
+        description: `${hookCount} lifecycle hook(s) configured`,
+        value: 'hook',
+      },
+      {
+        id: 'setting:skill',
+        group: 'WORKFLOWS & KB',
+        label: 'skill',
+        description: `${skillPolicyCount} global skill policy(ies)`,
+        value: 'skill',
       },
       {
         id: 'setting:review',
@@ -13135,6 +13247,24 @@ export class OrcTuiController {
           case 'kb':
             void this.handleSlashCommand('$kb list');
             this.composer.editor.setText('$setting kb ');
+            this.tui.requestRender();
+            return;
+
+          case 'mcp':
+            void this.handleSlashCommand('$mcp list');
+            this.composer.editor.setText('$setting mcp ');
+            this.tui.requestRender();
+            return;
+
+          case 'hook':
+            void this.handleSlashCommand('$hook list');
+            this.composer.editor.setText('$setting hook ');
+            this.tui.requestRender();
+            return;
+
+          case 'skill':
+            void this.handleSlashCommand('$skill policy list');
+            this.composer.editor.setText('$setting skill ');
             this.tui.requestRender();
             return;
 
@@ -14160,6 +14290,21 @@ export class OrcTuiController {
 
         case 'kb': {
           await this.handleKbCommandInUi(rest);
+          return;
+        }
+
+        case 'mcp': {
+          await this.handleMcpCommandInUi(rest);
+          return;
+        }
+
+        case 'hook': {
+          await this.handleHookCommandInUi(rest);
+          return;
+        }
+
+        case 'skill': {
+          this.handleSkillCommandInUi(rest);
           return;
         }
 

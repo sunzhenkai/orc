@@ -11,6 +11,7 @@ export interface ResolvedPluginBundle {
   readonly plugins: readonly AgentPlugin[];
   readonly tools: readonly RegisteredPluginTool[];
   readonly toolTierByName: ReadonlyMap<string, PluginToolTier>;
+  readonly toolMetaByName: ReadonlyMap<string, RegisteredPluginTool>;
   readonly systemPrompt?: string;
 }
 
@@ -51,6 +52,7 @@ export class AgentPluginRegistry {
     const activePlugins = this.listPlugins(ctx.mode);
     const tools: RegisteredPluginTool[] = [];
     const toolTierByName = new Map<string, PluginToolTier>();
+    const toolMetaByName = new Map<string, RegisteredPluginTool>();
     const promptParts: string[] = [];
 
     for (const plugin of activePlugins) {
@@ -60,7 +62,9 @@ export class AgentPluginRegistry {
       const created = plugin.createTools(ctx);
       for (const tool of created) {
         tools.push(tool);
-        toolTierByName.set(tool.name.toLowerCase(), tool.tier);
+        const key = tool.name.toLowerCase();
+        toolTierByName.set(key, tool.tier);
+        toolMetaByName.set(key, tool);
       }
     }
 
@@ -69,6 +73,7 @@ export class AgentPluginRegistry {
       plugins: activePlugins,
       tools,
       toolTierByName,
+      toolMetaByName,
       ...(systemPrompt ? { systemPrompt } : {}),
     };
   }
@@ -82,4 +87,14 @@ export function resolveToolTierFromMap(
   if (exact) return exact;
   const normalized = normalizePluginToolName(rawToolName);
   return tierMap.get(normalized);
+}
+
+export function resolveToolMetaFromMap(
+  rawToolName: string,
+  metaMap: ReadonlyMap<string, RegisteredPluginTool>,
+): RegisteredPluginTool | undefined {
+  const exact = metaMap.get(rawToolName.trim().toLowerCase());
+  if (exact) return exact;
+  const normalized = normalizePluginToolName(rawToolName);
+  return metaMap.get(normalized);
 }

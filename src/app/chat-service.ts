@@ -6,6 +6,7 @@ import type {
   MainReadonlyGuard,
 } from '../adapters/harnix/bridge.js';
 import { isReadOnlyTaskRunForStore } from '../adapters/ipc/ipc-scope-policy.js';
+import type { McpClientManager } from '../adapters/mcp/mcp-client-manager.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   applyAcpTurnOutputModeDirective,
@@ -43,15 +44,18 @@ import {
   type WorkSessionPhaseGate,
 } from '../domain/types.js';
 import {
+  resolveToolMetaFromMap,
   resolveToolTierFromMap,
   type AgentPluginRegistry,
 } from '../plugins/registry.js';
 import type { AgentMode, OrcProcessControlPort } from '../plugins/types.js';
 import type { ActiveTurnHookRegistry, ActiveTurnHooks } from './active-turn-hooks.js';
 import type { AgentService } from './agent-service.js';
+import type { CapabilityService } from './capability-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
+import type { LifecycleHookService } from './lifecycle-hook-service.js';
 import { sanitizeRunEventPayload } from './run-event-sanitizer.js';
 import type { RoleService } from './role-service.js';
 import type { WorkspaceService } from './workspace-service.js';
@@ -81,6 +85,7 @@ export interface SendMessageOptions {
   readonly sessionCode?: string;
   readonly taskKey?: string;
   readonly leaseToken?: string;
+  readonly activeMcpProfiles?: readonly string[];
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly turnHooks?: ActiveTurnHooks;
@@ -182,8 +187,24 @@ export class ChatService {
     private turnDangerGrants?: TurnDangerGrantStore,
   ) {}
 
+  private mcpClients: McpClientManager | undefined;
+  private lifecycleHooks: LifecycleHookService | undefined;
+  private capabilities: CapabilityService | undefined;
+
   setTurnDangerGrants(grants?: TurnDangerGrantStore): void {
     this.turnDangerGrants = grants;
+  }
+
+  setMcpClients(manager?: McpClientManager): void {
+    this.mcpClients = manager;
+  }
+
+  setLifecycleHooks(hooks?: LifecycleHookService): void {
+    this.lifecycleHooks = hooks;
+  }
+
+  setCapabilities(capabilities?: CapabilityService): void {
+    this.capabilities = capabilities;
   }
 
   createMainSession(options?: {
@@ -445,16 +466,20 @@ export class ChatService {
     let readonlyAllowedRoots: readonly string[] = [];
     let modelInput = options.input;
     let activatedSkills: readonly string[] = [];
+    let skillActiveMcpProfiles: readonly string[] = [];
     const preWarnings: string[] = [];
 
     if (this.workspace) {
       const runtimeCtx = await this.workspace.buildRuntimeContext(effectiveCwd, {
         harnessKind: resolved.binding.harnessKind,
         ...(resolved.binding.acpAgentId ? { acpAgentId: resolved.binding.acpAgentId } : {}),
+        domainSlug: domain.slug,
+        agentMode: effectiveAgentMode,
         injectWorkspaceContext,
       });
       workspaceSystemPrompt = runtimeCtx.systemPrompt;
       readonlyAllowedRoots = runtimeCtx.readonlyAllowedRoots;
+      preWarnings.push(...runtimeCtx.warnings);
 
       const skillRes = await this.workspace.resolveSkillReferences(
         effectiveCwd,
@@ -464,6 +489,12 @@ export class ChatService {
       modelInput = skillRes.augmentedInput;
       activatedSkills = skillRes.references.map((r) => r.skill.name);
       preWarnings.push(...skillRes.warnings);
+
+      skillActiveMcpProfiles = this.workspace.resolveActivatedSkillMcpProfiles(activatedSkills, {
+        domainSlug: domain.slug,
+        agentMode: effectiveAgentMode,
+        eagerSkillNames: runtimeCtx.eagerSkills.map((s) => s.name),
+      });
     }
 
     if (!options.skipUserMessagePersist) {
@@ -492,8 +523,17 @@ export class ChatService {
       : (options.outputMode ?? this.resolveDefaultOutputMode());
     const resolvedSessionCode = options.sessionCode ?? workSession?.code;
 
+    const effectiveActiveMcpProfiles = [
+      ...new Set([
+        ...(options.turnHooks?.activeMcpProfiles ?? []),
+        ...(options.activeMcpProfiles ?? []),
+        ...skillActiveMcpProfiles,
+      ]),
+    ];
+
     const combinedTurnHooks: ActiveTurnHooks = {
       ...(options.turnHooks ?? {}),
+      activeMcpProfiles: effectiveActiveMcpProfiles,
       ...(options.mainReadonlyGuard ? { mainReadonlyGuard: options.mainReadonlyGuard } : {}),
       ...(resolvedWorkSessionId
         ? {
@@ -511,6 +551,42 @@ export class ChatService {
 
     const unregisterTurnHooks = this.turnHookRegistry?.register(session.id, combinedTurnHooks);
 
+    const capabilityPrewarmProfiles = this.capabilities
+      ? this.capabilities.getPrewarmMcpProfileIdsForDomain(
+          domain.slug,
+          this.workspace?.getSkillPoliciesConfig(),
+          effectiveActiveMcpProfiles,
+          effectiveAgentMode,
+        )
+      : [];
+    const prewarmProfileIds = [
+      ...new Set([...effectiveActiveMcpProfiles, ...capabilityPrewarmProfiles]),
+    ];
+
+    if (!options.disablePlugins && this.mcpClients) {
+      await this.mcpClients.prewarmForSession({
+        domainSlug: domain.slug,
+        ...(prewarmProfileIds.length > 0 ? { activeProfileIds: prewarmProfileIds } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    }
+
+    const wrappedOnAskPermission: InteractivePermissionPrompt | undefined = options.onAskPermission
+      ? (permReq, inferredKind) => {
+          this.lifecycleHooks?.notifyPermissionWaiting({
+            requestId: permReq.requestId,
+            toolName: permReq.toolName,
+            inferredKind,
+            ...(permReq.title ? { title: permReq.title } : {}),
+            domainSlug: domain.slug,
+            sessionId: session.id,
+            ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
+            ...(resolvedSessionCode ? { sessionCode: resolvedSessionCode } : {}),
+          });
+          return options.onAskPermission!(permReq, inferredKind);
+        }
+      : undefined;
+
     const pluginBundle =
       !options.disablePlugins && this.plugins
         ? this.plugins.resolve({
@@ -525,9 +601,12 @@ export class ChatService {
             cwd: effectiveCwd,
             permissionMode: effectivePermissionMode,
             outputMode: effectiveOutputMode,
+            ...(effectiveActiveMcpProfiles.length > 0
+              ? { activeMcpProfiles: effectiveActiveMcpProfiles }
+              : {}),
             ...(options.mainReadonlyGuard ? { mainReadonlyGuard: options.mainReadonlyGuard } : {}),
             ...(options.processControl ? { processControl: options.processControl } : {}),
-            ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+            ...(wrappedOnAskPermission ? { onAskPermission: wrappedOnAskPermission } : {}),
             ...(combinedTurnHooks.getActiveWorkSessionId
               ? { getActiveWorkSessionId: combinedTurnHooks.getActiveWorkSessionId }
               : {}),
@@ -715,6 +794,18 @@ export class ChatService {
               extraTools: pluginBundle.tools,
               toolTierResolver: (toolName: string) =>
                 resolveToolTierFromMap(toolName, pluginBundle.toolTierByName),
+              toolMetaResolver: (toolName: string) => {
+                const tool = resolveToolMetaFromMap(toolName, pluginBundle.toolMetaByName);
+                if (!tool) return undefined;
+                return {
+                  tier: tool.tier,
+                  ...(tool.externalServerId ? { externalServerId: tool.externalServerId } : {}),
+                  ...(tool.approvalKind ? { approvalKind: tool.approvalKind } : {}),
+                  ...(tool.destructive || tool.annotations?.destructiveHint === true
+                    ? { destructive: true }
+                    : {}),
+                };
+              },
               ...(effectiveAgentMode === 'work_session' && resolvedWorkSessionId
                 ? {
                     isReadOnlyPluginInvocation: (
@@ -855,7 +946,7 @@ export class ChatService {
             await options.onEvent(event);
           }
         },
-        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+        ...(wrappedOnAskPermission ? { onAskPermission: wrappedOnAskPermission } : {}),
       });
 
       if (!this.store.getSession(session.id)) {

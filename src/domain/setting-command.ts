@@ -119,6 +119,24 @@ const SETTING_SUBCOMMAND_ENTRIES = [
     description: 'Manage external/local knowledge bases & auto-retrieval',
   },
   {
+    id: 'mcp',
+    group: 'Workflows',
+    argumentHint: '[list|probe|tools|profile]',
+    description: 'Inspect or configure external MCP proxy servers & tool profiles',
+  },
+  {
+    id: 'hook',
+    group: 'Workflows',
+    argumentHint: '[list|enable|disable|test]',
+    description: 'Inspect or manage declarative lifecycle hooks (Webhook & Exec)',
+  },
+  {
+    id: 'skill',
+    group: 'Workflows',
+    argumentHint: '[policy list|set|remove]',
+    description: 'Configure progressive skill activation policies & MCP profile bindings',
+  },
+  {
     id: 'review',
     group: 'Workflows',
     argumentHint: '[show|engine <builtin|acp|clear>|save <on|off>|reset]',
@@ -249,6 +267,9 @@ export function resolveSettingCommand(rawRest: string): ParsedSettingCommand {
   if (
     head === 'decision' ||
     head === 'kb' ||
+    head === 'mcp' ||
+    head === 'hook' ||
+    head === 'skill' ||
     head === 'output' ||
     head === 'lang' ||
     head === 'context'

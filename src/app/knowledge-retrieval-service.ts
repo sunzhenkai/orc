@@ -8,9 +8,11 @@ import {
   type KnowledgeRetrievalHit,
   type KnowledgeRetrievalQuerySource,
   type KnowledgeSearchHit,
+  type KnowledgeSourceObservation,
   type WorkSession,
   type WorkSessionKnowledgeRetrievalSnapshot,
 } from '../domain/types.js';
+import type { KnowledgeBindingSummary } from './capability-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { KnowledgeService } from './knowledge-service.js';
 
@@ -21,6 +23,7 @@ const KB_SNIPPET_MAX_CHARS = 260;
 
 export interface KnowledgeRetrievalServiceOptions {
   readonly getConfig?: () => Partial<KnowledgeRetrievalConfig> | undefined;
+  readonly getKnowledgeBindingSummary?: (domainSlug: string) => KnowledgeBindingSummary | undefined;
 }
 
 export interface RetrieveForWorkSessionOptions {
@@ -174,6 +177,7 @@ export class KnowledgeRetrievalService {
   private async runExternalKbSearch(options: {
     readonly queries: readonly string[];
     readonly domainSlug?: string;
+    readonly bindingSummary?: KnowledgeBindingSummary;
     readonly cwd: string;
     readonly maxKbHits: number;
     readonly timeoutMs: number;
@@ -182,25 +186,98 @@ export class KnowledgeRetrievalService {
     readonly hits: readonly KnowledgeRetrievalHit[];
     readonly warnings: readonly string[];
     readonly sourcesQueried: readonly string[];
+    readonly observations: readonly KnowledgeSourceObservation[];
   }> {
     const warnings: string[] = [];
     const sourcesQueried: string[] = [];
+    const observations: KnowledgeSourceObservation[] = [];
 
     if (options.maxKbHits <= 0 || options.queries.length === 0) {
-      return { hits: [], warnings, sourcesQueried };
+      return { hits: [], warnings, sourcesQueried, observations };
     }
     if (options.signal?.aborted) {
-      return { hits: [], warnings: ['知识检索已取消'], sourcesQueried };
+      return { hits: [], warnings: ['知识检索已取消'], sourcesQueried, observations };
     }
 
-    const sources = this.knowledge.listSources(
+    // Respect restricted domain knowledge binding (ADR 0024 Stage 2)
+    if (options.bindingSummary) {
+      const binding = options.bindingSummary.binding;
+      if (binding.enabled === false) {
+        observations.push({
+          sourceId: binding.sourceId,
+          status: 'disabled',
+          detail: 'Knowledge capability binding is disabled for this domain.',
+        });
+        return { hits: [], warnings, sourcesQueried, observations };
+      }
+      if (binding.readSpaces.length === 0) {
+        observations.push({
+          sourceId: binding.sourceId,
+          status: 'skipped',
+          detail: 'Knowledge capability binding has no readable spaces.',
+        });
+        return { hits: [], warnings, sourcesQueried, observations };
+      }
+    }
+
+    // Observe disabled or unregistered sources before issuing queries
+    const allRegistered = this.knowledge.listSources({ includeDisabled: true });
+    const enabledForDomain = this.knowledge.listSources(
       options.domainSlug ? { domainSlug: options.domainSlug } : undefined,
     );
-    if (sources.length === 0) {
-      return { hits: [], warnings, sourcesQueried };
+    const enabledIds = new Set(enabledForDomain.map((s) => s.id));
+    for (const src of allRegistered) {
+      if (enabledIds.has(src.id)) continue;
+      if (options.bindingSummary && src.id.toLowerCase() !== options.bindingSummary.binding.sourceId.toLowerCase()) {
+        observations.push({
+          sourceId: src.id,
+          status: 'skipped',
+          detail: 'Excluded by domain knowledge capability binding.',
+        });
+      } else if (!src.enabled) {
+        observations.push({
+          sourceId: src.id,
+          status: 'disabled',
+          detail: 'Knowledge source is disabled.',
+        });
+      } else {
+        observations.push({
+          sourceId: src.id,
+          status: 'skipped',
+          detail: 'Knowledge source is outside this domain scope.',
+        });
+      }
     }
 
-    for (const src of sources) {
+    const runnableSources = enabledForDomain.filter((src) => {
+      if (!this.knowledge.hasAdapter(src.kind)) {
+        observations.push({
+          sourceId: src.id,
+          status: 'unavailable',
+          detail: `No adapter registered for kind '${src.kind}'.`,
+        });
+        return false;
+      }
+      return true;
+    });
+
+    if (runnableSources.length === 0) {
+      if (
+        options.bindingSummary &&
+        !observations.some(
+          (o) => o.sourceId.toLowerCase() === options.bindingSummary!.binding.sourceId.toLowerCase(),
+        )
+      ) {
+        observations.push({
+          sourceId: options.bindingSummary.binding.sourceId,
+          status: 'unavailable',
+          detail: `Bound knowledge source '${options.bindingSummary.binding.sourceId}' is not configured or disabled.`,
+        });
+      }
+      return { hits: [], warnings, sourcesQueried, observations };
+    }
+
+    for (const src of runnableSources) {
       sourcesQueried.push(src.id);
     }
 
@@ -208,8 +285,28 @@ export class KnowledgeRetrievalService {
     const seenErrors = new Set<string>();
     const perQueryLimit = Math.max(options.maxKbHits, 5);
 
+    interface SourceTracker {
+      succeeded: boolean;
+      failed: boolean;
+      completedCount: number;
+      expectedCount: number;
+      hitCount: number;
+      errorDetail?: string;
+    }
+    const trackerBySource = new Map<string, SourceTracker>();
+    for (const src of runnableSources) {
+      trackerBySource.set(src.id, {
+        succeeded: false,
+        failed: false,
+        completedCount: 0,
+        expectedCount: options.queries.length,
+        hitCount: 0,
+      });
+    }
+
     const tasks: Promise<void>[] = [];
-    for (const src of sources) {
+    for (const src of runnableSources) {
+      const tracker = trackerBySource.get(src.id)!;
       for (const query of options.queries) {
         const task = this.knowledge
           .search({
@@ -222,6 +319,9 @@ export class KnowledgeRetrievalService {
             },
           })
           .then((res) => {
+            tracker.completedCount += 1;
+            tracker.succeeded = true;
+            tracker.hitCount += res.hits.length;
             for (const resp of res.responses) {
               if (resp.degradedReason) {
                 const msg = `知识源 '${resp.sourceId}' 降级：${clipInline(resp.degradedReason, 80)}`;
@@ -236,8 +336,11 @@ export class KnowledgeRetrievalService {
             });
           })
           .catch((err) => {
+            tracker.completedCount += 1;
+            tracker.failed = true;
             const detail = err instanceof Error ? err.message : String(err);
-            const msg = `知识源 '${src.id}' 检索失败：${clipInline(detail, 100)}`;
+            tracker.errorDetail = clipInline(detail, 100);
+            const msg = `知识源 '${src.id}' 检索失败：${tracker.errorDetail}`;
             if (!seenErrors.has(msg)) {
               seenErrors.add(msg);
               warnings.push(msg);
@@ -289,11 +392,75 @@ export class KnowledgeRetrievalService {
       warnings.push(`外部知识库检索超时（>${options.timeoutMs}ms），已跳过未完成源`);
     }
 
+    for (const src of runnableSources) {
+      const tracker = trackerBySource.get(src.id)!;
+      const spaces =
+        options.bindingSummary &&
+        src.id.toLowerCase() === options.bindingSummary.binding.sourceId.toLowerCase()
+          ? options.bindingSummary.binding.readSpaces
+          : undefined;
+
+      if (!tracker.succeeded && (tracker.failed || timedOut || aborted)) {
+        observations.push({
+          sourceId: src.id,
+          status: 'unavailable',
+          ...(spaces && spaces.length > 0 ? { spaces } : {}),
+          ...(tracker.errorDetail
+            ? { detail: tracker.errorDetail }
+            : timedOut
+              ? { detail: `Timed out after ${options.timeoutMs}ms` }
+              : { detail: 'Aborted' }),
+        });
+      } else if (tracker.hitCount === 0) {
+        observations.push({
+          sourceId: src.id,
+          status: 'empty',
+          ...(spaces && spaces.length > 0 ? { spaces } : {}),
+          hitCount: 0,
+        });
+      } else {
+        observations.push({
+          sourceId: src.id,
+          status: 'queried',
+          ...(spaces && spaces.length > 0 ? { spaces } : {}),
+          hitCount: tracker.hitCount,
+        });
+      }
+    }
+
     return {
       hits: mergeAndRankKbHits(collected, options.maxKbHits),
       warnings,
       sourcesQueried,
+      observations,
     };
+  }
+
+  private canReuseCachedSnapshot(
+    cached: WorkSessionKnowledgeRetrievalSnapshot,
+    expected: {
+      readonly domainSlug?: string;
+      readonly sessionDomainSlug?: string;
+      readonly bindingVersion?: string;
+    },
+  ): boolean {
+    const requestedDomain = expected.domainSlug?.trim().toLowerCase();
+    const cachedDomain = cached.domainSlug?.trim().toLowerCase();
+    const sessionDomain = expected.sessionDomainSlug?.trim().toLowerCase();
+
+    // Prevent cross-domain cache reuse under any circumstance (ADR 0024 Stage 2).
+    if (requestedDomain) {
+      if (cachedDomain && cachedDomain !== requestedDomain) {
+        return false;
+      }
+      if (!cachedDomain && sessionDomain && sessionDomain !== requestedDomain) {
+        return false;
+      }
+    }
+    if ((cached.bindingVersion ?? undefined) !== (expected.bindingVersion ?? undefined)) {
+      return false;
+    }
+    return true;
   }
 
   async retrieveForWorkSession(
@@ -301,14 +468,27 @@ export class KnowledgeRetrievalService {
     options: RetrieveForWorkSessionOptions,
   ): Promise<WorkSessionKnowledgeRetrievalSnapshot | undefined> {
     try {
-      // 1. Idempotency: return persisted snapshot without re-running
+      const sessionDomainSlug = this.store.getDomainById(session.domainId)?.slug;
+      const effectiveDomainSlug = (options.domainSlug?.trim() || sessionDomainSlug)?.toLowerCase();
+      const bindingSummary =
+        effectiveDomainSlug && this.options.getKnowledgeBindingSummary
+          ? this.options.getKnowledgeBindingSummary(effectiveDomainSlug)
+          : undefined;
+      const currentBindingVersion = bindingSummary?.bindingVersion;
+
+      // 1. Idempotency with strict cross-domain & binding-version cache isolation
       if (!options.force) {
-        if (session.knowledgeRetrieval) {
-          return session.knowledgeRetrieval;
-        }
-        const storedSession = this.store.getWorkSessionById(session.id);
-        if (storedSession?.knowledgeRetrieval) {
-          return storedSession.knowledgeRetrieval;
+        const cached =
+          session.knowledgeRetrieval ?? this.store.getWorkSessionById(session.id)?.knowledgeRetrieval;
+        if (
+          cached &&
+          this.canReuseCachedSnapshot(cached, {
+            ...(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : {}),
+            ...(sessionDomainSlug ? { sessionDomainSlug } : {}),
+            ...(currentBindingVersion ? { bindingVersion: currentBindingVersion } : {}),
+          })
+        ) {
+          return cached;
         }
       }
 
@@ -323,6 +503,7 @@ export class KnowledgeRetrievalService {
       const startedAt = Date.now();
       const warnings: string[] = [];
       const sourcesQueried: string[] = [];
+      const sourceObservations: KnowledgeSourceObservation[] = [];
 
       // 2. Determine search queries (heuristic zero-latency default; optional Decision LLM)
       const heuristic = extractHeuristicRetrievalQueries({
@@ -342,7 +523,7 @@ export class KnowledgeRetrievalService {
           const decCfg = this.decisions.getConfig();
           if (decCfg.enabled && decCfg.scenarios.knowledge_query) {
             const availableSources = this.knowledge
-              .listSources(options.domainSlug ? { domainSlug: options.domainSlug } : undefined)
+              .listSources(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : undefined)
               .map((s) => s.id);
             const decisionBudgetMs = Math.min(
               Math.max(800, Math.floor(config.timeoutMs * 0.45)),
@@ -353,12 +534,12 @@ export class KnowledgeRetrievalService {
                 title: session.title,
                 goal: session.goal,
                 ...(options.input !== undefined ? { input: options.input } : {}),
-                ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+                ...(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : {}),
                 ...(availableSources.length > 0 ? { availableSources } : {}),
               },
               {
                 domainId: session.domainId,
-                ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+                ...(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : {}),
                 workSessionId: session.id,
                 cwd: options.cwd,
                 timeoutMsOverride: decisionBudgetMs,
@@ -384,9 +565,25 @@ export class KnowledgeRetrievalService {
       }
 
       if (querySource === 'skipped' || queries.length === 0) {
+        sourceObservations.push({
+          sourceId: 'session_wrapups',
+          status: 'skipped',
+          ...(skipReason ? { detail: skipReason } : {}),
+        });
+        for (const src of this.knowledge.listSources(
+          effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : undefined,
+        )) {
+          sourceObservations.push({
+            sourceId: src.id,
+            status: 'skipped',
+            ...(skipReason ? { detail: skipReason } : {}),
+          });
+        }
         const snapshot: WorkSessionKnowledgeRetrievalSnapshot = {
           version: 1,
           retrievedAt: new Date().toISOString(),
+          ...(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : {}),
+          ...(currentBindingVersion ? { bindingVersion: currentBindingVersion } : {}),
           queries: [],
           querySource: 'skipped',
           ...(skipReason ? { skipReason } : {}),
@@ -395,6 +592,7 @@ export class KnowledgeRetrievalService {
           kbHits: [],
           warnings,
           sourcesQueried,
+          sourceObservations,
         };
         if (options.signal?.aborted) {
           return undefined;
@@ -415,10 +613,26 @@ export class KnowledgeRetrievalService {
             maxHits: config.maxWrapupHits,
             excludeWorkSessionId: session.id,
           });
+          sourceObservations.push({
+            sourceId: 'session_wrapups',
+            status: wrapupHits.length > 0 ? 'queried' : 'empty',
+            hitCount: wrapupHits.length,
+          });
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           warnings.push(`历史经验检索失败：${clipInline(detail, 80)}`);
+          sourceObservations.push({
+            sourceId: 'session_wrapups',
+            status: 'unavailable',
+            detail: clipInline(detail, 80),
+          });
         }
+      } else {
+        sourceObservations.push({
+          sourceId: 'session_wrapups',
+          status: 'skipped',
+          detail: 'maxWrapupHits=0',
+        });
       }
 
       // 4. External KB parallel search (skipped for $quick unless includeQuickExternalKb=true)
@@ -432,7 +646,8 @@ export class KnowledgeRetrievalService {
         const remainingTimeoutMs = Math.max(250, config.timeoutMs - elapsedMs);
         const kbResult = await this.runExternalKbSearch({
           queries,
-          ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+          ...(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : {}),
+          ...(bindingSummary ? { bindingSummary } : {}),
           cwd: options.cwd,
           maxKbHits: config.maxKbHits,
           timeoutMs: remainingTimeoutMs,
@@ -441,11 +656,25 @@ export class KnowledgeRetrievalService {
         kbHits = kbResult.hits;
         warnings.push(...kbResult.warnings);
         sourcesQueried.push(...kbResult.sourcesQueried);
+        sourceObservations.push(...kbResult.observations);
+      } else {
+        const skipDetail = isQuickPreset ? 'quick_preset' : 'maxKbHits=0';
+        for (const src of this.knowledge.listSources(
+          effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : undefined,
+        )) {
+          sourceObservations.push({
+            sourceId: src.id,
+            status: 'skipped',
+            detail: skipDetail,
+          });
+        }
       }
 
       const snapshot: WorkSessionKnowledgeRetrievalSnapshot = {
         version: 1,
         retrievedAt: new Date().toISOString(),
+        ...(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : {}),
+        ...(currentBindingVersion ? { bindingVersion: currentBindingVersion } : {}),
         queries,
         querySource,
         durationMs: Math.max(0, Date.now() - startedAt),
@@ -453,6 +682,7 @@ export class KnowledgeRetrievalService {
         kbHits,
         warnings,
         sourcesQueried,
+        sourceObservations,
       };
       if (options.signal?.aborted) {
         return undefined;
@@ -467,6 +697,7 @@ export class KnowledgeRetrievalService {
       const fallbackSnapshot: WorkSessionKnowledgeRetrievalSnapshot = {
         version: 1,
         retrievedAt: new Date().toISOString(),
+        ...(options.domainSlug ? { domainSlug: options.domainSlug.trim().toLowerCase() } : {}),
         queries: [],
         querySource: 'skipped',
         skipReason: 'retrieval_error',

@@ -12,6 +12,8 @@ import type {
   KnowledgeDocRef,
   KnowledgeDocument,
   KnowledgeHealthResult,
+  KnowledgeJobState,
+  KnowledgeJobStatusResult,
   KnowledgeSearchHit,
   KnowledgeSearchQuery,
   KnowledgeSearchResponse,
@@ -499,7 +501,14 @@ export class LlmWikiKnowledgeAdapter implements KnowledgeAdapter {
           : typeof rec['id'] === 'string'
             ? rec['id']
             : '';
-      const sp = typeof rec['space_id'] === 'string' ? rec['space_id'] : spaceHeader;
+      const sp =
+        (typeof rec['space_id'] === 'string' && rec['space_id'].trim()
+          ? rec['space_id'].trim()
+          : undefined) ??
+        (typeof rec['space'] === 'string' && rec['space'].trim()
+          ? rec['space'].trim()
+          : undefined) ??
+        spaceHeader;
       const url = buildWebUrl(base, docId || undefined, sp);
       hits.push({
         sourceId: source.id,
@@ -607,14 +616,32 @@ export class LlmWikiKnowledgeAdapter implements KnowledgeAdapter {
     const tags = Array.isArray(data['tags'])
       ? data['tags'].filter((t): t is string => typeof t === 'string')
       : undefined;
-    const webUrl = buildWebUrl(base, docId || undefined, space);
+    const nestedDoc =
+      data['document'] && typeof data['document'] === 'object' && !Array.isArray(data['document'])
+        ? (data['document'] as Record<string, unknown>)
+        : undefined;
+    const responseSpace =
+      (typeof data['space_id'] === 'string' && data['space_id'].trim()
+        ? data['space_id'].trim()
+        : undefined) ??
+      (typeof data['space'] === 'string' && data['space'].trim()
+        ? data['space'].trim()
+        : undefined) ??
+      (typeof nestedDoc?.['space_id'] === 'string' && nestedDoc['space_id'].trim()
+        ? nestedDoc['space_id'].trim()
+        : undefined) ??
+      (typeof nestedDoc?.['space'] === 'string' && nestedDoc['space'].trim()
+        ? nestedDoc['space'].trim()
+        : undefined);
+    const effectiveSpace = responseSpace ?? space;
+    const webUrl = buildWebUrl(base, docId || undefined, effectiveSpace);
 
     return {
       sourceId: source.id,
       docId,
       title: typeof data['title'] === 'string' && data['title'].trim() ? data['title'].trim() : '(untitled)',
       path: computeRelPath(data) || ref.path?.trim() || '',
-      ...(space ? { space } : {}),
+      ...(effectiveSpace ? { space: effectiveSpace } : {}),
       ...(typeof data['version'] === 'number' ? { version: data['version'] } : {}),
       ...(tags && tags.length > 0 ? { tags } : {}),
       ...(content !== undefined && !ref.metaOnly ? { content } : {}),
@@ -870,6 +897,81 @@ export class LlmWikiKnowledgeAdapter implements KnowledgeAdapter {
       ...(docId ? { docId } : {}),
       ...(doc ? { path: computeRelPath(doc) } : {}),
       ...(webUrl ? { url: webUrl } : {}),
+    };
+  }
+
+  async getJobStatus(
+    source: KnowledgeSourceConfig,
+    jobId: string,
+    ctx: KnowledgeAdapterRuntimeContext,
+  ): Promise<KnowledgeJobStatusResult> {
+    const base = requireBaseUrl(source);
+    const apiKey = await ctx.resolveSecret(source);
+    const ca = resolveCaBundle(source);
+    const res = await requestJson({
+      method: 'GET',
+      url: `${base}/api/v1/ingest/jobs/${encodeURIComponent(jobId)}`,
+      ...(apiKey ? { apiKey } : {}),
+      ...(ca ? { ca } : {}),
+      timeoutMs: 10_000,
+    });
+    if (res.status !== 200) {
+      return {
+        ok: false,
+        sourceId: source.id,
+        jobId,
+        state: 'unknown',
+        detail: `GET /api/v1/ingest/jobs/${jobId} returned HTTP ${res.status}`,
+      };
+    }
+
+    const job =
+      res.data['job'] && typeof res.data['job'] === 'object'
+        ? (res.data['job'] as Record<string, unknown>)
+        : res.data;
+    const doc =
+      res.data['document'] && typeof res.data['document'] === 'object'
+        ? (res.data['document'] as Record<string, unknown>)
+        : undefined;
+    const rawStatus = typeof job['status'] === 'string' ? job['status'].trim().toLowerCase() : '';
+    let state: KnowledgeJobState = 'unknown';
+    if (rawStatus === 'completed' || rawStatus === 'done' || rawStatus === 'succeeded') {
+      state = 'completed';
+    } else if (rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'cancelled') {
+      state = 'failed';
+    } else if (rawStatus === 'running' || rawStatus === 'processing') {
+      state = 'running';
+    } else if (rawStatus === 'queued' || rawStatus === 'pending') {
+      state = 'pending';
+    }
+
+    const docId =
+      typeof doc?.['id'] === 'string'
+        ? doc['id']
+        : typeof job['document_id'] === 'string'
+          ? job['document_id']
+          : undefined;
+    const relPath = doc ? computeRelPath(doc) : undefined;
+    const version =
+      typeof doc?.['version'] === 'number' && Number.isFinite(doc['version'])
+        ? doc['version']
+        : undefined;
+    const detail =
+      typeof job['error'] === 'string' && job['error'].trim()
+        ? job['error'].trim()
+        : typeof job['message'] === 'string' && job['message'].trim()
+          ? job['message'].trim()
+          : undefined;
+
+    return {
+      ok: state !== 'failed' && state !== 'unknown',
+      sourceId: source.id,
+      jobId,
+      state,
+      ...(docId ? { docId } : {}),
+      ...(relPath ? { path: relPath } : {}),
+      ...(version !== undefined ? { version } : {}),
+      ...(detail ? { detail } : {}),
     };
   }
 }

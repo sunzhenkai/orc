@@ -40,6 +40,11 @@ export interface OrcIpcServerOptions {
   readonly registry: AgentPluginRegistry;
   readonly getContext: (scope?: IpcContextScope) => AgentPluginContext;
   readonly onAskPermission?: (scope?: IpcContextScope) => InteractivePermissionPrompt | undefined;
+  readonly onPermissionWaiting?: (
+    request: PermissionRequest,
+    inferredKind: string,
+    scope?: IpcContextScope,
+  ) => void;
   readonly isWorkspaceReadOnly?: (scope?: IpcContextScope) => boolean;
   readonly isReadOnlyPluginInvocation?: (
     toolName: string,
@@ -285,13 +290,24 @@ export class OrcIpcServer {
   ): Promise<{ allowed: boolean; reason?: string }> {
     const workSessionId = scope?.workSessionId ?? ctx.workSessionId;
     const sessionId = scope?.sessionId ?? ctx.sessionId;
-    const ask = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
+    const rawAsk = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
+    const ask: InteractivePermissionPrompt | undefined = rawAsk
+      ? (permReq, inferredKind) => {
+          this.options.onPermissionWaiting?.(permReq, inferredKind, scope);
+          return rawAsk(permReq, inferredKind);
+        }
+      : undefined;
     const dangerGuardEnabled = this.options.getDangerGuard ? this.options.getDangerGuard() : true;
 
     const decision = await evaluateIpcPluginPermission(
       {
         toolName: tool.name,
         toolTier: tool.tier,
+        ...(tool.externalServerId ? { externalServerId: tool.externalServerId } : {}),
+        ...(tool.approvalKind ? { approvalKind: tool.approvalKind } : {}),
+        ...(tool.destructive || tool.annotations?.destructiveHint === true
+          ? { destructive: true }
+          : {}),
         args,
         permissionMode: ctx.permissionMode,
         agentMode: ctx.mode,

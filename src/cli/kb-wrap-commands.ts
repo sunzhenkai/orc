@@ -98,6 +98,7 @@ export async function executeKbSlashCommand(
       body: formatKnowledgeSourcesList(cfg.sources, {
         ...(cfg.defaultSourceId ? { defaultSourceId: cfg.defaultSourceId } : {}),
         domainSlug: options.domainSlug,
+        registeredKinds: app.knowledge.listRegisteredKinds(),
       }),
       data: app.knowledge.getSanitizedConfigSnapshot(options.domainSlug),
     };
@@ -113,6 +114,8 @@ export async function executeKbSlashCommand(
           'Usage:',
           '  $kb add <id> --kind llmwiki --url <https://wiki.example.com> [--api-key-env LLMWIKI_API_KEY | --secret-ref senv:env:<group>/<key>] [--ca-cert <pem>] [--space <id>] [--domain-space <domain>=<space>] [--domains <a,b>] [--visibility private|shared|public]',
           '  $kb add <id> --kind local-markdown --dir <./docs/wiki> [--domains <a,b>] [--visibility private|shared|public]',
+          '  $kb add <id> --kind http-kb --url <https://kb.example.com/api> [--config-json <json>] [--ca-cert <pem>] [--api-key-env <VAR> | --secret-ref <ref>]',
+          '  $kb add <id> --kind mcp-kb --server-id <mcpServerId> [--config-json <json>]',
         ].join('\n'),
       };
     }
@@ -131,6 +134,8 @@ export async function executeKbSlashCommand(
     let domains: string[] | undefined;
     let visibilityRaw: string | undefined;
     let writeModeRaw: string | undefined;
+    let serverId: string | undefined;
+    let configJsonRaw: string | undefined;
     let readonlyFlag = false;
 
     for (let i = 2; i < tokens.length; i += 1) {
@@ -193,6 +198,12 @@ export async function executeKbSlashCommand(
         case '--write-mode':
           writeModeRaw = next();
           break;
+        case '--server-id':
+          serverId = next();
+          break;
+        case '--config-json':
+          configJsonRaw = next();
+          break;
         case '--readonly':
           readonlyFlag = true;
           break;
@@ -201,8 +212,30 @@ export async function executeKbSlashCommand(
       }
     }
 
+    let parsedConfig: Record<string, unknown> | undefined;
+    if (configJsonRaw !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(configJsonRaw);
+      } catch (err) {
+        throw new Error(
+          `Invalid JSON for '--config-json': ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error("'--config-json' must be a JSON object.");
+      }
+      parsedConfig = { ...(parsed as Record<string, unknown>) };
+    }
+    if (serverId?.trim()) {
+      parsedConfig = {
+        ...(parsedConfig ?? {}),
+        serverId: serverId.trim(),
+      };
+    }
+
     if (!kindRaw) {
-      kindRaw = rootDir ? 'local-markdown' : 'llmwiki';
+      kindRaw = serverId ? 'mcp-kb' : rootDir ? 'local-markdown' : 'llmwiki';
     }
     const kind = parseKnowledgeProviderKindStrict(kindRaw);
     const created = app.knowledge.addSource({
@@ -221,14 +254,21 @@ export async function executeKbSlashCommand(
       ...(domains && domains.length > 0 ? { domains } : {}),
       ...(visibilityRaw ? { visibility: parseKnowledgeVisibilityStrict(visibilityRaw) } : {}),
       ...(writeModeRaw ? { defaultWriteMode: parseKnowledgeWriteModeStrict(writeModeRaw) } : {}),
+      ...(parsedConfig ? { config: parsedConfig } : {}),
       ...(readonlyFlag ? { readonly: true } : {}),
     });
 
+    const target =
+      created.baseUrl ??
+      created.rootDir ??
+      (created.config && typeof created.config['serverId'] === 'string'
+        ? `mcp:${created.config['serverId']}`
+        : '-');
     return {
       ok: true,
       stateChanged: true,
       title: `Added knowledge source '${created.id}' (${created.kind})`,
-      body: `target=${created.baseUrl ?? created.rootDir ?? '-'}  visibility=${created.visibility}  auth=${formatKnowledgeKeySource(created)}`,
+      body: `target=${target}  visibility=${created.visibility}  auth=${formatKnowledgeKeySource(created)}`,
       data: created,
     };
   }
@@ -279,7 +319,7 @@ export async function executeKbSlashCommand(
     };
   }
 
-  if (sub === 'probe' || sub === 'health') {
+  if (sub === 'probe' || sub === 'health' || sub === 'check') {
     const targetId = tokens[1]?.trim();
     const results = await app.knowledge.healthCheck({
       ...(targetId ? { sourceId: targetId } : {}),
@@ -526,7 +566,7 @@ export async function executeKbSlashCommand(
   return {
     ok: false,
     title: 'Unknown $kb subcommand',
-    body: 'Usage: $kb [list | add <id> ... | remove <id> | enable <id> | disable <id> | default <id> | probe [id] | spaces [id] [--writable] | search <query> | retrieval [show|on|off|timeout <ms>|decision <on|off>|quick-kb <on|off>]]',
+    body: 'Usage: $kb [list | add <id> ... | remove <id> | enable <id> | disable <id> | default <id> | probe|check [id] | spaces [id] [--writable] | search <query> | retrieval [show|on|off|timeout <ms>|decision <on|off>|quick-kb <on|off>]]',
   };
 }
 

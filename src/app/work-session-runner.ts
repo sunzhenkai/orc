@@ -347,6 +347,7 @@ export type WorkSessionRunnerEvent =
       readonly sessionCode: string;
     }
   | { readonly kind: 'task_finished'; readonly event: SingleTaskFinishedEvent }
+  | { readonly kind: 'waiting'; readonly session: WorkSession; readonly reason?: string }
   | { readonly kind: 'cancelled'; readonly workSessionId: string; readonly sessionCode: string }
   | {
       readonly kind: 'commands_updated';
@@ -1679,10 +1680,16 @@ export class WorkSessionRunner {
         lastOutcome === 'completed' &&
         finalSession.status === 'active'
       ) {
+        const waitingReason = 'Turn completed; awaiting user review or follow-up';
         finalSession = this.workSessions.transitionWorkSession(finalSession.id, 'waiting', {
-          reason: 'Turn completed; awaiting user review or follow-up',
+          reason: waitingReason,
           actor: 'agent',
         }).session;
+        this.emit({
+          kind: 'waiting',
+          session: finalSession,
+          reason: waitingReason,
+        });
       } else if (
         lastOutcome === 'cancelled' &&
         !run.suppressedByAbort &&

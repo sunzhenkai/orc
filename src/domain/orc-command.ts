@@ -304,6 +304,38 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
     return true;
   }
   if (normalized.startsWith('$kb retrieval ')) return false;
+  if (
+    normalized === '$mcp' ||
+    normalized === '$mcp list' ||
+    normalized === '$mcp ls' ||
+    normalized === '$mcp probe' ||
+    normalized.startsWith('$mcp probe ') ||
+    normalized === '$mcp check' ||
+    normalized.startsWith('$mcp check ') ||
+    normalized === '$mcp tools' ||
+    normalized.startsWith('$mcp tools ') ||
+    normalized === '$mcp profile' ||
+    normalized === '$mcp profile list' ||
+    normalized === '$mcp profile ls'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$mcp ')) return false;
+  if (normalized === '$hook' || normalized === '$hook list' || normalized === '$hook ls') {
+    return true;
+  }
+  if (normalized.startsWith('$hook ')) return false;
+  if (
+    normalized === '$skill' ||
+    normalized === '$skill list' ||
+    normalized === '$skill ls' ||
+    normalized === '$skill policy' ||
+    normalized === '$skill policy list' ||
+    normalized === '$skill policy ls'
+  ) {
+    return true;
+  }
+  if (normalized.startsWith('$skill ')) return false;
   if (normalized === '$main' || normalized === '$main show' || normalized === '$main status') {
     return true;
   }

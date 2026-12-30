@@ -6,6 +6,7 @@ import {
   type HerdrAgentReporter,
 } from '../adapters/herdr/herdr-reporter.js';
 import { OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
+import { resolveScopedActiveMcpProfiles } from '../app/active-turn-hooks.js';
 import {
   createIpcGreyZoneDangerAssessor,
   isReadOnlyTaskRunInvocation,
@@ -40,6 +41,11 @@ import {
   parsePostCompletionCommand,
   resolveParsedPostCompletionActions,
 } from './kb-wrap-commands.js';
+import {
+  executeHookSlashCommand,
+  executeMcpSlashCommand,
+  executeSkillSlashCommand,
+} from './extension-commands.js';
 import {
   formatDomainWrapupsList,
   formatSessionWrapupDetail,
@@ -175,8 +181,10 @@ export interface ReplOptions {
 export function createTerminalPermissionPrompt(
   rl: readline.Interface,
   herdr?: HerdrAgentReporter,
+  onPermissionWaiting?: (request: PermissionRequest, inferredKind: string) => void,
 ): InteractivePermissionPrompt {
   return async (request: PermissionRequest, inferredKind: string) => {
+    onPermissionWaiting?.(request, inferredKind);
     const danger = assessDangerousAction(request);
     const dangerCat = danger?.category ?? parseDangerousCategoryFromKind(inferredKind);
     const isDangerous = dangerCat !== undefined;
@@ -531,11 +539,19 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 : app.store.getWorkSessionByRef(scope.sessionCode!);
               if (scopedWs) {
                 const scopedDomain = app.store.getDomainById(scopedWs.domainId) ?? domain;
+                const wsSessionId = scope.sessionId ?? scopedWs.transcriptSessionId;
+                const wsHook = app.turnHooks.get(wsSessionId) ?? hook;
+                const wsMode = scope.taskKey ? 'task_worker' : 'work_session';
+                const activeMcpProfiles = resolveScopedActiveMcpProfiles(
+                  app.getSkillPoliciesConfig(),
+                  { domainSlug: scopedDomain.slug, mode: wsMode },
+                  wsHook,
+                );
                 return {
-                  mode: scope.taskKey ? 'task_worker' : 'work_session',
+                  mode: wsMode,
                   domainId: scopedDomain.id,
                   domainSlug: scopedDomain.slug,
-                  sessionId: scope.sessionId ?? scopedWs.transcriptSessionId,
+                  sessionId: wsSessionId,
                   workSessionId: scopedWs.id,
                   sessionCode: scopedWs.code,
                   ...(scope.taskKey ? { taskKey: scope.taskKey } : {}),
@@ -548,16 +564,25 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   ),
                   outputMode,
                   processControl: buildReplProcessControl(),
-                  ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
-                  ...(hook?.onWorkSessionDispatched
-                    ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
+                  ...(activeMcpProfiles ? { activeMcpProfiles } : {}),
+                  ...(wsHook?.mainReadonlyGuard
+                    ? { mainReadonlyGuard: wsHook.mainReadonlyGuard }
+                    : {}),
+                  ...(wsHook?.onWorkSessionDispatched
+                    ? { onWorkSessionDispatched: wsHook.onWorkSessionDispatched }
                     : {}),
                   onAskPermission,
                 };
               }
             }
+            const mode = currentAgentMode();
+            const activeMcpProfiles = resolveScopedActiveMcpProfiles(
+              app.getSkillPoliciesConfig(),
+              { domainSlug: domain.slug, mode },
+              hook,
+            );
             return {
-              mode: currentAgentMode(),
+              mode,
               domainId: domain.id,
               domainSlug: domain.slug,
               sessionId: scopedSessionId,
@@ -569,6 +594,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               permissionMode,
               outputMode,
               processControl: buildReplProcessControl(),
+              ...(activeMcpProfiles ? { activeMcpProfiles } : {}),
               ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
               ...(hook?.onWorkSessionDispatched
                 ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
@@ -742,7 +768,15 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     });
   };
 
-  const onAskPermission = createTerminalPermissionPrompt(rl, herdr);
+  const onAskPermission = createTerminalPermissionPrompt(rl, herdr, (permReq, inferredKind) => {
+    app.lifecycleHooks.notifyPermissionWaiting({
+      requestId: permReq.requestId,
+      toolName: permReq.toolName,
+      inferredKind,
+      ...(permReq.title ? { title: permReq.title } : {}),
+      domainSlug: domain.slug,
+    });
+  });
 
   const waitWorkSessionHandleWithStream = async (
     handle: ReturnType<OrcApp['workSessionRunner']['dispatchTurn']>,
@@ -862,7 +896,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $think [off|minimal|low|medium|high|xhigh|max] Set or cycle reasoning effort',
         '',
         fmt.bold('Workspace & System:'),
-        '  $setting [show|main|role|preset|provider|decision|kb|permission|output|lang|context|worktree|review|wrap]  Settings overview & configuration (alias: $settings)',
+        '  $setting [show|main|role|preset|provider|decision|kb|mcp|hook|skill|permission|output|lang|context|worktree|review|wrap]  Settings overview & configuration (alias: $settings)',
         '  $orc <prompt> | init [--no-gitignore] | config  Chat directly in Main, init workspace (.tmp/.worktrees), or inspect config',
         '  $worktree [status|list|create|clean|prune|on|off]  Manage WorkSession Git worktrees & default isolation',
         '  $prompt [template] [args] | $tpl:<name>       List or expand custom prompt templates (.orc/prompts/)',
@@ -4173,6 +4207,33 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 cwd: currentCwd(),
                 rest,
               });
+              process.stdout.write(
+                `${res.ok ? fmt.green(res.title) : fmt.yellow(res.title)}\n${res.body}\n\n`,
+              );
+              continue;
+            }
+
+            case 'mcp': {
+              const res = await executeMcpSlashCommand(app, {
+                domainSlug: domain.slug,
+                rest,
+              });
+              process.stdout.write(
+                `${res.ok ? fmt.green(res.title) : fmt.yellow(res.title)}\n${res.body}\n\n`,
+              );
+              continue;
+            }
+
+            case 'hook': {
+              const res = await executeHookSlashCommand(app, { rest });
+              process.stdout.write(
+                `${res.ok ? fmt.green(res.title) : fmt.yellow(res.title)}\n${res.body}\n\n`,
+              );
+              continue;
+            }
+
+            case 'skill': {
+              const res = executeSkillSlashCommand(app, { rest });
               process.stdout.write(
                 `${res.ok ? fmt.green(res.title) : fmt.yellow(res.title)}\n${res.body}\n\n`,
               );
