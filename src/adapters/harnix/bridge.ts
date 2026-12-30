@@ -466,13 +466,15 @@ export class HarnixBridge implements AgentExecutionPort {
     return raw.map((item) => upgradeDiscoveredLocalAgent(item));
   }
 
-  private resolveCredentials(
+  private async resolveCredentials(
     provider: ProviderConfig,
     modelOverride?: string,
-  ): HarnessProviderCredentials {
-    const apiKey = this.secrets.resolveProviderApiKey({
+    signal?: AbortSignal,
+  ): Promise<HarnessProviderCredentials> {
+    const apiKey = await this.secrets.resolveProviderApiKeyAsync({
       ...(provider.apiKeyEnv ? { apiKeyEnv: provider.apiKeyEnv } : {}),
       ...(provider.secretRef ? { secretRef: provider.secretRef } : {}),
+      ...(signal ? { signal } : {}),
     });
     if (!apiKey.trim() && provider.apiKeyEnv && !provider.secretRef) {
       throw new Error(
@@ -511,7 +513,7 @@ export class HarnixBridge implements AgentExecutionPort {
           }
         : normalized;
     const providerCreds = options.provider
-      ? this.resolveCredentials(options.provider)
+      ? await this.resolveCredentials(options.provider, undefined, options.signal)
       : undefined;
     return probeHarness({
       kind: options.kind,
@@ -760,7 +762,11 @@ export class HarnixBridge implements AgentExecutionPort {
           `Provider is required for '${kind}' harness. Add one via 'orc provider add' or bind an ACP agent.`,
         );
       }
-      const providerCreds = this.resolveCredentials(request.provider, request.binding.model);
+      const providerCreds = await this.resolveCredentials(
+        request.provider,
+        request.binding.model,
+        request.signal,
+      );
       const baseTools =
         request.tools ??
         createLocalWorkspaceTools({

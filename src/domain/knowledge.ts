@@ -1,3 +1,5 @@
+import { isExternalSecretRef } from './credential-helper.js';
+
 export const KNOWLEDGE_PROVIDER_KINDS = ['llmwiki', 'local-markdown'] as const;
 export type KnowledgeProviderKind = (typeof KNOWLEDGE_PROVIDER_KINDS)[number];
 
@@ -210,7 +212,7 @@ export interface KnowledgeWriteResult {
 
 export interface KnowledgeAdapterRuntimeContext {
   readonly cwd: string;
-  readonly resolveSecret: (source: KnowledgeSourceConfig) => string;
+  readonly resolveSecret: (source: KnowledgeSourceConfig) => string | Promise<string>;
 }
 
 /**
@@ -368,7 +370,7 @@ export function formatKnowledgeKeySource(
 ): string {
   if (source.kind === 'local-markdown') return 'none';
   if (source.apiKeyEnv) return `env:${source.apiKeyEnv}`;
-  if (source.secretRef?.startsWith('senv:')) return source.secretRef;
+  if (source.secretRef && isExternalSecretRef(source.secretRef)) return source.secretRef;
   if (source.secretRef) return 'local-secret';
   return 'none';
 }

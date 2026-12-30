@@ -87,6 +87,7 @@ import {
   formatTokenUsageDetailed,
   formatWorkSessionPolicyCompact,
   formatWorkSessionUsageBreakdown,
+  isExternalSecretRef,
   isWorkSessionWorkspaceWriteGated,
   parseBindingSpec,
   parseDecisionConfidenceStrict,
@@ -955,7 +956,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               String(p.models.length),
               p.apiKeyEnv
                 ? `env:${p.apiKeyEnv}`
-                : p.secretRef?.startsWith('senv:')
+                : p.secretRef && isExternalSecretRef(p.secretRef)
                   ? p.secretRef
                   : p.secretRef
                     ? 'local-secret'
@@ -4855,6 +4856,199 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
       } else {
         process.stdout.write(`${fmt.green(rendered)}\n`);
       }
+    });
+
+  // ---- secret ----
+  const secretCmd = program
+    .command('secret')
+    .description('Manage external credential helpers and secret resolution');
+
+  const secretHelperCmd = secretCmd
+    .command('helper')
+    .description('Configure shell-free exec credential helpers (scheme -> exec)');
+
+  const parseStrictIntegerFlag = (raw: string, flagName: string): number => {
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/u.test(trimmed)) {
+      throw new Error(`Invalid value '${raw}' for ${flagName}: expected an integer.`);
+    }
+    return Number.parseInt(trimmed, 10);
+  };
+
+  secretHelperCmd
+    .command('list')
+    .description('List registered external credential helpers')
+    .option('--json', 'Output JSON')
+    .action(async (opts) => {
+      await withApp(async (app) => {
+        const helpers = app.listCredentialHelpers();
+        const senvOverridden = helpers.some((h) => h.scheme === 'senv');
+        if (opts.json) {
+          printJson({
+            helpers,
+            builtInDefaults: [
+              {
+                scheme: 'senv',
+                active: !senvOverridden,
+                status: senvOverridden ? 'overridden' : 'built-in',
+              },
+            ],
+          });
+          return;
+        }
+        if (helpers.length > 0) {
+          process.stdout.write(
+            `${renderTable(
+              ['Scheme', 'Command', 'Args', 'Timeout', 'TTL', 'Neg TTL', 'Enabled'],
+              helpers.map((h) => [
+                h.scheme,
+                h.command,
+                h.args.join(' '),
+                `${h.timeoutMs}ms`,
+                h.ttlMs === 0 ? 'off' : `${h.ttlMs}ms`,
+                h.negativeTtlMs === 0 ? 'off' : `${h.negativeTtlMs}ms`,
+                h.enabled ? 'yes' : 'no',
+              ]),
+            )}\n`,
+          );
+        } else {
+          process.stdout.write(
+            `${fmt.dim('(No custom credential helpers configured — add one via `orc secret helper add <scheme> --command <bin> -- <args...>`)')}\n`,
+          );
+        }
+        process.stdout.write(
+          `${fmt.dim(
+            senvOverridden
+              ? "Built-in default 'senv:' resolver: overridden by registered 'senv' helper."
+              : "Built-in default 'senv:' resolver: active (async, TTL 300000ms, negative cache 15000ms).",
+          )}\n`,
+        );
+      });
+    });
+
+  secretHelperCmd
+    .command('add <scheme> [passthroughArgs...]')
+    .description('Add or update an external exec credential helper for <scheme>:<payload>')
+    .requiredOption('--command <bin>', 'Executable name or path (invoked directly with shell: false)')
+    .option(
+      '--arg <value>',
+      'Repeatable argument template (supports {ref}, {scheme}, {payload}, {group}, {key})',
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option('--args-json <json>', 'JSON array of argument templates (mutually exclusive with --arg / --)')
+    .option('--timeout-ms <ms>', 'Execution timeout in milliseconds (500..30000, default 5000)')
+    .option('--ttl-ms <ms>', 'Positive cache TTL in milliseconds (0 to disable, or 1000..3600000, default 300000)')
+    .option(
+      '--negative-ttl-ms <ms>',
+      'Negative circuit-breaker TTL in milliseconds (0 to disable, or 1000..300000, default 15000)',
+    )
+    .option('--disabled', 'Register helper in disabled state (blocks fallback to local secrets.json)')
+    .option('--json', 'Output JSON')
+    .action(async (scheme: string, passthroughArgs: string[], opts) => {
+      await withApp(async (app) => {
+        const repeatedArgs: string[] = Array.isArray(opts.arg) ? opts.arg : [];
+        const trailingArgs: string[] = Array.isArray(passthroughArgs) ? passthroughArgs : [];
+
+        let args: string[];
+        if (opts.argsJson !== undefined) {
+          if (repeatedArgs.length > 0 || trailingArgs.length > 0) {
+            throw new Error(
+              "Cannot combine '--args-json' with '--arg' or trailing '-- <args...>' arguments.",
+            );
+          }
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(String(opts.argsJson));
+          } catch (err) {
+            throw new Error(
+              `Invalid JSON for '--args-json': ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
+            throw new Error("'--args-json' must be a JSON array of strings.");
+          }
+          args = parsed;
+        } else {
+          args = [...repeatedArgs, ...trailingArgs];
+        }
+
+        const timeoutMs =
+          opts.timeoutMs !== undefined
+            ? parseStrictIntegerFlag(String(opts.timeoutMs), '--timeout-ms')
+            : undefined;
+        const ttlMs =
+          opts.ttlMs !== undefined
+            ? parseStrictIntegerFlag(String(opts.ttlMs), '--ttl-ms')
+            : undefined;
+        const negativeTtlMs =
+          opts.negativeTtlMs !== undefined
+            ? parseStrictIntegerFlag(String(opts.negativeTtlMs), '--negative-ttl-ms')
+            : undefined;
+
+        const saved = app.upsertCredentialHelper({
+          scheme,
+          command: String(opts.command),
+          args,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(ttlMs !== undefined ? { ttlMs } : {}),
+          ...(negativeTtlMs !== undefined ? { negativeTtlMs } : {}),
+          enabled: !opts.disabled,
+        });
+
+        if (opts.json) {
+          printJson(saved);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Saved credential helper '${saved.scheme}'`)} -> ${saved.command}${saved.args.length > 0 ? ` ${saved.args.join(' ')}` : ''} (timeout=${saved.timeoutMs}ms, ttl=${saved.ttlMs}ms, negTtl=${saved.negativeTtlMs}ms, enabled=${saved.enabled ? 'yes' : 'no'})\n`,
+        );
+      });
+    });
+
+  secretHelperCmd
+    .command('remove <scheme>')
+    .alias('rm')
+    .description('Remove a registered credential helper')
+    .option('--json', 'Output JSON')
+    .action(async (scheme: string, opts) => {
+      await withApp(async (app) => {
+        const normalized = scheme.trim().toLowerCase();
+        const removed = app.removeCredentialHelper(normalized);
+        if (opts.json) {
+          printJson({ scheme: normalized, removed });
+          return;
+        }
+        process.stdout.write(
+          `${removed ? fmt.green(`Removed credential helper '${normalized}'`) : fmt.yellow(`Credential helper '${normalized}' not found`)}\n`,
+        );
+      });
+    });
+
+  secretHelperCmd
+    .command('test <secretRef>')
+    .description('Test resolving <scheme>:<payload> without printing plaintext secret values')
+    .option('--json', 'Output JSON')
+    .action(async (secretRef: string, opts) => {
+      await withApp(async (app) => {
+        const result = await app.testCredentialHelper(secretRef);
+        if (!result.ok) {
+          process.exitCode = 1;
+        }
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        if (result.ok) {
+          process.stdout.write(
+            `${fmt.green('OK')} scheme=${result.scheme} length=${result.length ?? 0} latency=${result.latencyMs}ms\n`,
+          );
+        } else {
+          process.stdout.write(
+            `${fmt.red('FAIL')} scheme=${result.scheme || '(none)'} latency=${result.latencyMs}ms error=${result.error ?? 'Unknown error'}\n`,
+          );
+        }
+      });
     });
 
   // ---- Internal MCP bridge & live process ctl fallback ----

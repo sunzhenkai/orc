@@ -1,8 +1,12 @@
-import { execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
-import type { ProviderKind } from '../../domain/types.js';
-
-const execFileAsync = promisify(execFile);
+import {
+  execFile,
+  execFileSync,
+  type ExecFileOptionsWithStringEncoding,
+} from 'node:child_process';
+import {
+  DEFAULT_CREDENTIAL_HELPER_TIMEOUT_MS,
+  type ProviderKind,
+} from '../../domain/types.js';
 
 export const SENV_SECRET_REF_PREFIX = 'senv:';
 
@@ -32,24 +36,45 @@ export interface SenvProviderProfile {
 }
 
 export interface SenvCommandRunner {
-  runAsync(args: readonly string[], timeoutMs?: number): Promise<string>;
+  runAsync(args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<string>;
   runSync(args: readonly string[], timeoutMs?: number): string;
 }
 
 export class DefaultSenvCommandRunner implements SenvCommandRunner {
   constructor(private readonly binary: string = process.env['ORC_SENV_BIN'] || 'senv') {}
 
-  async runAsync(args: readonly string[], timeoutMs = 8000): Promise<string> {
-    try {
-      const { stdout } = await execFileAsync(this.binary, [...args], {
+  runAsync(args: readonly string[], timeoutMs = 8000, signal?: AbortSignal): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      if (signal?.aborted) {
+        const abortErr = new Error('senv command aborted.');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+        return;
+      }
+      const execOptions: ExecFileOptionsWithStringEncoding = {
         encoding: 'utf8',
+        shell: false,
+        windowsHide: true,
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
+        ...(signal ? { signal } : {}),
+      };
+      const child = execFile(this.binary, [...args], execOptions, (err, stdout, stderr) => {
+        if (err) {
+          if (signal?.aborted) {
+            const abortErr = new Error('senv command aborted.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+            return;
+          }
+          reject(formatSenvError(this.binary, args, err, stderr));
+          return;
+        }
+        resolve(typeof stdout === 'string' ? stdout : '');
       });
-      return stdout;
-    } catch (err) {
-      throw formatSenvError(this.binary, args, err);
-    }
+      // Close stdin immediately so locked-vault interactive prompts fail fast instead of hanging.
+      child.stdin?.end();
+    });
   }
 
   runSync(args: readonly string[], timeoutMs = 5000): string {
@@ -66,16 +91,22 @@ export class DefaultSenvCommandRunner implements SenvCommandRunner {
   }
 }
 
-function formatSenvError(binary: string, args: readonly string[], err: unknown): Error {
+function formatSenvError(
+  binary: string,
+  args: readonly string[],
+  err: unknown,
+  stderrOverride?: string | Buffer,
+): Error {
   const e = err as { code?: string; stderr?: string | Buffer; message?: string };
   if (e?.code === 'ENOENT') {
     return new Error(`'${binary}' CLI not found in PATH. Install senv or set ORC_SENV_BIN.`);
   }
+  const rawStderr = stderrOverride ?? e?.stderr;
   const stderr =
-    typeof e?.stderr === 'string'
-      ? e.stderr.trim()
-      : Buffer.isBuffer(e?.stderr)
-        ? e.stderr.toString('utf8').trim()
+    typeof rawStderr === 'string'
+      ? rawStderr.trim()
+      : Buffer.isBuffer(rawStderr)
+        ? rawStderr.toString('utf8').trim()
         : '';
   const detail = stderr || e?.message || String(err);
   if (/password|session|unlock|vault/iu.test(detail)) {
@@ -370,8 +401,35 @@ export class SenvProviderLoader {
   }
 
   /**
-   * Resolves a `senv:text:<group>/<key>` or `senv:env:<group>/<key>` credential on demand
-   * without writing plaintext keys to disk. Cached in memory for the current process.
+   * Resolves a `senv:text:<group>/<key>` or `senv:env:<group>/<key>` credential asynchronously
+   * via `runner.runAsync` without blocking the Node.js event loop.
+   * Caching (TTL, negative circuit-breaker, and `bypassCache`) is managed by `SecretStore`.
+   */
+  async resolveCredentialAsync(
+    secretRef: string,
+    timeoutMs: number = DEFAULT_CREDENTIAL_HELPER_TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const parsed = parseSenvCredentialRef(secretRef);
+    if (!parsed) {
+      throw new Error(
+        `Invalid senv credential reference '${secretRef}'. Expected 'senv:text:<group>/<key>' or 'senv:env:<group>/<key>'.`,
+      );
+    }
+
+    const args =
+      parsed.source === 'text'
+        ? ['text', 'get', '-g', parsed.group, parsed.key]
+        : ['env', 'get', '-g', parsed.group, parsed.key];
+
+    const stdout = await this.runner.runAsync(args, timeoutMs, signal);
+    return stdout.trim();
+  }
+
+  /**
+   * @deprecated Prefer {@link resolveCredentialAsync} via `SecretStore.resolveSecretAsync` /
+   * `SecretStore.resolveProviderApiKeyAsync` to avoid blocking the Node.js event loop.
+   * Retained for legacy synchronous callers and backward compatibility.
    */
   resolveCredentialSync(secretRef: string): string {
     const cached = this.credentialCache.get(secretRef);

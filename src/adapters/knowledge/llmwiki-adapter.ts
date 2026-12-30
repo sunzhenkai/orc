@@ -324,7 +324,7 @@ export class LlmWikiKnowledgeAdapter implements KnowledgeAdapter {
   ): Promise<KnowledgeHealthResult> {
     try {
       const base = requireBaseUrl(source);
-      const apiKey = ctx.resolveSecret(source);
+      const apiKey = await ctx.resolveSecret(source);
       const ca = resolveCaBundle(source);
 
       const healthRes = await requestJson({
@@ -409,7 +409,7 @@ export class LlmWikiKnowledgeAdapter implements KnowledgeAdapter {
     options?: { readonly writableOnly?: boolean },
   ): Promise<readonly KnowledgeSpace[]> {
     const base = requireBaseUrl(source);
-    const apiKey = ctx.resolveSecret(source);
+    const apiKey = await ctx.resolveSecret(source);
     const ca = resolveCaBundle(source);
     const qs = options?.writableOnly ? '?writable=1' : '';
     const res = await requestJson({
@@ -450,7 +450,7 @@ export class LlmWikiKnowledgeAdapter implements KnowledgeAdapter {
     ctx: KnowledgeAdapterRuntimeContext,
   ): Promise<KnowledgeSearchResponse> {
     const base = requireBaseUrl(source);
-    const apiKey = ctx.resolveSecret(source);
+    const apiKey = await ctx.resolveSecret(source);
     const ca = resolveCaBundle(source);
 
     const params = new URLSearchParams();
@@ -541,7 +541,7 @@ export class LlmWikiKnowledgeAdapter implements KnowledgeAdapter {
       throw new Error('LLMWiki read requires either docId or path.');
     }
     const base = requireBaseUrl(source);
-    const apiKey = ctx.resolveSecret(source);
+    const apiKey = await ctx.resolveSecret(source);
     const ca = resolveCaBundle(source);
     const space = ref.space?.trim() || source.defaultSpace?.trim();
 
@@ -629,7 +629,7 @@ export class LlmWikiKnowledgeAdapter implements KnowledgeAdapter {
     ctx: KnowledgeAdapterRuntimeContext,
   ): Promise<KnowledgeWriteResult> {
     const base = requireBaseUrl(source);
-    const apiKey = ctx.resolveSecret(source);
+    const apiKey = await ctx.resolveSecret(source);
     const ca = resolveCaBundle(source);
     const space = input.space?.trim() || source.defaultSpace?.trim() || 'default';
 

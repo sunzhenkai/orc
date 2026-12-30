@@ -26,6 +26,7 @@ import {
   DECISION_SCENARIOS,
   formatAgentPresetSpec,
   formatBinding,
+  isExternalSecretRef,
   isMainReasoningEffort,
   normalizeSafeReadonlyScripts,
   parseBindingSpec,
@@ -110,7 +111,7 @@ export async function buildOrcConfigSnapshot(
         enabled: p.enabled,
         keySource: p.apiKeyEnv
           ? `env:${p.apiKeyEnv}`
-          : p.secretRef?.startsWith('senv:')
+          : p.secretRef && isExternalSecretRef(p.secretRef)
             ? p.secretRef
             : p.secretRef
               ? 'local-secret'
