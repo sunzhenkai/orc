@@ -18,7 +18,11 @@ import {
   type ResolvedLocaleInfo,
 } from '../domain/i18n.js';
 import {
+  resolveContextBudgetEnabled,
   resolveEfficiencyFlags,
+  resolvePromptSlimEnabled,
+  resolveStablePromptPrefixEnabled,
+  resolveToolSchemaSlimEnabled,
   type EfficiencyFlags,
   type EfficiencyFlagsOverride,
 } from '../domain/efficiency-flags.js';
@@ -140,6 +144,7 @@ export class OrcApp {
   readonly instanceToken: string;
   readonly staleLeaseTtlMs: number;
   readonly efficiencyFlags: EfficiencyFlags;
+  private readonly runtimeEnv: Readonly<Record<string, string | undefined>> | undefined;
   readonly store: SqliteStore;
   readonly secrets: SecretStore;
   readonly mcpClients: McpClientManager;
@@ -180,6 +185,7 @@ export class OrcApp {
   constructor(options: CreateOrcAppOptions = {}) {
     this.instanceToken = `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+    this.runtimeEnv = options.env;
     this.efficiencyFlags = resolveEfficiencyFlags({
       env: options.env ?? process.env,
       ...(options.efficiencyFlags ? { overrides: options.efficiencyFlags } : {}),
@@ -289,7 +295,7 @@ export class OrcApp {
         approvalStore: this.permissionApprovals,
       },
     );
-    this.plugins = new AgentPluginRegistry();
+    this.plugins = new AgentPluginRegistry(options.env ? { env: options.env } : undefined);
     this.chat = new ChatService(
       this.store,
       this.domains,
@@ -303,6 +309,7 @@ export class OrcApp {
       this.issueLog,
       this.permissionApprovals,
       this.turnDangerGrants,
+      options.env ? { env: options.env } : undefined,
     );
     this.chat.setMcpClients(this.mcpClients);
     this.chat.setLifecycleHooks(this.lifecycleHooks);
@@ -416,6 +423,7 @@ export class OrcApp {
         turnDangerGrants: this.turnDangerGrants,
         knowledgeRetrieval: this.knowledgeRetrieval,
         efficiencyFlags: this.efficiencyFlags,
+        ...(options.env ? { env: options.env } : {}),
       },
     );
     this.handoffs.setIsSessionRunningProvider((wsId) => this.workSessionRunner.isRunning(wsId));
@@ -978,6 +986,24 @@ export class OrcApp {
   private closed = false;
   private workSessionRunnerUnsubscribe: (() => void) | undefined;
   private handoffLifecycleUnsubscribe: (() => void) | undefined;
+
+  isPromptSlimEnabled(): boolean {
+    return resolvePromptSlimEnabled(this.runtimeEnv ? { env: this.runtimeEnv } : undefined);
+  }
+
+  isToolSchemaSlimEnabled(): boolean {
+    return resolveToolSchemaSlimEnabled(this.runtimeEnv ? { env: this.runtimeEnv } : undefined);
+  }
+
+  isStablePromptPrefixEnabled(): boolean {
+    return resolveStablePromptPrefixEnabled(
+      this.runtimeEnv ? { env: this.runtimeEnv } : undefined,
+    );
+  }
+
+  isContextBudgetEnabled(): boolean {
+    return resolveContextBudgetEnabled(this.runtimeEnv ? { env: this.runtimeEnv } : undefined);
+  }
 
   isClosed(): boolean {
     return this.closed;

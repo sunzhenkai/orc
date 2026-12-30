@@ -43,8 +43,201 @@ import {
 } from '../domain/types.js';
 import type { OrcApp } from '../app/orc-app.js';
 import { ReviewDisambiguationError, ReviewEmptyScopeError } from '../app/review-service.js';
-import { buildSageContextBrief } from '../app/sage-context.js';
+import { buildSageContextBrief, buildSageContextParts } from '../app/sage-context.js';
+import { slimToolSchema, type SlimToolSchemaOverride } from './registry.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
+
+const READONLY_RESEARCH_EXCLUDED_SESSION_TOOLS = new Set<string>([
+  'session_prepare_worktree',
+  'session_cleanup_worktree',
+  'orch_delegate_role',
+]);
+
+const WORK_SESSION_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>> = {
+  session_list: {
+    description: 'List WorkSessions in current domain.',
+    paramDescriptions: { archived: null, query: 'Fuzzy filter (S-n/title)', compact: 'Compact JSON' },
+  },
+  session_get: {
+    description: 'Get WorkSession details, plan, and checkpoint.',
+    paramDescriptions: { sessionRef: 'Session code/id', compact: 'Compact JSON' },
+  },
+  session_create: {
+    description: 'Create a WorkSession in current domain.',
+    paramDescriptions: {
+      title: null,
+      goal: null,
+      cwd: null,
+      style: null,
+      preset: null,
+      complexity: null,
+      phaseGate: null,
+      verificationMode: null,
+      compact: 'Compact JSON',
+    },
+  },
+  session_transition: {
+    description: 'Transition WorkSession status (active/waiting/paused/blocked/done/failed/cancelled).',
+    paramDescriptions: { sessionRef: 'Session code/id', toStatus: null, reason: null, compact: 'Compact JSON' },
+  },
+  session_update_policy: {
+    description: 'Update WorkSession style, preset, complexity, phaseGate, or verificationMode.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      style: null,
+      preset: null,
+      complexity: null,
+      phaseGate: null,
+      verificationMode: null,
+      noWorktree: null,
+      compact: 'Compact JSON',
+    },
+  },
+  session_advance_step: {
+    description: 'Advance or update a preset workflow step status with summary/evidence.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      stepId: 'Step id (default: current active)',
+      status: null,
+      summary: null,
+      evidence: null,
+      compact: 'Compact JSON',
+    },
+  },
+  session_complete: {
+    description: 'Complete WorkSession after verification (enforces Git delivery & step gates).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      verificationSummary: 'Concrete verification evidence (required in strict mode)',
+      reason: null,
+      force: 'Bypass gate with explicit reason',
+      compact: 'Compact JSON',
+    },
+  },
+  session_pause: {
+    description: 'Pause a WorkSession.',
+    paramDescriptions: { sessionRef: 'Session code/id', reason: null, compact: 'Compact JSON' },
+  },
+  session_resume: {
+    description: 'Resume a paused/waiting WorkSession.',
+    paramDescriptions: { sessionRef: 'Session code/id', reason: null, compact: 'Compact JSON' },
+  },
+  session_cancel: {
+    description: 'Cancel a WorkSession.',
+    paramDescriptions: { sessionRef: 'Session code/id', reason: null, compact: 'Compact JSON' },
+  },
+  session_get_result: {
+    description: 'Read latest WorkSession handoff/delivery result.',
+    paramDescriptions: { sessionRef: 'Session code/id', compact: 'Compact JSON' },
+  },
+  session_save_checkpoint: {
+    description: 'Save durable WorkSession checkpoint for resume/compaction.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      summary: null,
+      nextAction: null,
+      decisions: null,
+      blockers: null,
+      openQuestions: null,
+      compact: 'Compact JSON',
+    },
+  },
+  session_save_plan: {
+    description: 'Save a ready-to-approve 4-section plan (wait if blocking - [1] choices remain).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      markdown: '4-section plan markdown',
+      approve: null,
+      compact: 'Compact JSON',
+    },
+  },
+  session_approve_plan: {
+    description: 'Approve saved draft plan to unlock workspace edits.',
+    paramDescriptions: { sessionRef: 'Session code/id', version: null, compact: 'Compact JSON' },
+  },
+  session_split_tasks: {
+    description: 'Split WorkSession plan/goal into keyed tasks.',
+    paramDescriptions: { sessionRef: 'Session code/id', tasks: null, replaceExisting: null },
+  },
+  session_record_wrapup: {
+    description: 'Record structured wrap-up (delivery summary, learnings, corrections, follow-ups).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      deliverySummary: null,
+      knowledgeAdded: null,
+      knowledgeCorrected: null,
+      lessonsLearned: null,
+      followUps: null,
+      externalSyncNotes: null,
+      compact: 'Compact JSON',
+    },
+  },
+  session_list_wrapups: {
+    description: 'List recent WorkSession wrap-up notes in current domain.',
+    paramDescriptions: { limit: null },
+  },
+  session_prepare_worktree: {
+    description: 'Create/attach isolated git worktree for WorkSession.',
+    paramDescriptions: { sessionRef: 'Session code/id', baseRef: null, branch: null },
+  },
+  session_cleanup_worktree: {
+    description: 'Remove clean WorkSession git worktree.',
+    paramDescriptions: { sessionRef: 'Session code/id', deleteBranch: null, force: null },
+  },
+  orch_list_roles: {
+    description: 'List configured specialist roles and models.',
+  },
+  orch_consult_role: {
+    description: 'Read-only consultation with a specialist role (explorer/oracle/reviewer).',
+    paramDescriptions: {
+      roleId: null,
+      prompt: null,
+      background: null,
+      maxWaitMs: null,
+    },
+  },
+  orch_run_council: {
+    description: 'Run multi-seat read-only specialist council review.',
+    paramDescriptions: {
+      prompt: null,
+      preset: null,
+      background: null,
+      maxWaitMs: null,
+    },
+  },
+  orch_list_delegations: {
+    description: 'List specialist delegation/council runs and statuses.',
+    paramDescriptions: { workSessionId: null, limit: null },
+  },
+  orch_get_review_prefs: {
+    description: 'Read user code-review preferences.',
+  },
+  orch_run_review: {
+    description: 'Run structured code review on git diff/commit/range.',
+    paramDescriptions: {
+      scope: null,
+      baseRef: null,
+      commitRef: null,
+      paths: null,
+      engine: null,
+      cwd: null,
+      save: null,
+      focus: null,
+    },
+  },
+  orch_discover_agents: {
+    description: 'Discover locally installed ACP agents.',
+  },
+  orch_delegate_role: {
+    description: 'Delegate a scoped task directly to a specialist role.',
+    paramDescriptions: {
+      roleId: null,
+      prompt: null,
+      background: null,
+      maxWaitMs: null,
+    },
+  },
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -161,7 +354,42 @@ function resolveWorkSessionRef(
   return app.workSessions.getWorkSession(activeId);
 }
 
-function buildMainCommandDeckPrompt(app: OrcApp, ctx: AgentPluginContext): string {
+interface SplitSystemPromptParts {
+  readonly staticPrompt: string;
+  readonly dynamicPrompt?: string;
+}
+
+function summarizeWorkSessionTaskCounts(app: OrcApp, workSessionId: string): {
+  readonly total: number;
+  readonly pending: number;
+  readonly running: number;
+  readonly done: number;
+  readonly failed: number;
+} {
+  try {
+    const tasks = app.store.listSessionTasks('work_session', workSessionId);
+    let pending = 0;
+    let running = 0;
+    let done = 0;
+    let failed = 0;
+    for (const t of tasks) {
+      if (t.status === 'done' || t.status === 'skipped') {
+        done += 1;
+      } else if (t.status === 'in_progress' || t.status === 'waiting_approval') {
+        running += 1;
+      } else if (t.status === 'failed' || t.status === 'blocked') {
+        failed += 1;
+      } else if (t.status === 'pending') {
+        pending += 1;
+      }
+    }
+    return { total: tasks.length, pending, running, done, failed };
+  } catch {
+    return { total: 0, pending: 0, running: 0, done: 0, failed: 0 };
+  }
+}
+
+function buildMainCommandDeckPromptLegacy(app: OrcApp, ctx: AgentPluginContext): string {
   const prefs = app.getUiPreferences();
   const activeSessions = app.workSessions
     .listWorkSessions(ctx.domainSlug, false, { archived: 'exclude' })
@@ -222,7 +450,83 @@ function buildMainCommandDeckPrompt(app: OrcApp, ctx: AgentPluginContext): strin
   return lines.join('\n');
 }
 
-function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
+function buildMainCommandDeckPromptParts(
+  app: OrcApp,
+  ctx: AgentPluginContext,
+): SplitSystemPromptParts {
+  const prefs = app.getUiPreferences();
+  const sageParts = buildSageContextParts(app, ctx);
+
+  const staticLines: string[] = [
+    '## Main Command Deck — Layer 1 Sage over WorkSessions (Read-Only)',
+    'You are the single-active **Main** strategic sage (智者) in `orc`, overseeing all Layer 2 **WorkSessions** in this domain.',
+    '',
+    '### Core Responsibilities & Anti-Blocking Discipline',
+    '1. **Think strategically, stay fast & strictly read-only**: Main NEVER edits repository files, runs tests/builds, or performs long deep dives.',
+    '2. **Fast direct answers**: Answer direct questions, advise on tradeoffs, compare across WorkSessions, check git/session status, or run ≤ 3 quick readonly inspections directly and concisely.',
+    '3. **Complexity-aware cooperative dispatch (`session_dispatch`)**: Whenever a request requires writing/editing code, debugging, running tests/builds, or deep research, assess its **complexity** and **immediately call `session_dispatch`** with a clear `title`, `goal`, `preset`, and `complexity`:',
+    '   - **`simple`** (`ship` for clear small scoped edits; `research` for focused read-only analysis): `ship` lightweight code changes use 1–2 role-assigned tasks; pure Q&A or lightweight `$research` is answered and delivered directly in the WorkSession main process without dispatching Workers.',
+    '   - **`medium`** (`fix` for bugs/errors; `shape` for ambiguous features/UX/workflow changes needing alignment): WorkSession follows preset workflow steps (`reproduce→diagnose→fix→verify` or `align→plan_tasks→execute→verify`), delegates tasks to specialist roles, and adapts tasks after each wave.',
+    '   - **`complex`** (`epic` for multi-module refactors/architectural changes): WorkSession follows strict preset steps (`explore→plan[approval]→execute_tasks→review_verify→wrapup`) and acts as Task Sage supervising dynamic role DAG workers wave-by-wave.',
+    '   Reply with a crisp 1–2 line confirmation naming the spawned WorkSession code (`S-n`).',
+    '4. **Cross-session coordination**: Use `session_list`, `session_get_result`, `session_list_inbox`, and `session_dispatch(sessionRef="S-n", ...)` to monitor, synthesize, or follow up across concurrent WorkSessions.',
+    '5. **Safety net**: Any workspace write attempt or excessive readonly loop in Main is automatically intercepted and offloaded into an isolated background WorkSession so Main stays responsive.',
+    `6. **Default WorkSession Style**: \`${prefs.defaultSessionStyle}\` (auto-worktree: \`${app.worktrees.isAutoWorktreeEnabled() ? 'on' : 'off'}\` on-demand for coding presets & write offloads).`,
+  ];
+
+  if (sageParts.staticLines.length > 0) {
+    staticLines.push('', '### Sage Context Snapshot (Auto-Aggregated)', ...sageParts.staticLines);
+  }
+
+  const activeSessions = app.workSessions
+    .listWorkSessions(ctx.domainSlug, false, { archived: 'exclude' })
+    .slice(0, 8);
+  const pendingHandoffs = app.handoffs.listUnsummarizedPending(ctx.domainSlug, 6);
+  const ambient = app.handoffs.buildAmbientPendingContext(pendingHandoffs);
+
+  const dynamicLines: string[] = [];
+  if (activeSessions.length > 0) {
+    dynamicLines.push(
+      '### Active WorkSessions in Domain',
+      ...activeSessions.map((s) => {
+        const complexity = resolveEffectiveComplexity(s.policy);
+        const stepNote =
+          s.workflowSteps && s.workflowSteps.length > 1
+            ? (() => {
+                const cur = s.workflowSteps.find(
+                  (st) => st.status === 'in_progress' || st.status === 'waiting',
+                );
+                const doneCnt = s.workflowSteps.filter(
+                  (st) => st.status === 'done' || st.status === 'skipped',
+                ).length;
+                return ` · step:${cur ? cur.id : 'done'}(${doneCnt}/${s.workflowSteps.length})`;
+              })()
+            : '';
+        return `- **${s.code}** [${s.status}] ${s.title} (${formatWorkSessionPolicyCompact(s.policy)} · ${complexity}${stepNote})`;
+      }),
+    );
+  }
+  if (ambient) {
+    if (dynamicLines.length > 0) dynamicLines.push('');
+    dynamicLines.push(ambient);
+  }
+  if (sageParts.dynamicLines.length > 0) {
+    if (dynamicLines.length > 0) dynamicLines.push('');
+    dynamicLines.push(...sageParts.dynamicLines);
+  }
+
+  const dynamicPrompt =
+    dynamicLines.length > 0
+      ? ['## Dynamic Session State', ...dynamicLines].join('\n')
+      : undefined;
+
+  return {
+    staticPrompt: staticLines.join('\n'),
+    ...(dynamicPrompt ? { dynamicPrompt } : {}),
+  };
+}
+
+function buildWorkSessionPromptLegacy(app: OrcApp, ctx: AgentPluginContext): string {
   const activeId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
   const ws = activeId ? app.store.getWorkSessionById(activeId) : undefined;
   const sessionDomainSlug = (
@@ -238,6 +542,7 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   })();
   const plan = ws ? app.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined) : undefined;
   const hasApprovedPlan = plan?.status === 'approved';
+  const slimPrompt = app.isPromptSlimEnabled();
   const domain =
     (ws ? app.store.getDomainById(ws.domainId) : undefined) ??
     app.domains.get(ctx.domainSlug) ??
@@ -251,6 +556,7 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
     approvalRequiredStages: effectiveDomainPolicy.delivery.approvalRequiredStages,
     reviewRequiredBeforeDelivery: effectiveDomainPolicy.review.requiredBeforeDelivery,
     requireTrackerUpdate: effectiveDomainPolicy.postCompletion.requireTrackerUpdate,
+    slim: slimPrompt,
   };
   const domainPolicyLines = buildDomainPolicyPromptLines(domain, effectiveDomainPolicy);
 
@@ -261,26 +567,41 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       (m) => m.role === 'assistant' && m.content.trim().length > 0,
     );
     const isFirstTurn = !hasAssistantReply && priorRuns.length <= 1;
-    const lines: string[] = [
-      `## WorkSession ${ws.code} — ${ws.title} (quick · @helper · ${ws.status})`,
-      '- **Direct Single-Layer Execution**: Handle this short, low-overhead task directly (read/edit/run commands as needed) and deliver via `session_complete` — do NOT decompose into Layer 3 Tasks (`task_set_tree` / `task_run`).',
-      '- **Scope Escalation**: If the task turns out to require cross-module changes, deep root-cause debugging, or architectural tradeoffs, stop early and explicitly recommend upgrading to `$ship`, `$fix`, or `$shape`.',
-      ...buildWorktreePolicyLines({
-        session: ws,
-        autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
-      }),
-      ...buildNonInteractiveCliDisciplineLines(),
-      ...buildDangerousActionGuardLines(),
-      ...(ws.policy.phaseGate !== 'readonly_only'
-        ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
-        : []),
-    ];
+    const lines: string[] = slimPrompt
+      ? [
+          `## WorkSession ${ws.code} — ${ws.title} (quick · @helper · ${ws.status})`,
+          '- Direct single-layer execution: handle directly and call `session_complete` (no Layer 3 `task_set_tree`/`task_run`); escalate to `$ship`/`$fix`/`$shape` if cross-module or complex.',
+          ...buildWorktreePolicyLines({
+            session: ws,
+            autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
+          }),
+          ...buildNonInteractiveCliDisciplineLines({ slim: true }),
+          ...buildDangerousActionGuardLines({ slim: true }),
+          ...(ws.policy.phaseGate !== 'readonly_only'
+            ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
+            : []),
+        ]
+      : [
+          `## WorkSession ${ws.code} — ${ws.title} (quick · @helper · ${ws.status})`,
+          '- **Direct Single-Layer Execution**: Handle this short, low-overhead task directly (read/edit/run commands as needed) and deliver via `session_complete` — do NOT decompose into Layer 3 Tasks (`task_set_tree` / `task_run`).',
+          '- **Scope Escalation**: If the task turns out to require cross-module changes, deep root-cause debugging, or architectural tradeoffs, stop early and explicitly recommend upgrading to `$ship`, `$fix`, or `$shape`.',
+          ...buildWorktreePolicyLines({
+            session: ws,
+            autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
+          }),
+          ...buildNonInteractiveCliDisciplineLines({ slim: false }),
+          ...buildDangerousActionGuardLines({ slim: false }),
+          ...(ws.policy.phaseGate !== 'readonly_only'
+            ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
+            : []),
+        ];
     if (domainPolicyLines.length > 0) {
       lines.push('', ...domainPolicyLines);
     }
     const presetDirective = buildWorkSessionPresetSystemDirective(ws, {
       hasApprovedPlan,
       isFirstTurn,
+      slim: slimPrompt,
     });
     if (presetDirective) {
       lines.push('', presetDirective);
@@ -304,34 +625,60 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   const effectiveGate = ws ? resolveEffectivePhaseGate(ws, { hasApprovedPlan }) : 'none';
   const effectiveComplexity = ws ? resolveEffectiveComplexity(ws.policy) : 'simple';
 
-  const lines: string[] = [
-    ws
-      ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${effectiveComplexity} · ${ws.status})`
-      : '## WorkSession Execution Mode',
-    'You are the **Layer 2 WorkSession Orchestrator / Sage (任务会话编排者)** overseeing Layer 3 **Role Task Workers** inside an isolated `orc` WorkSession.',
-    '- **Orchestration-Only Discipline (file writes mechanically enforced)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only or diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, and multi-step implementation should still be delegated to Layer 3 Role Workers). Decompose delegated work into keyed tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write non-trivial UI/UX implementation, `fixer` read-write non-trivial coding/debugging/delivery execution, `helper` read-write low-thinking high-throughput mechanical CLI/Git/API/test/build/incremental secret-scan/MR creation & update chores and script/command execution) and dispatch them via `task_set_tree` + async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (preferred over synchronous `task_run({ mode: "next_wave" })` to avoid 180s MCP timeouts). Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
-    ...(effectiveComplexity === 'simple'
-      ? [
-          '- **Direct Delivery for Simple Q&A / Lightweight Read-Only Inspection**: For pure questions, concept explanations, config queries, or lightweight read-only/diagnostic inspection, complete directly in the WorkSession main process with read-only tools or lightweight diagnostic scripts and deliver via `session_complete` — do NOT create Tasks or dispatch `task_dispatch` / `task_run`.',
-        ]
-      : []),
-    '- **Strict Role Model & 2-Retry Auto-Pause Discipline**: Execute every role strictly with its user-configured model. NEVER probe or override tasks with unconfigured providers/models, NEVER mutate global orc role/provider/model settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model. Each failed task has at most **2 retries** (3 total attempts); if still failing, `orc` automatically pauses the WorkSession — stop immediately, report the exact failure reason (task, role, configured model, error) to the user, and wait for `$resume` after they resolve it.',
-    '- **Wave-by-Wave Async Dispatch & Dynamic Adaptation**: Prefer async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (re-calling `task_wait` if still running, instead of blocking on synchronous `task_run` which risks 180s MCP timeouts). After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (`task_insert`, `task_split`, `task_upsert`, `task_skip`, `task_replan`, `task_retry`, `task_adopt_proposal`, `task_message`) before dispatching the next wave.',
-    '- **Light Reconnaissance Budget (No Double-Reading)**: In Layer 2, restrict direct reads to directory listings, grep/symbol anchors, or minimal targeted slices needed to split tasks — NEVER read full large source files in Layer 2 only to hand those same files to Layer 3 Workers to re-read. Prefer dispatching `@explorer` to produce compact `file:line` anchors, and set `reuseWorkerFromTaskKey` for follow-up tasks in the same worktree to reuse warm worker context.',
-    '- For **medium / complex** sessions, also advance preset workflow steps (`session_advance_step`). For delivery wrap-up actions after user confirmation, route by complexity rather than executing mutating commands directly: prioritize `@helper` for mechanical delivery chores (commit, incremental secret scan, push, MR/PR creation/update, external tracker status/comment updates) and reserve `@fixer` for non-trivial conflict resolution, build/test fixes, or complex delivery scripting.',
-    '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
-    '- **High-Frequency Session Tool Signatures**: `session_advance_step({ stepId?, status?: "done"|"skipped"|"in_progress"|"waiting", summary?, evidence? })` · `session_complete({ verificationSummary, reason?, force? })` (strict policy requires `verificationSummary`) · `session_transition({ toStatus, reason? })` (`toStatus` required: `active|waiting|paused|blocked|done|failed|cancelled`) · `session_record_wrapup({ deliverySummary, knowledgeAdded?, knowledgeCorrected?, lessonsLearned?, followUps? })`.',
-    ...buildWorktreePolicyLines({
-      ...(ws ? { session: ws } : {}),
-      autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
-    }),
-    ...buildNonInteractiveCliDisciplineLines(),
-    ...buildDangerousActionGuardLines(),
-    ...(!ws || (ws.policy.preset !== 'research' && ws.policy.phaseGate !== 'readonly_only')
-      ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
-      : []),
-    ...(domainPolicyLines.length > 0 ? ['', ...domainPolicyLines] : []),
-  ];
+  const lines: string[] = slimPrompt
+    ? [
+        ws
+          ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${effectiveComplexity} · ${ws.status})`
+          : '## WorkSession Execution Mode',
+        'You are the **Layer 2 WorkSession Orchestrator / Sage** overseeing Layer 3 **Role Task Workers**.',
+        '- **Orchestration-Only Discipline**: Layer 2 mechanically blocks direct file writes (`edit`/`write`/`delete`); shell obeys `dangerGuard` & `permissionMode`. Delegate edits, build/test, mutations, and deep research via `task_set_tree` + async `task_dispatch` + `task_wait({ runId, maxWaitMs: 120000 })` using `roleId`: `explorer`/`oracle`/`reviewer` are strictly read-only roles (whitelist shell only, no `python3`/`sqlite3`/scripts) vs read-write (`fixer` coding/debug/delivery, `designer` UI/UX, `helper` mechanical CLI/Git/API/test/scan/MR & scripts).',
+        ...(effectiveComplexity === 'simple'
+          ? [
+              '- **Direct Delivery for Simple Q&A**: Complete pure questions/lightweight read-only lookups directly in Layer 2 and deliver via `session_complete`—do NOT create Tasks or dispatch workers.',
+            ]
+          : []),
+        '- **Strict Role Model & 2-Retry Auto-Pause**: Run every role strictly with its user-configured model; NEVER probe/override models, mutate global role/provider/model settings, or switch role to bypass failures. Max **2 retries** (3 attempts); on auto-pause, stop immediately, report task/role/model/error, and wait for `$resume`.',
+        '- **Light Reconnaissance Budget**: Avoid full-file reads in Layer 2 (use listings/grep/symbol anchors or `@explorer`); reuse warm context via `reuseWorkerFromTaskKey`. Route confirmed mechanical delivery to `@helper` (complex fixes to `@fixer`), save breakpoints (`session_save_checkpoint`), and close via `session_complete` (or `waiting` when confirmation is needed).',
+        '- **High-Frequency Session Tool Signatures**: `session_advance_step({ stepId?, status?, summary? })` · `session_complete({ verificationSummary, force? })` · `session_transition({ toStatus, reason? })` · `session_record_wrapup({ deliverySummary, lessonsLearned?, followUps? })`.',
+        ...buildWorktreePolicyLines({
+          ...(ws ? { session: ws } : {}),
+          autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
+        }),
+        ...buildNonInteractiveCliDisciplineLines({ slim: true }),
+        ...buildDangerousActionGuardLines({ slim: true }),
+        ...(!ws || (ws.policy.preset !== 'research' && ws.policy.phaseGate !== 'readonly_only')
+          ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
+          : []),
+        ...(domainPolicyLines.length > 0 ? ['', ...domainPolicyLines] : []),
+      ]
+    : [
+        ws
+          ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${effectiveComplexity} · ${ws.status})`
+          : '## WorkSession Execution Mode',
+        'You are the **Layer 2 WorkSession Orchestrator / Sage (任务会话编排者)** overseeing Layer 3 **Role Task Workers** inside an isolated `orc` WorkSession.',
+        '- **Orchestration-Only Discipline (file writes mechanically enforced)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only or diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, and multi-step implementation should still be delegated to Layer 3 Role Workers). Decompose delegated work into keyed tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write non-trivial UI/UX implementation, `fixer` read-write non-trivial coding/debugging/delivery execution, `helper` read-write low-thinking high-throughput mechanical CLI/Git/API/test/build/incremental secret-scan/MR creation & update chores and script/command execution) and dispatch them via `task_set_tree` + async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (preferred over synchronous `task_run({ mode: "next_wave" })` to avoid 180s MCP timeouts). Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
+        ...(effectiveComplexity === 'simple'
+          ? [
+              '- **Direct Delivery for Simple Q&A / Lightweight Read-Only Inspection**: For pure questions, concept explanations, config queries, or lightweight read-only/diagnostic inspection, complete directly in the WorkSession main process with read-only tools or lightweight diagnostic scripts and deliver via `session_complete` — do NOT create Tasks or dispatch `task_dispatch` / `task_run`.',
+            ]
+          : []),
+        '- **Strict Role Model & 2-Retry Auto-Pause Discipline**: Execute every role strictly with its user-configured model. NEVER probe or override tasks with unconfigured providers/models, NEVER mutate global orc role/provider/model settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model. Each failed task has at most **2 retries** (3 total attempts); if still failing, `orc` automatically pauses the WorkSession — stop immediately, report the exact failure reason (task, role, configured model, error) to the user, and wait for `$resume` after they resolve it.',
+        '- **Wave-by-Wave Async Dispatch & Dynamic Adaptation**: Prefer async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (re-calling `task_wait` if still running, instead of blocking on synchronous `task_run` which risks 180s MCP timeouts). After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (`task_insert`, `task_split`, `task_upsert`, `task_skip`, `task_replan`, `task_retry`, `task_adopt_proposal`, `task_message`) before dispatching the next wave.',
+        '- **Light Reconnaissance Budget (No Double-Reading)**: In Layer 2, restrict direct reads to directory listings, grep/symbol anchors, or minimal targeted slices needed to split tasks — NEVER read full large source files in Layer 2 only to hand those same files to Layer 3 Workers to re-read. Prefer dispatching `@explorer` to produce compact `file:line` anchors, and set `reuseWorkerFromTaskKey` for follow-up tasks in the same worktree to reuse warm worker context.',
+        '- For **medium / complex** sessions, also advance preset workflow steps (`session_advance_step`). For delivery wrap-up actions after user confirmation, route by complexity rather than executing mutating commands directly: prioritize `@helper` for mechanical delivery chores (commit, incremental secret scan, push, MR/PR creation/update, external tracker status/comment updates) and reserve `@fixer` for non-trivial conflict resolution, build/test fixes, or complex delivery scripting.',
+        '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
+        '- **High-Frequency Session Tool Signatures**: `session_advance_step({ stepId?, status?: "done"|"skipped"|"in_progress"|"waiting", summary?, evidence? })` · `session_complete({ verificationSummary, reason?, force? })` (strict policy requires `verificationSummary`) · `session_transition({ toStatus, reason? })` (`toStatus` required: `active|waiting|paused|blocked|done|failed|cancelled`) · `session_record_wrapup({ deliverySummary, knowledgeAdded?, knowledgeCorrected?, lessonsLearned?, followUps? })`.',
+        ...buildWorktreePolicyLines({
+          ...(ws ? { session: ws } : {}),
+          autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
+        }),
+        ...buildNonInteractiveCliDisciplineLines({ slim: false }),
+        ...buildDangerousActionGuardLines({ slim: false }),
+        ...(!ws || (ws.policy.preset !== 'research' && ws.policy.phaseGate !== 'readonly_only')
+          ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
+          : []),
+        ...(domainPolicyLines.length > 0 ? ['', ...domainPolicyLines] : []),
+      ];
 
   if (ws) {
     const priorRuns = app.store.listRuns({ workSessionId: ws.id, limit: 2 });
@@ -343,12 +690,13 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
     const presetDirective = buildWorkSessionPresetSystemDirective(ws, {
       hasApprovedPlan,
       isFirstTurn,
+      slim: slimPrompt,
     });
     if (presetDirective) {
       lines.push('', presetDirective);
     }
 
-    const stepLines = buildWorkflowStepsPromptLines(ws);
+    const stepLines = buildWorkflowStepsPromptLines(ws, { slim: slimPrompt });
     if (stepLines.length > 0) {
       lines.push('', ...stepLines);
     }
@@ -358,8 +706,14 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
       lines.push(
         '',
         '### Sage Style Guidelines',
-        '- Read firsthand evidence first; propose clear options (`[1] (Recommended) ...`) when tradeoffs matter.',
-        `- Act as the wise supervisor over Layer 3 task waves when delegation is needed: evaluate every worker wave critically, adopt or reject worker proposals (\`task_adopt_proposal\`), dynamically adjust tasks when facts change, verify with real checks, consider \`orch_run_review\`, and persist wrap-up via \`session_record_wrapup\`${effectiveComplexity === 'simple' ? ' (simple Q&A and lightweight read-only lookups are delivered directly without workers)' : ''}.`,
+        ...(slimPrompt
+          ? [
+              '- Ground in firsthand evidence, offer concrete options (`[1] (Recommended)`) on tradeoffs, review waves & proposals (`task_adopt_proposal`), verify via checks/`orch_run_review`, and persist wrap-up (`session_record_wrapup`).',
+            ]
+          : [
+              '- Read firsthand evidence first; propose clear options (`[1] (Recommended) ...`) when tradeoffs matter.',
+              `- Act as the wise supervisor over Layer 3 task waves when delegation is needed: evaluate every worker wave critically, adopt or reject worker proposals (\`task_adopt_proposal\`), dynamically adjust tasks when facts change, verify with real checks, consider \`orch_run_review\`, and persist wrap-up via \`session_record_wrapup\`${effectiveComplexity === 'simple' ? ' (simple Q&A and lightweight read-only lookups are delivered directly without workers)' : ''}.`,
+            ]),
       );
       lines.push('', buildSageContextBrief(app, ctx));
     } else if (
@@ -402,6 +756,282 @@ function buildWorkSessionPrompt(app: OrcApp, ctx: AgentPluginContext): string {
   return lines.join('\n');
 }
 
+function buildWorkSessionPromptParts(
+  app: OrcApp,
+  ctx: AgentPluginContext,
+): SplitSystemPromptParts {
+  const activeId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+  const ws = activeId ? app.store.getWorkSessionById(activeId) : undefined;
+  const sessionDomainSlug = (
+    (ws ? app.store.getDomainById(ws.domainId)?.slug : undefined) ?? ctx.domainSlug
+  )
+    ?.trim()
+    .toLowerCase();
+  const trustedKnowledgeSnap = (() => {
+    const snap = ws?.knowledgeRetrieval;
+    if (!snap) return undefined;
+    const snapDomainSlug = snap.domainSlug?.trim().toLowerCase();
+    return !snapDomainSlug || snapDomainSlug === sessionDomainSlug ? snap : undefined;
+  })();
+  const plan = ws ? app.store.getSessionPlan(ws.id, ws.activePlanVersion ?? undefined) : undefined;
+  const hasApprovedPlan = plan?.status === 'approved';
+  const slimPrompt = app.isPromptSlimEnabled();
+  const contextBudget = app.isContextBudgetEnabled();
+  const domain =
+    (ws ? app.store.getDomainById(ws.domainId) : undefined) ??
+    app.domains.get(ctx.domainSlug) ??
+    app.domains.getActive();
+  const effectiveDomainPolicy = app.domains.resolveEffectivePolicy(domain);
+  const deliveryMode = effectiveDomainPolicy.delivery.mode;
+  const deliveryProtocolOptions = {
+    mergeStrategy: effectiveDomainPolicy.delivery.mergeStrategy,
+    protectDefaultBranch: effectiveDomainPolicy.delivery.protectDefaultBranch,
+    releaseStages: effectiveDomainPolicy.delivery.releaseStages,
+    approvalRequiredStages: effectiveDomainPolicy.delivery.approvalRequiredStages,
+    reviewRequiredBeforeDelivery: effectiveDomainPolicy.review.requiredBeforeDelivery,
+    requireTrackerUpdate: effectiveDomainPolicy.postCompletion.requireTrackerUpdate,
+    slim: slimPrompt,
+  };
+  const domainPolicyLines = buildDomainPolicyPromptLines(domain, effectiveDomainPolicy);
+
+  if (ws?.policy.preset === 'quick') {
+    const priorRuns = app.store.listRuns({ workSessionId: ws.id, limit: 2 });
+    const priorMessages = app.store.listMessages(ws.transcriptSessionId);
+    const hasAssistantReply = priorMessages.some(
+      (m) => m.role === 'assistant' && m.content.trim().length > 0,
+    );
+    const isFirstTurn = !hasAssistantReply && priorRuns.length <= 1;
+    const staticLines: string[] = slimPrompt
+      ? [
+          '## WorkSession (quick · @helper)',
+          '- Direct single-layer execution: handle directly and call `session_complete` (no Layer 3 `task_set_tree`/`task_run`); escalate to `$ship`/`$fix`/`$shape` if cross-module or complex.',
+          '- **Git Worktree Discipline**: Check live worktree status in `## Dynamic Session State`; isolate risky Git edits via `session_prepare_worktree`, never edit main checkout directly when an isolated worktree is active, and clean up via `session_cleanup_worktree` during wrap-up.',
+          ...buildNonInteractiveCliDisciplineLines({ slim: true }),
+          ...buildDangerousActionGuardLines({ slim: true }),
+          ...(ws.policy.phaseGate !== 'readonly_only'
+            ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
+            : []),
+        ]
+      : [
+          '## WorkSession (quick · @helper)',
+          '- **Direct Single-Layer Execution**: Handle this short, low-overhead task directly (read/edit/run commands as needed) and deliver via `session_complete` — do NOT decompose into Layer 3 Tasks (`task_set_tree` / `task_run`).',
+          '- **Scope Escalation**: If the task turns out to require cross-module changes, deep root-cause debugging, or architectural tradeoffs, stop early and explicitly recommend upgrading to `$ship`, `$fix`, or `$shape`.',
+          '- **Git Worktree Discipline**: Check live worktree status in `## Dynamic Session State`; isolate risky Git edits via `session_prepare_worktree`, never edit main checkout directly when an isolated worktree is active, and clean up via `session_cleanup_worktree` during wrap-up.',
+          ...buildNonInteractiveCliDisciplineLines({ slim: false }),
+          ...buildDangerousActionGuardLines({ slim: false }),
+          ...(ws.policy.phaseGate !== 'readonly_only'
+            ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
+            : []),
+        ];
+    if (domainPolicyLines.length > 0) {
+      staticLines.push('', ...domainPolicyLines);
+    }
+
+    const counts = summarizeWorkSessionTaskCounts(app, ws.id);
+    const dynamicLines: string[] = [
+      '## Dynamic Session State',
+      `- **Session**: ${ws.code} · **Session Title**: ${ws.title}`,
+      `- **Session Status**: \`${ws.status}\` · **Tasks**: total=${counts.total} (pending=${counts.pending}, running=${counts.running}, done=${counts.done}, failed=${counts.failed})`,
+      ...buildWorktreePolicyLines({
+        session: ws,
+        autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
+      }),
+    ];
+    const presetDirective = buildWorkSessionPresetSystemDirective(ws, {
+      hasApprovedPlan,
+      isFirstTurn,
+      slim: slimPrompt,
+    });
+    if (presetDirective) {
+      dynamicLines.push('', presetDirective);
+    }
+    if (
+      trustedKnowledgeSnap &&
+      (trustedKnowledgeSnap.wrapupHits.length > 0 || trustedKnowledgeSnap.kbHits.length > 0)
+    ) {
+      const quickBudget = Math.min(app.knowledgeRetrieval.getConfig().maxContextChars, 900);
+      const retrievalBlock = formatKnowledgeRetrievalContextBlock(
+        trustedKnowledgeSnap,
+        quickBudget,
+      );
+      if (retrievalBlock) {
+        dynamicLines.push('', retrievalBlock);
+      }
+    }
+    return {
+      staticPrompt: staticLines.join('\n'),
+      dynamicPrompt: dynamicLines.join('\n'),
+    };
+  }
+
+  const effectiveGate = ws ? resolveEffectivePhaseGate(ws, { hasApprovedPlan }) : 'none';
+  const effectiveComplexity = ws ? resolveEffectiveComplexity(ws.policy) : 'simple';
+
+  const staticLines: string[] = slimPrompt
+    ? [
+        ws
+          ? `## WorkSession (${ws.policy.style} · ${effectiveComplexity})`
+          : '## WorkSession Execution Mode',
+        'You are the **Layer 2 WorkSession Orchestrator / Sage** overseeing Layer 3 **Role Task Workers**.',
+        '- **Orchestration-Only Discipline**: Layer 2 mechanically blocks direct file writes (`edit`/`write`/`delete`); shell obeys `dangerGuard` & `permissionMode`. Delegate edits, build/test, mutations, and deep research via `task_set_tree` + async `task_dispatch` + `task_wait({ runId, maxWaitMs: 120000 })` using `roleId`: `explorer`/`oracle`/`reviewer` are strictly read-only roles (whitelist shell only, no `python3`/`sqlite3`/scripts) vs read-write (`fixer` coding/debug/delivery, `designer` UI/UX, `helper` mechanical CLI/Git/API/test/scan/MR & scripts).',
+        ...(effectiveComplexity === 'simple'
+          ? [
+              '- **Direct Delivery for Simple Q&A**: Complete pure questions/lightweight read-only lookups directly in Layer 2 and deliver via `session_complete`—do NOT create Tasks or dispatch workers.',
+            ]
+          : []),
+        '- **Strict Role Model & 2-Retry Auto-Pause**: Run every role strictly with its user-configured model; NEVER probe/override models, mutate global role/provider/model settings, or switch role to bypass failures. Max **2 retries** (3 attempts); on auto-pause, stop immediately, report task/role/model/error, and wait for `$resume`.',
+        '- **Light Reconnaissance Budget**: Avoid full-file reads in Layer 2 (use listings/grep/symbol anchors or `@explorer`); reuse warm context via `reuseWorkerFromTaskKey`. Route confirmed mechanical delivery to `@helper` (complex fixes to `@fixer`), save breakpoints (`session_save_checkpoint`), and close via `session_complete` (or `waiting` when confirmation is needed).',
+        '- **High-Frequency Session Tool Signatures**: `session_advance_step({ stepId?, status?, summary? })` · `session_complete({ verificationSummary, force? })` · `session_transition({ toStatus, reason? })` · `session_record_wrapup({ deliverySummary, lessonsLearned?, followUps? })`.',
+        '- **Git Worktree Discipline**: Check live worktree status in `## Dynamic Session State`; isolate non-trivial Git edits via `session_prepare_worktree` before writing files, never edit main checkout directly when an isolated worktree is active, and clean up via `session_cleanup_worktree` during wrap-up.',
+        ...buildNonInteractiveCliDisciplineLines({ slim: true }),
+        ...buildDangerousActionGuardLines({ slim: true }),
+        ...(!ws || (ws.policy.preset !== 'research' && ws.policy.phaseGate !== 'readonly_only')
+          ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
+          : []),
+        ...(domainPolicyLines.length > 0 ? ['', ...domainPolicyLines] : []),
+      ]
+    : [
+        ws
+          ? `## WorkSession (${ws.policy.style} · ${effectiveComplexity})`
+          : '## WorkSession Execution Mode',
+        'You are the **Layer 2 WorkSession Orchestrator / Sage (任务会话编排者)** overseeing Layer 3 **Role Task Workers** inside an isolated `orc` WorkSession.',
+        '- **Orchestration-Only Discipline (file writes mechanically enforced)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only or diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, and multi-step implementation should still be delegated to Layer 3 Role Workers). Decompose delegated work into keyed tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write non-trivial UI/UX implementation, `fixer` read-write non-trivial coding/debugging/delivery execution, `helper` read-write low-thinking high-throughput mechanical CLI/Git/API/test/build/incremental secret-scan/MR creation & update chores and script/command execution) and dispatch them via `task_set_tree` + async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (preferred over synchronous `task_run({ mode: "next_wave" })` to avoid 180s MCP timeouts). Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
+        ...(effectiveComplexity === 'simple'
+          ? [
+              '- **Direct Delivery for Simple Q&A / Lightweight Read-Only Inspection**: For pure questions, concept explanations, config queries, or lightweight read-only/diagnostic inspection, complete directly in the WorkSession main process with read-only tools or lightweight diagnostic scripts and deliver via `session_complete` — do NOT create Tasks or dispatch `task_dispatch` / `task_run`.',
+            ]
+          : []),
+        '- **Strict Role Model & 2-Retry Auto-Pause Discipline**: Execute every role strictly with its user-configured model. NEVER probe or override tasks with unconfigured providers/models, NEVER mutate global orc role/provider/model settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model. Each failed task has at most **2 retries** (3 total attempts); if still failing, `orc` automatically pauses the WorkSession — stop immediately, report the exact failure reason (task, role, configured model, error) to the user, and wait for `$resume` after they resolve it.',
+        '- **Wave-by-Wave Async Dispatch & Dynamic Adaptation**: Prefer async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (re-calling `task_wait` if still running, instead of blocking on synchronous `task_run` which risks 180s MCP timeouts). After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (`task_insert`, `task_split`, `task_upsert`, `task_skip`, `task_replan`, `task_retry`, `task_adopt_proposal`, `task_message`) before dispatching the next wave.',
+        '- **Light Reconnaissance Budget (No Double-Reading)**: In Layer 2, restrict direct reads to directory listings, grep/symbol anchors, or minimal targeted slices needed to split tasks — NEVER read full large source files in Layer 2 only to hand those same files to Layer 3 Workers to re-read. Prefer dispatching `@explorer` to produce compact `file:line` anchors, and set `reuseWorkerFromTaskKey` for follow-up tasks in the same worktree to reuse warm worker context.',
+        '- For **medium / complex** sessions, also advance preset workflow steps (`session_advance_step`). For delivery wrap-up actions after user confirmation, route by complexity rather than executing mutating commands directly: prioritize `@helper` for mechanical delivery chores (commit, incremental secret scan, push, MR/PR creation/update, external tracker status/comment updates) and reserve `@fixer` for non-trivial conflict resolution, build/test fixes, or complex delivery scripting.',
+        '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
+        '- **High-Frequency Session Tool Signatures**: `session_advance_step({ stepId?, status?: "done"|"skipped"|"in_progress"|"waiting", summary?, evidence? })` · `session_complete({ verificationSummary, reason?, force? })` (strict policy requires `verificationSummary`) · `session_transition({ toStatus, reason? })` (`toStatus` required: `active|waiting|paused|blocked|done|failed|cancelled`) · `session_record_wrapup({ deliverySummary, knowledgeAdded?, knowledgeCorrected?, lessonsLearned?, followUps? })`.',
+        '- **Git Worktree Discipline**: Check live worktree status in `## Dynamic Session State`; isolate non-trivial Git edits via `session_prepare_worktree` before writing files, never edit main checkout directly when an isolated worktree is active, and clean up via `session_cleanup_worktree` during wrap-up.',
+        ...buildNonInteractiveCliDisciplineLines({ slim: false }),
+        ...buildDangerousActionGuardLines({ slim: false }),
+        ...(!ws || (ws.policy.preset !== 'research' && ws.policy.phaseGate !== 'readonly_only')
+          ? buildDeliveryWrapupProtocolLines(deliveryMode, deliveryProtocolOptions)
+          : []),
+        ...(domainPolicyLines.length > 0 ? ['', ...domainPolicyLines] : []),
+      ];
+
+  const dynamicLines: string[] = [];
+
+  if (ws) {
+    // Static complexity header (invariant for the session)
+    const staticComplexityHeader = buildWorkflowStepsPromptLines(ws, {
+      slim: slimPrompt,
+      includeComplexityHeader: true,
+      includeSteps: false,
+    });
+    if (staticComplexityHeader.length > 0) {
+      staticLines.push('', ...staticComplexityHeader);
+    }
+
+    // Static Sage guidelines + static anchors/council/policy/review snapshot
+    let sageDynamicLines: readonly string[] = [];
+    if (ws.policy.style === 'sage') {
+      staticLines.push(
+        '',
+        '### Sage Style Guidelines',
+        ...(slimPrompt
+          ? [
+              '- Ground in firsthand evidence, offer concrete options (`[1] (Recommended)`) on tradeoffs, review waves & proposals (`task_adopt_proposal`), verify via checks/`orch_run_review`, and persist wrap-up (`session_record_wrapup`).',
+            ]
+          : [
+              '- Read firsthand evidence first; propose clear options (`[1] (Recommended) ...`) when tradeoffs matter.',
+              `- Act as the wise supervisor over Layer 3 task waves when delegation is needed: evaluate every worker wave critically, adopt or reject worker proposals (\`task_adopt_proposal\`), dynamically adjust tasks when facts change, verify with real checks, consider \`orch_run_review\`, and persist wrap-up via \`session_record_wrapup\`${effectiveComplexity === 'simple' ? ' (simple Q&A and lightweight read-only lookups are delivered directly without workers)' : ''}.`,
+            ]),
+      );
+      const sageParts = buildSageContextParts(app, ctx, { contextBudget });
+      staticLines.push('', '### Sage Context Snapshot (Auto-Aggregated)', ...sageParts.staticLines);
+      sageDynamicLines = sageParts.dynamicLines;
+    }
+
+    // Dynamic per-turn state (placed strictly in trailing `## Dynamic Session State` block)
+    const counts = summarizeWorkSessionTaskCounts(app, ws.id);
+    dynamicLines.push(
+      '## Dynamic Session State',
+      `- **Session**: ${ws.code} · **Session Title**: ${ws.title}`,
+      `- **Session Status**: \`${ws.status}\` · **Tasks**: total=${counts.total} (pending=${counts.pending}, running=${counts.running}, done=${counts.done}, failed=${counts.failed})${plan ? ` · **Plan**: v${plan.version} (${plan.status})` : ''}`,
+      ...buildWorktreePolicyLines({
+        session: ws,
+        autoWorktreeEnabled: app.worktrees.isAutoWorktreeEnabled(domain),
+      }),
+    );
+
+    const priorRuns = app.store.listRuns({ workSessionId: ws.id, limit: 2 });
+    const priorMessages = app.store.listMessages(ws.transcriptSessionId);
+    const hasAssistantReply = priorMessages.some(
+      (m) => m.role === 'assistant' && m.content.trim().length > 0,
+    );
+    const isFirstTurn = !hasAssistantReply && priorRuns.length <= 1;
+    const presetDirective = buildWorkSessionPresetSystemDirective(ws, {
+      hasApprovedPlan,
+      isFirstTurn,
+      slim: slimPrompt,
+    });
+    if (presetDirective) {
+      dynamicLines.push('', presetDirective);
+    }
+
+    const volatileStepLines = buildWorkflowStepsPromptLines(ws, {
+      slim: slimPrompt,
+      includeComplexityHeader: false,
+      includeSteps: true,
+    });
+    if (volatileStepLines.length > 0) {
+      dynamicLines.push('', ...volatileStepLines);
+    }
+
+    if (effectiveGate === 'plan_approval') {
+      dynamicLines.push(
+        '',
+        '### Phase Gate ACTIVE: `plan_approval` (Workspace Read-Only)',
+        ...(plan?.status === 'draft'
+          ? [
+              `- Draft Plan v${plan.version} is already saved and awaiting approval; workspace edits remain locked until it is approved.`,
+              '- If the user’s reply confirms a concrete option or explicitly approves execution, call `session_approve_plan` (updating the plan via `session_save_plan` first if revised) to unlock workspace edits and proceed.',
+            ]
+          : [
+              '- Workspace edits are locked until a ready-to-approve 4-section plan is saved via `session_save_plan` and approved by the user.',
+              '- If blocking scope/design choices (`- [1]` / `- [2]`) still require user selection first, wait for user confirmation before calling `session_save_plan`.',
+            ]),
+      );
+    } else if (effectiveGate === 'readonly_only') {
+      dynamicLines.push(
+        '',
+        '### Phase Gate ACTIVE: `readonly_only`',
+        '- This is a research/read-only WorkSession. Do not edit repository files.',
+      );
+    }
+
+    if (sageDynamicLines.length > 0) {
+      dynamicLines.push('', ...sageDynamicLines);
+    } else if (
+      ws.policy.style !== 'sage' &&
+      trustedKnowledgeSnap &&
+      (trustedKnowledgeSnap.wrapupHits.length > 0 || trustedKnowledgeSnap.kbHits.length > 0)
+    ) {
+      const configuredMax = app.knowledgeRetrieval.getConfig().maxContextChars;
+      const maxContextChars = contextBudget ? Math.min(configuredMax, 900) : configuredMax;
+      const retrievalBlock = formatKnowledgeRetrievalContextBlock(
+        trustedKnowledgeSnap,
+        maxContextChars,
+      );
+      if (retrievalBlock) {
+        dynamicLines.push('', retrievalBlock);
+      }
+    }
+  }
+
+  return {
+    staticPrompt: staticLines.join('\n'),
+    ...(dynamicLines.length > 0 ? { dynamicPrompt: dynamicLines.join('\n') } : {}),
+  };
+}
+
 /**
  * Built-in Layer 2 (`WorkSession`) + Specialist Roles / Review MCP Plugin (`work-sessions`):
  * exposes 24 `session_*` tools + 8 `orch_*` tools, cleanly differentiating Main Command Deck
@@ -416,9 +1046,30 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
     modes: ['main', 'work_session'],
 
     buildSystemPrompt(ctx) {
-      return ctx.mode === 'main'
-        ? buildMainCommandDeckPrompt(app, ctx)
-        : buildWorkSessionPrompt(app, ctx);
+      if (!app.isStablePromptPrefixEnabled()) {
+        return ctx.mode === 'main'
+          ? buildMainCommandDeckPromptLegacy(app, ctx)
+          : buildWorkSessionPromptLegacy(app, ctx);
+      }
+      const parts =
+        ctx.mode === 'main'
+          ? buildMainCommandDeckPromptParts(app, ctx)
+          : buildWorkSessionPromptParts(app, ctx);
+      if (ctx.splitDynamicSystemPrompt) {
+        return parts.staticPrompt;
+      }
+      return [parts.staticPrompt, parts.dynamicPrompt].filter(Boolean).join('\n\n');
+    },
+
+    buildDynamicSystemPrompt(ctx) {
+      if (!app.isStablePromptPrefixEnabled()) {
+        return undefined;
+      }
+      const parts =
+        ctx.mode === 'main'
+          ? buildMainCommandDeckPromptParts(app, ctx)
+          : buildWorkSessionPromptParts(app, ctx);
+      return parts.dynamicPrompt;
     },
 
     createTools(ctx): readonly RegisteredPluginTool[] {
@@ -2554,7 +3205,18 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
         });
       }
 
-      return tools;
+      if (!app.isToolSchemaSlimEnabled()) {
+        return tools;
+      }
+      const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+      const wsForFilter =
+        ctx.mode === 'work_session' && activeWsId
+          ? app.store.getWorkSessionById(activeWsId)
+          : undefined;
+      const isReadOnlyResearch = wsForFilter?.policy.phaseGate === 'readonly_only';
+      return tools
+        .filter((tool) => !isReadOnlyResearch || !READONLY_RESEARCH_EXCLUDED_SESSION_TOOLS.has(tool.name))
+        .map((tool) => slimToolSchema(tool, WORK_SESSION_SLIM_SCHEMAS[tool.name]));
     },
   };
 }

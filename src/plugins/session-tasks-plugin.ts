@@ -25,7 +25,217 @@ import {
   type TaskRunCallbacks,
 } from '../app/session-task-service.js';
 import type { WorkSessionService } from '../app/work-session-service.js';
+import { slimToolSchema, type SlimToolSchemaOverride } from './registry.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
+
+const QUICK_PRESET_ALLOWED_TASK_TOOLS = new Set<string>([
+  'task_list',
+  'task_upsert',
+  'task_complete',
+  'task_remove',
+]);
+
+const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>> = {
+  task_list: {
+    description: 'List task tree & worker status (prefer view="summary"; taskRef for single-task detail).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      view: '"summary" (compact) or "full" (default)',
+      taskRef: 'Single task key/id for full detail',
+      cursor: 'Pagination cursor',
+      limit: 'Page size (1-200)',
+    },
+  },
+  task_get_output: {
+    description: 'Read paged full worker output for a completed/failed task.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      taskRef: 'Task key/id',
+      offset: 'Char offset',
+      maxChars: 'Max chars',
+      tail: 'Read from tail',
+    },
+  },
+  task_set_tree: {
+    description: 'Replace/initialize hierarchical keyed Task DAG for this session.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      tasks: 'Task nodes [{ key, title, objective, acceptance?, dependsOn?, roleId?, reuseWorkerFromTaskKey? }]',
+      replace: null,
+      compact: 'Compact JSON',
+    },
+  },
+  task_upsert: {
+    description: 'Create or update a single task (objective/role/deps/status/reuseWorkerFromTaskKey).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      id: null,
+      key: null,
+      parentId: null,
+      parentKey: null,
+      title: null,
+      objective: null,
+      acceptance: null,
+      dependsOn: null,
+      roleId: null,
+      bindingSpec: null,
+      stepId: null,
+      priority: null,
+      taskKind: null,
+      status: null,
+      note: null,
+      reuseWorkerFromTaskKey: 'Prior same-worktree task key to reuse',
+      compact: 'Compact JSON',
+    },
+  },
+  task_remove: {
+    description: 'Remove a pending/unneeded task.',
+    paramDescriptions: { sessionRef: 'Session code/id', taskRef: 'Task key/id', compact: 'Compact JSON' },
+  },
+  task_assign_worker: {
+    description: 'Assign a specialist roleId to a task (strictly uses role configured model).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      taskRef: 'Task key/id',
+      roleId: null,
+      bindingSpec: null,
+      compact: 'Compact JSON',
+    },
+  },
+  task_complete: {
+    description: 'Mark a checklist/task done with summary.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      taskRef: 'Task key/id',
+      summary: null,
+      artifacts: null,
+      compact: 'Compact JSON',
+    },
+  },
+  task_replan: {
+    description: 'Rebuild remaining unfinished tasks while preserving completed tasks.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      tasks: 'Replacement unfinished tasks',
+      reason: null,
+      compact: 'Compact JSON',
+    },
+  },
+  task_insert: {
+    description: 'Splice a new or remediation task into the DAG.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      key: null,
+      title: null,
+      objective: null,
+      acceptance: null,
+      afterTaskKeys: null,
+      beforeTaskKeys: null,
+      replacesFailedTaskKeys: null,
+      roleId: null,
+      taskKind: null,
+      stepId: null,
+      priority: null,
+      note: null,
+      reuseWorkerFromTaskKey: 'Prior task key to reuse',
+      compact: 'Compact JSON',
+    },
+  },
+  task_split: {
+    description: 'Split a pending task into multiple subtasks.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      taskRef: 'Task key/id',
+      subtasks: 'Replacement subtasks',
+      compact: 'Compact JSON',
+    },
+  },
+  task_skip: {
+    description: 'Mark an unneeded task skipped.',
+    paramDescriptions: { sessionRef: 'Session code/id', taskRef: 'Task key/id', reason: null, compact: 'Compact JSON' },
+  },
+  task_adopt_proposal: {
+    description: 'Adopt or reject a worker-proposed follow-up task.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      proposalId: null,
+      decision: null,
+      key: null,
+      roleId: null,
+      afterTaskKeys: null,
+      beforeTaskKeys: null,
+      reason: null,
+      compact: 'Compact JSON',
+    },
+  },
+  task_message: {
+    description: 'Send follow-up guidance to an existing task worker.',
+    paramDescriptions: { sessionRef: 'Session code/id', taskRef: 'Task key/id', message: null },
+  },
+  task_run: {
+    description: 'Synchronously execute a task wave (prefer async task_dispatch + task_wait).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      mode: null,
+      taskRef: 'Task key/id (for single)',
+      taskKeys: 'Task keys (for batch)',
+      concurrency: null,
+      stickyWorker: null,
+      dynamicBackfill: null,
+      maxWaitMs: null,
+    },
+  },
+  task_dispatch: {
+    description: 'Start a task wave asynchronously; wait with task_wait(runId).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      mode: null,
+      taskRef: 'Task key/id (for single)',
+      taskKeys: 'Task keys (for batch)',
+      concurrency: null,
+      stickyWorker: null,
+      dynamicBackfill: null,
+      compact: 'Compact JSON',
+    },
+  },
+  task_wait: {
+    description: 'Wait for dispatched task wave(s) to settle or make progress.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      runId: 'Dispatch runId',
+      maxWaitMs: 'Timeout ms (default 120000)',
+      waitFor: '"all" or "any"',
+      yieldToRunner: 'Yield turn to runner until settled',
+      compact: 'Compact JSON',
+    },
+  },
+  task_retry: {
+    description: 'Retry a failed task within 2-retry budget (prefer async: true + task_wait).',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      taskRef: 'Task key/id',
+      async: 'Non-blocking retry (returns runId)',
+      requestId: 'Idempotency key for async retry',
+      roleId: null,
+      objective: null,
+      acceptance: null,
+      note: null,
+      reuseWorkerFromTaskKey: null,
+      compact: 'Compact JSON',
+    },
+  },
+  task_propose: {
+    description: 'Propose an out-of-scope follow-up task for Layer 2 Sage review.',
+    paramDescriptions: {
+      sessionRef: 'Session code/id',
+      title: null,
+      objective: null,
+      reason: null,
+      roleId: null,
+      priority: null,
+    },
+  },
+};
 
 export const DEFAULT_TASK_RUN_MAX_WAIT_MS = 120_000;
 const TASK_LIST_SUMMARY_DEFAULT_LIMIT = 50;
@@ -273,6 +483,20 @@ export function createSessionTasksPlugin(
       const compactToolsHintLine = sessionTasks.isCompactToolsEnabled()
         ? '- **On-Demand Compact Queries**: Prefer `task_list({ view: "summary" })` to inspect task statuses and blockers, using `task_list({ taskRef })` only when full descriptions/artifacts/errors are needed; pass `compact: true` on task/session write tools to avoid echoing verbose payloads.'
         : undefined;
+      if (sessionTasks.isPromptSlimEnabled()) {
+        return [
+          '## Session Tasks & DAG Execution (Layer 2 → Layer 3)',
+          ...(effectiveComplexity === 'simple'
+            ? ['- **Direct Answer for Simple Q&A**: Answer pure read-only lookups directly without creating tasks/workers.']
+            : []),
+          '- **Orchestration-only rule & Async Waves**: Prefer `task_dispatch` + `task_wait({ runId, maxWaitMs: 120000 })` over blocking `task_run`; inspect `summary`/`outputExcerpt`/`artifacts`/`error`/`attempts`/`remainingRetries`/`pendingProposals` and adapt remaining tasks via `task_replan`, `task_insert`, `task_split`, `task_upsert`, `task_skip`/`task_remove`, `task_retry`, `task_message`, `task_adopt_proposal`, or `task_get_output`.',
+          '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks })` · `task_dispatch({ mode?, taskKeys?, concurrency? })` · `task_wait({ runId?, maxWaitMs? })` · `task_insert({ title, afterTaskKeys?, roleId? })`.',
+          ...(asyncRetryHintLine ? [asyncRetryHintLine] : []),
+          ...(compactToolsHintLine ? [compactToolsHintLine] : []),
+          ...(waitYieldHintLine ? [waitYieldHintLine] : []),
+          ...(scopedReadHintLine ? [scopedReadHintLine] : []),
+        ].join('\n');
+      }
       return [
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
@@ -2494,7 +2718,18 @@ export function createSessionTasksPlugin(
         );
       }
 
-      return tools;
+      if (!sessionTasks.isToolSchemaSlimEnabled()) {
+        return tools;
+      }
+      const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+      const wsForFilter =
+        ctx.mode === 'work_session' && activeWsId
+          ? workSessions.getWorkSessionOptional(activeWsId)
+          : undefined;
+      const isQuickPreset = wsForFilter?.policy.preset === 'quick';
+      return tools
+        .filter((tool) => !isQuickPreset || QUICK_PRESET_ALLOWED_TASK_TOOLS.has(tool.name))
+        .map((tool) => slimToolSchema(tool, SESSION_TASKS_SLIM_SCHEMAS[tool.name]));
     },
   };
 }

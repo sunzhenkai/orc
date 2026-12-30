@@ -83,6 +83,18 @@ export interface ExecuteAgentRequest {
   readonly cwd: string;
   readonly input: string;
   readonly systemPrompt?: string;
+  /**
+   * Pure-static prefix of `systemPrompt` when `ORC_EXP_STABLE_PROMPT_PREFIX` is enabled.
+   * Sent as the wire `system` message so OpenAI-compatible servers (e.g. DeepSeek) can reuse
+   * KV prefix cache across the entire `[system + tools]` prefix.
+   */
+  readonly staticSystemPrompt?: string;
+  /**
+   * Per-session / per-turn volatile state (`## Dynamic Session State`) separated from
+   * `staticSystemPrompt`. Delivered in the current turn's `user` input (after `tools` and
+   * prior `history`) so state mutations and cross-session changes never bust `[system + tools]`.
+   */
+  readonly dynamicSystemPrompt?: string;
   readonly history?: readonly HarnessMessage[];
   readonly binding: AgentBinding;
   readonly settings: HarnixSettings;
@@ -149,6 +161,26 @@ export interface ExecuteAgentRequest {
   readonly onAskPermission?: InteractivePermissionPrompt;
   /** Optional interactive approval wait timeout in ms (>0 fails closed with reason 'approval_wait_timeout'). */
   readonly approvalWaitTimeoutMs?: number;
+}
+
+export function resolveHarnessTurnPromptPayload(
+  request: Pick<
+    ExecuteAgentRequest,
+    'input' | 'systemPrompt' | 'staticSystemPrompt' | 'dynamicSystemPrompt'
+  >,
+): { readonly systemPrompt?: string; readonly input: string } {
+  const dynamic = request.dynamicSystemPrompt?.trim();
+  if (dynamic && request.staticSystemPrompt !== undefined) {
+    const staticPrompt = request.staticSystemPrompt.trim();
+    return {
+      ...(staticPrompt ? { systemPrompt: staticPrompt } : {}),
+      input: request.input ? `${dynamic}\n\n${request.input}` : dynamic,
+    };
+  }
+  return {
+    ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+    input: request.input,
+  };
 }
 
 export interface ExecuteAgentResponse {
@@ -991,12 +1023,13 @@ export class HarnixBridge implements AgentExecutionPort {
         }),
       );
 
+      const turnPayload = resolveHarnessTurnPromptPayload(request);
       const result = await harness.run(
         {
           sessionId: request.sessionId,
           cwd: request.cwd,
-          input: request.input,
-          ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+          input: turnPayload.input,
+          ...(turnPayload.systemPrompt ? { systemPrompt: turnPayload.systemPrompt } : {}),
           ...(request.history ? { history: request.history } : {}),
           ...(effectiveEffort && effectiveEffort !== 'off'
             ? { reasoningEffort: effectiveEffort }
@@ -1127,6 +1160,7 @@ export class HarnixBridge implements AgentExecutionPort {
         lane,
         lastUsedAt: Date.now(),
       });
+      const acpTurnPayload = resolveHarnessTurnPromptPayload(request);
       let result: HarnessRunResult;
       try {
         try {
@@ -1134,8 +1168,10 @@ export class HarnixBridge implements AgentExecutionPort {
             {
               sessionId: request.sessionId,
               cwd: request.cwd,
-              input: request.input,
-              ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+              input: acpTurnPayload.input,
+              ...(acpTurnPayload.systemPrompt
+                ? { systemPrompt: acpTurnPayload.systemPrompt }
+                : {}),
               ...(request.history ? { history: request.history } : {}),
               ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
             },
@@ -1159,8 +1195,10 @@ export class HarnixBridge implements AgentExecutionPort {
                 {
                   sessionId: request.sessionId,
                   cwd: request.cwd,
-                  input: request.input,
-                  ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+                  input: acpTurnPayload.input,
+                  ...(acpTurnPayload.systemPrompt
+                    ? { systemPrompt: acpTurnPayload.systemPrompt }
+                    : {}),
                   ...(request.history ? { history: request.history } : {}),
                   ...(Object.keys(fallbackMeta).length > 0 ? { metadata: fallbackMeta } : {}),
                 },

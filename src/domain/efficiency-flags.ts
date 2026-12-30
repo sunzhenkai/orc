@@ -317,3 +317,63 @@ export function resolveCliLazyLoadEnabled(options?: {
   const env = options?.env ?? process.env;
   return parseEnvBoolean(env['ORC_EXP_CLI_LAZY_LOAD']) ?? true;
 }
+
+/**
+ * Phase 4 D1 rollback/disable switch for deduplicated & compressed `work_session` system prompts.
+ * Enabled by default; set `ORC_EXP_PROMPT_SLIM=0` (or `false`/`no`/`off`) to restore the exact
+ * legacy multi-plugin system prompts.
+ */
+export function resolvePromptSlimEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_PROMPT_SLIM']) ?? true;
+}
+
+/**
+ * Phase 4 D2 rollback/disable switch for slimmed tool/parameter descriptions and safe
+ * mode-based tool exposure filtering.
+ * Enabled by default; set `ORC_EXP_TOOL_SCHEMA_SLIM=0` (or `false`/`no`/`off`) to restore
+ * exact legacy tool schemas and exposure lists.
+ */
+export function resolveToolSchemaSlimEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_TOOL_SCHEMA_SLIM']) ?? true;
+}
+
+/**
+ * Phase 4 D3 rollback/disable switch for static/dynamic system prompt prefix separation
+ * (keeping invariant rules/anchors in a byte-stable prefix and placing volatile per-turn
+ * state in a trailing `## Dynamic Session State` block).
+ * Enabled by default; set `ORC_EXP_STABLE_PROMPT_PREFIX=0` (or `false`/`no`/`off`) to
+ * restore exact legacy inline prompt ordering.
+ */
+export function resolveStablePromptPrefixEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_STABLE_PROMPT_PREFIX']) ?? true;
+}
+
+/**
+ * Phase 4 D4 rollback/disable switch for deterministic context & worker brief budgets
+ * (`sage-context.ts`, `buildWorkerBrief`, and `chat-service.ts` workspace/AGENTS.md capping).
+ * Enabled by default; set `ORC_EXP_CONTEXT_BUDGET=0` (or `false`/`no`/`off`) to restore
+ * legacy unbudgeted context injection.
+ */
+export function resolveContextBudgetEnabled(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly override?: boolean;
+}): boolean {
+  if (options?.override !== undefined) return options.override;
+  const env = options?.env ?? process.env;
+  return parseEnvBoolean(env['ORC_EXP_CONTEXT_BUDGET']) ?? true;
+}

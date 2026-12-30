@@ -120,11 +120,15 @@ export class CheckpointService {
       `Allowed Next Statuses: ${allowedNext.join(', ') || '(terminal)'}`,
     ];
 
-    const presetDirective = buildWorkSessionPresetSystemDirective(session, { hasApprovedPlan });
+    const slimPrompt = this.sessionTasks.isPromptSlimEnabled();
+    const presetDirective = buildWorkSessionPresetSystemDirective(session, {
+      hasApprovedPlan,
+      slim: slimPrompt,
+    });
     if (presetDirective) {
       lines.push('', presetDirective);
     }
-    const stepLines = buildWorkflowStepsPromptLines(session);
+    const stepLines = buildWorkflowStepsPromptLines(session, { slim: slimPrompt });
     if (stepLines.length > 0) {
       lines.push('', ...stepLines);
     }

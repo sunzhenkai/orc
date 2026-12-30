@@ -105,6 +105,12 @@ export interface AgentPluginContext {
   readonly permissionMode: PermissionMode;
   readonly outputMode?: OutputMode;
   readonly activeMcpProfiles?: readonly string[];
+  /**
+   * Internal hint set by AgentPluginRegistry.resolve when stable prompt prefix
+   * mode is enabled and the plugin implements `buildDynamicSystemPrompt`:
+   * signals `buildSystemPrompt` to emit only invariant static rules.
+   */
+  readonly splitDynamicSystemPrompt?: boolean;
   readonly processControl?: OrcProcessControlPort;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly onAskPermission?: InteractivePermissionPrompt;
@@ -143,5 +149,7 @@ export interface AgentPlugin {
   readonly description: string;
   readonly modes: readonly AgentMode[];
   buildSystemPrompt?(ctx: AgentPluginContext): string | undefined;
+  /** Optional volatile per-turn prompt tail placed after static prompt prefix when D3 is enabled. */
+  buildDynamicSystemPrompt?(ctx: AgentPluginContext): string | undefined;
   createTools(ctx: AgentPluginContext): readonly RegisteredPluginTool[];
 }

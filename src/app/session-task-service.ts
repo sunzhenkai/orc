@@ -50,8 +50,11 @@ import {
   resolveArtifactHandoffEnabled,
   resolveAsyncRetryEnabled,
   resolveCompactToolsEnabled,
+  resolveContextBudgetEnabled,
   resolveDynamicBackfillEnabled,
+  resolvePromptSlimEnabled,
   resolveSmartContextReuseEnabled,
+  resolveToolSchemaSlimEnabled,
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
 import { isReadOnlyRole } from '../domain/roles.js';
@@ -186,6 +189,11 @@ export const MAX_TASK_ATTEMPTS = 1 + MAX_TASK_RETRIES;
 export const MAX_STICKY_WORKER_TASKS = 8;
 
 const WORKER_BRIEF_GOAL_MAX_CHARS = 1200;
+const WORKER_BRIEF_GOAL_MAX_CHARS_BUDGETED = 600;
+const WORKER_BRIEF_PLAN_MAX_CHARS_BUDGETED = 900;
+const WORKER_BRIEF_KNOWLEDGE_MAX_CHARS_BUDGETED = 450;
+const WORKER_BRIEF_SUPPLEMENTAL_MAX_CHARS_BUDGETED = 1400;
+export const WORKER_BRIEF_CONTEXT_BUDGET_CHARS = 3600;
 export const WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS = 2000;
 const STRICT_READONLY_PREFLIGHT_ROLES = new Set<SpecialistRoleId>([
   'explorer',
@@ -1015,6 +1023,18 @@ export class SessionTaskService {
         ? { override: this.compactToolsEnabledOverride }
         : {}),
     });
+  }
+
+  isPromptSlimEnabled(): boolean {
+    return resolvePromptSlimEnabled(this.envOverride ? { env: this.envOverride } : undefined);
+  }
+
+  isContextBudgetEnabled(): boolean {
+    return resolveContextBudgetEnabled(this.envOverride ? { env: this.envOverride } : undefined);
+  }
+
+  isToolSchemaSlimEnabled(): boolean {
+    return resolveToolSchemaSlimEnabled(this.envOverride ? { env: this.envOverride } : undefined);
   }
 
   isArtifactHandoffEnabled(): boolean {
@@ -3184,9 +3204,10 @@ export class SessionTaskService {
     const effectiveWorkspaceRoot =
       session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
     const artifactHandoffEnabled = this.isArtifactHandoffEnabled();
+    const contextBudgetEnabled = this.isContextBudgetEnabled();
     const independentReview = isIndependentReviewTask(task, effectiveRoleId);
     const isCompactHandoff = contextReuseMode === 'compact_handoff' && reusedFromKeys.length === 0;
-    const lines: string[] = [
+    const headerLines: string[] = [
       `# Task Execution Brief: ${session.code}${task.key ? ` · ${task.key}` : ''} — ${task.title}`,
       `Working Directory: ${session.cwd}`,
       ...(session.worktree?.status === 'active'
@@ -3214,22 +3235,72 @@ export class SessionTaskService {
       task.objective || task.title,
     ];
     if (task.acceptance) {
-      lines.push('', '## Acceptance Criteria', task.acceptance);
+      headerLines.push('', '## Acceptance Criteria', task.acceptance);
     }
     if (task.note?.trim()) {
-      lines.push('', '## Orchestrator Guidance', task.note.trim());
+      headerLines.push('', '## Orchestrator Guidance', task.note.trim());
     }
+
     const originalGoal = session.goal?.trim();
-    if (originalGoal) {
-      lines.push(
-        '',
-        '## User Original Request (Verbatim)',
-        clipHeadTail(originalGoal, WORKER_BRIEF_GOAL_MAX_CHARS),
-      );
-    }
+    const normalizedObjective = (task.objective || task.title).replace(/\s+/gu, ' ').trim();
+    const skipRedundantGoal =
+      contextBudgetEnabled &&
+      originalGoal !== undefined &&
+      originalGoal.replace(/\s+/gu, ' ').trim() === normalizedObjective;
+    let userGoalSection: string | undefined =
+      originalGoal && !skipRedundantGoal
+        ? `## User Original Request (Verbatim)\n${clipHeadTail(originalGoal, WORKER_BRIEF_GOAL_MAX_CHARS)}`
+        : undefined;
+
     const latestCheckpoint = this.store.getLatestSessionCheckpoint(session.id);
+
+    // Build checkpoint constraints & upstream results.
+    // Blockers (including permission/phaseGate blocks) are NEVER dropped or truncated away.
+    let constraintsSection: string | undefined;
+    let protectedBlockersBlock: string | undefined;
+    let upstreamSection: string | undefined;
+    let combinedAutoReuseSection: string | undefined;
+
+    const buildUpstreamLines = (compactFlag: boolean, deduplicate: boolean): string[] => {
+      if (task.dependsOn.length === 0) return [];
+      if (artifactHandoffEnabled) {
+        const handoffs = evaluateUpstreamHandoffs({
+          workSessionId: session.id,
+          domainId: session.domainId,
+          workspaceRoot: effectiveWorkspaceRoot,
+          task,
+          allTasks,
+          capturedByTaskId: this.taskHandoffEvidenceByTaskId,
+        });
+        return [...formatUpstreamHandoffLines(handoffs, { independentReview, compact: compactFlag })];
+      }
+      const upstreamLines: string[] = [];
+      const seenDeps = new Set<string>();
+      for (const depKey of task.dependsOn) {
+        if (deduplicate && seenDeps.has(depKey)) continue;
+        seenDeps.add(depKey);
+        const up = byKey.get(depKey);
+        if (!up) continue;
+        const cleanArtifacts = sanitizeArtifacts(up.artifacts);
+        const summaryText = deduplicate
+          ? up.summary?.trim()
+            ? clipHeadTail(up.summary.trim(), 280)
+            : ''
+          : (up.summary ?? '');
+        upstreamLines.push(
+          `- [${up.key}] ${up.title} (${up.status})${summaryText ? `: ${summaryText}` : ''}${cleanArtifacts.length > 0 ? ` | artifacts: ${cleanArtifacts.join(', ')}` : ''}`,
+        );
+      }
+      return upstreamLines;
+    };
+
+    const capWithSummaryPointer = (text: string, maxChars: number, pointer: string): string => {
+      if (text.length <= maxChars) return text;
+      const bodyBudget = Math.max(200, maxChars - pointer.length - 1);
+      return `${clipHeadTail(text, bodyBudget)}\n${pointer}`;
+    };
+
     if (this.efficiencyFlags.contextAutoReuseThreshold) {
-      const supplementalSections: string[] = [];
       const seenNormalized = new Set<string>();
       const pushUnique = (target: string[], rawLine: string): void => {
         const norm = rawLine.replace(/\s+/gu, ' ').trim().toLowerCase();
@@ -3238,154 +3309,180 @@ export class SessionTaskService {
         target.push(rawLine);
       };
 
+      const intentClip = contextBudgetEnabled ? 220 : 320;
+      const decisionClip = contextBudgetEnabled ? 140 : 200;
+      const blockerClip = contextBudgetEnabled ? 240 : 200;
+
+      const constraintHeaderAndDecisions: string[] = [];
+      const uniqueBlockers: string[] = [];
+
       if (latestCheckpoint) {
-        const constraintLines: string[] = [];
         if (latestCheckpoint.confirmedIntent?.trim()) {
           pushUnique(
-            constraintLines,
-            `- Confirmed Intent: ${clipHeadTail(latestCheckpoint.confirmedIntent.trim(), 320)}`,
+            constraintHeaderAndDecisions,
+            `- Confirmed Intent: ${clipHeadTail(latestCheckpoint.confirmedIntent.trim(), intentClip)}`,
           );
         }
         if (latestCheckpoint.criterion?.trim()) {
           pushUnique(
-            constraintLines,
-            `- Acceptance Criterion: ${clipHeadTail(latestCheckpoint.criterion.trim(), 320)}`,
+            constraintHeaderAndDecisions,
+            `- Acceptance Criterion: ${clipHeadTail(latestCheckpoint.criterion.trim(), intentClip)}`,
           );
         }
         const uniqueDecisions: string[] = [];
-        for (const decision of latestCheckpoint.decisions.map((d) => d.trim()).filter(Boolean).slice(-10)) {
-          pushUnique(uniqueDecisions, `  - ${clipHeadTail(decision, 200)}`);
+        for (const decision of latestCheckpoint.decisions
+          .map((d) => d.trim())
+          .filter(Boolean)
+          .slice(-10)) {
+          pushUnique(uniqueDecisions, `  - ${clipHeadTail(decision, decisionClip)}`);
         }
         if (uniqueDecisions.length > 0) {
-          constraintLines.push('- Confirmed Decisions:', ...uniqueDecisions);
+          constraintHeaderAndDecisions.push('- Confirmed Decisions:', ...uniqueDecisions);
         }
-        const uniqueBlockers: string[] = [];
-        for (const blocker of latestCheckpoint.blockers.map((b) => b.trim()).filter(Boolean).slice(-6)) {
-          pushUnique(uniqueBlockers, `  - ${clipHeadTail(blocker, 200)}`);
+        // Preserve ALL unique blockers when contextBudgetEnabled (never drop 6->4 or permission/gate blockers)
+        const rawBlockers = latestCheckpoint.blockers.map((b) => b.trim()).filter(Boolean);
+        const blockerCandidates = contextBudgetEnabled ? rawBlockers : rawBlockers.slice(-6);
+        for (const blocker of blockerCandidates) {
+          pushUnique(uniqueBlockers, `  - ${clipHeadTail(blocker, blockerClip)}`);
         }
-        if (uniqueBlockers.length > 0) {
-          constraintLines.push('- Known Blockers / Constraints:', ...uniqueBlockers);
+      }
+
+      const upstreamLines = buildUpstreamLines(true, true);
+      const rawUpstreamSection =
+        upstreamLines.length > 0 ? ['## Upstream Results', ...upstreamLines].join('\n') : undefined;
+
+      if (contextBudgetEnabled) {
+        const blockersLines =
+          uniqueBlockers.length > 0
+            ? ['- Known Blockers / Constraints:', ...uniqueBlockers]
+            : [];
+        if (blockersLines.length > 0) {
+          protectedBlockersBlock = blockersLines.join('\n');
         }
-        if (constraintLines.length > 0) {
+        const supplementalBudget = WORKER_BRIEF_SUPPLEMENTAL_MAX_CHARS_BUDGETED;
+        const rawConstraintsText =
+          constraintHeaderAndDecisions.length > 0
+            ? ['## Confirmed Constraints & Decisions', ...constraintHeaderAndDecisions].join('\n')
+            : undefined;
+        const foldableSupplemental = [rawConstraintsText, rawUpstreamSection]
+          .filter((s): s is string => Boolean(s))
+          .join('\n\n');
+        if (foldableSupplemental || protectedBlockersBlock) {
+          const blockersOverhead = protectedBlockersBlock ? protectedBlockersBlock.length + 2 : 0;
+          const foldableBudget = Math.max(300, supplementalBudget - blockersOverhead);
+          const pointer =
+            '- *(Supplemental constraints/upstream trimmed to budget; call `task_list` or `session_get` for full details.)*';
+          const cappedFoldable = foldableSupplemental
+            ? capWithSummaryPointer(foldableSupplemental, foldableBudget, pointer)
+            : '';
+          if (protectedBlockersBlock) {
+            if (cappedFoldable.includes('## Confirmed Constraints & Decisions')) {
+              const upIdx = cappedFoldable.indexOf('\n\n## Upstream Results');
+              if (upIdx >= 0) {
+                combinedAutoReuseSection = `${cappedFoldable.slice(0, upIdx)}\n${protectedBlockersBlock}${cappedFoldable.slice(upIdx)}`;
+              } else {
+                combinedAutoReuseSection = `${cappedFoldable}\n${protectedBlockersBlock}`;
+              }
+            } else {
+              combinedAutoReuseSection = [
+                `## Confirmed Constraints & Decisions\n${protectedBlockersBlock}`,
+                cappedFoldable,
+              ]
+                .filter(Boolean)
+                .join('\n\n');
+            }
+          } else {
+            combinedAutoReuseSection = cappedFoldable;
+          }
+        }
+      } else {
+        const supplementalSections: string[] = [];
+        const allConstraintLines = [
+          ...constraintHeaderAndDecisions,
+          ...(uniqueBlockers.length > 0
+            ? ['- Known Blockers / Constraints:', ...uniqueBlockers]
+            : []),
+        ];
+        if (allConstraintLines.length > 0) {
           supplementalSections.push(
-            ['## Confirmed Constraints & Decisions', ...constraintLines].join('\n'),
+            ['## Confirmed Constraints & Decisions', ...allConstraintLines].join('\n'),
           );
         }
-      }
-
-      if (task.dependsOn.length > 0) {
-        if (artifactHandoffEnabled) {
-          const handoffs = evaluateUpstreamHandoffs({
-            workSessionId: session.id,
-            domainId: session.domainId,
-            workspaceRoot: effectiveWorkspaceRoot,
-            task,
-            allTasks,
-            capturedByTaskId: this.taskHandoffEvidenceByTaskId,
-          });
-          const formatted = formatUpstreamHandoffLines(handoffs, {
-            independentReview,
-            compact: true,
-          });
-          if (formatted.length > 0) {
-            supplementalSections.push(['## Upstream Results', ...formatted].join('\n'));
-          }
-        } else {
-          const upstreamLines: string[] = [];
-          const seenDeps = new Set<string>();
-          for (const depKey of task.dependsOn) {
-            if (seenDeps.has(depKey)) continue;
-            seenDeps.add(depKey);
-            const up = byKey.get(depKey);
-            if (!up) continue;
-            const uniqueArtifacts = sanitizeArtifacts(up.artifacts);
-            const conciseSummary = up.summary?.trim() ? clipHeadTail(up.summary.trim(), 280) : '';
-            pushUnique(
-              upstreamLines,
-              `- [${up.key}] ${up.title} (${up.status})${conciseSummary ? `: ${conciseSummary}` : ''}${uniqueArtifacts.length > 0 ? ` | artifacts: ${uniqueArtifacts.join(', ')}` : ''}`,
-            );
-          }
-          if (upstreamLines.length > 0) {
-            supplementalSections.push(['## Upstream Results', ...upstreamLines].join('\n'));
-          }
+        if (rawUpstreamSection) {
+          supplementalSections.push(rawUpstreamSection);
+        }
+        if (supplementalSections.length > 0) {
+          const combinedSupplemental = supplementalSections.join('\n\n');
+          combinedAutoReuseSection =
+            combinedSupplemental.length <= WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS
+              ? combinedSupplemental
+              : clipHeadTail(combinedSupplemental, WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS);
         }
       }
-
-      if (supplementalSections.length > 0) {
-        const combinedSupplemental = supplementalSections.join('\n\n');
-        const cappedSupplemental =
-          combinedSupplemental.length <= WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS
-            ? combinedSupplemental
-            : clipHeadTail(combinedSupplemental, WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS);
-        lines.push('', cappedSupplemental);
-      }
     } else {
+      const intentClip = contextBudgetEnabled ? 260 : 400;
+      const decisionLimit = contextBudgetEnabled ? 8 : 10;
+      const decisionClip = contextBudgetEnabled ? 180 : 240;
+      const blockerClip = 240;
       if (latestCheckpoint) {
         const constraintLines: string[] = [];
         if (latestCheckpoint.confirmedIntent?.trim()) {
           constraintLines.push(
-            `- Confirmed Intent: ${clipHeadTail(latestCheckpoint.confirmedIntent.trim(), 400)}`,
+            `- Confirmed Intent: ${clipHeadTail(latestCheckpoint.confirmedIntent.trim(), intentClip)}`,
           );
         }
         if (latestCheckpoint.criterion?.trim()) {
           constraintLines.push(
-            `- Acceptance Criterion: ${clipHeadTail(latestCheckpoint.criterion.trim(), 400)}`,
+            `- Acceptance Criterion: ${clipHeadTail(latestCheckpoint.criterion.trim(), intentClip)}`,
           );
         }
         const decisions = latestCheckpoint.decisions.map((d) => d.trim()).filter(Boolean);
         if (decisions.length > 0) {
           constraintLines.push('- Confirmed Decisions:');
-          for (const decision of decisions.slice(-10)) {
-            constraintLines.push(`  - ${clipHeadTail(decision, 240)}`);
+          for (const decision of decisions.slice(-decisionLimit)) {
+            constraintLines.push(`  - ${clipHeadTail(decision, decisionClip)}`);
           }
         }
-        const blockers = latestCheckpoint.blockers.map((b) => b.trim()).filter(Boolean);
-        if (blockers.length > 0) {
-          constraintLines.push('- Known Blockers / Constraints:');
-          for (const blocker of blockers.slice(-6)) {
-            constraintLines.push(`  - ${clipHeadTail(blocker, 240)}`);
-          }
+        const rawBlockers = latestCheckpoint.blockers.map((b) => b.trim()).filter(Boolean);
+        // Preserve ALL blockers when contextBudgetEnabled (never drop 6->4 or permission/gate blockers)
+        const visibleBlockers = contextBudgetEnabled ? rawBlockers : rawBlockers.slice(-6);
+        if (visibleBlockers.length > 0) {
+          const blockerLines = [
+            '- Known Blockers / Constraints:',
+            ...visibleBlockers.map((blocker) => `  - ${clipHeadTail(blocker, blockerClip)}`),
+          ];
+          protectedBlockersBlock = blockerLines.join('\n');
+          constraintLines.push(...blockerLines);
         }
         if (constraintLines.length > 0) {
-          lines.push('', '## Confirmed Constraints & Decisions', ...constraintLines);
+          constraintsSection = ['## Confirmed Constraints & Decisions', ...constraintLines].join(
+            '\n',
+          );
         }
       }
-      if (task.dependsOn.length > 0) {
-        if (artifactHandoffEnabled) {
-          const handoffs = evaluateUpstreamHandoffs({
-            workSessionId: session.id,
-            domainId: session.domainId,
-            workspaceRoot: effectiveWorkspaceRoot,
-            task,
-            allTasks,
-            capturedByTaskId: this.taskHandoffEvidenceByTaskId,
-          });
-          const formatted = formatUpstreamHandoffLines(handoffs, {
-            independentReview,
-            compact: isCompactHandoff,
-          });
-          if (formatted.length > 0) {
-            lines.push('', '## Upstream Results', ...formatted);
-          }
-        } else {
-          const upstreamLines: string[] = [];
-          for (const depKey of task.dependsOn) {
-            const up = byKey.get(depKey);
-            if (!up) continue;
-            const cleanArtifacts = sanitizeArtifacts(up.artifacts);
-            upstreamLines.push(
-              `- [${up.key}] ${up.title} (${up.status})${up.summary ? `: ${up.summary}` : ''}${cleanArtifacts.length > 0 ? ` | artifacts: ${cleanArtifacts.join(', ')}` : ''}`,
-            );
-          }
-          if (upstreamLines.length > 0) {
-            lines.push('', '## Upstream Results', ...upstreamLines);
-          }
-        }
+
+      const upstreamLines = buildUpstreamLines(isCompactHandoff || contextBudgetEnabled, false);
+      if (upstreamLines.length > 0) {
+        const rawUpstream = ['## Upstream Results', ...upstreamLines].join('\n');
+        upstreamSection = contextBudgetEnabled
+          ? capWithSummaryPointer(
+              rawUpstream,
+              WORKER_BRIEF_SUPPLEMENTAL_MAX_CHARS_BUDGETED,
+              '- *(Upstream results trimmed to budget; call `task_list` or inspect listed artifact files.)*',
+            )
+          : rawUpstream;
       }
     }
+
+    let planSection: string | undefined;
     if (plan) {
-      lines.push('', `## Session Plan (v${plan.version})`, plan.markdown.slice(0, 2000));
+      const planExcerpt = contextBudgetEnabled
+        ? clipHeadTail(plan.markdown, WORKER_BRIEF_PLAN_MAX_CHARS_BUDGETED)
+        : plan.markdown.slice(0, 2000);
+      planSection = `## Session Plan (v${plan.version})\n${planExcerpt}`;
     }
+
+    let knowledgeSection: string | undefined;
     const sessionDomainSlug = this.store
       .getDomainById(session.domainId)
       ?.slug?.trim()
@@ -3397,55 +3494,198 @@ export class SessionTaskService {
       (!snapDomainSlug || snapDomainSlug === sessionDomainSlug) &&
       (snap.wrapupHits.length > 0 || snap.kbHits.length > 0)
     ) {
-      const maxWorkerBriefChars =
+      const configuredWorkerBriefChars =
         this.knowledgeRetrieval?.getConfig().maxWorkerBriefChars ??
         DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG.maxWorkerBriefChars;
+      const maxWorkerBriefChars = contextBudgetEnabled
+        ? Math.min(configuredWorkerBriefChars, WORKER_BRIEF_KNOWLEDGE_MAX_CHARS_BUDGETED)
+        : configuredWorkerBriefChars;
       if (maxWorkerBriefChars > 0) {
         const knowledgeBlock = formatKnowledgeRetrievalWorkerBriefBlock(
           snap,
           maxWorkerBriefChars,
         );
         if (knowledgeBlock) {
-          lines.push(
-            '',
-            '## Relevant Knowledge & Prior Experience (Reference Only)',
-            knowledgeBlock,
-          );
+          knowledgeSection = `## Relevant Knowledge & Prior Experience (Reference Only)\n${knowledgeBlock}`;
         }
       }
     }
+
+    const tailSections: string[] = [];
     if (this.efficiencyFlags.contextScopedReadHint) {
-      lines.push(
-        '',
-        '## Scoped Reading Guidance',
-        '- For known file paths, locate target symbols/lines first (`rg`/`grep`) and read bounded ranges (suggested initial read <= 8 KiB or 160 lines) rather than dumping entire large files by default.',
-        '- Expand to wider or full-file reads whenever needed for full-file verification, independent review, unknown scope, or files you change.',
-      );
+      if (contextBudgetEnabled) {
+        tailSections.push(
+          [
+            '## Scoped Reading Guidance',
+            '- Locate target symbols/lines first (`code_outline`/`rg`) and read bounded ranges (<= 8 KiB or 160 lines); expand to full-file reads for reviews, edits, or unclear scope.',
+          ].join('\n'),
+        );
+      } else {
+        tailSections.push(
+          [
+            '## Scoped Reading Guidance',
+            '- For known file paths, locate target symbols/lines first (`rg`/`grep`) and read bounded ranges (suggested initial read <= 8 KiB or 160 lines) rather than dumping entire large files by default.',
+            '- Expand to wider or full-file reads whenever needed for full-file verification, independent review, unknown scope, or files you change.',
+          ].join('\n'),
+        );
+      }
     }
     if (this.isPartialRerunEnabled()) {
       const priorFailure = this.taskFailureEvidenceByTaskId.get(task.id);
       if (priorFailure) {
-        lines.push(
-          '',
-          '## Prior Failure Evidence (Targeted Rerun Context)',
-          formatFailureEvidenceForBrief(priorFailure),
+        tailSections.push(
+          [
+            '## Prior Failure Evidence (Targeted Rerun Context)',
+            formatFailureEvidenceForBrief(priorFailure),
+          ].join('\n'),
         );
       }
     }
-    lines.push(
-      '',
-      '## Dynamic Discovery & Scope Discipline',
-      '- Stay strictly focused on your assigned objective and acceptance criteria.',
-      '- If you uncover out-of-scope bugs, missing prerequisites, or extra callers requiring separate work, call `task_propose` (if available) to propose a follow-up task for the parent WorkSession Sage to review instead of silently expanding scope.',
-      '',
-      '## Output Format',
-      'End your response with:',
-      '## Summary',
-      '(Concise summary of changes and verification results)',
-      '## Artifacts',
-      '- path/to/changed-file',
-    );
-    return lines.join('\n');
+    if (contextBudgetEnabled) {
+      // Dynamic Discovery & Scope Discipline is already declared in the task_worker system prompt (deduplicated).
+      tailSections.push(
+        [
+          '## Output Format',
+          'End with `## Summary` (changes & verification) and `## Artifacts` (`- path/to/changed-file`).',
+        ].join('\n'),
+      );
+    } else {
+      tailSections.push(
+        [
+          '## Dynamic Discovery & Scope Discipline',
+          '- Stay strictly focused on your assigned objective and acceptance criteria.',
+          '- If you uncover out-of-scope bugs, missing prerequisites, or extra callers requiring separate work, call `task_propose` (if available) to propose a follow-up task for the parent WorkSession Sage to review instead of silently expanding scope.',
+          '',
+          '## Output Format',
+          'End your response with:',
+          '## Summary',
+          '(Concise summary of changes and verification results)',
+          '## Artifacts',
+          '- path/to/changed-file',
+        ].join('\n'),
+      );
+    }
+
+    const assembleBrief = (): string =>
+      [
+        headerLines.join('\n'),
+        userGoalSection,
+        combinedAutoReuseSection,
+        constraintsSection,
+        upstreamSection,
+        planSection,
+        knowledgeSection,
+        ...tailSections,
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n');
+
+    // Enforce WORKER_BRIEF_CONTEXT_BUDGET_CHARS across supplemental sections in strict priority order:
+    // Knowledge -> Plan -> Upstream Results -> Decisions (preserving Objective, Acceptance, Blockers, and Goal up to 1200 chars until lower-priority context is folded).
+    if (contextBudgetEnabled) {
+      let current = assembleBrief();
+      if (current.length > WORKER_BRIEF_CONTEXT_BUDGET_CHARS && knowledgeSection) {
+        const overflow = current.length - WORKER_BRIEF_CONTEXT_BUDGET_CHARS;
+        const targetLen = knowledgeSection.length - overflow;
+        const pointer =
+          '## Relevant Knowledge & Prior Experience (Reference Only)\n- *(Knowledge snippets folded to fit brief budget; call `kb_search`/`kb_read` if needed.)*';
+        knowledgeSection =
+          targetLen > pointer.length + 80
+            ? capWithSummaryPointer(
+                knowledgeSection,
+                targetLen,
+                '- *(Additional knowledge folded; call `kb_search`/`kb_read` if needed.)*',
+              )
+            : pointer;
+        current = assembleBrief();
+      }
+      if (current.length > WORKER_BRIEF_CONTEXT_BUDGET_CHARS && planSection && plan) {
+        const overflow = current.length - WORKER_BRIEF_CONTEXT_BUDGET_CHARS;
+        const targetLen = planSection.length - overflow;
+        const pointer = `## Session Plan (v${plan.version})\n- *(Plan folded to fit brief budget; call \`session_get\` for full plan.)*`;
+        planSection =
+          targetLen > pointer.length + 120
+            ? capWithSummaryPointer(
+                planSection,
+                targetLen,
+                '- *(Plan excerpt trimmed; call `session_get` for full plan.)*',
+              )
+            : pointer;
+        current = assembleBrief();
+      }
+      if (current.length > WORKER_BRIEF_CONTEXT_BUDGET_CHARS && upstreamSection) {
+        const overflow = current.length - WORKER_BRIEF_CONTEXT_BUDGET_CHARS;
+        const targetLen = upstreamSection.length - overflow;
+        const upstreamHeaderAndPointers = upstreamSection
+          .split('\n')
+          .filter(
+            (line) =>
+              line.startsWith('## Upstream Results') ||
+              line.startsWith('- Independent Review Isolation') ||
+              line.includes('files:') ||
+              line.startsWith('- ['),
+          )
+          .slice(0, 6)
+          .join('\n');
+        const pointer =
+          '- *(Upstream details folded to fit brief budget; call `task_list` or inspect listed artifact files.)*';
+        upstreamSection =
+          targetLen > pointer.length + 160
+            ? capWithSummaryPointer(upstreamSection, targetLen, pointer)
+            : `${upstreamHeaderAndPointers || '## Upstream Results'}\n${pointer}`;
+        current = assembleBrief();
+      }
+      if (current.length > WORKER_BRIEF_CONTEXT_BUDGET_CHARS && constraintsSection) {
+        // Fold Confirmed Decisions only; keep Confirmed Intent, Criterion, and ALL Known Blockers intact
+        const keptLines = constraintsSection
+          .split('\n')
+          .filter(
+            (line) =>
+              line.startsWith('## Confirmed Constraints & Decisions') ||
+              line.startsWith('- Confirmed Intent:') ||
+              line.startsWith('- Acceptance Criterion:'),
+          );
+        const overflow = current.length - WORKER_BRIEF_CONTEXT_BUDGET_CHARS;
+        const decisionLines = constraintsSection
+          .split('\n')
+          .filter((line) => line.startsWith('  - ') && !(protectedBlockersBlock && protectedBlockersBlock.includes(line)));
+        const maxKeptDecisions = Math.max(0, decisionLines.length - Math.ceil(overflow / 120) - 1);
+        const foldedConstraints: string[] = [...keptLines];
+        if (decisionLines.length > 0) {
+          foldedConstraints.push('- Confirmed Decisions:');
+          for (const d of decisionLines.slice(-maxKeptDecisions)) {
+            foldedConstraints.push(d);
+          }
+          if (maxKeptDecisions < decisionLines.length) {
+            foldedConstraints.push(
+              `  - *(${decisionLines.length - maxKeptDecisions} earlier decision(s) folded to fit brief budget; call \`session_get\` for full checkpoint.)*`,
+            );
+          }
+        }
+        if (protectedBlockersBlock) {
+          foldedConstraints.push(protectedBlockersBlock);
+        }
+        constraintsSection = foldedConstraints.join('\n');
+        current = assembleBrief();
+      }
+      if (
+        current.length > WORKER_BRIEF_CONTEXT_BUDGET_CHARS &&
+        userGoalSection &&
+        originalGoal &&
+        originalGoal.length > WORKER_BRIEF_GOAL_MAX_CHARS_BUDGETED
+      ) {
+        const overflow = current.length - WORKER_BRIEF_CONTEXT_BUDGET_CHARS;
+        const goalBudget = Math.max(
+          WORKER_BRIEF_GOAL_MAX_CHARS_BUDGETED,
+          WORKER_BRIEF_GOAL_MAX_CHARS - overflow,
+        );
+        userGoalSection = `## User Original Request (Verbatim)\n${clipHeadTail(originalGoal, goalBudget)}`;
+        current = assembleBrief();
+      }
+      return current;
+    }
+
+    return assembleBrief();
   }
 
   async runTask(
