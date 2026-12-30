@@ -336,10 +336,10 @@ describe('S-159: Default selection of recommended dispositions (including multi-
     expect(overlay.getSelectedActionIndex()).toBe(0);
     expect(overlay.getSelectedReplyIds()).toEqual(['1', '3']);
 
-    // Uncheck '1' leaving only ['3'], return to composer via Shift+Tab, re-enter via Tab -> focuses '3' (index 2)
+    // Uncheck '1' leaving only ['3'], return to composer via `i`, re-enter via Tab -> focuses '3' (index 2)
     overlay.handleInput(' ');
     expect(overlay.getSelectedReplyIds()).toEqual(['3']);
-    overlay.handleInput('\x1b[Z'); // back to composer
+    overlay.handleInput('i'); // back to composer while preserving checked replies
     expect(overlay.getFocusArea()).toBe('composer');
     overlay.handleInput('\t'); // re-enter actions -> lands on checked index 2 without overwriting
     expect(overlay.getFocusArea()).toBe('actions');
@@ -414,7 +414,7 @@ describe('S-159: Default selection of recommended dispositions (including multi-
     expect(overlay.getSelectedReplyIds()).toEqual(['2', '3']);
 
     // 6. Composer view-switch command ($full) preserves selectedReplyIds, while disposition commands & freeform reply clear it
-    overlay.handleInput('\x1b[Z'); // back to composer
+    overlay.handleInput('i'); // back to composer while preserving checked replies
     expect(overlay.getFocusArea()).toBe('composer');
     overlay.getComposerEditor().setText('$full');
     overlay.handleInput('\r');

@@ -482,7 +482,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     ]);
   });
 
-  it('renders narrow and wide bounds safely with updated EN and ZH select-then-Enter hints', () => {
+  it('renders narrow and wide bounds safely with minimal EN and ZH Tab/Shift+Tab/Space hints', () => {
     const singleHandoff = makeHandoff({
       id: 'hof_s165_single_hint',
       quickActions: buildQuickActionsForHandoff({
@@ -502,37 +502,67 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
       }),
     });
 
+    const forbiddenHintTokens = [
+      '←→',
+      '↵',
+      'Enter',
+      'Esc',
+      'e/Ctrl+O',
+      'Shift+Tab composer',
+      'Shift+Tab 回输入',
+      'd/v/m/x',
+      '1/2/d/v/m/x',
+      '{keys}',
+      'Space/num',
+      'Space/数字',
+    ];
+
     for (const locale of ['en-US', 'zh-CN'] as const) {
       withLocale(locale, () => {
-        // Verify i18n messages directly reflect select-then-Enter and preserve Tab/←→ + {keys}
-        const singleQuickHint = tFor(locale, 'tui.inbox.quickBarHint', { keys: 'd/v/m/x' });
-        const multiQuickHint = tFor(locale, 'tui.inbox.quickBarHintMulti', { keys: '1/2/d/v/m/x' });
-        const singleFooter = tFor(locale, 'tui.inbox.footerActions', {
+        // Verify i18n messages retain ONLY Tab/Shift+Tab (plus Space on multi/selected)
+        const singleQuickHint = tFor(locale, 'tui.inbox.quickBarHint');
+        const multiQuickHint = tFor(locale, 'tui.inbox.quickBarHintMulti');
+        const selectedQuickHint = tFor(locale, 'tui.inbox.quickBarHintSelected');
+        const singleFooter = tFor(locale, 'tui.inbox.footerActions', { code: 'S-165' });
+        const multiFooter = tFor(locale, 'tui.inbox.footerActionsMulti', { code: 'S-165' });
+        const selectedFooter = tFor(locale, 'tui.inbox.footerActionsSelected', {
+          count: 1,
           code: 'S-165',
-          keys: 'd/v/m/x',
         });
-        const multiFooter = tFor(locale, 'tui.inbox.footerActionsMulti', {
-          code: 'S-165',
-          keys: '1/2/d/v/m/x',
-        });
+        const idlePlaceholder = tFor(locale, 'tui.inbox.composerPlaceholderIdle');
 
-        for (const text of [singleQuickHint, multiQuickHint]) {
-          expect(text).toContain('Tab/←→/');
-          expect(text).toContain('↵');
+        for (const text of [
+          singleQuickHint,
+          multiQuickHint,
+          selectedQuickHint,
+          singleFooter,
+          multiFooter,
+          selectedFooter,
+        ]) {
+          expect(text).toContain('Tab/Shift+Tab');
+          for (const bad of forbiddenHintTokens) {
+            expect(text).not.toContain(bad);
+          }
         }
-        for (const text of [singleFooter, multiFooter]) {
-          expect(text).toContain('Tab/←→/');
-          expect(text).toContain('Enter');
+        expect(singleQuickHint).not.toContain('Space');
+        expect(singleFooter).not.toContain('Space');
+        for (const text of [multiQuickHint, selectedQuickHint, multiFooter, selectedFooter]) {
+          expect(text).toContain('Space');
         }
+        expect(idlePlaceholder).toContain('i');
+        expect(idlePlaceholder).not.toContain('Shift+Tab');
 
-        // Render both single-action and multi-action handoffs across narrow & wide viewports
-        for (const [label, handoff, expectedKeys] of [
-          ['single', singleHandoff, 'd/v/m/x'],
-          ['multi', multiHandoff, '1/2/d/v/m/x'],
+        // Render single-select, multi-select (unselected), and multi-select (selected) across narrow & wide viewports
+        for (const [label, handoff, keepSelected, expectSpace] of [
+          ['single', singleHandoff, false, false],
+          ['multi-unselected', multiHandoff, false, true],
+          ['multi-selected', multiHandoff, true, true],
         ] as const) {
           const { overlay } = makeOverlay(handoff);
           overlay.handleInput('\x1b[Z');
-          overlay.handleInput('x'); // highlight last chip to also verify narrow chip scroll-into-view
+          if (!keepSelected) {
+            overlay.handleInput('x'); // clears multi-select & highlights last chip to verify narrow scroll-into-view
+          }
 
           for (const [width, maxHeight] of [
             [66, 22],
@@ -553,9 +583,28 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
             }
             if (width >= 120) {
               const plain = lines.map(stripAnsi).join('\n');
-              expect(plain).toContain(`Tab/←→/${expectedKeys}`);
-              expect(plain).toContain('↵');
-              expect(plain).toContain('Enter');
+              const quickBarAndFooter = [
+                lines.find((l) => stripAnsi(l).includes('Tab/Shift+Tab')) ?? '',
+                lines[lines.length - 1] ?? '',
+              ]
+                .map(stripAnsi)
+                .join('\n');
+              expect(quickBarAndFooter).toContain('Tab/Shift+Tab');
+              if (expectSpace) {
+                expect(quickBarAndFooter).toContain('Space');
+              } else {
+                expect(quickBarAndFooter).not.toContain('Space');
+              }
+              expect(quickBarAndFooter).not.toContain('←→');
+              expect(quickBarAndFooter).not.toContain('↵');
+              expect(quickBarAndFooter).not.toContain('Enter');
+              expect(quickBarAndFooter).not.toContain('Esc');
+              expect(quickBarAndFooter).not.toContain('e/Ctrl+O');
+              expect(plain).not.toContain('d/v/m/x');
+              expect(plain).not.toContain('1/2/d/v/m/x');
+              expect(plain).not.toContain('Shift+Tab composer');
+              expect(plain).not.toContain('Shift+Tab 回输入');
+              expect(plain).not.toContain('Shift+Tab / i');
             }
           }
         }

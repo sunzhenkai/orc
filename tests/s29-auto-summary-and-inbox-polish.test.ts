@@ -534,8 +534,8 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       overlay.handleInput('c');
       expect(actions.map((a) => a.type)).toEqual(['reply_session']);
 
-      // Returning to composer and submitting `$digest` + Enter still emits `digest_one`
-      overlay.handleInput('\x1b[Z');
+      // Returning to composer (`i`) and submitting `$digest` + Enter still emits `digest_one`
+      overlay.handleInput('i');
       expect(overlay.getFocusArea()).toBe('composer');
       for (const ch of '$digest') overlay.handleInput(ch);
       overlay.handleInput('\r');

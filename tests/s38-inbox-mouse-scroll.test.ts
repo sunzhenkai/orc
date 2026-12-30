@@ -234,7 +234,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
     );
 
     // Non-wheel mouse events (clicks, releases, horizontal scroll, motion) are swallowed safely
-    overlay.handleInput('\x1b[Z'); // Shift+Tab -> composer
+    overlay.handleInput('i'); // return to composer
     expect(overlay.getFocusArea()).toBe('composer');
     const changesBeforeClick = changeCount;
     overlay.handleInput('\x1b[<0;20;8M');

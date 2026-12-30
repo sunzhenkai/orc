@@ -391,7 +391,8 @@ function isPrintableChar(data: string): boolean {
  *   `!shell`, multiline `Shift+Enter`, paste, and input history.
  * - Adaptive Quick Action Bar directly above the composer driven by `TaskHandoff.quickActions`
  *   (reachable via `Shift+Tab` / empty-composer `Tab` or `$<id>` with zero typing conflict;
- *   `Tab` cycles through actions and returns to the composer after the last action).
+ *   `Tab` cycles forward through actions and exits to the composer after the last action, while
+ *   `Shift+Tab` cycles backward and exits to the composer before the first action).
  * - Scrollable 3-view task context pane (`简报` / `完整回复` / `任务上下文`, cycled via `Ctrl+O`
  *   and scrolled via `PgUp`/`PgDn` or `Shift+↑/↓` without leaving the composer).
  */
@@ -1496,14 +1497,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
     }
 
-    // Toggle focus between bottom Composer and Quick Action Bar (`Shift+Tab`)
-    if (matchesKey(data, 'shift+tab')) {
-      if (!isKeyRepeat(data)) {
-        this.setFocusArea(this.focusArea === 'composer' ? 'actions' : 'composer');
-      }
-      return;
-    }
-
     // ---- Quick Action Bar focus mode ----
     if (this.focusArea === 'actions') {
       if (matchesKey(data, 'escape')) {
@@ -1539,6 +1532,16 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           this.setFocusArea('composer');
         } else {
           this.selectedActionIdx += 1;
+          this.onChange();
+        }
+        return;
+      }
+      if (matchesKey(data, 'shift+tab')) {
+        if (actions.length === 0 || this.selectedActionIdx <= 0) {
+          this.selectedReplyIds.clear();
+          this.setFocusArea('composer');
+        } else {
+          this.selectedActionIdx -= 1;
           this.onChange();
         }
         return;
@@ -1645,6 +1648,18 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       return;
     }
 
+    if (matchesKey(data, 'shift+tab')) {
+      if (!isKeyRepeat(data)) {
+        const actions = resolveEffectiveQuickActions(selected, {
+          includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+        });
+        if (actions.length > 0) {
+          this.setFocusArea('actions');
+        }
+      }
+      return;
+    }
+
     const isEmpty = this.editor.getText().length === 0;
     if (!acOpen && isEmpty) {
       if (matchesKey(data, 'tab')) {
@@ -1714,7 +1729,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         : barFocused
           ? palette.bold(palette.task(t('tui.inbox.quickBarActive')))
           : palette.muted(t('tui.inbox.quickBarIdle'));
-    const actionKeys = actions.map(actionKeyHint).join('/');
     const hintSuffix =
       checkedCount > 0
         ? barFocused
@@ -1722,8 +1736,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           : palette.subtle(t('tui.inbox.quickBarHintSelectedIdle'))
         : barFocused
           ? hasMultiSelectable
-            ? palette.subtle(t('tui.inbox.quickBarHintMulti', { keys: actionKeys }))
-            : palette.subtle(t('tui.inbox.quickBarHint', { keys: actionKeys }))
+            ? palette.subtle(t('tui.inbox.quickBarHintMulti'))
+            : palette.subtle(t('tui.inbox.quickBarHint'))
           : palette.subtle('  (Shift+Tab)');
 
     const chips = actions.map((action, idx) =>
@@ -2206,7 +2220,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const selectedActions = resolveEffectiveQuickActions(selected, {
       includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
     });
-    const footerActionKeys = selectedActions.map(actionKeyHint).join('/');
     const hasMultiReplyChoices =
       selectedActions.filter((a) => a.kind === 'reply').length >= 2 ||
       selectedActions.filter(isPostCompletionQuickAction).length >= 2;
@@ -2221,8 +2234,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             )
           : palette.task(
               hasMultiReplyChoices
-                ? t('tui.inbox.footerActionsMulti', { code: selected.sessionCode, keys: footerActionKeys })
-                : t('tui.inbox.footerActions', { code: selected.sessionCode, keys: footerActionKeys }),
+                ? t('tui.inbox.footerActionsMulti', { code: selected.sessionCode })
+                : t('tui.inbox.footerActions', { code: selected.sessionCode }),
             )
         : palette.subtle(
             hasMultiReplyChoices

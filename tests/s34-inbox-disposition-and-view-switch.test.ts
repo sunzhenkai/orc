@@ -813,10 +813,8 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
 
     // 4. With composer draft text: Shift+Tab still lands on recommended (index 1),
     //    Tab rotates to last action and exits back to composer preserving draft text.
-    overlay.handleInput('\x1b[Z'); // back to composer if still in actions
-    if (overlay.getFocusArea() !== 'composer') {
-      overlay.handleInput('\x1b[Z');
-    }
+    overlay.handleInput('i'); // back to composer
+    expect(overlay.getFocusArea()).toBe('composer');
     overlay.handleInput('保留草稿');
     expect(overlay.getComposerEditor().getText()).toBe('保留草稿');
     overlay.handleInput('\t'); // non-empty composer does NOT enter actions
@@ -833,8 +831,36 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(overlay.getFocusArea()).toBe('composer');
     expect(overlay.getComposerEditor().getText()).toBe('保留草稿');
 
-    // 5. Render hint shows Tab/←→ safely within narrow & wide widths
+    // 5. Shift+Tab inside actions steps backward symmetrically to Tab and exits back to composer
+    //    at index 0 (clearing selectedReplyIds while preserving draft text); key repeat on Shift+Tab
+    //    from composer is ignored, and fresh Shift+Tab with draft text enters at recommended index 1.
+    overlay.handleInput('\x1b[9;2:2u'); // Kitty key repeat for Shift+Tab -> ignored in composer
+    expect(overlay.getFocusArea()).toBe('composer');
+    overlay.handleInput('\x1b[Z'); // Shift+Tab -> recommended index 1
+    expect(overlay.getFocusArea()).toBe('actions');
+    expect(overlay.getSelectedActionIndex()).toBe(1);
+    overlay.handleInput(' '); // check option 2
+    expect(overlay.getSelectedReplyIds()).toEqual(['2']);
+    for (let idx = 2; idx < quickActions.length; idx += 1) {
+      overlay.handleInput('\t');
+      expect(overlay.getSelectedActionIndex()).toBe(idx);
+    }
+    for (let idx = quickActions.length - 2; idx >= 0; idx -= 1) {
+      overlay.handleInput('\x1b[Z');
+      expect(overlay.getFocusArea()).toBe('actions');
+      expect(overlay.getSelectedActionIndex()).toBe(idx);
+      expect(overlay.getSelectedReplyIds()).toEqual(['2']);
+    }
+    overlay.handleInput('\x1b[Z'); // at index 0 -> clears selectedReplyIds & returns to composer
+    expect(overlay.getFocusArea()).toBe('composer');
+    expect(overlay.getSelectedReplyIds()).toEqual([]);
+    expect(overlay.getComposerEditor().focused).toBe(true);
+    expect(overlay.getComposerEditor().getText()).toBe('保留草稿');
+
+    // 6. Render hint shows minimal Tab/Shift+Tab safely within narrow & wide widths
     overlay.handleInput('\x1b[Z');
+    expect(overlay.getFocusArea()).toBe('actions');
+    expect(overlay.getSelectedActionIndex()).toBe(1);
     for (const width of [66, 120]) {
       overlay.setMaxHeightProvider(() => 24);
       const lines = overlay.render(width);
@@ -843,7 +869,12 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
         expect(visibleWidth(line)).toBeLessThanOrEqual(width);
       }
       if (width === 120) {
-        expect(lines.map(stripAnsi).join('\n')).toContain('Tab/←→');
+        const plain = lines.map(stripAnsi).join('\n');
+        expect(plain).toContain('Tab/Shift+Tab');
+        expect(plain).not.toContain('Tab/←→');
+        expect(plain).not.toContain('1/2/d/v/m/x');
+        expect(plain).not.toContain('Shift+Tab composer');
+        expect(plain).not.toContain('Shift+Tab 回输入');
       }
     }
   });

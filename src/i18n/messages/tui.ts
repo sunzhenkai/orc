@@ -385,16 +385,16 @@ export const TUI_EN = {
   'tui.inbox.quickBarIdle': 'Quick ',
   'tui.inbox.quickBarSelectedActive': '▸ Selected {count} ',
   'tui.inbox.quickBarSelectedIdle': 'Selected {count} ',
-  'tui.inbox.quickBarHint': '  Tab/←→/{keys} select · ↵ submit · Shift+Tab',
-  'tui.inbox.quickBarHintMulti': '  Tab/←→/{keys} select · Space multi · ↵ submit',
-  'tui.inbox.quickBarHintSelected': '  Space/num toggle · ↵ submit · Esc clear',
+  'tui.inbox.quickBarHint': '  Tab/Shift+Tab',
+  'tui.inbox.quickBarHintMulti': '  Tab/Shift+Tab · Space multi',
+  'tui.inbox.quickBarHintSelected': '  Tab/Shift+Tab · Space toggle',
   'tui.inbox.quickBarHintSelectedIdle': '  (Shift+Tab ↵submit)',
   'tui.inbox.chatTitle': '◆ Chat {code}',
   'tui.inbox.chatTitleIdle': '◇ Chat {code}',
   'tui.inbox.composerRightTop': '/ skill · $ action/cmd · @ role/file · ! shell',
   'tui.inbox.composerPlaceholderActive':
     'Reply to continue task, or type $ for quick actions / Shift+Tab for bar…',
-  'tui.inbox.composerPlaceholderIdle': 'Press Shift+Tab / i to return to composer…',
+  'tui.inbox.composerPlaceholderIdle': 'Press i to return to composer…',
   'tui.inbox.composerBottomLeft': 'Enter send to bg · Shift+Enter newline',
   'tui.inbox.composerBottomRight': 'Ctrl+O view · Wheel/PgUp/Dn scroll',
   'tui.inbox.completionsHeader': 'Completions  ↑↓ select · Tab/Enter apply · Esc close',
@@ -420,12 +420,10 @@ export const TUI_EN = {
   'tui.inbox.rightNarrow': 'Ctrl+O view · PgUp/Dn · Esc',
   'tui.inbox.rightMulti': 'Ctrl+↑↓ task · Ctrl+O view · PgUp/Dn · Esc',
   'tui.inbox.rightSingle': 'PgUp/Dn scroll · Ctrl+O view · Esc close',
-  'tui.inbox.footerActions':
-    'Quick focus ({code}) · Tab/←→/{keys} select · Enter submit · e/Ctrl+O view · Shift+Tab composer',
-  'tui.inbox.footerActionsMulti':
-    'Quick focus ({code}) · Tab/←→/{keys} select · Space multi · Enter submit · Shift+Tab composer',
+  'tui.inbox.footerActions': 'Quick focus ({code}) · Tab/Shift+Tab',
+  'tui.inbox.footerActionsMulti': 'Quick focus ({code}) · Tab/Shift+Tab · Space multi',
   'tui.inbox.footerActionsSelected':
-    'Selected {count} quick actions ({code}) · Space/num toggle · Enter submit · Esc clear',
+    'Selected {count} quick actions ({code}) · Tab/Shift+Tab · Space toggle',
   'tui.inbox.footerComposer':
     'Chat {code} · $ quick/cmd · Shift+Tab actions · Ctrl+O/←→ switch view',
   'tui.inbox.footerComposerMulti':
@@ -996,15 +994,15 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.quickBarIdle': '快捷处置 ',
   'tui.inbox.quickBarSelectedActive': '▸ 已选 {count} 项 ',
   'tui.inbox.quickBarSelectedIdle': '已选 {count} 项 ',
-  'tui.inbox.quickBarHint': '  Tab/←→/{keys} 选中 · ↵ 提交 · Shift+Tab 回输入',
-  'tui.inbox.quickBarHintMulti': '  Tab/←→/{keys} 选中 · Space 多选 · ↵ 提交',
-  'tui.inbox.quickBarHintSelected': '  Space/数字 勾选 · ↵ 合并提交 · Esc 清空',
+  'tui.inbox.quickBarHint': '  Tab/Shift+Tab',
+  'tui.inbox.quickBarHintMulti': '  Tab/Shift+Tab · Space 多选',
+  'tui.inbox.quickBarHintSelected': '  Tab/Shift+Tab · Space 勾选',
   'tui.inbox.quickBarHintSelectedIdle': '  (Shift+Tab ↵提交)',
   'tui.inbox.chatTitle': '◆ 对话 {code}',
   'tui.inbox.chatTitleIdle': '◇ 对话 {code}',
   'tui.inbox.composerRightTop': '/ skill · $ 处置/命令 · @ 角色/文件 · ! shell',
   'tui.inbox.composerPlaceholderActive': '直接回复继续任务，或敲 $ 触发快捷处置 / Shift+Tab 切动作条…',
-  'tui.inbox.composerPlaceholderIdle': '按 Shift+Tab / i 回到输入框继续对话…',
+  'tui.inbox.composerPlaceholderIdle': '按 i 回到输入框继续对话…',
   'tui.inbox.composerBottomLeft': 'Enter 后台继续 · Shift+Enter 换行',
   'tui.inbox.composerBottomRight': 'Ctrl+O 切简报/完整 · 滚轮/PgUp/Dn 滚屏',
   'tui.inbox.completionsHeader': '补全  ↑↓ 选择 · Tab/Enter 应用 · Esc 关闭',
@@ -1029,12 +1027,10 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.rightNarrow': 'Ctrl+O 切视图 · PgUp/Dn · Esc',
   'tui.inbox.rightMulti': 'Ctrl+↑↓ 切任务 · Ctrl+O 切视图 · PgUp/Dn · Esc',
   'tui.inbox.rightSingle': 'PgUp/Dn 滚屏 · Ctrl+O 切视图 · Esc 关闭',
-  'tui.inbox.footerActions':
-    '快捷处置焦点 ({code}) · Tab/←→/{keys} 选中 · Enter 提交 · e/Ctrl+O 切视图 · Shift+Tab 回输入框',
-  'tui.inbox.footerActionsMulti':
-    '快捷处置焦点 ({code}) · Tab/←→/{keys} 选中 · Space 多选 · Enter 提交 · Shift+Tab 回输入',
+  'tui.inbox.footerActions': '快捷处置焦点 ({code}) · Tab/Shift+Tab',
+  'tui.inbox.footerActionsMulti': '快捷处置焦点 ({code}) · Tab/Shift+Tab · Space 多选',
   'tui.inbox.footerActionsSelected':
-    '已选 {count} 项快捷处置 ({code}) · Space/数字 增减 · Enter 合并提交 · Esc 清空',
+    '已选 {count} 项快捷处置 ({code}) · Tab/Shift+Tab · Space 勾选',
   'tui.inbox.footerComposer':
     '对话 {code} · 敲 $ 快捷处置/命令 · Shift+Tab 动作条 · Ctrl+O/←→ 切简报/完整回复',
   'tui.inbox.footerComposerMulti':

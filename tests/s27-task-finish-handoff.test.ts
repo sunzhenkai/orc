@@ -541,8 +541,8 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         expect(ctrl.getActiveWorkSession()).toBeUndefined();
         expect(ctrl.isInboxOverlayOpen()).toBe(true); // S-1 still pending in overlay
 
-        // Shift+Tab back to always-on Composer on S-1 -> type reply directly & press Enter (no `f` needed)!
-        term.sendInput('\x1b[Z'); // Shift+Tab back to Composer
+        // Press 'i' back to always-on Composer on S-1 -> type reply directly & press Enter (no `f` needed)!
+        term.sendInput('i'); // Return to Composer
         term.sendInput('按方案清理 docker');
         term.sendInput('\r'); // Enter sends reply in background!
 

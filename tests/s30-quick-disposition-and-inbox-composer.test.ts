@@ -1325,7 +1325,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         term.sendInput('a');
         expect(app.store.getWorkSessionById(s3.id)?.archivedAt).toBeUndefined();
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
-        term.sendInput('\x1b[Z'); // Back to composer
+        term.sendInput('i'); // Back to composer
 
         // Navigate to S-1 (done): confirm `a:归档` chip is visible and layout is width-safe at 72/120 cols
         while (inbox.getSelectedHandoff()?.sessionCode !== s1.code) {
@@ -1351,7 +1351,9 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         // Shift+Tab -> Action Bar -> press `a` selects archive without arming confirm until Enter; press `y` to archive S-1, keep Inbox open & show ok feedback!
         term.sendInput('\x1b[Z');
         expect(inbox.getFocusArea()).toBe('actions');
-        expect(stripAnsi(inbox.render(120).join('\n'))).toContain('m/a/v');
+        const actionsPlain = stripAnsi(inbox.render(120).join('\n'));
+        expect(actionsPlain).toContain('Tab/Shift+Tab');
+        expect(actionsPlain).not.toContain('m/a/v');
         term.sendInput('a');
         expect(inbox.getSelectedQuickActions()[inbox.getSelectedActionIndex()]?.kind).toBe('archive');
         expect(inbox.getPendingArchiveConfirm()).toBeUndefined();
