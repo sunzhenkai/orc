@@ -39,9 +39,9 @@ describe('Slice 3: 3-layer plugin modes, full WorkSession lifecycle & cross-rest
   it('exposes mode-appropriate tools across main, work_session, and task_worker with isolated orchestrator prompt copy', async () => {
     const app = createOrcApp({ dbPath: ':memory:', bridge: new FakeBridge() });
     try {
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Orchestrator Policy Check',
         goal: 'Coordinate tasks without Sage persona copy',
         style: 'orchestrator',
@@ -278,7 +278,7 @@ describe('Slice 3: 3-layer plugin modes, full WorkSession lifecycle & cross-rest
         providerId: 'openai',
         model: 'gpt-4o-mini',
       });
-      const domain = app1.domains.resolve('personal');
+      const domain = app1.domains.resolve('default');
       const mainSession = app1.chat.getOrCreateMainSession(domain, dir);
 
       // Turn 1 on Main creates the WorkSession

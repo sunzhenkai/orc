@@ -24,11 +24,13 @@ import {
   normalizeSessionTaskKind,
   normalizeSessionTaskOrigin,
   normalizeSessionTaskStatus,
+  normalizeStoredDomainPolicy,
   normalizeStoredKnowledgeRetrievalSnapshot,
   normalizeStoredWorkflowSteps,
   normalizeStoredWorkSessionPolicy,
   normalizeStoredWorktree,
   resolveWorkSessionPolicy,
+  validateDomainPolicy,
   type AgentBinding,
   type BoardTab,
   type CouncilRunPayload,
@@ -41,7 +43,10 @@ import {
   type DecisionScenarioStats,
   type DecisionSource,
   type DecisionStatsSummary,
+  type DeleteDomainOptions,
+  type DeleteDomainResult,
   type Domain,
+  type DomainPolicy,
   DECISION_CONFIDENCES,
   DECISION_SCENARIOS,
   DECISION_SOURCES,
@@ -1559,6 +1564,24 @@ const MIGRATIONS: readonly {
       CREATE INDEX IF NOT EXISTS idx_decision_logs_session ON decision_logs(session_id, created_at DESC);
     `,
   },
+  {
+    version: 20,
+    ensureColumns: [
+      { table: 'domains', column: 'default_cwd', definition: 'TEXT' },
+      { table: 'domains', column: 'policy_json', definition: 'TEXT' },
+    ],
+    sql: `
+      CREATE TABLE IF NOT EXISTS local_domain_overrides (
+        domain_slug TEXT PRIMARY KEY,
+        default_cwd TEXT,
+        is_active INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+      INSERT OR IGNORE INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+      SELECT slug, default_cwd, is_active, updated_at
+      FROM domains;
+    `,
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
@@ -1797,38 +1820,63 @@ export class SqliteStore {
     if (asNumber(countRow.cnt) > 0) return;
 
     const now = nowIso();
-    const stmt = this.db.prepare(`
-      INSERT INTO domains (id, slug, name, description, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run(
-      newId('dom'),
-      'personal',
-      'Personal',
-      'Personal projects, learning, and side work',
-      1,
-      now,
-      now,
-    );
-    stmt.run(
-      newId('dom'),
-      'work',
-      'Work',
-      'Engineering work sessions, planning, and delivery',
-      0,
-      now,
-      now,
-    );
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const recheck = this.db.prepare('SELECT COUNT(*) AS cnt FROM domains').get() as {
+        cnt: number;
+      };
+      if (asNumber(recheck.cnt) === 0) {
+        this.db
+          .prepare(`
+            INSERT INTO domains (id, slug, name, description, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(newId('dom'), 'default', 'Default', 'Default workspace domain', 1, now, now);
+        this.db
+          .prepare(`
+            INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(domain_slug) DO UPDATE SET
+              default_cwd = excluded.default_cwd,
+              is_active = excluded.is_active,
+              updated_at = excluded.updated_at
+          `)
+          .run('default', null, 1, now);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
   }
 
   // ---- Domains ----
 
+  private static readonly DOMAIN_SELECT_SQL = `
+    SELECT
+      d.*,
+      CASE WHEN l.domain_slug IS NOT NULL THEN l.default_cwd ELSE d.default_cwd END AS effective_default_cwd,
+      CASE WHEN l.domain_slug IS NOT NULL THEN l.is_active ELSE d.is_active END AS effective_is_active,
+      COALESCE(l.updated_at, d.updated_at) AS effective_local_updated_at
+    FROM domains d
+    LEFT JOIN local_domain_overrides l ON l.domain_slug = d.slug
+  `;
+
   private mapDomain(row: Record<string, unknown>): Domain {
-    const defaultCwd = asOptString(row['default_cwd']);
+    const rawDefaultCwd =
+      'effective_default_cwd' in row ? row['effective_default_cwd'] : row['default_cwd'];
+    const rawIsActive =
+      'effective_is_active' in row ? row['effective_is_active'] : row['is_active'];
+    const defaultCwd = asOptString(rawDefaultCwd);
     const systemPrompt = asOptString(row['system_prompt']);
     const defaultBinding = parseJson<AgentBinding>(row['default_binding_json']);
     const allowedProviders = parseJson<string[]>(row['allowed_providers_json']);
     const envPassthrough = parseJson<string[]>(row['env_passthrough_json']);
+    const policy = normalizeStoredDomainPolicy(parseJson<unknown>(row['policy_json']));
     return {
       id: asString(row['id']),
       slug: asString(row['slug']),
@@ -1839,28 +1887,66 @@ export class SqliteStore {
       ...(defaultBinding !== undefined ? { defaultBinding } : {}),
       ...(allowedProviders !== undefined ? { allowedProviders } : {}),
       ...(envPassthrough !== undefined ? { envPassthrough } : {}),
-      isActive: asNumber(row['is_active']) === 1,
+      ...(policy !== undefined ? { policy } : {}),
+      isActive: asNumber(rawIsActive) === 1,
       createdAt: asString(row['created_at']),
       updatedAt: asString(row['updated_at']),
     };
   }
 
+  getLocalDomainOverride(slug: string):
+    | {
+        readonly domainSlug: string;
+        readonly defaultCwd?: string;
+        readonly isActive: boolean;
+        readonly updatedAt: string;
+      }
+    | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM local_domain_overrides WHERE domain_slug = ?')
+      .get(slug.trim().toLowerCase()) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    const defaultCwd = asOptString(row['default_cwd']);
+    return {
+      domainSlug: asString(row['domain_slug']),
+      ...(defaultCwd !== undefined ? { defaultCwd } : {}),
+      isActive: asNumber(row['is_active']) === 1,
+      updatedAt: asString(row['updated_at']),
+    };
+  }
+
+  getDomainLinkedCounts(domainId: string): {
+    readonly workSessions: number;
+    readonly sessions: number;
+  } {
+    const wsRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM work_sessions WHERE domain_id = ?')
+      .get(domainId) as { cnt: number };
+    const sesRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE domain_id = ?')
+      .get(domainId) as { cnt: number };
+    return {
+      workSessions: asNumber(wsRow.cnt),
+      sessions: asNumber(sesRow.cnt),
+    };
+  }
+
   listDomains(): Domain[] {
     const rows = this.db
-      .prepare('SELECT * FROM domains ORDER BY is_active DESC, slug ASC')
+      .prepare(`${SqliteStore.DOMAIN_SELECT_SQL} ORDER BY effective_is_active DESC, d.slug ASC`)
       .all() as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapDomain(r));
   }
 
   getDomainBySlug(slug: string): Domain | undefined {
-    const row = this.db.prepare('SELECT * FROM domains WHERE slug = ?').get(slug) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare(`${SqliteStore.DOMAIN_SELECT_SQL} WHERE d.slug = ?`)
+      .get(slug) as Record<string, unknown> | undefined;
     return row ? this.mapDomain(row) : undefined;
   }
 
   getDomainById(id: string): Domain | undefined {
-    const row = this.prepareCached('SELECT * FROM domains WHERE id = ?').get(id) as
+    const row = this.prepareCached(`${SqliteStore.DOMAIN_SELECT_SQL} WHERE d.id = ?`).get(id) as
       | Record<string, unknown>
       | undefined;
     return row ? this.mapDomain(row) : undefined;
@@ -1868,12 +1954,17 @@ export class SqliteStore {
 
   getActiveDomain(): Domain {
     const row = this.db
-      .prepare('SELECT * FROM domains WHERE is_active = 1 ORDER BY updated_at DESC LIMIT 1')
+      .prepare(
+        `${SqliteStore.DOMAIN_SELECT_SQL}
+         WHERE (CASE WHEN l.domain_slug IS NOT NULL THEN l.is_active ELSE d.is_active END) = 1
+         ORDER BY effective_local_updated_at DESC
+         LIMIT 1`,
+      )
       .get() as Record<string, unknown> | undefined;
     if (row) return this.mapDomain(row);
-    const first = this.db.prepare('SELECT * FROM domains ORDER BY slug ASC LIMIT 1').get() as
-      | Record<string, unknown>
-      | undefined;
+    const first = this.db
+      .prepare(`${SqliteStore.DOMAIN_SELECT_SQL} ORDER BY d.slug ASC LIMIT 1`)
+      .get() as Record<string, unknown> | undefined;
     if (!first) {
       throw new Error('No domains exist in orc database');
     }
@@ -1886,15 +1977,29 @@ export class SqliteStore {
       throw new Error(`Domain '${slug}' not found`);
     }
     const now = nowIso();
-    this.db.exec('BEGIN;');
+    this.db.exec('BEGIN IMMEDIATE;');
     try {
       this.db.prepare('UPDATE domains SET is_active = 0').run();
       this.db
         .prepare('UPDATE domains SET is_active = 1, updated_at = ? WHERE id = ?')
         .run(now, target.id);
+      this.db.prepare('UPDATE local_domain_overrides SET is_active = 0').run();
+      this.db
+        .prepare(`
+          INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+          VALUES (?, ?, 1, ?)
+          ON CONFLICT(domain_slug) DO UPDATE SET
+            is_active = 1,
+            updated_at = excluded.updated_at
+        `)
+        .run(target.slug, target.defaultCwd ?? null, now);
       this.db.exec('COMMIT;');
     } catch (err) {
-      this.db.exec('ROLLBACK;');
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure
+      }
       throw err;
     }
     return this.getDomainById(target.id)!;
@@ -1910,29 +2015,53 @@ export class SqliteStore {
     if (this.getDomainBySlug(slug)) {
       throw new Error(`Domain '${slug}' already exists`);
     }
+    const validatedPolicy =
+      input.policy !== undefined ? validateDomainPolicy(input.policy) : undefined;
     const id = newId('dom');
     const now = nowIso();
-    this.db
-      .prepare(`
-        INSERT INTO domains (
-          id, slug, name, description, default_cwd, system_prompt,
-          default_binding_json, allowed_providers_json, env_passthrough_json,
-          is_active, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-      `)
-      .run(
-        id,
-        slug,
-        input.name.trim(),
-        input.description?.trim() ?? '',
-        input.defaultCwd ?? null,
-        input.systemPrompt ?? null,
-        input.defaultBinding ? JSON.stringify(input.defaultBinding) : null,
-        input.allowedProviders ? JSON.stringify(input.allowedProviders) : null,
-        input.envPassthrough ? JSON.stringify(input.envPassthrough) : null,
-        now,
-        now,
-      );
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db
+        .prepare(`
+          INSERT INTO domains (
+            id, slug, name, description, default_cwd, system_prompt,
+            default_binding_json, allowed_providers_json, env_passthrough_json,
+            policy_json, is_active, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        `)
+        .run(
+          id,
+          slug,
+          input.name.trim(),
+          input.description?.trim() ?? '',
+          input.defaultCwd ?? null,
+          input.systemPrompt ?? null,
+          input.defaultBinding ? JSON.stringify(input.defaultBinding) : null,
+          input.allowedProviders ? JSON.stringify(input.allowedProviders) : null,
+          input.envPassthrough ? JSON.stringify(input.envPassthrough) : null,
+          validatedPolicy ? JSON.stringify(validatedPolicy) : null,
+          now,
+          now,
+        );
+      this.db
+        .prepare(`
+          INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+          VALUES (?, ?, 0, ?)
+          ON CONFLICT(domain_slug) DO UPDATE SET
+            default_cwd = excluded.default_cwd,
+            is_active = excluded.is_active,
+            updated_at = excluded.updated_at
+        `)
+        .run(slug, input.defaultCwd ?? null, now);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
     return this.getDomainById(id)!;
   }
 
@@ -1981,28 +2110,153 @@ export class SqliteStore {
           : existing.envPassthrough
             ? JSON.stringify(existing.envPassthrough)
             : null;
+    let nextPolicyObj: DomainPolicy | undefined;
+    if (patch.policy === null) {
+      nextPolicyObj = undefined;
+    } else if (patch.policy !== undefined) {
+      nextPolicyObj = validateDomainPolicy(patch.policy);
+    } else {
+      nextPolicyObj = existing.policy;
+    }
+    const nextPolicy = nextPolicyObj ? JSON.stringify(nextPolicyObj) : null;
 
-    this.db
-      .prepare(`
-        UPDATE domains
-        SET name = ?, description = ?, default_cwd = ?, system_prompt = ?,
-            default_binding_json = ?, allowed_providers_json = ?, env_passthrough_json = ?,
-            updated_at = ?
-        WHERE id = ?
-      `)
-      .run(
-        nextName,
-        nextDesc,
-        nextCwd,
-        nextPrompt,
-        nextBinding,
-        nextAllowed,
-        nextEnv,
-        now,
-        existing.id,
-      );
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db
+        .prepare(`
+          UPDATE domains
+          SET name = ?, description = ?, default_cwd = ?, system_prompt = ?,
+              default_binding_json = ?, allowed_providers_json = ?, env_passthrough_json = ?,
+              policy_json = ?, updated_at = ?
+          WHERE id = ?
+        `)
+        .run(
+          nextName,
+          nextDesc,
+          nextCwd,
+          nextPrompt,
+          nextBinding,
+          nextAllowed,
+          nextEnv,
+          nextPolicy,
+          now,
+          existing.id,
+        );
+      this.db
+        .prepare(`
+          INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(domain_slug) DO UPDATE SET
+            default_cwd = excluded.default_cwd,
+            updated_at = excluded.updated_at
+        `)
+        .run(existing.slug, nextCwd, existing.isActive ? 1 : 0, now);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
 
     return this.getDomainById(existing.id)!;
+  }
+
+  deleteDomain(slug: string, options: DeleteDomainOptions = {}): DeleteDomainResult {
+    const normalizedSlug = slug.trim().toLowerCase();
+    const target = this.getDomainBySlug(normalizedSlug);
+    if (!target) {
+      throw new Error(`Domain '${slug}' not found`);
+    }
+
+    const totalRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM domains').get() as {
+      cnt: number;
+    };
+    if (asNumber(totalRow.cnt) <= 1) {
+      throw new Error(
+        `Cannot delete the last remaining domain '${target.slug}'. Create another domain first.`,
+      );
+    }
+
+    if (target.isActive) {
+      throw new Error(
+        `Cannot delete active domain '${target.slug}'. Switch to another domain first (e.g. 'orc domain use <slug>').`,
+      );
+    }
+
+    let dest: Domain | undefined;
+    if (options.reassignTo !== undefined && options.reassignTo.trim().length > 0) {
+      const destSlug = options.reassignTo.trim().toLowerCase();
+      if (destSlug === target.slug) {
+        throw new Error(`Cannot reassign domain '${target.slug}' to itself.`);
+      }
+      dest = this.getDomainBySlug(destSlug);
+      if (!dest) {
+        throw new Error(`Reassign target domain '${options.reassignTo}' not found`);
+      }
+    }
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const counts = this.getDomainLinkedCounts(target.id);
+      if ((counts.workSessions > 0 || counts.sessions > 0) && !dest && !options.force) {
+        throw new Error(
+          `Domain '${target.slug}' still has ${counts.workSessions} work session(s) and ${counts.sessions} session(s). Reassign them with '--reassign-to <slug>' or pass '--force' to cascade delete.`,
+        );
+      }
+
+      if (dest) {
+        this.db
+          .prepare('UPDATE work_sessions SET domain_id = ? WHERE domain_id = ?')
+          .run(dest.id, target.id);
+        this.db
+          .prepare('UPDATE sessions SET domain_id = ? WHERE domain_id = ?')
+          .run(dest.id, target.id);
+        this.db
+          .prepare('UPDATE session_handoffs SET domain_id = ? WHERE domain_id = ?')
+          .run(dest.id, target.id);
+        this.db
+          .prepare('UPDATE session_wrapups SET domain_id = ? WHERE domain_id = ?')
+          .run(dest.id, target.id);
+        this.db
+          .prepare('UPDATE role_delegations SET domain_id = ? WHERE domain_id = ?')
+          .run(dest.id, target.id);
+        this.db
+          .prepare('UPDATE decision_logs SET domain_id = ? WHERE domain_id = ?')
+          .run(dest.id, target.id);
+      } else {
+        this.db
+          .prepare(`
+            DELETE FROM session_tasks
+            WHERE (scope_type = 'work_session' AND scope_id IN (SELECT id FROM work_sessions WHERE domain_id = ?))
+               OR (scope_type = 'main' AND scope_id IN (SELECT id FROM sessions WHERE domain_id = ?))
+          `)
+          .run(target.id, target.id);
+      }
+
+      this.db
+        .prepare('DELETE FROM local_domain_overrides WHERE domain_slug = ?')
+        .run(target.slug);
+      this.db.prepare('DELETE FROM domains WHERE id = ?').run(target.id);
+      this.db.exec('COMMIT;');
+
+      return {
+        deletedSlug: target.slug,
+        deletedId: target.id,
+        ...(dest ? { reassignedToSlug: dest.slug } : {}),
+        reassignedWorkSessions: dest ? counts.workSessions : 0,
+        reassignedSessions: dest ? counts.sessions : 0,
+      };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
   }
 
   // ---- Providers ----

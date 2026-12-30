@@ -161,7 +161,7 @@ describe('senv AI provider integration', () => {
       ]);
 
       // Diagnostics sees both senv providers as ready
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const diag = app.diagnostics.inspect({ domain });
       expect(diag.readyProviderCount).toBe(2);
     } finally {

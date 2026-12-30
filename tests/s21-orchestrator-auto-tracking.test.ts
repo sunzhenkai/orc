@@ -290,17 +290,17 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
 
       // 1. Pure Q&A on Main stays inline and spawns ZERO WorkSessions
       const qaRes = await app.mainRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         input: '解释一下 SQLite WAL 模式在这个项目里起什么作用？',
       }).promise;
       expect(qaRes.outcome).toBe('completed');
       expect(qaRes.offloadedWorkSession).toBeUndefined();
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
       // 2. Pre-execution workspace write intercept -> auto-offloads to S-1 even in auto mode
       const writeRes = await app.mainRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         permissionMode: 'auto',
         input: 'WRITE_ATTEMPT 重构认证模块并补充测试',
@@ -314,7 +314,7 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
 
       // 3. Readonly step budget overflow (> 5 readonly steps) -> auto-offloads to S-2
       const stepRes = await app.mainRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         input: 'STEP_OVERFLOW 盘点仓库所有文件依赖关系',
       }).promise;
@@ -335,7 +335,7 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
     const appA = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
       seedProvider(appA);
-      const domain = appA.domains.resolve('personal');
+      const domain = appA.domains.resolve('default');
       const mainSes = appA.chat.getOrCreateMainSession(domain, dir);
       appA.sessionTasks.setTree('main', mainSes.id, [
         { id: '1', title: '复现超时问题', status: 'done' },
@@ -343,7 +343,7 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
         { id: '3', title: '补充单测', status: 'pending' },
       ]);
       const ws = appA.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: '修一下登录超时',
         goal: 'Fix login timeout retry loop',
         cwd: dir,
@@ -394,7 +394,7 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
       appB.updateUiPreferences({ mainOffloadMaxReadonlySteps: 5 });
 
       const res = await appB.mainRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         input: '改下超时配置',
       }).promise;
@@ -403,7 +403,7 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
       expect(res.offloadedWorkSession).toBeUndefined();
       await appB.workSessionRunner.waitForSessions();
 
-      const sessions = appB.workSessions.listWorkSessions('personal');
+      const sessions = appB.workSessions.listWorkSessions('default');
       expect(sessions).toHaveLength(1);
       expect(sessions[0]!.code).toBe('S-1');
       expect(sessions[0]!.title).toBe('Update Timeout Config');
@@ -582,7 +582,7 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
 
       // 1. Dispatch WorkSession S-1, then pause while active -> paused + checkpoint saved!
       const h1 = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         preset: 'ship',
         input: '1. 重构配置加载器；2. 补充环境变量兼容与单元测试',
@@ -609,7 +609,7 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
 
       // 3. Dispatching a fresh distinct WorkSession creates S-2 with isolated transcript!
       const h2 = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         preset: 'ship',
         input: '1. 新增会话状态导出接口；2. 补齐 CLI 表格输出与单测验证',

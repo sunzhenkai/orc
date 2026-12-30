@@ -120,7 +120,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
         }
         const plain = stripAnsi(lines.join('\n'));
         expect(plain).toContain('orc');
-        expect(plain).toContain('personal');
+        expect(plain).toContain('default');
         expect(plain).toContain('think:low');
         expect(plain).toContain('permission:ask');
         if (width >= 96) {
@@ -239,7 +239,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       expect(rendered).toContain('Checking workspace file reference.');
 
       // 5. Promote Main -> WorkSession, generate plan, open Ctrl+P PlanViewer and press 'a' to approve
-      const mainSession = app.chat.listMainSessions('personal')[0]!;
+      const mainSession = app.chat.listMainSessions('default')[0]!;
       const promoted = app.workSessions.promoteMainToWorkSession(mainSession.id, {
         title: 'Rate Limiter',
       });
@@ -255,7 +255,7 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       term.sendInput('a');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
-      const sessions = app.workSessions.listWorkSessions('personal');
+      const sessions = app.workSessions.listWorkSessions('default');
       expect(sessions[0]?.status).toBe('active');
       expect(app.workSessions.getActivePlan(sessions[0]!.code)?.status).toBe('approved');
       // Wait for auto-dispatched implementation turn to settle before continuing synchronous checks

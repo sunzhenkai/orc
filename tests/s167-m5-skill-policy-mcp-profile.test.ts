@@ -428,7 +428,7 @@ describe('ADR 0023 M5 — Progressive Skill Activation Policies & MCP Profile Li
       apiKey: 'test-key',
     });
     app.agents.setDefaultHarnessKind('native');
-    const workDomain = app.domains.resolve('work');
+    const workDomain = app.domains.create({ slug: 'work', name: 'Work' });
 
     await app.upsertExternalMcpServer({
       id: 'ops_srv',
@@ -459,7 +459,7 @@ describe('ADR 0023 M5 — Progressive Skill Activation Policies & MCP Profile Li
       mcpProfile: 'ops-eager',
     });
 
-    const session = app.chat.createMainSession({ domainSlug: 'personal', cwd: wsDir });
+    const session = app.chat.createMainSession({ domainSlug: 'default', cwd: wsDir });
     const ipc = new OrcIpcServer({
       registry: app.plugins,
       getContext: (scope) => {

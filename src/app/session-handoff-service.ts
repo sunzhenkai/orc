@@ -2576,7 +2576,9 @@ export class SessionHandoffService {
   private readonly hasExplicitDistillTimeout: boolean;
   private readonly decisions: DecisionService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
-  private showDonePostCompletionActionsProvider: (() => boolean) | undefined;
+  private showDonePostCompletionActionsProvider:
+    | ((domainId?: string) => boolean)
+    | undefined;
   private readonly distillDedupCache = new Map<
     string,
     { readonly fingerprint: string; readonly result: StructuredSummaryResult; readonly expiresAt: number }
@@ -2597,13 +2599,15 @@ export class SessionHandoffService {
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
   }
 
-  setShowDonePostCompletionActionsProvider(provider: (() => boolean) | undefined): void {
+  setShowDonePostCompletionActionsProvider(
+    provider: ((domainId?: string) => boolean) | undefined,
+  ): void {
     this.showDonePostCompletionActionsProvider = provider;
   }
 
-  private shouldIncludeDonePostCompletionActions(): boolean {
+  private shouldIncludeDonePostCompletionActions(domainId?: string): boolean {
     return this.showDonePostCompletionActionsProvider
-      ? this.showDonePostCompletionActionsProvider()
+      ? this.showDonePostCompletionActionsProvider(domainId)
       : true;
   }
 
@@ -2691,7 +2695,9 @@ export class SessionHandoffService {
       hasApprovedPlan: confirmCtx.hasApprovedPlan,
       isShapeAwaitingConfirm: confirmCtx.isShapeAwaitingConfirm,
       contextualReplies,
-      includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(),
+      includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(
+        session.domainId,
+      ),
     });
     const followUpHint = defaultFollowUpHint(session, outcome, {
       ...confirmCtx,
@@ -3241,7 +3247,9 @@ export class SessionHandoffService {
       hasApprovedPlan: confirmCtx.hasApprovedPlan,
       isShapeAwaitingConfirm: confirmCtx.isShapeAwaitingConfirm,
       contextualReplies,
-      includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(),
+      includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(
+        session.domainId,
+      ),
     });
 
     const parsedNextStep =

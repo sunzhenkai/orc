@@ -182,7 +182,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       });
 
       // 1. Native chat: standard -> minimal -> standard
-      const nativeSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      const nativeSession = app.chat.createMainSession({ domainSlug: 'default', cwd: dir });
       await app.chat.sendMessage({ sessionId: nativeSession.id, input: 'turn 1 native' });
       expect(bridge.calls[0]!.systemPrompt ?? '').not.toContain('Output Mode: Minimal');
 
@@ -197,7 +197,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
 
       // 2. ACP continuing session: Turn 1 standard -> Turn 2 minimal -> Turn 3 back to standard -> Turn 4 standard
       const acpSession = app.chat.createMainSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         binding: { harnessKind: 'acp', acpAgentId: 'opencode' },
       });
@@ -318,7 +318,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
 
       // Specialist role honors minimal mode
       await app.delegations.runSpecialist('explorer', 'Find output mode entrypoints', {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
       });
       expect(bridge.calls.at(-1)!.systemPrompt ?? '').toContain('Output Mode: Minimal');
@@ -326,7 +326,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       // Council seats & master honor minimal mode
       const beforeCouncil = bridge.calls.length;
       await app.delegations.runCouncil('Compare SQLite vs Postgres', {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
       });
       const councilCalls = bridge.calls.slice(beforeCouncil);
@@ -337,7 +337,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
 
       // Machine-parsed internal calls MUST stay exempt from minimal mode
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Test Plan & Split',
         goal: 'Verify internal prompts stay intact in minimal mode',
         cwd: dir,
@@ -367,7 +367,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
 
       // WorkSessions plugin propagates non-persisted explicit outputMode override to delegated roles
       app.updateUiPreferences({ outputMode: 'standard' });
-      const mainSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      const mainSession = app.chat.createMainSession({ domainSlug: 'default', cwd: dir });
       await app.chat.sendMessage({
         sessionId: mainSession.id,
         input: 'Inspect via explorer',
@@ -401,7 +401,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       promptTemplates: [],
       acpCommands: [],
       skills: [],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: [],
       taskKeys: [],
       providerIds: [],

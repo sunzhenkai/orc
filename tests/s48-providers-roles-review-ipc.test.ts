@@ -164,7 +164,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
       });
 
       // A8: overriding providerId to 'beta' without model must NOT inherit alpha's kindSettings.model
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const resolvedBeta = app.agents.resolveBinding({
         domain,
         overrideBinding: { harnessKind: 'native', providerId: 'beta' },
@@ -348,7 +348,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
       const created = app.roles.useCouncilPreset('fast', undefined, { create: true });
       expect(created.council?.activePreset).toBe('fast');
 
-      const session = app.chat.createMainSession({ domainSlug: 'personal', title: 'Council test' });
+      const session = app.chat.createMainSession({ domainSlug: 'default', title: 'Council test' });
 
       // Partial degradation: valid seat runs, broken seat recorded as failed (not whole-run crash)
       const okBridge = new FakeBridge(async (req) => ({
@@ -376,9 +376,9 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
           { harnessKind: 'native', providerId: 'nonexistent-provider', model: 'x' },
           { preset: 'mixed', skipValidation: true },
         );
-        const sesOk = appOk.chat.createMainSession({ domainSlug: 'personal' });
+        const sesOk = appOk.chat.createMainSession({ domainSlug: 'default' });
         const councilRes = await appOk.delegations.runCouncil('Compare designs', {
-          domainSlug: 'personal',
+          domainSlug: 'default',
           parentSessionId: sesOk.id,
           preset: 'mixed',
         });
@@ -417,9 +417,9 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
           { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o' },
           { preset: 'solo' },
         );
-        const sesAbort = appAbort.chat.createMainSession({ domainSlug: 'personal' });
+        const sesAbort = appAbort.chat.createMainSession({ domainSlug: 'default' });
         const runPromise = appAbort.delegations.runCouncil('Analyze', {
-          domainSlug: 'personal',
+          domainSlug: 'default',
           parentSessionId: sesAbort.id,
           preset: 'solo',
           signal: masterAbort.signal,
@@ -455,7 +455,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
         });
         appGate.agents.setDefaultHarnessKind('native');
         await appGate.delegations.runSpecialist('fixer', 'Attempt fix', {
-          domainSlug: 'personal',
+          domainSlug: 'default',
           parentSessionId: session.id,
           permissionMode: 'auto',
           isWorkspaceReadOnly: () => true,
@@ -587,8 +587,8 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
           },
         },
       });
-      const domain = app.domains.resolve('personal');
-      const session = app.chat.createMainSession({ domainSlug: 'personal' });
+      const domain = app.domains.resolve('default');
+      const session = app.chat.createMainSession({ domainSlug: 'default' });
 
       // B11: ACP without mcpServers gets NO phantom plugin prompt
       await app.chat.sendMessage({ sessionId: session.id, input: 'hi without mcp' });

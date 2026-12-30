@@ -108,11 +108,11 @@ describe('S86: Layered Sage Hierarchy, Preset Workflow Steps, and Dynamic Task S
       seedProvider(app);
 
       // 1. Main prompt acts as Layer 1 Sage over WorkSessions
-      const mainSession = app.chat.getOrCreateMainSession('personal', dir);
+      const mainSession = app.chat.getOrCreateMainSession('default', dir);
       const mainBundle = app.plugins.resolve({
         mode: 'main',
         domainId: mainSession.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: mainSession.id,
         cwd: dir,
         permissionMode: 'auto',
@@ -131,7 +131,7 @@ describe('S86: Layered Sage Hierarchy, Preset Workflow Steps, and Dynamic Task S
       const wsBundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: wsFix.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: wsFix.transcriptSessionId,
         workSessionId: wsFix.id,
         sessionCode: wsFix.code,
@@ -215,7 +215,7 @@ describe('S86: Layered Sage Hierarchy, Preset Workflow Steps, and Dynamic Task S
       const shipBundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: wsShip.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: wsShip.transcriptSessionId,
         workSessionId: wsShip.id,
         sessionCode: wsShip.code,
@@ -244,7 +244,7 @@ describe('S86: Layered Sage Hierarchy, Preset Workflow Steps, and Dynamic Task S
       const epicBundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: wsEpic.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: wsEpic.transcriptSessionId,
         workSessionId: wsEpic.id,
         sessionCode: wsEpic.code,
@@ -333,7 +333,7 @@ describe('S86: Layered Sage Hierarchy, Preset Workflow Steps, and Dynamic Task S
       const bundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: ws.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: ws.transcriptSessionId,
         workSessionId: ws.id,
         sessionCode: ws.code,
@@ -553,11 +553,11 @@ describe('S86: Layered Sage Hierarchy, Preset Workflow Steps, and Dynamic Task S
       }));
 
       // 1. Main calls session_dispatch (without explicit buildMcpBridge) -> WorkSession inherits default MCP bridge!
-      const mainSession = app.chat.getOrCreateMainSession('personal', dir);
+      const mainSession = app.chat.getOrCreateMainSession('default', dir);
       const mainBundle = app.plugins.resolve({
         mode: 'main',
         domainId: mainSession.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: mainSession.id,
         cwd: dir,
         permissionMode: 'auto',

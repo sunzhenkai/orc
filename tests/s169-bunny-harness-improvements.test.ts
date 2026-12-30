@@ -957,7 +957,7 @@ describe('S-169: Bunny Harness Improvements (Items 1–5)', () => {
       try {
         void ctrl.run();
         await ctrl.handleSubmit('检查后台服务健康状态');
-        expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
+        expect(app.workSessions.listWorkSessions('default')).toHaveLength(1);
 
         // User starts typing in Main composer before S-1 finishes
         term.sendInput('a');
@@ -1044,7 +1044,7 @@ describe('S-169: Bunny Harness Improvements (Items 1–5)', () => {
       try {
         void ctrl.run();
         await ctrl.handleSubmit('扫描代码库依赖关系');
-        expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
+        expect(app.workSessions.listWorkSessions('default')).toHaveLength(1);
 
         // Finish S-1 and wait for auto-summary #1 to start (with 0 visible text emitted)
         s1Gate.resolve('## Summary\n依赖扫描完成。');
@@ -1122,7 +1122,7 @@ describe('S-169: Bunny Harness Improvements (Items 1–5)', () => {
       try {
         void ctrl.run();
         await ctrl.handleSubmit('触发慢取消测试会话');
-        expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
+        expect(app.workSessions.listWorkSessions('default')).toHaveLength(1);
 
         s1Gate.resolve('## Summary\n慢取消场景数据就绪。');
         await app.workSessionRunner.waitForSessions(['S-1']);

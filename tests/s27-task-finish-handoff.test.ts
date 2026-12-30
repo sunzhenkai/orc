@@ -655,8 +655,8 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
 
         // Verify digest ran in Main session, persisted in SQLite, did NOT create spurious S-3,
         // and preserved S-1 / S-2 session transcripts read-only!
-        expect(app.workSessions.listWorkSessions('personal').map((s) => s.code).sort()).toEqual(['S-1', 'S-2']);
-        const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
+        expect(app.workSessions.listWorkSessions('default').map((s) => s.code).sort()).toEqual(['S-1', 'S-2']);
+        const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('default'), dir);
         const mainMessages = app.chat.listMessages(mainSes.id);
         expect(mainMessages.some((m) => m.content.includes('合并消化 2 条后台会话汇报'))).toBe(true);
         expect(mainMessages.some((m) => m.content.includes('主会话已综合消化'))).toBe(true);
@@ -738,15 +738,15 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         style: 'orchestrator',
       });
       await h1.promise;
-      expect(app1.handoffs.listPending('personal')).toHaveLength(1);
+      expect(app1.handoffs.listPending('default')).toHaveLength(1);
 
-      const mainSes = app1.chat.getOrCreateMainSession(app1.domains.resolve('personal'), dir);
+      const mainSes = app1.chat.getOrCreateMainSession(app1.domains.resolve('default'), dir);
       await app1.chat.sendMessage({
         sessionId: mainSes.id,
         agentMode: 'main',
         input: 'INSPECT_HANDOFF_TOOLS',
       });
-      expect(app1.handoffs.listPending('personal')).toHaveLength(0);
+      expect(app1.handoffs.listPending('default')).toHaveLength(0);
     } finally {
       await app1.close();
     }
@@ -832,7 +832,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       expect(plain).toContain('Digested 1 handoff(s): S-2');
       expect(plain).toContain('Completed session S-2');
       expect(app2.workSessions.getWorkSession('S-2').status).toBe('done');
-      expect(app2.handoffs.listPending('personal')).toHaveLength(0);
+      expect(app2.handoffs.listPending('default')).toHaveLength(0);
     } finally {
       await app2.close();
     }
@@ -915,7 +915,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         expect(restoredMainFeed).toContain('梳理 host-b 机器磁盘清理方案');
         expect(restoredMainFeed).toContain('Dispatched background session S-2');
         expect(restoredMainFeed).toContain('main_shell_marker');
-        expect(restoredMainFeed).toContain("WorkSessions in 'personal'");
+        expect(restoredMainFeed).toContain("WorkSessions in 'default'");
         expect(restoredMainFeed).not.toContain('Returned to Main session (Ctrl+X).');
         expect(restoredMainFeed).not.toContain('Template check completed for S-1.');
 

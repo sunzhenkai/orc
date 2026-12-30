@@ -337,10 +337,10 @@ describe('S361 — ACP lifecycle pool governance (global cap, LRU eviction, idle
     });
     app.agents.useProvider('openai');
     app.agents.setDefaultHarnessKind('native');
-    app.domains.update('personal', { defaultCwd: cwd });
+    app.domains.update('default', { defaultCwd: cwd });
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Test terminal cleanup',
       goal: 'Verify worker and work session closeSession calls',
       cwd,
@@ -397,7 +397,7 @@ describe('S361 — ACP lifecycle pool governance (global cap, LRU eviction, idle
     closedSessions.length = 0;
     app.workSessions.transitionWorkSession(ws.id, 'done', { reason: 'done', actor: 'agent' });
     const ws2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Runner terminal close test',
       goal: 'Run turn and mark done',
       cwd,
@@ -415,7 +415,7 @@ describe('S361 — ACP lifecycle pool governance (global cap, LRU eviction, idle
 
     shouldFail = true;
     const ws3 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Runner failed close test',
       goal: 'Fail and close',
       cwd,
@@ -491,10 +491,10 @@ describe('S361 — ACP lifecycle pool governance (global cap, LRU eviction, idle
     });
     app.agents.useProvider('openai');
     app.agents.setDefaultHarnessKind('native');
-    app.domains.update('personal', { defaultCwd: cwd });
+    app.domains.update('default', { defaultCwd: cwd });
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Over-threshold worker reclaim',
       goal: 'Reclaim over-threshold worker sessions cleanly',
       cwd,

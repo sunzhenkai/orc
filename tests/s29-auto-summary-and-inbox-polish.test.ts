@@ -193,7 +193,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       try {
         void ctrl.run();
         await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
-        expect(app.workSessions.listWorkSessions('personal')).toHaveLength(1);
+        expect(app.workSessions.listWorkSessions('default')).toHaveLength(1);
 
         // Finish S-1 while Main is idle -> auto-summary runs automatically!
         s1Gate.resolve(
@@ -210,12 +210,12 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         await waitFor(() => mainDigestCalls.length === 1 && !ctrl.isBusy());
 
         // Main session persisted the auto-summary & did NOT spawn a spurious work session
-        expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toEqual(['S-1']);
+        expect(app.workSessions.listWorkSessions('default').map((s) => s.code)).toEqual(['S-1']);
         expect(mainDigestCalls[0]).toContain('什么情况');
         expect(mainDigestCalls[0]).toContain('需要用户干嘛');
         expect(mainDigestCalls[0]).toContain('禁止调用任何工具');
         expect(mainDigestCalls[0]).not.toContain('- 产物：');
-        const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
+        const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('default'), dir);
         const mainMsgs = app.chat.listMessages(mainSes.id);
         expect(mainMsgs.some((m) => m.content.includes('自动总结后台会话汇报：S-1'))).toBe(true);
         expect(mainMsgs.some((m) => m.content.includes('主会话自动总结：S-1'))).toBe(true);
@@ -225,7 +225,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         expect(latest.deliveryState).toBe('pending');
         expect(latest.digestedSessionId).toBe(mainSes.id);
         expect(ctrl.getPendingHandoffCount()).toBe(1);
-        expect(app.handoffs.listUnsummarizedPending('personal')).toHaveLength(0);
+        expect(app.handoffs.listUnsummarizedPending('default')).toHaveLength(0);
 
         // Opening Ctrl+N shows summarized badge, always-on composer & quick actions without raw `**` or legacy `c 交主会话` clutter
         term.sendInput('\x0e');
@@ -483,7 +483,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       const actions: Array<{ readonly type: string; readonly prompt?: string }> = [];
       const overlay = new TaskInboxOverlayComponent(
         {
-          domainSlug: 'personal',
+          domainSlug: 'default',
           handoffs: [handoff],
           busy: false,
           fullReplyByWorkSessionId: new Map([['wses_1', fullReplyText]]),
@@ -547,7 +547,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
 
       // Empty state also matches backdrop background so rounded corners stay clean
       const emptyOverlay = new TaskInboxOverlayComponent(
-        { domainSlug: 'personal', handoffs: [], busy: false },
+        { domainSlug: 'default', handoffs: [], busy: false },
         () => {},
         () => {},
       );
@@ -602,9 +602,9 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge(() => ({ text: 'ok' })) });
       try {
         seedProvider(app);
-        const domain = app.domains.resolve('personal');
+        const domain = app.domains.resolve('default');
         const ws = app.workSessions.createWorkSession({
-          domainSlug: 'personal',
+          domainSlug: 'default',
           title: '梳理 host-a 磁盘清理方案',
           goal: '梳理 host-a 磁盘',
           cwd: dir,

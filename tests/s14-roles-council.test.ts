@@ -208,7 +208,7 @@ describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Cou
 
       // WorkSession turns inherit orchestrator role binding automatically
       const ws = app2.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Role Check',
         goal: 'Verify orchestrator role binding inheritance',
         style: 'orchestrator',
@@ -304,7 +304,7 @@ describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Cou
       app.roles.setCouncilSeat('gamma', parseBindingSpec('acp:opencode@m3'));
       app.roles.setCouncilMaster(parseBindingSpec('native:anthropic@claude-opus-4'));
 
-      const session = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      const session = app.chat.createMainSession({ domainSlug: 'default', cwd: dir });
       const res = await app.delegations.runCouncil('SQLite vs Postgres?', {
         cwd: dir,
         parentSessionId: session.id,
@@ -391,7 +391,7 @@ describe('Slice 1–2: Six-Role Pantheon, SQLite v3 migration, RoleService & Cou
     // Next process recovers stale row as cancelled automatically
     const app2 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
-      const list = app2.delegations.listDelegations({ domainSlug: 'personal' });
+      const list = app2.delegations.listDelegations({ domainSlug: 'default' });
       const stale = list.find((d) => d.prompt === 'stale job');
       expect(stale?.status).toBe('cancelled');
     } finally {

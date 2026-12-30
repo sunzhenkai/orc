@@ -147,7 +147,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
         { name: '/status', description: 'ACP agent status' },
         { name: '/resume', description: 'ACP agent resume' },
       ],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: ['S-1'],
       taskKeys: [],
       providerIds: ['openai'],
@@ -183,7 +183,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       },
       promptTemplates: [],
       acpCommands: [{ name: '/status', description: 'ACP agent status' }],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: ['S-1'],
       taskKeys: [],
       providerIds: ['openai'],
@@ -250,7 +250,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       },
       promptTemplates: [],
       acpCommands: [],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: ['S-1'],
       taskKeys: [],
       providerIds: ['openai'],
@@ -275,7 +275,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const s1 = app.workSessions.createWorkSession({
         title: '主任务一号',
         goal: 'First session',
@@ -354,7 +354,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
 
       // $ack dismisses ONLY S-1's pending handoff, leaving S-2 untouched
       await ctrl.handleSubmit('$ack');
-      const remainingHandoffs = app.handoffs.listPending('personal').map((h) => h.sessionCode);
+      const remainingHandoffs = app.handoffs.listPending('default').map((h) => h.sessionCode);
       expect(remainingHandoffs).not.toContain(s1.code);
       expect(remainingHandoffs).toContain(s2.code);
 
@@ -368,7 +368,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       for (const bad of ['$list', '$archives', '$unarchive S-1', '$auto off', '$reply hello', '$rm', '$prune']) {
         await ctrl.handleSubmit(bad);
       }
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(2);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(2);
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain("Unknown command '$list'");
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain("Unknown command '$rm'");
 
@@ -387,7 +387,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
 
       await ctrl.handleSubmit('$new 新主会话');
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
-      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toEqual([s2.code]);
+      expect(app.workSessions.listWorkSessions('default').map((s) => s.code)).toEqual([s2.code]);
 
       // Re-enter S-2 and verify $exit still stops TUI rather than acting as `$session exit`
       await ctrl.handleSubmit(`$session use ${s2.code}`);
@@ -445,7 +445,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const s1 = app.workSessions.createWorkSession({ title: '收件箱任务一', goal: 'One', style: 'sage' });
       const s2 = app.workSessions.createWorkSession({ title: '收件箱任务二', goal: 'Two', style: 'sage' });
       const s3 = app.workSessions.createWorkSession({ title: '收件箱任务三', goal: 'Three', style: 'sage' });
@@ -544,7 +544,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const s1 = app.workSessions.createWorkSession({ title: 'REPL 任务', goal: 'Test REPL', style: 'sage' });
       const s2 = app.workSessions.createWorkSession({ title: 'REPL 旁任务', goal: 'Other', style: 'sage' });
       for (const s of [s1, s2]) {
@@ -606,7 +606,7 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       expect(app.workSessions.getWorkSession(s1.code).status).toBe('done');
       expect(app.workSessions.getWorkSession(s1.code).archivedAt).toBeDefined();
       expect(app.workSessions.getWorkSession(s2.code).status).toBe('cancelled');
-      expect(app.handoffs.listPending('personal').map((h) => h.sessionCode)).not.toContain(s1.code);
+      expect(app.handoffs.listPending('default').map((h) => h.sessionCode)).not.toContain(s1.code);
       expect(seenPrompts.some((p) => p.includes('接着做'))).toBe(true);
       // Outside-context `$archive` MUST NOT have been sent to LLM
       expect(seenPrompts.some((p) => p.includes('$archive'))).toBe(false);

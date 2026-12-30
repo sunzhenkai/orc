@@ -82,9 +82,9 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
     const app1 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
       // Seed main session & work session that must NOT flood Ctrl+K style switcher
-      app1.chat.createMainSession({ domainSlug: 'personal', title: 'commit & push' });
+      app1.chat.createMainSession({ domainSlug: 'default', title: 'commit & push' });
       const seededWs = app1.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Seeded Session',
         goal: 'Testing',
       });
@@ -181,7 +181,7 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
         activeMode: 'main',
         promptTemplates: [],
         acpCommands: [],
-        domainSlugs: ['personal'],
+        domainSlugs: ['default'],
         sessionCodes: [],
         taskKeys: [],
         providerIds: ['openai'],
@@ -219,7 +219,7 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
         activeMode: 'work_session',
         promptTemplates: [],
         acpCommands: [],
-        domainSlugs: ['personal'],
+        domainSlugs: ['default'],
         sessionCodes: ['S-1'],
         taskKeys: ['T1'],
         providerIds: ['openai'],
@@ -276,7 +276,7 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       await ctrl.handleSubmit('$session list');
       const feedText = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(feedText).toContain('Configured Harnesses & Agents');
-      expect(feedText).toContain("WorkSessions in 'personal'");
+      expect(feedText).toContain("WorkSessions in 'default'");
 
       ctrl.stop();
     } finally {
@@ -325,7 +325,7 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       app.agents.setDefaultHarnessKind('native');
 
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Build Mission Board',
         goal: 'Provide Sessions, Tasks & Archive tabs',
       });
@@ -354,7 +354,7 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       });
 
       const archivedWs = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Archived Legacy Work',
         goal: 'Verify Archive tab',
       });
@@ -488,13 +488,13 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       await ctrl.handleSubmit('@orchestrator');
       expect(ctrl.getDefaultSessionStyle()).toBe('sage');
       expect(app.getUiPreferences().defaultSessionStyle).toBe('sage');
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
       const bareRender = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(bareRender).toContain('Usage: @orchestrator <prompt>');
 
       // @orchestrator <prompt> dispatches one orchestrator WorkSession without mutating defaultSessionStyle
       await ctrl.handleSubmit('@orchestrator Split auth migration into DAG tasks');
-      const sessions = app.workSessions.listWorkSessions('personal');
+      const sessions = app.workSessions.listWorkSessions('default');
       expect(sessions).toHaveLength(1);
       expect(sessions[0]?.policy.style).toBe('orchestrator');
       expect(ctrl.getDefaultSessionStyle()).toBe('sage');

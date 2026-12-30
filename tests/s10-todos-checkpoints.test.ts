@@ -221,7 +221,7 @@ describe('Slice 1: SQLite v1→v12 migration, multi-level SessionTasks, Checkpoi
       });
 
       // Before adding executable tasks, Workers list has no task worker entries
-      const preWorkers = app.sessionTasks.listWorkers({ domainSlug: 'personal' });
+      const preWorkers = app.sessionTasks.listWorkers({ domainSlug: 'default' });
       expect(preWorkers).toEqual([]);
 
       // Add executable session tasks & assign distinct binding to T1

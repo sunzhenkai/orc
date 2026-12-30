@@ -93,7 +93,7 @@ function createSeededApp(bridge: FakeBridge, cwd: string): OrcApp {
   app.agents.useProvider('main-llm');
   app.agents.upsertAcpAgent(makeAcpEntry('fake-acp'), true);
   app.agents.setDefaultHarnessKind('acp');
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update('default', { defaultCwd: cwd });
   openApps.push(app);
   return app;
 }
@@ -155,7 +155,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
         pendingHandoffs: [],
         cwd,
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(autoRes.source).toBe('decision_llm');
     expect(autoRes.result.action).toBe('dispatch_new');
@@ -177,7 +177,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
         pendingHandoffs: [],
         cwd,
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(dedRes.source).toBe('decision_llm');
     expect(dedRes.model).toBe('decision-mini');
@@ -200,7 +200,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
         pendingHandoffs: [],
         cwd,
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(inhRes1.source).toBe('inherited_agent');
     expect(seenBindings[2]).toMatchObject({
@@ -217,7 +217,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
         pendingHandoffs: [],
         cwd,
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(inhRes2.source).toBe('inherited_agent');
     // Same warm ACP sessionId reused -> zero cold-start respawn!
@@ -231,9 +231,9 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
 
     // 4. Audit logs & stats persisted in SQLite v13+
     expect(LATEST_MIGRATION_VERSION).toBeGreaterThanOrEqual(13);
-    const logs = app.decisions.listLogs({ domainSlug: 'personal' });
+    const logs = app.decisions.listLogs({ domainSlug: 'default' });
     expect(logs).toHaveLength(4);
-    const stats = app.decisions.getStats({ domainSlug: 'personal' });
+    const stats = app.decisions.getStats({ domainSlug: 'default' });
     expect(stats.total).toBe(4);
     expect(stats.bySource.decision_llm).toBe(2);
     expect(stats.bySource.inherited_agent).toBe(2);
@@ -318,7 +318,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
 
     // A. High-confidence dispatch_new spawns S-1 with $fix + worktree WITHOUT running Main turn
     const r1 = await app.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: '修复鉴权模块的空指针异常',
     }).promise;
@@ -333,7 +333,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
     // B. High-confidence dispatch_existing routes follow-up straight to S-1
     mainRouteMockMode = 'dispatch_existing';
     const r2 = await app.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: '把 S-1 的边界单测也补上',
     }).promise;
@@ -346,7 +346,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
     // C. Low-confidence dispatch_new downgrades conservatively to Main direct
     mainRouteMockMode = 'low_conf_direct';
     const r3 = await app.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: '优化一下这个思路怎么样',
     }).promise;
@@ -356,7 +356,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
     // D. Direct route that subsequently hits workspace_write_attempt logs implicit false_negative feedback
     mainRouteMockMode = 'direct_then_write';
     const r4 = await app.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: '重构配置加载逻辑',
       permissionMode: 'auto',
@@ -366,7 +366,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
     expect(r4.offloadedWorkSession?.policy.preset).toBe('ship');
     await app.workSessionRunner.waitForSessions([r4.offloadedWorkSession!.id]);
 
-    const routeLogs = app.decisions.listLogs({ domainSlug: 'personal', scenario: 'main_route' });
+    const routeLogs = app.decisions.listLogs({ domainSlug: 'default', scenario: 'main_route' });
     expect(routeLogs.some((l) => l.feedback === 'false_negative')).toBe(true);
   });
 
@@ -407,7 +407,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       {
         request: { toolName: 'run_command', toolKind: 'execute', input: { command: 'rm -rf ./dist' } },
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(det.source).toBe('fast_path');
     expect(det.result.dangerous).toBe(true);
@@ -419,7 +419,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       {
         request: { toolName: 'run_command', toolKind: 'execute', input: { command: 'pnpm test' } },
       },
-      { domainSlug: 'personal', cwd },
+      { domainSlug: 'default', cwd },
     );
     expect(routine.source).toBe('fast_path');
     expect(routine.result.dangerous).toBe(false);
@@ -432,7 +432,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       assessGreyZoneDanger: async (permReq, signal) => {
         const res = await app.decisions.decideDangerGuard(
           { request: permReq },
-          { domainSlug: 'personal', cwd, signal },
+          { domainSlug: 'default', cwd, signal },
         );
         return res.result.dangerous && res.result.category
           ? { category: res.result.category, reasonKey: 'danger.reason.decisionGreyZone', matched: res.result.reason }
@@ -752,7 +752,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
           pendingHandoffs: [],
           cwd,
         },
-        { domainSlug: 'personal', cwd, skipAudit: true },
+        { domainSlug: 'default', cwd, skipAudit: true },
       );
       expect(routeRes.source).toBe('decision_llm');
       expect(routeRes.result.action).toBe('dispatch_new');
@@ -767,7 +767,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
             input: { command: 'psql "$DATABASE_URL" -c "SELECT 1;"' },
           },
         },
-        { domainSlug: 'personal', cwd, skipAudit: true },
+        { domainSlug: 'default', cwd, skipAudit: true },
       );
       expect(dangerRes.source).toBe('decision_llm');
       expect(dangerRes.result.dangerous).toBe(false);
@@ -809,7 +809,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
         const before = llmCalls;
         const out = await app.decisions.decideMainRoute(
           { userInput: input, activeSessions: [], pendingHandoffs: [], cwd },
-          { domainSlug: 'personal', cwd, skipAudit: true },
+          { domainSlug: 'default', cwd, skipAudit: true },
         );
         expect(out.source, `expected fast_path for "${input}"`).toBe('fast_path');
         expect(out.result.action, `expected direct for "${input}"`).toBe('direct');
@@ -835,7 +835,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
             pendingHandoffs: [],
             cwd,
           },
-          { domainSlug: 'personal', cwd, skipAudit: true },
+          { domainSlug: 'default', cwd, skipAudit: true },
         );
         expect(out.source, `expected LLM call for "${input}"`).toBe('decision_llm');
         expect(llmCalls, `expected +1 LLM call for "${input}"`).toBe(before + 1);
@@ -870,7 +870,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
         const before = llmCalls;
         const out = await app.decisions.decideDangerGuard(
           { request: { toolName: 'run_command', toolKind: 'execute', input: { command: cmd } } },
-          { domainSlug: 'personal', cwd, skipAudit: true },
+          { domainSlug: 'default', cwd, skipAudit: true },
         );
         expect(out.source, `expected fast_path for "${cmd}"`).toBe('fast_path');
         expect(out.result.dangerous, `expected dangerous=true for "${cmd}"`).toBe(true);
@@ -889,7 +889,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
         const before = llmCalls;
         const out = await app.decisions.decideDangerGuard(
           { request: { toolName: 'run_command', toolKind: 'execute', input: { command: cmd } } },
-          { domainSlug: 'personal', cwd, skipAudit: true },
+          { domainSlug: 'default', cwd, skipAudit: true },
         );
         expect(out.source, `expected fast_path for safe "${cmd}"`).toBe('fast_path');
         expect(out.result.dangerous, `expected dangerous=false for "${cmd}"`).toBe(false);
@@ -909,7 +909,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
         const before = llmCalls;
         const out = await app.decisions.decideDangerGuard(
           { request: { toolName: 'run_command', toolKind: 'execute', input: { command: cmd } } },
-          { domainSlug: 'personal', cwd, skipAudit: true },
+          { domainSlug: 'default', cwd, skipAudit: true },
         );
         expect(out.source, `expected LLM audit for grey-zone "${cmd}"`).toBe('decision_llm');
         expect(llmCalls).toBe(before + 1);
@@ -922,7 +922,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
 
       const writeBug = await app.decisions.decideMainOffload(
         { originalInput: '修复登录报错 bug', reason: 'workspace_write_attempt', toolNotes: [] },
-        { domainSlug: 'personal', cwd, skipAudit: true },
+        { domainSlug: 'default', cwd, skipAudit: true },
       );
       expect(writeBug.source).toBe('fast_path');
       expect(writeBug.result.preset).toBe('fix');
@@ -930,7 +930,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
 
       const writeFeature = await app.decisions.decideMainOffload(
         { originalInput: '新增导出 CSV 按钮', reason: 'workspace_write_attempt', toolNotes: [] },
-        { domainSlug: 'personal', cwd, skipAudit: true },
+        { domainSlug: 'default', cwd, skipAudit: true },
       );
       expect(writeFeature.source).toBe('fast_path');
       expect(writeFeature.result.preset).toBe('ship');
@@ -938,7 +938,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
 
       const writeShape = await app.decisions.decideMainOffload(
         { originalInput: '我想添加缓存层，先对齐方案设计', reason: 'workspace_write_attempt', toolNotes: [] },
-        { domainSlug: 'personal', cwd, skipAudit: true },
+        { domainSlug: 'default', cwd, skipAudit: true },
       );
       expect(writeShape.source).toBe('fast_path');
       expect(writeShape.result.preset).toBe('shape');
@@ -946,7 +946,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
 
       const readonlyAudit = await app.decisions.decideMainOffload(
         { originalInput: 'Audit every file in the codebase', reason: 'readonly_step_budget', toolNotes: ['read_file'] },
-        { domainSlug: 'personal', cwd, skipAudit: true },
+        { domainSlug: 'default', cwd, skipAudit: true },
       );
       expect(readonlyAudit.source).toBe('fast_path');
       expect(readonlyAudit.result.requireWorktree).toBe(false);

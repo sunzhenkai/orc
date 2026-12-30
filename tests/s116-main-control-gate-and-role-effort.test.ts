@@ -91,7 +91,7 @@ describe('S-116: Main session orc-control IPC exemption & orc_update_config role
       });
       ctrl.tui.start();
 
-      const mainSession = app.chat.getOrCreateMainSession('personal', dir);
+      const mainSession = app.chat.getOrCreateMainSession('default', dir);
       const ensureIpc = (ctrl as unknown as { ensureIpcServer: () => Promise<OrcIpcServer> })
         .ensureIpcServer;
       const ipc = await ensureIpc.call(ctrl);
@@ -152,7 +152,7 @@ describe('S-116: Main session orc-control IPC exemption & orc_update_config role
         id: 'default',
         kind: 'local-markdown',
         rootDir: dir,
-        domains: ['personal'],
+        domains: ['default'],
       });
       const kbRes = await callIpcTool(
         ipc,
@@ -192,7 +192,7 @@ describe('S-116: Main session orc-control IPC exemption & orc_update_config role
 
       // 6. WorkSession in read-only phase gate (e.g. epic plan_approval) STILL blocks orc_exec_command & orc_update_config
       const gatedWs = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Gated WorkSession',
         goal: 'Stay readonly until plan approved',
         cwd: dir,

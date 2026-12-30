@@ -221,10 +221,10 @@ describe('S-117: Layer 2 session role visibility and call_mcp_tool role extracti
     openApps.push(app);
     seedProvider(app);
     app.roles.setRoleBinding('oracle', parseBindingSpec('native:openai@gpt-4o'));
-    app.domains.update('personal', { defaultCwd: dir });
+    app.domains.update('default', { defaultCwd: dir });
 
     const wsSage = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: '修复 Main 只读门禁',
       goal: '修复门禁误拦',
       preset: 'fix',
@@ -232,7 +232,7 @@ describe('S-117: Layer 2 session role visibility and call_mcp_tool role extracti
       cwd: dir,
     });
     const wsOrch = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: '编排数据迁移',
       goal: '分批迁移表结构',
       style: 'orchestrator',
@@ -240,7 +240,7 @@ describe('S-117: Layer 2 session role visibility and call_mcp_tool role extracti
     });
 
     const ctrl = new OrcTuiController(app, {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       terminal: new MemoryTerminal(132, 30),
     });
@@ -292,7 +292,7 @@ describe('S-117: Layer 2 session role visibility and call_mcp_tool role extracti
 
     // When wsSage delegates to @oracle, sidebar switches wsSage's role row to @oracle (no duplicate @sage)
     const consultPromise = app.delegations.runSpecialist('oracle', 'review architecture', {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       parentSessionId: wsSage.transcriptSessionId,
       workSessionId: wsSage.id,
@@ -392,17 +392,17 @@ describe('S-117: Layer 2 session role visibility and call_mcp_tool role extracti
     });
     openApps.push(app);
     seedProvider(app);
-    app.domains.update('personal', { defaultCwd: dir });
+    app.domains.update('default', { defaultCwd: dir });
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: '验证 call_mcp_tool 实时角色',
       goal: '验证 Antigravity MCP 封装识别',
       cwd: dir,
     });
 
     const ctrl = new OrcTuiController(app, {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       terminal: new MemoryTerminal(132, 30),
     });
@@ -414,7 +414,7 @@ describe('S-117: Layer 2 session role visibility and call_mcp_tool role extracti
       agentLabel: 'acp:antigravity@gemini-4-neon',
     });
     const mainHandle = app.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       input: 'main mcp explore',
     });

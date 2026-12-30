@@ -16,7 +16,7 @@ export const CLI_EN = {
   'cli.cmd.chat': 'Start interactive chat or send a one-shot message',
   'cli.cmd.main': 'Inspect or configure single-active Main session',
   'cli.cmd.session': 'Manage background work sessions, 4-section plans, and wrap-ups',
-  'cli.cmd.domain': 'Manage multi-domain workspaces (personal, work, custom)',
+  'cli.cmd.domain': 'Manage multi-domain workspaces and per-domain policies',
   'cli.cmd.provider': 'Manage LLM providers for native/pi harnesses',
   'cli.cmd.agent': 'Manage harnix engines (native/pi/acp) and local ACP agents',
   'cli.cmd.usage': 'Inspect provider & ACP agent quota/usage and local token stats',
@@ -90,6 +90,11 @@ export const CLI_EN = {
   'cli.archive.cancelled': 'Archive cancelled.',
   'cli.archive.runningRequiresYes':
     "Session '{code}' is currently running{detail}. Pass '--yes' to confirm interrupting and archiving it.",
+  'cli.domain.usage':
+    'Usage: $domain [list | show [slug] | use <slug> | new <slug> [name] | delete <slug> [--reassign-to <slug>] [--force]]',
+  'cli.domain.deleted': "Deleted domain '{slug}'",
+  'cli.domain.deletedReassigned':
+    "Deleted domain '{slug}' (reassigned {workSessions} work session(s), {sessions} session(s) -> '{target}')",
 } as const;
 
 export type CliMessageKey = keyof typeof CLI_EN;
@@ -111,7 +116,7 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.cmd.chat': '启动交互式对话或发送单次消息',
   'cli.cmd.main': '查看或配置单活主会话（Main）',
   'cli.cmd.session': '管理后台工作会话、4 段方案与收尾',
-  'cli.cmd.domain': '管理多域工作区（personal、work、自定义域）',
+  'cli.cmd.domain': '管理多域工作区与按域策略配置',
   'cli.cmd.provider': '管理 native/pi 引擎的模型供应商',
   'cli.cmd.agent': '管理 harnix 引擎（native/pi/acp）与本地 ACP 代理',
   'cli.cmd.usage': '查看模型供应商与 ACP 代理的额度/余额及本地 Token 用量统计',
@@ -132,7 +137,7 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.col.allowedProviders': '允许供应商',
   'cli.col.defaultCwd': '默认目录',
   'cli.col.role': '角色',
-  'cli.col.policy': '权限策略',
+  'cli.col.policy': '策略',
   'cli.col.bindingSeats': '绑定 / 席位',
   'cli.col.summary': '简介',
   'cli.col.key': '编号',
@@ -177,4 +182,9 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.archive.cancelled': '已取消归档。',
   'cli.archive.runningRequiresYes':
     "工作会话 '{code}' 正在运行中{detail}；非交互或 JSON 模式下请传 '--yes' 确认中断并归档。",
+  'cli.domain.usage':
+    '用法：$domain [list | show [slug] | use <slug> | new <slug> [name] | delete <slug> [--reassign-to <slug>] [--force]]',
+  'cli.domain.deleted': "已删除工作域 '{slug}'",
+  'cli.domain.deletedReassigned':
+    "已删除工作域 '{slug}'（已迁移 {workSessions} 个工作会话、{sessions} 个会话 -> '{target}'）",
 };

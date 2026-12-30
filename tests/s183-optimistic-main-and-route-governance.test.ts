@@ -299,7 +299,7 @@ describe('S-183: Main optimistic render + backfill & main_route slow classificat
 
     // Pre-create an existing WorkSession S-1 in personal domain
     app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Existing session',
       goal: 'Existing goal',
       cwd: dir,
@@ -357,8 +357,8 @@ describe('S-183: Main optimistic render + backfill & main_route slow classificat
       expect(otherRendered).not.toContain('Dispatched $ship session S-3');
       expect(otherRendered).not.toContain('正在智能规划并派发');
 
-      // Switch back to personal domain — personal Main feed has backfilled S-3 without duplicates
-      await ctrl.handleSubmit('$domain use personal');
+      // Switch back to default domain — default Main feed has backfilled S-3 without duplicates
+      await ctrl.handleSubmit('$domain use default');
       const mainUsers2 = ctrl.feed.getItems().filter((i): i is UserFeedItem => i.kind === 'user');
       expect(mainUsers2).toHaveLength(2);
       expect(mainUsers2[1]!.tasks?.[0]?.code).toBe('S-3');

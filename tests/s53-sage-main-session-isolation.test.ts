@@ -160,9 +160,9 @@ describe('Slice 53: Main Session Isolation, Read-Only Shell Escalation Guard & B
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       addTestProvider(app);
-      const mainSes = app.chat.getOrCreateMainSession('personal', dir);
+      const mainSes = app.chat.getOrCreateMainSession('default', dir);
       const handle = app.mainRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: mainSes.id,
         cwd: dir,
         input: '调整笔记宽度避免横向滚动',
@@ -220,22 +220,22 @@ describe('Slice 53: Main Session Isolation, Read-Only Shell Escalation Guard & B
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       addTestProvider(app);
-      const mainSes = app.chat.getOrCreateMainSession('personal', dir);
+      const mainSes = app.chat.getOrCreateMainSession('default', dir);
 
       // 1. Main-session Q&A running 3 read-only shell commands (<= maxReadonlySteps=5) stays in Main without spawning a WorkSession
       const mainRes = await app.mainRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: mainSes.id,
         cwd: dir,
         input: '解释一下布局约束是怎么写的？',
       }).promise;
       expect(mainRes.outcome).toBe('completed');
       expect(mainRes.offloadedWorkSession).toBeUndefined();
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
       // 2. Inside a plan-gated WorkSession, read-only shell commands keep phaseGate='plan_approval' intact
       const gatedWs = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Investigate layout overflow',
         goal: 'Check overflow width',
         cwd: dir,
@@ -310,10 +310,10 @@ describe('Slice 53: Main Session Isolation, Read-Only Shell Escalation Guard & B
       await ctrl.handleSubmit(`$session use ${ws2.code}`);
       ws1Gate.resolve('已完成笔记布局摸底并修复容器宽度。');
       await app.workSessionRunner.waitForSessions([ws1.id]);
-      await waitFor(() => app.notifications.getPendingCount('personal') >= 1);
+      await waitFor(() => app.notifications.getPendingCount('default') >= 1);
       expect(
         app.notifications
-          .listAllPending({ domainSlug: 'personal' })
+          .listAllPending({ domainSlug: 'default' })
           .some((handoff) => handoff.workSessionId === ws1.id),
       ).toBe(true);
 
@@ -381,13 +381,13 @@ describe('Slice 53: Main Session Isolation, Read-Only Shell Escalation Guard & B
       });
       ctrl.tui.start();
       await ctrl.handleSubmit('$main style sage');
-      const mainSes = app.chat.getOrCreateMainSession('personal', dir);
+      const mainSes = app.chat.getOrCreateMainSession('default', dir);
       mainSessionIdBox.id = mainSes.id;
 
       await ctrl.handleSubmit('$orc probe_gamma_3');
       await waitFor(() => !ctrl!.isMainRunning());
       const wsC = app.workSessions
-        .listWorkSessions('personal')
+        .listWorkSessions('default')
         .find((s) => s.title === 'Created And Dispatched')!;
       expect(wsC).toBeDefined();
       await app.workSessionRunner.waitForSessions([wsC.id]);
@@ -430,7 +430,7 @@ describe('Slice 53: Main Session Isolation, Read-Only Shell Escalation Guard & B
     const dir = await makeTempDir('orc-s53-sage-prompt-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const mainBundle = app.plugins.resolve({
         mode: 'main',
         domainId: domain.id,

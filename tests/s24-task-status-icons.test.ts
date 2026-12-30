@@ -307,7 +307,7 @@ describe('Slice 24: Unified WorkSession & SessionTask Status Icons (Green Animat
 
       const sidebar = new TaskSidebarComponent(
         {
-          domainSlug: 'personal',
+          domainSlug: 'default',
           main: { running: true, startedAt: Date.now() - 500, readonlyToolCount: 1, maxReadonlySteps: 5, isActive: false },
           sessions: rows,
           activeWorkSessionId: 'ws_wait',
@@ -349,7 +349,7 @@ describe('Slice 24: Unified WorkSession & SessionTask Status Icons (Green Animat
 
       // Advancing spinnerTick changes ONLY animated rows (MAIN, S-6, S-3), keeping ▲/!/⏸/✓ static
       sidebar.update({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: true, startedAt: Date.now() - 500, readonlyToolCount: 1, maxReadonlySteps: 5, isActive: false },
         sessions: rows,
         activeWorkSessionId: 'ws_wait',
@@ -551,7 +551,7 @@ describe('Slice 24: Unified WorkSession & SessionTask Status Icons (Green Animat
         void ctrl.run();
 
         const handle = app.workSessionRunner.dispatchTurn({
-          domainSlug: 'personal',
+          domainSlug: 'default',
           title: 'Interactive SSH check',
           input: 'Inspect remote host',
           cwd: dir,

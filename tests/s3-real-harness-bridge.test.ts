@@ -289,6 +289,7 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     expect(acpModels.availableModels.map((m) => m.id)).toEqual(['acp-default', 'acp-pro']);
 
     // Build a 3-task DAG combining native + pi + acp (with model switch to acp-pro)
+    app.domains.create({ slug: 'work', name: 'Work' });
     const ws = app.workSessions.createWorkSession({
       domainSlug: 'work',
       title: 'Heterogeneous Real Bridge Verification',
@@ -366,7 +367,7 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     }, true);
     expect(settings.acp.maxConcurrentSessions).toBe(1);
     const create = () => instance.chat.createMainSession({
-      domainSlug: 'personal', cwd: tmpDir!,
+      domainSlug: 'default', cwd: tmpDir!,
       binding: { harnessKind: 'acp', acpAgentId: 'mock-acp' },
     });
     const parent = create();
@@ -427,7 +428,7 @@ describe('S3: real HarnixBridge integration across native, pi, and acp engines',
     );
 
     const session = app.chat.createMainSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: tmpDir,
       binding: { harnessKind: 'acp', acpAgentId: 'mock-acp' },
     });

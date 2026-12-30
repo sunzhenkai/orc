@@ -303,7 +303,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
         { focus: 'architecture' },
       );
 
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const priorWs = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
         title: 'Prior auth migration',
@@ -441,7 +441,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
     try {
       addTestProvider(app);
       app.review.updatePreferences({ defaultEngine: 'builtin', saveByDefault: false });
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const ws = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
         title: 'Review session',
@@ -515,7 +515,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
     const dir = await makeTempDir('orc-s51-wrapup-');
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
     try {
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const ws1 = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
         title: 'Session 1',
@@ -645,7 +645,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
 
       // Dispatch an explicit Sage WorkSession -> style='sage', awaits disposition after turn
       await ctrl.handleSubmit('$ship 重构支付重试模块 :: 重构支付重试模块并补齐单测');
-      const sessions = app1.workSessions.listWorkSessions('personal');
+      const sessions = app1.workSessions.listWorkSessions('default');
       expect(sessions).toHaveLength(1);
       const sageWs = sessions[0]!;
       expect(sageWs.policy.style).toBe('sage');
@@ -814,7 +814,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
 
       // Dispatch an explicit Sage WorkSession (default style is sage), enter it -> hides raw tool logs by default (expandable via $expand / Ctrl+O)
       await ctrl.handleSubmit('$ship 排查笔记宽度问题 :: 排查笔记宽度问题');
-      const sageWs = app.workSessions.listWorkSessions('personal')[0]!;
+      const sageWs = app.workSessions.listWorkSessions('default')[0]!;
       await app.workSessionRunner.waitForSessions([sageWs.id]);
 
       await ctrl.handleSubmit(`$session use ${sageWs.code}`);
@@ -844,7 +844,7 @@ describe('Slice 51: Sage style, SQLite v9->v12 migration, context aggregation, r
       await ctrl.handleSubmit('$main style orchestrator');
       expect(ctrl.feed.getHideToolLogs()).toBe(true);
       const orchWs = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Orchestrator WorkSession',
         goal: 'Inspect session tool rendering',
         cwd: dir,

@@ -110,12 +110,59 @@ export function buildSageContextBrief(app: OrcApp, ctx: AgentPluginContext): str
     // Non-fatal
   }
 
+  let effectiveDomainPolicy:
+    | ReturnType<OrcApp['domains']['resolveEffectivePolicy']>
+    | undefined;
+  try {
+    const domain = app.domains.get(ctx.domainSlug) ?? app.domains.getById(ctx.domainId);
+    effectiveDomainPolicy = app.domains.resolveEffectivePolicy(domain ?? ctx.domainSlug);
+    if (effectiveDomainPolicy.hasOverrides) {
+      const deliveryParts = [
+        `mode=\`${effectiveDomainPolicy.delivery.mode}\``,
+        `merge=\`${effectiveDomainPolicy.delivery.mergeStrategy}\``,
+        `protectDefault=${effectiveDomainPolicy.delivery.protectDefaultBranch ? 'on' : 'off'}`,
+      ];
+      if (effectiveDomainPolicy.delivery.releaseStages.length > 0) {
+        deliveryParts.push(
+          `stages=[${effectiveDomainPolicy.delivery.releaseStages.join('→')}]`,
+        );
+      }
+      if (effectiveDomainPolicy.delivery.approvalRequiredStages.length > 0) {
+        deliveryParts.push(
+          `approval=[${effectiveDomainPolicy.delivery.approvalRequiredStages.join(',')}]`,
+        );
+      }
+      const safetyParts = [
+        `perm=\`${effectiveDomainPolicy.safety.permissionMode}\``,
+        `dangerGuard=\`${effectiveDomainPolicy.safety.dangerGuardMode}\``,
+        `worktree=${effectiveDomainPolicy.safety.useWorktree ? 'on' : 'off'}`,
+      ];
+      sections.push(
+        `- **Domain Policy (\`${ctx.domainSlug}\`)**: delivery(${deliveryParts.join(', ')}) · safety(${safetyParts.join(', ')})`,
+      );
+      if (effectiveDomainPolicy.guidelines) {
+        sections.push(
+          `- **Domain Guidelines**: ${clipText(effectiveDomainPolicy.guidelines, 320)}`,
+        );
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
   try {
     const reviewPrefs = app.review.getPreferences();
-    const engineLabel = reviewPrefs.defaultEngine ?? 'builtin (default)';
-    const saveLabel = reviewPrefs.saveByDefault ? 'save=on' : 'save=off';
+    const engineLabel =
+      effectiveDomainPolicy?.review.engine ?? reviewPrefs.defaultEngine ?? 'builtin (default)';
+    const saveLabel =
+      (effectiveDomainPolicy?.review.saveByDefault ?? reviewPrefs.saveByDefault)
+        ? 'save=on'
+        : 'save=off';
+    const reqLabel = effectiveDomainPolicy?.review.requiredBeforeDelivery
+      ? ', requiredBeforeDelivery=yes'
+      : '';
     sections.push(
-      `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel} (inspect via \`orch_get_review_prefs\`, execute via \`orch_run_review\`)`,
+      `- **User Review Preferences**: engine=\`${engineLabel}\`, ${saveLabel}${reqLabel} (inspect via \`orch_get_review_prefs\`, execute via \`orch_run_review\`)`,
     );
   } catch {
     // Non-fatal

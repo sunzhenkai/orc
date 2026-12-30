@@ -201,9 +201,9 @@ describe('Disposition selection results visibility in Main Session and Task Wind
           term.sendInput('\x1b[Z');
         }
         term.sendInput('m'); // select dismiss_one (ack)
-        expect(app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-2')).toBe(true);
+        expect(app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-2')).toBe(true);
         term.sendInput('\r');
-        expect(app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-2')).toBe(false);
+        expect(app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-2')).toBe(false);
 
         // 4. Complete S-3 via 'd' + Enter
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-3') {
@@ -351,7 +351,7 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         term.sendInput('\x18');
 
         // Case B: While Main Session is BUSY, `$do S-1 1` still prints the chosen disposition & prompt in Main Session!
-        await waitFor(() => app.handoffs.listPending('personal').some((h) => h.sessionCode === 'S-1'));
+        await waitFor(() => app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-1'));
         const busyPromise = ctrl.handleSubmit('$orc HOLD_MAIN_BUSY');
         await waitFor(() => ctrl.isBusy());
 

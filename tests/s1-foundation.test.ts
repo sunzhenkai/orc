@@ -15,7 +15,7 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     }
   });
 
-  it('seeds personal & work domains, switches domains, and enforces allowedProviders', () => {
+  it('seeds default domain, supports custom domains, switches domains, and enforces allowedProviders', () => {
     const bridge = new FakeBridge();
     app = createOrcApp({
       dbPath: ':memory:',
@@ -24,8 +24,10 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     });
 
     const domains = app.domains.list();
-    expect(domains.map((d) => d.slug).sort()).toEqual(['personal', 'work']);
-    expect(app.domains.getActive().slug).toBe('personal');
+    expect(domains.map((d) => d.slug)).toEqual(['default']);
+    expect(app.domains.getActive().slug).toBe('default');
+
+    app.domains.create({ slug: 'work', name: 'Work' });
 
     app.agents.addProvider({
       id: 'openai',
@@ -105,9 +107,9 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
       baseUrl: 'https://api.openai.com/v1',
       defaultModel: 'gpt-4o-mini',
     });
-    app.domains.update('personal', { systemPrompt: 'Personal domain rule' });
+    app.domains.update('default', { systemPrompt: 'Default domain rule' });
 
-    const session = app.chat.createMainSession({ domainSlug: 'personal' });
+    const session = app.chat.createMainSession({ domainSlug: 'default' });
     const turn1 = await app.chat.sendMessage({
       sessionId: session.id,
       input: 'Hello orc',
@@ -122,7 +124,7 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     });
     expect(turn2.reply.content).toContain('Follow-up question');
     expect(bridge.calls[1]?.history?.length).toBe(2);
-    expect(bridge.calls[1]?.systemPrompt).toContain('Personal domain rule');
+    expect(bridge.calls[1]?.systemPrompt).toContain('Default domain rule');
 
     const messages = app.chat.listMessages(session.id);
     expect(messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
@@ -268,7 +270,7 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
       secrets: new MemorySecretStore(),
       bridge: new FakeBridge(),
     });
-    const domain = app.domains.resolve('personal');
+    const domain = app.domains.resolve('default');
 
     const mainA = app.chat.getOrCreateMainSession(domain, '/tmp/orc-cwd-a');
     expect(mainA.kind).toBe('main');
@@ -283,7 +285,7 @@ describe('S1: multi-domain foundation, harnix settings & general chat', () => {
     expect(mainPwd.cwd).toBe(process.cwd());
     expect(mainPwd.id).not.toBe(mainA.id);
 
-    const withDefaultCwd = app.domains.update('personal', { defaultCwd: '/tmp/orc-domain-default' });
+    const withDefaultCwd = app.domains.update('default', { defaultCwd: '/tmp/orc-domain-default' });
     const mainDefault = app.chat.getOrCreateMainSession(withDefaultCwd);
     expect(mainDefault.cwd).toBe('/tmp/orc-domain-default');
     const mainExplicit = app.chat.getOrCreateMainSession(withDefaultCwd, '/tmp/orc-explicit');

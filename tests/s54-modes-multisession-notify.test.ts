@@ -164,14 +164,14 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
     try {
       seedProvider(app);
       const wsA = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Sage Alpha',
         goal: 'alpha-1',
         style: 'sage',
         cwd: dir,
       });
       const wsB = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Orch Beta',
         goal: 'beta-1',
         style: 'orchestrator',
@@ -217,7 +217,7 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
     let ipc: OrcIpcServer | undefined;
     try {
       seedProvider(app);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const wsA = app.workSessions.createWorkSession({
         domainSlug: domain.slug,
         title: 'Sage A',
@@ -388,13 +388,13 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       expect(ctrl.getDefaultSessionStyle()).toBe('orchestrator');
       await ctrl.handleSubmit('$orc 1. 梳理整个支付链路；2. 说明超时重试的核心原理');
       await waitFor(() => !ctrl!.isMainRunning());
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
       // Switch defaultSessionStyle to sage -> opening an Orchestrator WorkSession preserves global defaultSessionStyle='sage'
       await ctrl.handleSubmit('$main style sage');
       expect(ctrl.getDefaultSessionStyle()).toBe('sage');
       const orchWs = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Explicit Orch WorkSession',
         goal: 'Check defaultSessionStyle preservation',
         style: 'orchestrator',
@@ -451,7 +451,7 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       await ctrl.handleSubmit('$main style orchestrator');
       await ctrl.handleSubmit('$ship S1巡检 :: 执行 S1 巡检');
       const s2 = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Sibling Session S2',
         goal: 'Sibling workspace',
         cwd: dir,
@@ -495,7 +495,7 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       await waitFor(() => ctrl!.getPendingHandoffCount() === 2);
 
       // NotificationService reports ONLY real SessionHandoffs (zero synthetic 'session:<id>' hack!)
-      const pendingItems = app.notifications.listAllPending({ domainSlug: 'personal' });
+      const pendingItems = app.notifications.listAllPending({ domainSlug: 'default' });
       expect(pendingItems).toHaveLength(2);
       expect(pendingItems.map((item) => item.sessionCode).sort()).toEqual(['S-1', 'S-3']);
       expect(pendingItems.every((item) => !item.id.startsWith('session:'))).toBe(true);
@@ -517,7 +517,7 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       app.handoffs.dismissForSession(s3.id);
       await waitFor(() =>
         app.notifications
-          .listAllPending({ domainSlug: 'personal' })
+          .listAllPending({ domainSlug: 'default' })
           .every((item) => item.workSessionId !== s3.id),
       );
     } finally {
@@ -606,7 +606,7 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       // `$session list --all` lists both active WorkSessions
       await ctrl.handleSubmit('$session list --all');
       const listFeed = stripAnsi(ctrl.feed.render(120).join('\n'));
-      expect(listFeed).toContain("All WorkSessions in 'personal'");
+      expect(listFeed).toContain("All WorkSessions in 'default'");
       expect(listFeed).toContain('S-1');
       expect(listFeed).toContain('S-2');
 
@@ -715,7 +715,7 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
     const actions: TaskSidebarAction[] = [];
     const sidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: false, isActive: true },
         sessions: rows,
         currentPermissionMode: 'auto',

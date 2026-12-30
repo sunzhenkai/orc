@@ -187,7 +187,7 @@ function setupAppWithProvidersAndAcp(orcHome: string, repoDir: string, bridge: F
       },
     },
   });
-  app.domains.update('personal', { defaultCwd: repoDir });
+  app.domains.update('default', { defaultCwd: repoDir });
   return app;
 }
 
@@ -872,7 +872,7 @@ describe('s40: first-class review command (builtin way2cr + ACP native review)',
       promptTemplates: [],
       acpCommands: [{ name: 'review', description: 'ACP review' }],
       agentPresets: [{ id: 'fast-rev', summary: 'native:openai@gpt-4o-mini · think:low' }],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       taskCodes: [],
       subtaskKeys: [],
       providerIds: ['openai'],

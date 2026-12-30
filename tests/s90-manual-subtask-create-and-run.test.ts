@@ -248,7 +248,7 @@ describe('S90: Manual subtask creation & execution in non-Main WorkSessions', ()
     openControllers.push(ctrl);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Auth hardening',
       goal: 'Harden auth session handling',
       cwd,
@@ -316,7 +316,7 @@ describe('S90: Manual subtask creation & execution in non-Main WorkSessions', ()
     openControllers.push(ctrl);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Parallel subtasks session',
       goal: 'Run manual subtasks concurrently',
       cwd,
@@ -408,7 +408,7 @@ describe('S90: Manual subtask creation & execution in non-Main WorkSessions', ()
     openControllers.push(ctrl);
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Sidebar run test',
       goal: 'Run task from sidebar',
       cwd,
@@ -434,7 +434,7 @@ describe('S90: Manual subtask creation & execution in non-Main WorkSessions', ()
       activeMode: 'main',
       promptTemplates: [],
       acpCommands: [],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: [ws.code],
       taskKeys: [],
       providerIds: ['mock'],
@@ -448,7 +448,7 @@ describe('S90: Manual subtask creation & execution in non-Main WorkSessions', ()
       activeWorkSession: { code: ws.code, title: ws.title, status: ws.status },
       promptTemplates: [],
       acpCommands: [],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: [ws.code],
       taskKeys: ['T1'],
       providerIds: ['mock'],

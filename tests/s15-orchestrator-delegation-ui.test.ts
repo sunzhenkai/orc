@@ -103,7 +103,7 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
     try {
       seedRolesAndProviders(app);
       const domain = app.domains.getActive();
-      const mainSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      const mainSession = app.chat.createMainSession({ domainSlug: 'default', cwd: dir });
       const mainBundle = app.plugins.resolve({
         mode: 'main',
         domainId: domain.id,
@@ -119,7 +119,7 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
       expect(mainBundle.toolTierByName.has('orch_delegate_role')).toBe(false);
 
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Role Task Demo',
         goal: 'Verify role-tagged DAG execution',
         cwd: dir,
@@ -211,7 +211,7 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
       expect(t1Call?.systemPrompt).toContain('Explorer');
 
       // Workers view converges executable SessionTasks + delegations cleanly
-      const workers = app.sessionTasks.listWorkers({ domainSlug: 'personal' });
+      const workers = app.sessionTasks.listWorkers({ domainSlug: 'default' });
       expect(workers.some((w) => w.role === 'task' && w.specialistRole === 'explorer')).toBe(true);
       expect(workers.some((w) => w.role === 'delegation' && w.specialistRole === 'council')).toBe(true);
     } finally {
@@ -252,7 +252,7 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
           id: r.id,
           bindingSummary: r.effectiveLabel,
         })),
-        domainSlugs: ['personal'],
+        domainSlugs: ['default'],
         sessionCodes: [],
         taskKeys: [],
         providerIds: ['openai', 'anthropic'],
