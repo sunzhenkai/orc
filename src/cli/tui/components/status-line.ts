@@ -333,9 +333,22 @@ export class StatusLineComponent implements Component {
     const innerWidth = Math.max(1, safeWidth - padX * 2);
     const { leftSegments, rightBadge } = this.buildSegments(hints);
 
-    const cleanRight = rightBadge ? sanitizeTerminalLine(rightBadge) : '';
-    const rightWidth = visibleWidth(cleanRight);
-    // Keep right badge only when at least 26 columns remain for core shortcuts
+    let cleanRight = rightBadge ? sanitizeTerminalLine(rightBadge) : '';
+    let rightWidth = visibleWidth(cleanRight);
+    // Keep right badge only when at least 26 columns remain for core shortcuts.
+    // When a transient status notice is active and the full right badge would overflow,
+    // fall back to a cleanly clipped notice pill so the transient feedback stays visible.
+    const maxRightBudget = innerWidth - 28;
+    if (this.state.copyNotice && rightWidth > maxRightBudget && maxRightBudget >= 10) {
+      const clippedNotice = truncateToWidth(
+        sanitizeTerminalLine(this.state.copyNotice),
+        Math.max(6, maxRightBudget - 2),
+        '…',
+        false,
+      );
+      cleanRight = palette.emeraldPill(` ${clippedNotice} `);
+      rightWidth = visibleWidth(cleanRight);
+    }
     const showRight = Boolean(cleanRight) && innerWidth - rightWidth - 2 >= 26;
     const leftBudget = showRight ? innerWidth - rightWidth - 2 : innerWidth;
 

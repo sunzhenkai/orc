@@ -338,6 +338,9 @@ describe('Disposition selection results visibility in Main Session and Task Wind
 
         await ctrl.handleSubmit('$do S-2 cancel');
         expect(app.workSessions.getWorkSession('S-2').status).toBe('cancelled');
+        // S-1's feed must NOT be polluted by S-2's cancel notice; statusLine shows transient feedback instead
+        expect(feedText(ctrl)).not.toContain('Cancelled S-2: 清理分支');
+        expect(stripAnsi(ctrl.statusLine.render(140).join('\n'))).toContain('Cancelled S-2: 清理分支');
 
         // Return to Main Session via Ctrl+X -> MUST show BOTH S-1's quick-reply disposition AND S-2's cancel disposition!
         term.sendInput('\x18');
@@ -365,6 +368,170 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         busyGate.resolve('main done');
         await busyPromise;
         await app.workSessionRunner.waitForSessions(['S-1']);
+      } finally {
+        ctrl.stop();
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('does NOT leak S-2/S-3 disposition notices into unrelated active S-1 feed and shows transient status feedback instead', async () => {
+    const dir = await makeTempDir('orc-s203-no-leak-');
+    let s3Turns = 0;
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        if (req.input.includes('等待方案确认')) {
+          return {
+            text: JSON.stringify({
+              headline: '方案已就绪',
+              conclusion: '已完成初步方案。',
+              outputs: [],
+              nextStep: '请选择是否继续。',
+              quickActions: [
+                {
+                  id: '1',
+                  label: '继续执行',
+                  kind: 'reply',
+                  prompt: '确认按方案 1 继续执行',
+                  recommended: true,
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          text: JSON.stringify({
+            headline: '处理完成',
+            conclusion: '执行完毕。',
+            outputs: [],
+            nextStep: '可标记已读或验收。',
+          }),
+        };
+      }
+      if (req.input.includes('推进主线')) {
+        return { text: 'S-1 主线工作进展正常。' };
+      }
+      if (req.input.includes('恢复入口')) {
+        return { text: 'S-2 已恢复 roles 与 preset 入口。' };
+      }
+      if (req.input.includes('等待方案确认') || req.input.includes('确认按方案 1 继续执行')) {
+        s3Turns += 1;
+        return {
+          text:
+            s3Turns === 1
+              ? [
+                  '## 等待方案确认',
+                  '',
+                  '- [1] (Recommended) 确认按方案 1 继续执行',
+                  '- [2] 暂缓处理',
+                ].join('\n')
+              : 'S-3 已按方案 1 执行完成。',
+        };
+      }
+      return { text: '完成。' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const term = new MemoryTerminal(140, 38);
+      const ctrl = new OrcTuiController(app, {
+        cwd: dir,
+        terminal: term,
+        autoSummaryOnFinish: false,
+      });
+      try {
+        void ctrl.run();
+        await ctrl.handleSubmit('$main style orchestrator');
+
+        // Dispatch S-1 (active viewer), S-2 (to dismiss), S-3 (to quick-reply + complete)
+        await ctrl.handleSubmit('$ship 推进主线任务 :: 推进主线');
+        await ctrl.handleSubmit('$ship 恢复 orc roles 和 preset 入口 :: 恢复入口');
+        await ctrl.handleSubmit('$ship 核对发版清单 :: 等待方案确认');
+        await app.workSessionRunner.waitForSessions(['S-1', 'S-2', 'S-3']);
+        await waitFor(() => ctrl.getPendingHandoffCount() === 3);
+
+        // Enter S-1 (unrelated active WorkSession)
+        await ctrl.handleSubmit('$session use S-1');
+        expect(feedText(ctrl)).toContain('S-1 主线工作进展正常。');
+
+        // 1. Open Ctrl+N Inbox and dismiss (mark as read) S-2 while viewing S-1
+        term.sendInput('\x0e');
+        expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        const overlay = ctrl.getInboxOverlay()!;
+        while (overlay.getSelectedHandoff()?.sessionCode !== 'S-2') {
+          term.sendInput('\x1b[1;5B');
+        }
+        if (overlay.getFocusArea() !== 'actions') {
+          term.sendInput('\x1b[Z');
+        }
+        term.sendInput('m');
+        term.sendInput('\r');
+        expect(app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-2')).toBe(false);
+        if (ctrl.isInboxOverlayOpen()) {
+          term.sendInput('\x0e');
+        }
+
+        // S-1's feed MUST NOT contain S-2's dismiss notice
+        const s1AfterDismiss = feedText(ctrl);
+        expect(s1AfterDismiss).not.toContain('Marked S-2 handoff as read');
+        expect(s1AfterDismiss).not.toContain('恢复 orc roles 和 preset 入口');
+        // Lightweight transient status feedback MUST appear in statusLine (both wide and narrower terminals)
+        expect(stripAnsi(ctrl.statusLine.render(140).join('\n'))).toContain(
+          'Marked S-2 handoff as read',
+        );
+        expect(stripAnsi(ctrl.statusLine.render(90).join('\n'))).toContain(
+          'Marked S-2 handoff as read',
+        );
+
+        // 2. While STILL viewing S-1, send quick-reply disposition to S-3 via `$do S-3 1`
+        await ctrl.handleSubmit('$do S-3 1');
+        await waitFor(() => s3Turns === 2);
+        await app.workSessionRunner.waitForSessions(['S-3']);
+
+        const s1AfterQuickReply = feedText(ctrl);
+        expect(s1AfterQuickReply).not.toContain('已选择处置 [1] 确认按方案 1 继续执行 → S-3');
+        expect(s1AfterQuickReply).not.toContain('核对发版清单');
+        expect(stripAnsi(ctrl.statusLine.render(140).join('\n'))).toContain('S-3');
+
+        // 3. While STILL viewing S-1, complete S-3 via `$do S-3 done`
+        await waitFor(() => app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-3'));
+        await ctrl.handleSubmit('$do S-3 done');
+        expect(app.workSessions.getWorkSession('S-3').status).toBe('done');
+
+        const s1AfterComplete = feedText(ctrl);
+        expect(s1AfterComplete).not.toContain('Completed work session S-3');
+        expect(stripAnsi(ctrl.statusLine.render(140).join('\n'))).toContain(
+          'Completed work session S-3',
+        );
+
+        // 4. Verify Main Session DOES receive all cross-session disposition notices
+        term.sendInput('\x18');
+        const mainPlain = feedText(ctrl);
+        expect(mainPlain).toContain('Marked S-2 handoff as read: 恢复 orc roles 和 preset 入口');
+        expect(mainPlain).toContain('已选择处置 [1] 确认按方案 1 继续执行 → S-3: 核对发版清单');
+        expect(mainPlain).toContain('Completed work session S-3: 核对发版清单');
+
+        // 5. Verify S-2's Session Window DOES receive its dismiss notice
+        await ctrl.handleSubmit('$session use S-2');
+        const s2Plain = feedText(ctrl);
+        expect(s2Plain).toContain('Marked S-2 handoff as read: 恢复 orc roles 和 preset 入口');
+
+        // 6. Verify S-3's Session Window DOES receive its quick-reply and complete notices
+        await ctrl.handleSubmit('$session use S-3');
+        const s3Plain = feedText(ctrl);
+        expect(s3Plain).toContain('已选择处置 [1] 确认按方案 1 继续执行 → S-3: 核对发版清单');
+        expect(s3Plain).toContain('Completed work session S-3: 核对发版清单');
+
+        // 7. Re-enter S-1 and verify S-1's feed remains completely clean of S-2/S-3 notices
+        await ctrl.handleSubmit('$session use S-1');
+        const s1Reentered = feedText(ctrl);
+        expect(s1Reentered).toContain('S-1 主线工作进展正常。');
+        expect(s1Reentered).not.toContain('Marked S-2 handoff as read');
+        expect(s1Reentered).not.toContain('已选择处置 [1] 确认按方案 1 继续执行 → S-3');
+        expect(s1Reentered).not.toContain('Completed work session S-3');
       } finally {
         ctrl.stop();
       }
