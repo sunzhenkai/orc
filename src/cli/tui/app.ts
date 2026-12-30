@@ -158,7 +158,8 @@ import {
 } from '../../domain/work-session-search.js';
 import {
   computeWorkSessionTotalDurationMs,
-  type DurationInterval,
+  EMPTY_WORK_SESSION_DURATION_SUMMARY,
+  type WorkSessionDurationSummary,
 } from '../../domain/session-duration.js';
 import {
   redactPermissionSummary,
@@ -322,6 +323,7 @@ import {
 import {
   TaskSidebarComponent,
   type MainSidebarMeta,
+  type SessionSidebarDurationMeta,
   type SessionSidebarLiveMeta,
   type SidebarActiveRoleEntry,
   type SidebarRunningTaskMeta,
@@ -1131,9 +1133,8 @@ export class OrcTuiController {
         usage?: HarnessUsage;
       }
     | undefined;
-  private cachedSessionFinishedIntervalsForId = '';
-  private cachedSessionFinishedIntervals: readonly DurationInterval[] = [];
-  private cachedSessionFallbackDurationMs = 0;
+  private readonly cachedSessionDurationById = new Map<string, WorkSessionDurationSummary>();
+  private readonly dirtySessionDurationIds = new Set<string>();
   private cachedWorkSessionTokenUsageForId = '';
   private workSessionTokenUsageDirty = true;
   private cachedWorkSessionTokenUsage: WorkSessionTokenUsageSummary =
@@ -1387,6 +1388,7 @@ export class OrcTuiController {
             this.runningTaskMetaById.set(key, rest);
           }
           this.invalidateTokenUsageCaches(ev.workSessionId);
+          this.invalidateDurationCaches(ev.workSessionId);
         } else if (ev.event.type === 'tool.started') {
           this.activeToolByTaskKey.set(key, ev.event.toolName);
           const prev = this.runningTaskMetaById.get(key);
@@ -1431,14 +1433,18 @@ export class OrcTuiController {
           this.clearPermissionApprovals(ev.task.workerSessionId);
         }
         this.invalidateTokenUsageCaches(ev.workSessionId);
+        this.invalidateDurationCaches(ev.workSessionId);
         this.syncWorkingIndicators();
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       } else if (ev.kind === 'tasks_changed') {
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       }
     });
-    this.handoffUnsubscribe = this.app.handoffs.subscribe(() => {
+    this.handoffUnsubscribe = this.app.handoffs.subscribe((ev) => {
       if (!this.closed) {
+        if (ev.kind === 'created') {
+          this.invalidateDurationCaches(ev.handoff.workSessionId);
+        }
         this.inboxDirty = true;
         this.completionsDirty = true;
         this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: true });
@@ -1454,6 +1460,7 @@ export class OrcTuiController {
     this.delegationUnsubscribe = this.app.delegations.subscribe(() => {
       if (this.closed) return;
       this.delegationsDirty = true;
+      this.invalidateDurationCaches();
       if (!this.delegationRefreshScheduled) {
         this.delegationRefreshScheduled = true;
         queueMicrotask(() => {
@@ -1921,6 +1928,13 @@ export class OrcTuiController {
         freshTaskTokenMap,
       );
       this.cachedTaskTokenUsageById = freshTaskTokenMap;
+      const validIdSet = new Set(allIds);
+      for (const cachedId of this.cachedSessionDurationById.keys()) {
+        if (!validIdSet.has(cachedId)) {
+          this.cachedSessionDurationById.delete(cachedId);
+          this.dirtySessionDurationIds.delete(cachedId);
+        }
+      }
       this.cachedMainTaskTree = this.app.sessionTasks.getTree('main', this.mainSession.id).roots;
       this.sessionsDirty = false;
     } else {
@@ -1976,35 +1990,54 @@ export class OrcTuiController {
     return this.cachedSessionUsage;
   }
 
+  private invalidateDurationCaches(workSessionId?: string): void {
+    if (workSessionId) {
+      this.dirtySessionDurationIds.add(workSessionId);
+    } else {
+      for (const id of this.cachedSessionDurationById.keys()) {
+        this.dirtySessionDurationIds.add(id);
+      }
+    }
+  }
+
   private getCachedSessionDurationSummary(
     workSessionId: string,
     forceRefresh = false,
     options?: { readonly cachedOnly?: boolean },
-  ): {
-    readonly finishedIntervals: readonly DurationInterval[];
-    readonly fallbackCompletedDurationMs: number;
-  } {
+  ): WorkSessionDurationSummary {
+    const cached = this.cachedSessionDurationById.get(workSessionId);
     if (options?.cachedOnly) {
-      return this.cachedSessionFinishedIntervalsForId === workSessionId
-        ? {
-            finishedIntervals: this.cachedSessionFinishedIntervals,
-            fallbackCompletedDurationMs: this.cachedSessionFallbackDurationMs,
-          }
-        : {
-            finishedIntervals: [],
-            fallbackCompletedDurationMs: 0,
-          };
+      return cached ?? EMPTY_WORK_SESSION_DURATION_SUMMARY;
     }
-    if (forceRefresh || this.cachedSessionFinishedIntervalsForId !== workSessionId) {
+    if (forceRefresh || !cached || this.dirtySessionDurationIds.has(workSessionId)) {
       const summary = this.app.workSessions.getWorkSessionDurationSummary(workSessionId);
-      this.cachedSessionFinishedIntervals = summary.finishedIntervals;
-      this.cachedSessionFallbackDurationMs = summary.fallbackCompletedDurationMs;
-      this.cachedSessionFinishedIntervalsForId = workSessionId;
+      this.cachedSessionDurationById.set(workSessionId, summary);
+      this.dirtySessionDurationIds.delete(workSessionId);
+      return summary;
     }
-    return {
-      finishedIntervals: this.cachedSessionFinishedIntervals,
-      fallbackCompletedDurationMs: this.cachedSessionFallbackDurationMs,
-    };
+    return cached;
+  }
+
+  private warmSessionDurationCache(workSessionIds: readonly string[]): void {
+    const idsToFetch: string[] = [];
+    for (const id of workSessionIds) {
+      if (!this.cachedSessionDurationById.has(id) || this.dirtySessionDurationIds.has(id)) {
+        idsToFetch.push(id);
+      }
+    }
+    if (idsToFetch.length === 0) return;
+    if (idsToFetch.length === 1) {
+      this.getCachedSessionDurationSummary(idsToFetch[0]!, true);
+      return;
+    }
+    const fetched = this.app.workSessions.getWorkSessionsDurationSummaryMap(idsToFetch);
+    for (const id of idsToFetch) {
+      this.cachedSessionDurationById.set(
+        id,
+        fetched.get(id) ?? EMPTY_WORK_SESSION_DURATION_SUMMARY,
+      );
+      this.dirtySessionDurationIds.delete(id);
+    }
   }
 
   private collectWorkSessionActiveStartTimes(
@@ -2046,7 +2079,7 @@ export class OrcTuiController {
     workSessionId: string,
     liveMeta?: SessionSidebarLiveMeta,
     forceRefresh = false,
-    options?: { readonly cachedOnly?: boolean },
+    options?: { readonly cachedOnly?: boolean; readonly nowMs?: number },
   ): { readonly totalDurationMs?: number; readonly isLive: boolean } {
     const { finishedIntervals, fallbackCompletedDurationMs } = this.getCachedSessionDurationSummary(
       workSessionId,
@@ -2058,6 +2091,7 @@ export class OrcTuiController {
       finishedIntervals,
       activeStartedAtMs,
       fallbackCompletedDurationMs,
+      ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
     });
     return {
       ...(total > 0 ? { totalDurationMs: total } : {}),
@@ -3423,6 +3457,25 @@ export class OrcTuiController {
     const pendingHandoffByWorkSessionId = new Map<string, SessionHandoffView>(
       pendingHandoffs.map((h) => [h.workSessionId, h]),
     );
+    if (!options?.cachedOnly && sessionRows.length > 0) {
+      this.warmSessionDurationCache(sessionRows.map((row) => row.session.id));
+    }
+    const nowMs = Date.now();
+    const durationByWorkSessionId = new Map<string, SessionSidebarDurationMeta>();
+    for (const row of sessionRows) {
+      const wsId = row.session.id;
+      const liveMeta = effectiveLiveByWorkSessionId.get(wsId);
+      const resolved = this.resolveWorkSessionTotalDuration(wsId, liveMeta, false, {
+        cachedOnly: true,
+        nowMs,
+      });
+      if (resolved.totalDurationMs !== undefined || resolved.isLive || liveMeta !== undefined) {
+        durationByWorkSessionId.set(wsId, {
+          totalDurationMs: resolved.totalDurationMs ?? 0,
+          isLive: resolved.isLive,
+        });
+      }
+    }
     const liveSessions = this.withLiveSessionTokenUsage(sessionRows, effectiveLiveByWorkSessionId);
     const taskTokenUsageById = this.buildMergedTaskTokenUsageMap(
       liveSessions,
@@ -3444,6 +3497,7 @@ export class OrcTuiController {
       currentPermissionMode: this.permissionMode,
       busy: this.busy,
       liveByWorkSessionId: effectiveLiveByWorkSessionId,
+      durationByWorkSessionId,
       pendingHandoffByWorkSessionId,
       ...(taskTokenUsageById.size > 0 ? { taskTokenUsageById } : {}),
       ...(mainTokenUsage.totalTokens > 0 ? { mainTokenUsage } : {}),
@@ -5979,6 +6033,7 @@ export class OrcTuiController {
     }
     if (ev.kind === 'offloaded') {
       this.invalidateTokenUsageCaches();
+      this.invalidateDurationCaches(ev.workSession.id);
       this.sessionsDirty = true;
       this.completionsDirty = true;
       this.cancelPendingApprovalsForSession(ev.sessionId);
@@ -6008,6 +6063,7 @@ export class OrcTuiController {
     // finished
     const finished = ev.event;
     this.invalidateTokenUsageCaches();
+    this.invalidateDurationCaches();
     this.cancelPendingApprovalsForSession(finished.sessionId);
     if (finished.domainId === this.domain.id) {
       const latestMain = this.app.store.getSession(finished.sessionId);
@@ -6140,6 +6196,7 @@ export class OrcTuiController {
         }
         this.workspaceLayout.scrollToBottom();
       }
+      this.invalidateDurationCaches(ev.session.id);
       this.sessionsDirty = true;
       this.completionsDirty = true;
       this.syncWorkingIndicators();
@@ -6160,6 +6217,7 @@ export class OrcTuiController {
     if (ev.kind === 'task_finished') {
       const { task, outcome, error, warnings, sessionCode, workSessionId } = ev.event;
       this.invalidateTokenUsageCaches(workSessionId);
+      this.invalidateDurationCaches(workSessionId);
       const key = task.key ?? task.id;
       this.runningSinceByTaskKey.delete(key);
       this.activeToolByTaskKey.delete(key);
@@ -6192,6 +6250,7 @@ export class OrcTuiController {
     }
     if (ev.kind === 'cancelled') {
       this.invalidateTokenUsageCaches(ev.workSessionId);
+      this.invalidateDurationCaches(ev.workSessionId);
       this.notifiedStuckAlertKeyBySessionId.delete(ev.workSessionId);
       this.cancelPendingApprovalsForWorkSession(ev.workSessionId);
       this.clearPermissionApprovals(ev.workSessionId);
@@ -6270,6 +6329,7 @@ export class OrcTuiController {
     // finished
     const finished = ev.event;
     this.invalidateTokenUsageCaches(finished.session.id);
+    this.invalidateDurationCaches(finished.session.id);
     this.notifiedStuckAlertKeyBySessionId.delete(finished.session.id);
     const isTerminalOrAborted =
       finished.outcome === 'cancelled' ||
@@ -9327,6 +9387,7 @@ export class OrcTuiController {
           directFeedItem.usage = res.directUsage;
         }
         this.invalidateTokenUsageCaches(res.session.id);
+        this.invalidateDurationCaches(res.session.id);
         if (res.directWarnings && res.directWarnings.length > 0) {
           directFeedItem.warnings.push(...res.directWarnings);
         }
@@ -9932,6 +9993,7 @@ export class OrcTuiController {
     try {
       this.invalidateTokenUsageCaches();
       if (target.kind === 'domain') {
+        this.invalidateDurationCaches();
         this.domain = this.app.domains.use(target.id);
         this.activeWorkSession = undefined;
         this.attachedTask = undefined;
@@ -12810,6 +12872,7 @@ export class OrcTuiController {
       if (totalTok > 0) feedItem.tokens = totalTok;
       feedItem.usage = res.usage;
       this.invalidateTokenUsageCaches(activeWsIdForSpecialist);
+      this.invalidateDurationCaches(activeWsIdForSpecialist);
       feedItem.durationMs = Date.now() - startedAt;
       feedItem.warnings.push(...res.warnings);
       feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
@@ -12928,6 +12991,7 @@ export class OrcTuiController {
       if (totalTok > 0) feedItem.tokens = totalTok;
       feedItem.usage = res.usage;
       this.invalidateTokenUsageCaches(this.activeWorkSession?.id);
+      this.invalidateDurationCaches(this.activeWorkSession?.id);
       feedItem.durationMs = Date.now() - startedAt;
       feedItem.warnings.push(...res.warnings);
       feedItem.status = ac.signal.aborted ? 'cancelled' : 'done';
@@ -14157,6 +14221,7 @@ export class OrcTuiController {
         }
         this.cachedSessionUsageForId = '';
         this.invalidateTokenUsageCaches(this.activeWorkSession.id);
+        this.invalidateDurationCaches(this.activeWorkSession.id);
         if (!feedItem.text && result.reply.content) feedItem.text = result.reply.content;
         if (!feedItem.thinking && result.reply.thinking) feedItem.thinking = result.reply.thinking;
         if (result.reply.usage) {
@@ -14193,6 +14258,7 @@ export class OrcTuiController {
         }
         this.cachedSessionUsageForId = '';
         this.invalidateTokenUsageCaches(this.activeWorkSession?.id);
+        this.invalidateDurationCaches(this.activeWorkSession?.id);
         this.setBusy(false, '', busyOutcome);
       }
       return;

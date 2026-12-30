@@ -8,6 +8,11 @@ export interface WorkSessionDurationSummary {
   readonly fallbackCompletedDurationMs: number;
 }
 
+export const EMPTY_WORK_SESSION_DURATION_SUMMARY: WorkSessionDurationSummary = {
+  finishedIntervals: [],
+  fallbackCompletedDurationMs: 0,
+};
+
 export function mergeDurationIntervals(
   intervals: readonly DurationInterval[],
 ): DurationInterval[] {

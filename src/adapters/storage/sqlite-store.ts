@@ -103,6 +103,7 @@ import {
 } from '../../domain/types.js';
 import {
   extractFinishedRunIntervals,
+  type DurationInterval,
   type WorkSessionDurationSummary,
 } from '../../domain/session-duration.js';
 import {
@@ -3933,6 +3934,105 @@ export class SqliteStore {
       finishedIntervals,
       fallbackCompletedDurationMs,
     };
+  }
+
+  getWorkSessionsDurationSummaryMap(
+    workSessionIds: readonly string[],
+  ): Map<string, WorkSessionDurationSummary> {
+    const result = new Map<string, WorkSessionDurationSummary>();
+    const uniqueIds = [...new Set(workSessionIds.filter((id) => Boolean(id)))];
+    if (uniqueIds.length === 0) return result;
+
+    const recordsByWs = new Map<
+      string,
+      Array<{ readonly startedAt?: string | undefined; readonly finishedAt?: string | undefined }>
+    >();
+    const pushRecord = (
+      wsId: string,
+      startedAt: string | undefined,
+      finishedAt: string | undefined,
+    ): void => {
+      let list = recordsByWs.get(wsId);
+      if (!list) {
+        list = [];
+        recordsByWs.set(wsId, list);
+      }
+      list.push({ startedAt, finishedAt });
+    };
+
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+
+      const runRows = this.db
+        .prepare(
+          `SELECT work_session_id, started_at, finished_at
+           FROM runs
+           WHERE work_session_id IN (${placeholders}) AND finished_at IS NOT NULL
+           ORDER BY started_at ASC`,
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const row of runRows) {
+        const wsId = asOptString(row['work_session_id']);
+        if (!wsId) continue;
+        pushRecord(wsId, asOptString(row['started_at']), asOptString(row['finished_at']));
+      }
+
+      const delegationRows = this.db
+        .prepare(
+          `SELECT work_session_id, started_at, finished_at
+           FROM role_delegations
+           WHERE work_session_id IN (${placeholders})
+             AND started_at IS NOT NULL
+             AND finished_at IS NOT NULL
+           ORDER BY started_at ASC`,
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const row of delegationRows) {
+        const wsId = asOptString(row['work_session_id']);
+        if (!wsId) continue;
+        pushRecord(wsId, asOptString(row['started_at']), asOptString(row['finished_at']));
+      }
+    }
+
+    const finishedByWs = new Map<string, readonly DurationInterval[]>();
+    const fallbackNeededIds: string[] = [];
+    for (const id of uniqueIds) {
+      const combined = recordsByWs.get(id);
+      const finishedIntervals = combined ? extractFinishedRunIntervals(combined) : [];
+      finishedByWs.set(id, finishedIntervals);
+      if (finishedIntervals.length === 0) {
+        fallbackNeededIds.push(id);
+      }
+    }
+
+    const fallbackByWs = new Map<string, number>();
+    for (let i = 0; i < fallbackNeededIds.length; i += chunkSize) {
+      const chunk = fallbackNeededIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const handoffRows = this.db
+        .prepare(
+          `SELECT work_session_id, COALESCE(SUM(duration_ms), 0) AS total_ms
+           FROM session_handoffs
+           WHERE work_session_id IN (${placeholders}) AND duration_ms > 0
+           GROUP BY work_session_id`,
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const row of handoffRows) {
+        const wsId = asOptString(row['work_session_id']);
+        if (!wsId) continue;
+        fallbackByWs.set(wsId, Math.max(0, asNumber(row['total_ms'])));
+      }
+    }
+
+    for (const id of uniqueIds) {
+      result.set(id, {
+        finishedIntervals: finishedByWs.get(id) ?? [],
+        fallbackCompletedDurationMs: fallbackByWs.get(id) ?? 0,
+      });
+    }
+    return result;
   }
 
   getWorkSessionTokenUsageSummary(workSessionId: string): WorkSessionTokenUsageSummary {

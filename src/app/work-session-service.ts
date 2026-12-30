@@ -1135,6 +1135,12 @@ export class WorkSessionService {
     return this.store.getWorkSessionDurationSummary(workSessionId);
   }
 
+  getWorkSessionsDurationSummaryMap(
+    workSessionIds: readonly string[],
+  ): Map<string, WorkSessionDurationSummary> {
+    return this.store.getWorkSessionsDurationSummaryMap(workSessionIds);
+  }
+
   getWorkSessionTotalDurationMs(
     workSessionId: string,
     activeStartedAtMs?: readonly number[],

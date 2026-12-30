@@ -55,6 +55,11 @@ export interface SidebarActiveRoleEntry {
   readonly source?: 'delegation' | 'review' | 'task' | 'tool' | 'session';
 }
 
+export interface SessionSidebarDurationMeta {
+  readonly totalDurationMs: number;
+  readonly isLive: boolean;
+}
+
 export interface SessionSidebarLiveMeta {
   readonly startedAt: number;
   readonly activeToolName?: string;
@@ -90,6 +95,7 @@ export interface TaskSidebarState {
   readonly currentPermissionMode: PermissionMode;
   readonly busy: boolean;
   readonly liveByWorkSessionId?: ReadonlyMap<string, SessionSidebarLiveMeta>;
+  readonly durationByWorkSessionId?: ReadonlyMap<string, SessionSidebarDurationMeta>;
   readonly pendingHandoffByWorkSessionId?: ReadonlyMap<string, SessionHandoffView>;
   readonly taskTokenUsageById?: ReadonlyMap<string, TokenUsageStats>;
   readonly mainTokenUsage?: TokenUsageStats;
@@ -1637,14 +1643,53 @@ export class TaskSidebarComponent implements Component, Focusable {
           const taskProgressBadge = hasTaskProgress
             ? `${drow.isCollapsed ? '▸' : ''}${row.completedTasks}/${row.totalTasks}`
             : '';
-          const baseMetaTail = live
-            ? `${hasTaskProgress ? ` ${palette.subtle(taskProgressBadge)}` : ''} ${(isStuck ? palette.stuck : palette.running)(formatDurationMs(Date.now() - live.startedAt))}`
-            : hasTaskProgress
-              ? ` ${palette.subtle(taskProgressBadge)}`
-              : presetLabel
-                ? ` ${palette.subtle(presetLabel)}`
-                : '';
+          const taskProgressTail = hasTaskProgress ? ` ${palette.subtle(taskProgressBadge)}` : '';
+          const durationEntry = this.state.durationByWorkSessionId?.get(ws.id);
+          const resolvedDurationMs =
+            durationEntry !== undefined
+              ? durationEntry.totalDurationMs > 0 || durationEntry.isLive
+                ? durationEntry.totalDurationMs
+                : undefined
+              : live
+                ? Math.max(0, Date.now() - live.startedAt)
+                : undefined;
+          const isDurationLive = durationEntry !== undefined ? durationEntry.isLive : Boolean(live);
+          const durationTail =
+            resolvedDurationMs !== undefined
+              ? ` ${(isStuck ? palette.stuck : isDurationLive ? palette.running : palette.subtle)(formatDurationMs(resolvedDurationMs))}`
+              : '';
           const leftCore = `${cursor} ${icon} ${codeText} ${styleTag}${unreadMark} `;
+          const hasPendingActionPresetBadge = Boolean(
+            !isDurationLive &&
+              !hasTaskProgress &&
+              presetLabel &&
+              !isClosedSession(ws.status) &&
+              (row.isShapeAlignmentPending ||
+                (row.hasPendingDraftPlan && !row.hasApprovedPlan) ||
+                (ws.policy.phaseGate === 'plan_approval' && !row.hasApprovedPlan)),
+          );
+          const presetTail = presetLabel ? ` ${palette.subtle(presetLabel)}` : '';
+          const includeTaskProgressWithDuration =
+            Boolean(taskProgressTail) &&
+            innerWidth -
+              visibleWidth(leftCore) -
+              visibleWidth(durationTail) -
+              visibleWidth(taskProgressTail) >=
+              3;
+          const includeDurationWithPendingPreset =
+            Boolean(durationTail) &&
+            innerWidth -
+              visibleWidth(leftCore) -
+              visibleWidth(presetTail) -
+              visibleWidth(durationTail) >=
+              3;
+          const baseMetaTail = hasPendingActionPresetBadge
+            ? `${presetTail}${includeDurationWithPendingPreset ? durationTail : ''}`
+            : durationTail
+              ? `${includeTaskProgressWithDuration ? taskProgressTail : ''}${durationTail}`
+              : hasTaskProgress
+                ? taskProgressTail
+                : presetTail;
           const rowTokStr =
             row.tokenUsage && row.tokenUsage.totalTokens > 0
               ? formatTokenUsageCompact(row.tokenUsage, {
