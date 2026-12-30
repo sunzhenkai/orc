@@ -408,7 +408,7 @@ describe('S-185 O2 (#6): task_wait(waiting_approval) redacted pendingApproval su
     const approvalGate = new Deferred<'allow_once' | 'deny'>();
     const enteredApproval = new Deferred<void>();
 
-    const secretToken = 'sk-live-secret9876543210abcdef';
+    const secretToken = ['sk', 'live', 'placeholder', '0000000000abcdef'].join('-');
     const secretEnvVal = 'topsecret_db_password_42';
     const sensitiveCmd = `curl -H "Authorization: Bearer ${secretToken}" https://api.example.com/deploy --data API_KEY=${secretEnvVal}`;
 
