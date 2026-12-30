@@ -8,6 +8,7 @@ import { McpClientManager } from '../adapters/mcp/mcp-client-manager.js';
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
 import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
 import { LEASE_STALE_TTL_MS, SqliteStore } from '../adapters/storage/sqlite-store.js';
+import type { SyncTransport } from '../adapters/sync/http-sync-client.js';
 import type { UsageAdapterDeps } from '../adapters/usage/usage-adapters.js';
 import {
   normalizeLanguagePreference,
@@ -96,6 +97,7 @@ import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
 import { SessionHandoffService } from './session-handoff-service.js';
 import { SessionTaskService } from './session-task-service.js';
+import { SyncService } from './sync-service.js';
 import { TaskHealthObserver } from './task-health-observer.js';
 import { UsageService } from './usage-service.js';
 import { UserMessageSummarizer } from './user-message-summarizer.js';
@@ -116,6 +118,7 @@ export interface CreateOrcAppOptions {
   readonly githubIssueClient?: GithubIssueClient;
   readonly senvLoader?: SenvProviderLoader;
   readonly catalog?: ModelsDevCatalog;
+  readonly syncTransport?: SyncTransport;
   readonly usageAdapterDeps?: UsageAdapterDeps;
   readonly handoffDistillTimeoutMs?: number;
   readonly userMessageSummaryTimeoutMs?: number;
@@ -167,6 +170,7 @@ export class OrcApp {
   readonly issueLog: IssueLogService;
   readonly diagnostics: DiagnosticsService;
   readonly usage: UsageService;
+  readonly sync: SyncService;
 
   constructor(options: CreateOrcAppOptions = {}) {
     this.instanceToken = `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -448,6 +452,11 @@ export class OrcApp {
       this.secrets,
       mergedUsageAdapterDeps ? { adapterDeps: mergedUsageAdapterDeps } : undefined,
     );
+    this.sync = new SyncService(this.store, this.secrets, {
+      ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.syncTransport ? { client: options.syncTransport } : {}),
+    });
 
     this.plugins.register(createOrcControlPlugin(this));
     this.plugins.register(createKnowledgePlugin(this));

@@ -72,6 +72,16 @@ import {
 import {
   parseSkillLoadModeStrict,
 } from '../domain/skill-policy.js';
+import {
+  normalizeSyncDomainScopeList,
+  parseSyncConflictStrategyStrict,
+  type SyncConflictResolution,
+} from '../domain/sync.js';
+import {
+  createOrcSyncServer,
+  DEFAULT_SYNC_SERVER_HOST,
+  DEFAULT_SYNC_SERVER_PORT,
+} from '../server/sync-server.js';
 import { createOrcApp, type OrcApp } from '../app/orc-app.js';
 import {
   ReviewDisambiguationError,
@@ -6735,6 +6745,342 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
             return;
           }
           process.stdout.write(`${formatUsageReport(report)}\n`);
+        });
+      },
+    );
+
+  // ---- Built-in HTTP+SQLite Sync Server & Multi-Device Sync ----
+  program
+    .command('serve')
+    .description(t('cli.cmd.serve'))
+    .option('--host <host>', 'Bind host', DEFAULT_SYNC_SERVER_HOST)
+    .option('--port <port>', 'Bind port', String(DEFAULT_SYNC_SERVER_PORT))
+    .option('--data-dir <dir>', 'Data directory for orc-sync.db (default: ~/.orc-server)')
+    .option('--bootstrap-token <token>', 'Operator bootstrap token for device registration')
+    .option(
+      '--bootstrap-token-env <envVar>',
+      'Environment variable holding the bootstrap token',
+      'ORC_SYNC_BOOTSTRAP_TOKEN',
+    )
+    .option('--json', t('cli.opt.json'))
+    .action(
+      async (opts: {
+        readonly host?: string;
+        readonly port?: string;
+        readonly dataDir?: string;
+        readonly bootstrapToken?: string;
+        readonly bootstrapTokenEnv?: string;
+        readonly json?: boolean;
+      }) => {
+        const host = opts.host?.trim() || DEFAULT_SYNC_SERVER_HOST;
+        const port = Number.parseInt(String(opts.port ?? DEFAULT_SYNC_SERVER_PORT), 10);
+        if (!Number.isInteger(port) || port < 0 || port > 65535) {
+          throw new Error(`Invalid --port '${String(opts.port)}'. Expected an integer in 0..65535.`);
+        }
+        const envVarName = opts.bootstrapTokenEnv?.trim() || 'ORC_SYNC_BOOTSTRAP_TOKEN';
+        const bootstrapToken = (
+          opts.bootstrapToken?.trim() ||
+          process.env[envVarName]?.trim() ||
+          ''
+        ).trim();
+        if (!bootstrapToken) {
+          throw new Error(
+            `Bootstrap token is required. Pass --bootstrap-token <token> or set environment variable '${envVarName}'.`,
+          );
+        }
+        const dataDir =
+          opts.dataDir?.trim() || process.env['ORC_SYNC_DATA_DIR']?.trim() || undefined;
+
+        const handle = await createOrcSyncServer({
+          host,
+          port,
+          ...(dataDir ? { dataDir } : {}),
+          bootstrapToken,
+          logger: (msg) => {
+            process.stderr.write(`${msg}\n`);
+          },
+        });
+
+        if (opts.json) {
+          printJson({
+            status: 'listening',
+            host: handle.host,
+            port: handle.port,
+            url: handle.url,
+            dbPath: handle.store.dbPath,
+          });
+        } else {
+          process.stdout.write(
+            `${fmt.green('orc sync server listening')} ${fmt.cyan(handle.url)}\n`,
+          );
+          process.stdout.write(`  db: ${handle.store.dbPath}\n`);
+          process.stdout.write(`  health: ${handle.url}/api/v1/healthz\n`);
+        }
+
+        await new Promise<void>((resolve) => {
+          let shuttingDown = false;
+          const shutdown = (): void => {
+            if (shuttingDown) return;
+            shuttingDown = true;
+            process.off('SIGINT', shutdown);
+            process.off('SIGTERM', shutdown);
+            void handle.close().finally(() => resolve());
+          };
+          process.once('SIGINT', shutdown);
+          process.once('SIGTERM', shutdown);
+        });
+      },
+    );
+
+  const syncCmd = program.command('sync').description(t('cli.cmd.sync'));
+
+  syncCmd
+    .command('bootstrap')
+    .description(t('cli.sync.bootstrapDesc'))
+    .requiredOption('--server <url>', 'Sync server base URL (e.g. https://orc-sync.example.com)')
+    .option('--token <bootstrapToken>', 'Operator bootstrap token for device registration')
+    .option(
+      '--token-env <envVar>',
+      'Environment variable holding the bootstrap token',
+      'ORC_SYNC_BOOTSTRAP_TOKEN',
+    )
+    .option('--device <name>', 'Human-readable device name (defaults to hostname)')
+    .option('--device-id <id>', 'Optional explicit device ID')
+    .option('--token-secret-ref <ref>', 'SecretStore reference for storing device token')
+    .option('--conflict-strategy <strategy>', 'Conflict strategy: lww | manual', 'lww')
+    .option('--exclude-domains <csv>', 'Comma-separated domain slugs excluded from sync')
+    .option('--include-domains <csv>', 'Comma-separated domain slug allowlist')
+    .option('--json', t('cli.opt.json'))
+    .action(
+      async (opts: {
+        readonly server: string;
+        readonly token?: string;
+        readonly tokenEnv?: string;
+        readonly device?: string;
+        readonly deviceId?: string;
+        readonly tokenSecretRef?: string;
+        readonly conflictStrategy?: string;
+        readonly excludeDomains?: string;
+        readonly includeDomains?: string;
+        readonly json?: boolean;
+      }) => {
+        const envVar = opts.tokenEnv?.trim() || 'ORC_SYNC_BOOTSTRAP_TOKEN';
+        const bootstrapToken = (opts.token?.trim() || process.env[envVar]?.trim() || '').trim();
+        if (!bootstrapToken) {
+          throw new Error(
+            `Bootstrap token is required. Pass --token <bootstrap-token> or set '${envVar}'.`,
+          );
+        }
+        const conflictStrategy = opts.conflictStrategy
+          ? parseSyncConflictStrategyStrict(opts.conflictStrategy)
+          : 'lww';
+        const excludeDomains = opts.excludeDomains
+          ? normalizeSyncDomainScopeList(opts.excludeDomains.split(','))
+          : [];
+        const includeDomains = opts.includeDomains
+          ? normalizeSyncDomainScopeList(opts.includeDomains.split(','))
+          : undefined;
+
+        await withApp(async (app) => {
+          const result = await app.sync.bootstrap({
+            serverUrl: opts.server,
+            bootstrapToken,
+            ...(opts.device?.trim() ? { deviceName: opts.device.trim() } : {}),
+            ...(opts.deviceId?.trim() ? { deviceId: opts.deviceId.trim() } : {}),
+            ...(opts.tokenSecretRef?.trim() ? { tokenSecretRef: opts.tokenSecretRef.trim() } : {}),
+            conflictStrategy,
+            excludeDomains,
+            ...(includeDomains && includeDomains.length > 0 ? { includeDomains } : {}),
+          });
+          if (opts.json) {
+            printJson(result);
+            return;
+          }
+          process.stdout.write(
+            `${fmt.green('Bootstrapped sync device')} ${fmt.bold(result.deviceId)} (${result.deviceName})\n`,
+          );
+          process.stdout.write(`  server: ${result.config.serverUrl}\n`);
+          process.stdout.write(`  token ref: ${result.tokenSecretRef} (stored in SecretStore)\n`);
+          process.stdout.write(
+            `  initial pull: applied=${result.pull.applied} skipped=${result.pull.skipped} seq=${result.pull.lastSeq}\n`,
+          );
+          if (result.missingDomainCwds.length > 0) {
+            process.stdout.write(
+              `${fmt.yellow('Domains missing local defaultCwd:')} ${result.missingDomainCwds.map((d) => d.slug).join(', ')}\n`,
+            );
+          }
+          if (result.missingProviderCredentials.length > 0) {
+            process.stdout.write(`${fmt.yellow('Providers missing local credentials:')}\n`);
+            for (const item of result.missingProviderCredentials) {
+              process.stdout.write(`  - ${item.providerId}: ${item.reason}\n`);
+            }
+          }
+        });
+      },
+    );
+
+  syncCmd
+    .command('status')
+    .description(t('cli.sync.statusDesc'))
+    .option('--offline', 'Skip probing remote /api/v1/healthz')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts: { readonly offline?: boolean; readonly json?: boolean }) => {
+      await withApp(async (app) => {
+        const report = await app.sync.status({ checkServer: !opts.offline });
+        if (opts.json) {
+          printJson(report);
+          return;
+        }
+        if (!report.configured || !report.config) {
+          process.stdout.write(
+            `${fmt.dim("Sync is not configured. Run 'orc sync bootstrap --server <url> --token <bootstrap-token>'.")}\n`,
+          );
+          return;
+        }
+        process.stdout.write(`${fmt.bold('Sync Status')}\n`);
+        process.stdout.write(`  server: ${report.config.serverUrl}\n`);
+        process.stdout.write(`  device: ${report.config.deviceId} (${report.config.deviceName})\n`);
+        process.stdout.write(
+          `  token: ${report.tokenConfigured ? fmt.green('configured') : fmt.red('missing')} (${report.config.tokenSecretRef})\n`,
+        );
+        process.stdout.write(`  strategy: ${report.config.conflictStrategy}\n`);
+        if (report.config.excludeDomains.length > 0) {
+          process.stdout.write(`  excludeDomains: ${report.config.excludeDomains.join(', ')}\n`);
+        }
+        if (report.config.includeDomains && report.config.includeDomains.length > 0) {
+          process.stdout.write(`  includeDomains: ${report.config.includeDomains.join(', ')}\n`);
+        }
+        process.stdout.write(
+          `  cursor: seq=${report.config.lastSeq}${report.serverLatestSeq !== undefined ? ` / server=${report.serverLatestSeq}` : ''}\n`,
+        );
+        if (report.serverReachable !== undefined) {
+          process.stdout.write(
+            `  server health: ${report.serverReachable ? fmt.green('reachable') : fmt.yellow(`unreachable (${report.serverError ?? 'unknown'})`)}\n`,
+          );
+        }
+        process.stdout.write(
+          `  tracked=${report.trackedEntities} pending=${report.pendingLocalChanges} conflicts=${report.unresolvedConflicts}\n`,
+        );
+      });
+    });
+
+  syncCmd
+    .command('pull')
+    .description(t('cli.sync.pullDesc'))
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts: { readonly json?: boolean }) => {
+      await withApp(async (app) => {
+        const res = await app.sync.pull();
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green('Sync pull complete:')} applied=${res.applied} skipped=${res.skipped} conflicts=${res.conflicts.length} backups=${res.lwwBackups.length} seq=${res.lastSeq}\n`,
+        );
+        for (const warning of res.warnings) {
+          process.stdout.write(`  ${fmt.yellow('warn:')} ${warning}\n`);
+        }
+      });
+    });
+
+  syncCmd
+    .command('push')
+    .description(t('cli.sync.pushDesc'))
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts: { readonly json?: boolean }) => {
+      await withApp(async (app) => {
+        const res = await app.sync.push();
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green('Sync push complete:')} pushed=${res.pushed} accepted=${res.accepted.length} conflicts=${res.conflicts.length} backups=${res.lwwBackups.length} latestSeq=${res.latestSeq}\n`,
+        );
+        for (const warning of res.warnings) {
+          process.stdout.write(`  ${fmt.yellow('warn:')} ${warning}\n`);
+        }
+      });
+    });
+
+  syncCmd
+    .command('now')
+    .description(t('cli.sync.nowDesc'))
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts: { readonly json?: boolean }) => {
+      await withApp(async (app) => {
+        const res = await app.sync.sync();
+        if (opts.json) {
+          printJson(res);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green('Sync complete:')} pull(applied=${res.pull.applied}, conflicts=${res.pull.conflicts.length}) push(accepted=${res.push.accepted.length}, conflicts=${res.push.conflicts.length}) seq=${res.config.lastSeq}\n`,
+        );
+      });
+    });
+
+  syncCmd
+    .command('conflicts')
+    .description(t('cli.sync.conflictsDesc'))
+    .option('--all', 'Include resolved conflicts')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts: { readonly all?: boolean; readonly json?: boolean }) => {
+      await withApp(async (app) => {
+        const items = app.sync.listConflicts({ includeResolved: Boolean(opts.all) });
+        if (opts.json) {
+          printJson({ conflicts: items });
+          return;
+        }
+        if (items.length === 0) {
+          process.stdout.write(`${fmt.dim('(No sync conflicts)')}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['ID', 'Entity', 'Base -> Remote', 'Reason', 'Status'],
+            items.map((c) => [
+              c.id,
+              `${c.entityType}:${c.entityId}`,
+              `v${c.baseVersion} -> v${c.remoteVersion} (${c.remoteOp})`,
+              c.reason,
+              c.resolvedAt ? `resolved:${c.resolution ?? '?'}` : 'unresolved',
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  syncCmd
+    .command('resolve <conflictId> [choice]')
+    .description(t('cli.sync.resolveDesc'))
+    .option('--choose <choice>', 'Resolution choice: local | remote')
+    .option('--json', t('cli.opt.json'))
+    .action(
+      async (
+        conflictId: string,
+        choiceArg: string | undefined,
+        opts: { readonly choose?: string; readonly json?: boolean },
+      ) => {
+        const rawChoice = (opts.choose ?? choiceArg ?? '').trim().toLowerCase();
+        if (rawChoice !== 'local' && rawChoice !== 'remote') {
+          throw new Error(
+            "Resolution choice is required. Pass '--choose local' or '--choose remote' (or positional 'local'/'remote').",
+          );
+        }
+        await withApp(async (app) => {
+          const res = await app.sync.resolveConflict(
+            conflictId.trim(),
+            rawChoice as SyncConflictResolution,
+          );
+          if (opts.json) {
+            printJson(res);
+            return;
+          }
+          process.stdout.write(
+            `${fmt.green(`Resolved conflict ${res.conflict.id}`)} (${res.conflict.entityType}:${res.conflict.entityId}) -> ${res.resolution} (v${res.newVersion})\n`,
+          );
         });
       },
     );

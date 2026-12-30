@@ -127,6 +127,15 @@ import type {
   LocalTokenUsageRow,
 } from '../../domain/usage-command.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
+import type {
+  SyncConflictReason,
+  SyncConflictRecord,
+  SyncConflictResolution,
+  SyncEntityPayload,
+  SyncEntityType,
+  SyncEntityVersionRecord,
+  SyncOp,
+} from '../../domain/sync.js';
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -1582,6 +1591,39 @@ const MIGRATIONS: readonly {
       FROM domains;
     `,
   },
+  {
+    version: 21,
+    sql: `
+      CREATE TABLE IF NOT EXISTS sync_entity_versions (
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        domain_slug TEXT,
+        version INTEGER NOT NULL DEFAULT 0,
+        last_synced_hash TEXT,
+        last_synced_at TEXT NOT NULL,
+        PRIMARY KEY (entity_type, entity_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS sync_conflicts (
+        id TEXT PRIMARY KEY,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        domain_slug TEXT,
+        base_version INTEGER NOT NULL,
+        remote_version INTEGER NOT NULL,
+        remote_op TEXT NOT NULL,
+        local_payload_json TEXT,
+        remote_payload_json TEXT,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        resolution TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sync_conflicts_entity
+        ON sync_conflicts (entity_type, entity_id, resolved_at);
+    `,
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
@@ -2374,6 +2416,11 @@ export class SqliteStore {
         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
       `)
       .run(key, JSON.stringify(value), now);
+  }
+
+  deleteSetting(key: string): boolean {
+    const res = this.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+    return Number(res.changes) > 0;
   }
 
   getUiPreferences(): UiPreferences {
@@ -6576,5 +6623,243 @@ export class SqliteStore {
       feedbackAccuracyRate:
         feedbackTotal > 0 ? Number((feedbackPositive / feedbackTotal).toFixed(4)) : null,
     };
+  }
+
+  // ---- Sync client metadata (migration v21) ----
+
+  private mapSyncEntityVersion(row: Record<string, unknown>): SyncEntityVersionRecord {
+    const domainSlug = asOptString(row['domain_slug']);
+    const lastSyncedHash = asOptString(row['last_synced_hash']);
+    return {
+      entityType: asString(row['entity_type']) as SyncEntityType,
+      entityId: asString(row['entity_id']),
+      ...(domainSlug !== undefined ? { domainSlug } : {}),
+      version: asNumber(row['version']),
+      ...(lastSyncedHash !== undefined ? { lastSyncedHash } : {}),
+      lastSyncedAt: asString(row['last_synced_at']),
+    };
+  }
+
+  getSyncEntityVersion(
+    entityType: SyncEntityType,
+    entityId: string,
+  ): SyncEntityVersionRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT entity_type, entity_id, domain_slug, version, last_synced_hash, last_synced_at
+         FROM sync_entity_versions
+         WHERE entity_type = ? AND entity_id = ?`,
+      )
+      .get(entityType, entityId) as Record<string, unknown> | undefined;
+    return row ? this.mapSyncEntityVersion(row) : undefined;
+  }
+
+  listSyncEntityVersions(entityType?: SyncEntityType): SyncEntityVersionRecord[] {
+    const rows = (
+      entityType
+        ? this.db
+            .prepare(
+              `SELECT entity_type, entity_id, domain_slug, version, last_synced_hash, last_synced_at
+               FROM sync_entity_versions
+               WHERE entity_type = ?
+               ORDER BY entity_type ASC, entity_id ASC`,
+            )
+            .all(entityType)
+        : this.db
+            .prepare(
+              `SELECT entity_type, entity_id, domain_slug, version, last_synced_hash, last_synced_at
+               FROM sync_entity_versions
+               ORDER BY entity_type ASC, entity_id ASC`,
+            )
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSyncEntityVersion(r));
+  }
+
+  upsertSyncEntityVersion(input: {
+    readonly entityType: SyncEntityType;
+    readonly entityId: string;
+    readonly domainSlug?: string;
+    readonly version: number;
+    readonly lastSyncedHash?: string;
+    readonly lastSyncedAt?: string;
+  }): SyncEntityVersionRecord {
+    const lastSyncedAt = input.lastSyncedAt ?? nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO sync_entity_versions (
+           entity_type, entity_id, domain_slug, version, last_synced_hash, last_synced_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+           domain_slug = excluded.domain_slug,
+           version = excluded.version,
+           last_synced_hash = excluded.last_synced_hash,
+           last_synced_at = excluded.last_synced_at`,
+      )
+      .run(
+        input.entityType,
+        input.entityId,
+        input.domainSlug ?? null,
+        input.version,
+        input.lastSyncedHash ?? null,
+        lastSyncedAt,
+      );
+    return this.getSyncEntityVersion(input.entityType, input.entityId)!;
+  }
+
+  deleteSyncEntityVersion(entityType: SyncEntityType, entityId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM sync_entity_versions WHERE entity_type = ? AND entity_id = ?')
+      .run(entityType, entityId);
+    return Number(res.changes) > 0;
+  }
+
+  private mapSyncConflict(row: Record<string, unknown>): SyncConflictRecord {
+    const domainSlug = asOptString(row['domain_slug']);
+    const localPayload = parseJsonSafe<SyncEntityPayload>(row['local_payload_json']) ?? null;
+    const remotePayload = parseJsonSafe<SyncEntityPayload>(row['remote_payload_json']) ?? null;
+    const resolvedAt = asOptString(row['resolved_at']);
+    const resolutionRaw = asOptString(row['resolution']);
+    const resolution =
+      resolutionRaw === 'local' || resolutionRaw === 'remote'
+        ? (resolutionRaw as SyncConflictResolution)
+        : undefined;
+    return {
+      id: asString(row['id']),
+      entityType: asString(row['entity_type']) as SyncEntityType,
+      entityId: asString(row['entity_id']),
+      ...(domainSlug !== undefined ? { domainSlug } : {}),
+      baseVersion: asNumber(row['base_version']),
+      remoteVersion: asNumber(row['remote_version']),
+      remoteOp: asString(row['remote_op']) as SyncOp,
+      localPayload,
+      remotePayload,
+      reason: asString(row['reason']) as SyncConflictReason,
+      createdAt: asString(row['created_at']),
+      ...(resolvedAt !== undefined ? { resolvedAt } : {}),
+      ...(resolution !== undefined ? { resolution } : {}),
+    };
+  }
+
+  getSyncConflict(id: string): SyncConflictRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM sync_conflicts WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapSyncConflict(row) : undefined;
+  }
+
+  getUnresolvedSyncConflictForEntity(
+    entityType: SyncEntityType,
+    entityId: string,
+  ): SyncConflictRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM sync_conflicts
+         WHERE entity_type = ? AND entity_id = ? AND resolved_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      )
+      .get(entityType, entityId) as Record<string, unknown> | undefined;
+    return row ? this.mapSyncConflict(row) : undefined;
+  }
+
+  createSyncConflict(input: {
+    readonly entityType: SyncEntityType;
+    readonly entityId: string;
+    readonly domainSlug?: string;
+    readonly baseVersion: number;
+    readonly remoteVersion: number;
+    readonly remoteOp: SyncOp;
+    readonly localPayload?: SyncEntityPayload | null;
+    readonly remotePayload?: SyncEntityPayload | null;
+    readonly reason: SyncConflictReason;
+  }): SyncConflictRecord {
+    const existing = this.getUnresolvedSyncConflictForEntity(input.entityType, input.entityId);
+    const now = nowIso();
+    const localJson =
+      input.localPayload !== undefined && input.localPayload !== null
+        ? JSON.stringify(input.localPayload)
+        : null;
+    const remoteJson =
+      input.remotePayload !== undefined && input.remotePayload !== null
+        ? JSON.stringify(input.remotePayload)
+        : null;
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE sync_conflicts
+           SET domain_slug = ?, base_version = ?, remote_version = ?, remote_op = ?,
+               local_payload_json = ?, remote_payload_json = ?, reason = ?, created_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.domainSlug ?? null,
+          input.baseVersion,
+          input.remoteVersion,
+          input.remoteOp,
+          localJson,
+          remoteJson,
+          input.reason,
+          now,
+          existing.id,
+        );
+      return this.getSyncConflict(existing.id)!;
+    }
+
+    const id = newId('scnf');
+    this.db
+      .prepare(
+        `INSERT INTO sync_conflicts (
+           id, entity_type, entity_id, domain_slug, base_version, remote_version, remote_op,
+           local_payload_json, remote_payload_json, reason, created_at, resolved_at, resolution
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+      )
+      .run(
+        id,
+        input.entityType,
+        input.entityId,
+        input.domainSlug ?? null,
+        input.baseVersion,
+        input.remoteVersion,
+        input.remoteOp,
+        localJson,
+        remoteJson,
+        input.reason,
+        now,
+      );
+    return this.getSyncConflict(id)!;
+  }
+
+  listSyncConflicts(options: { readonly includeResolved?: boolean } = {}): SyncConflictRecord[] {
+    const rows = (
+      options.includeResolved
+        ? this.db
+            .prepare('SELECT * FROM sync_conflicts ORDER BY created_at DESC')
+            .all()
+        : this.db
+            .prepare(
+              'SELECT * FROM sync_conflicts WHERE resolved_at IS NULL ORDER BY created_at DESC',
+            )
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSyncConflict(r));
+  }
+
+  markSyncConflictResolved(
+    id: string,
+    resolution: SyncConflictResolution,
+  ): SyncConflictRecord | undefined {
+    const now = nowIso();
+    const res = this.db
+      .prepare('UPDATE sync_conflicts SET resolved_at = ?, resolution = ? WHERE id = ?')
+      .run(now, resolution, id);
+    if (Number(res.changes) === 0) return undefined;
+    return this.getSyncConflict(id);
+  }
+
+  deleteSyncConflict(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM sync_conflicts WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
   }
 }
