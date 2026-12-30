@@ -1080,6 +1080,7 @@ export class OrcTuiController {
   private activeWorkSession: WorkSession | undefined;
   private attachedTask: SessionTask | undefined;
   private activeFeedSessionId: string;
+  private activeFeedTaskId: string | undefined;
   private readonly feedCacheBySessionId = new Map<string, FeedCacheEntry>();
   private optimisticDispatchSeq = 0;
   private bindingOverride: AgentBinding | undefined;
@@ -1377,10 +1378,35 @@ export class OrcTuiController {
           ...(cleanAgent ? { agentLabel: cleanAgent } : {}),
           startedAt: ev.startedAt,
         });
+        if (ev.task.workerSessionId) {
+          this.feedCacheBySessionId.delete(ev.task.workerSessionId);
+        }
+        if (this.attachedTask?.id === ev.task.id) {
+          this.attachedTask = ev.task;
+          if (ev.task.workerSessionId && this.activeFeedSessionId !== ev.task.workerSessionId) {
+            this.activeFeedSessionId = ev.task.workerSessionId;
+          }
+          if (!this.busy) {
+            const taskLive = this.app.sessionTasks.getTaskLiveView(ev.task.id);
+            if (taskLive && !this.feed.hasAttachedLiveStream(taskLive.stream)) {
+              this.feed.attachBackgroundLiveView(taskLive, this.currentTrackMode());
+              this.workspaceLayout.scrollToBottom();
+            }
+          }
+        }
         this.syncWorkingIndicators();
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       } else if (ev.kind === 'task_event') {
         const key = ev.task.id;
+        const isAttachedCurrentTask = this.attachedTask?.id === key;
+        if (isAttachedCurrentTask && !this.busy) {
+          const taskLive = this.app.sessionTasks.getTaskLiveView(key);
+          if (taskLive && !this.feed.hasAttachedLiveStream(taskLive.stream)) {
+            this.feed.attachBackgroundLiveView(taskLive, this.currentTrackMode());
+            this.workspaceLayout.scrollToBottom();
+          }
+        }
+        let liveRendered = false;
         if (ev.event.type === 'run.started') {
           const prev = this.runningTaskMetaById.get(key);
           if (prev?.usage !== undefined) {
@@ -1397,6 +1423,7 @@ export class OrcTuiController {
           }
           this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
           this.renderLiveTick();
+          liveRendered = true;
         } else if (ev.event.type === 'tool.completed') {
           this.activeToolByTaskKey.delete(key);
           const prev = this.runningTaskMetaById.get(key);
@@ -1406,6 +1433,7 @@ export class OrcTuiController {
           }
           this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
           this.renderLiveTick();
+          liveRendered = true;
         } else if (ev.event.type === 'permission.resolved') {
           if (ev.event.decision.outcome === 'deny') {
             this.handleExternalPermissionResolved(ev.event.requestId, ev.event.decision.reason);
@@ -1417,7 +1445,20 @@ export class OrcTuiController {
             if (merged) {
               this.runningTaskMetaById.set(key, { ...prev, usage: merged });
               this.scheduleStreamRedraw();
+              liveRendered = true;
             }
+          }
+        }
+        if (isAttachedCurrentTask && !this.busy && !liveRendered) {
+          if (
+            ev.event.type === 'text.delta' ||
+            ev.event.type === 'thought.delta' ||
+            ev.event.type === 'tool.updated' ||
+            ev.event.type === 'usage.updated'
+          ) {
+            this.scheduleStreamRedraw();
+          } else {
+            this.renderLiveTick();
           }
         }
       } else if (
@@ -1425,15 +1466,58 @@ export class OrcTuiController {
         ev.kind === 'task_failed' ||
         ev.kind === 'task_cancelled'
       ) {
-        this.runningSinceByTaskKey.delete(ev.task.id);
-        this.activeToolByTaskKey.delete(ev.task.id);
-        this.runningTaskMetaById.delete(ev.task.id);
+        const isEarlyAbortSignal = ev.kind === 'task_cancelled' && ev.settled === false;
         if (ev.task.workerSessionId) {
           this.cancelPendingApprovalsForSession(ev.task.workerSessionId);
           this.clearPermissionApprovals(ev.task.workerSessionId);
         }
+        if (isEarlyAbortSignal) {
+          this.syncWorkingIndicators();
+          this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        this.runningSinceByTaskKey.delete(ev.task.id);
+        this.activeToolByTaskKey.delete(ev.task.id);
+        this.runningTaskMetaById.delete(ev.task.id);
+        if (ev.task.workerSessionId) {
+          this.feedCacheBySessionId.delete(ev.task.workerSessionId);
+        }
         this.invalidateTokenUsageCaches(ev.workSessionId);
         this.invalidateDurationCaches(ev.workSessionId);
+        const isAttachedTask = this.attachedTask?.id === ev.task.id;
+        const sharesAttachedWorkerSession = Boolean(
+          !isAttachedTask &&
+            this.attachedTask?.workerSessionId &&
+            ev.task.workerSessionId &&
+            this.attachedTask.workerSessionId === ev.task.workerSessionId,
+        );
+        if (isAttachedTask) {
+          this.attachedTask = ev.task;
+          if (!this.busy) {
+            this.loadActiveSessionHistory({ forceReload: true, skipSavePrevious: true });
+            if (ev.kind === 'task_failed' && ev.error) {
+              this.feed.addNotice(
+                'err',
+                `✗ [${ev.task.key ?? ev.task.id}] ${ev.task.title} failed`,
+                ev.error,
+                { dedupKey: `task-terminal:${ev.task.id}` },
+              );
+            } else if (ev.kind === 'task_cancelled') {
+              this.feed.addNotice(
+                'warn',
+                `⊘ [${ev.task.key ?? ev.task.id}] ${ev.task.title} cancelled`,
+                ev.reason,
+                { dedupKey: `task-terminal:${ev.task.id}` },
+              );
+            }
+          }
+        } else if (sharesAttachedWorkerSession && this.attachedTask) {
+          const refreshed = this.app.store.getSessionTaskById(this.attachedTask.id);
+          if (refreshed) this.attachedTask = refreshed;
+          if (!this.busy) {
+            this.loadActiveSessionHistory({ forceReload: true, skipSavePrevious: true });
+          }
+        }
         this.syncWorkingIndicators();
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       } else if (ev.kind === 'tasks_changed') {
@@ -1479,6 +1563,7 @@ export class OrcTuiController {
       }
     });
     this.activeFeedSessionId = this.currentSessionId();
+    this.activeFeedTaskId = this.attachedTask?.id;
     this.loadActiveSessionHistory();
   }
 
@@ -1556,6 +1641,10 @@ export class OrcTuiController {
 
   getActiveWorkSession(): WorkSession | undefined {
     return this.activeWorkSession;
+  }
+
+  getAttachedTask(): SessionTask | undefined {
+    return this.attachedTask;
   }
 
   isTaskSidebarVisible(): boolean {
@@ -1740,8 +1829,66 @@ export class OrcTuiController {
       });
   }
 
+  private isAttachedTaskRunning(): boolean {
+    if (!this.attachedTask) return false;
+    const task = this.attachedTask;
+    if (
+      this.app.sessionTasks.getTaskLiveView(task.id) ||
+      this.app.sessionTasks.isTaskRunning(task.id)
+    ) {
+      return true;
+    }
+    if (task.workerSessionId) {
+      return Boolean(this.app.sessionTasks.getActiveTaskIdForWorkerSession(task.workerSessionId));
+    }
+    return false;
+  }
+
+  private rejectIfAttachedTaskRunning(kind: 'message' | 'done' = 'message'): boolean {
+    if (!this.attachedTask || !this.isAttachedTaskRunning()) return false;
+    const task = this.attachedTask;
+    const taskLabel = task.key ?? task.id;
+    const activeOwnerId = task.workerSessionId
+      ? this.app.sessionTasks.getActiveTaskIdForWorkerSession(task.workerSessionId)
+      : undefined;
+    const isSiblingBusy = Boolean(activeOwnerId && activeOwnerId !== task.id);
+    const isZh = getActiveLocale() === 'zh-CN';
+    const title =
+      kind === 'done'
+        ? isZh
+          ? isSiblingBusy
+            ? `任务 [${taskLabel}] 共享的 worker 会话正忙，暂不能执行 $done`
+            : `任务 [${taskLabel}] 正在运行中，暂不能执行 $done`
+          : isSiblingBusy
+            ? `Shared worker session for [${taskLabel}] is currently busy; cannot run $done`
+            : `Task [${taskLabel}] is currently running; cannot mark $done`
+        : isZh
+          ? isSiblingBusy
+            ? `任务 [${taskLabel}] 共享的 worker 会话正忙，暂不能并发发送消息`
+            : `任务 [${taskLabel}] 正在运行中，暂不能并发发送消息`
+          : isSiblingBusy
+            ? `Shared worker session for [${taskLabel}] is currently busy`
+            : `Task [${taskLabel}] is currently running`;
+    const body =
+      kind === 'done'
+        ? isZh
+          ? '请等待当前后台任务完成或取消后再标记完成。'
+          : 'Wait for the background task to finish or cancel it before running $done.'
+        : isZh
+          ? '请等待当前后台任务执行完成或取消后再交互（可用 $back 返回上级工作会话）。'
+          : 'Wait for the background task to finish or cancel it before sending a direct message (use $back to return to the work session).';
+    this.feed.addNotice('warn', title, body, {
+      dedupKey: `hint:attached-task-running:${task.id}`,
+      transient: true,
+    });
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+    return true;
+  }
+
   private isCurrentSessionRunning(): boolean {
-    if (this.attachedTask) return this.busy;
+    if (this.attachedTask) {
+      return this.busy || this.isAttachedTaskRunning();
+    }
     if (this.activeWorkSession) {
       return this.app.workSessionRunner.isRunning(this.activeWorkSession.id);
     }
@@ -1761,7 +1908,13 @@ export class OrcTuiController {
   }
 
   private currentSessionId(): string {
-    if (this.attachedTask?.workerSessionId) return this.attachedTask.workerSessionId;
+    if (this.attachedTask) {
+      const workerSessionId =
+        this.attachedTask.workerSessionId ??
+        this.app.sessionTasks.getTaskLiveView(this.attachedTask.id)?.workerSessionId;
+      if (workerSessionId) return workerSessionId;
+      return `task:${this.attachedTask.id}`;
+    }
     if (this.activeWorkSession) return this.activeWorkSession.transcriptSessionId;
     return this.mainSession.id;
   }
@@ -2670,6 +2823,9 @@ export class OrcTuiController {
         }${git.untrackedCount > 0 ? palette.subtle(` ?${git.untrackedCount}`) : ''}${palette.subtle(')')}`
       : undefined;
 
+    const taskLive = this.attachedTask
+      ? this.app.sessionTasks.getTaskLiveView(this.attachedTask.id)
+      : undefined;
     const activeLive =
       this.activeWorkSession && !this.attachedTask
         ? this.app.workSessionRunner.getLiveView(this.activeWorkSession.id)
@@ -2678,20 +2834,24 @@ export class OrcTuiController {
       !this.activeWorkSession && !this.attachedTask
         ? this.app.mainRunner.getLiveView(this.domain.id)
         : undefined;
-    const liveContextTokens = activeLive
-      ? activeLive.stream.contextTokens
-      : mainLive
-        ? mainLive.stream.contextTokens
-        : currentSessionId && this.fgLiveUsage?.sessionId === currentSessionId
-          ? this.fgLiveUsage.contextTokens
-          : undefined;
-    const liveContextWindow = activeLive
-      ? activeLive.stream.contextWindow
-      : mainLive
-        ? mainLive.stream.contextWindow
-        : currentSessionId && this.fgLiveUsage?.sessionId === currentSessionId
-          ? this.fgLiveUsage.contextWindow
-          : undefined;
+    const liveContextTokens = taskLive
+      ? taskLive.stream.contextTokens
+      : activeLive
+        ? activeLive.stream.contextTokens
+        : mainLive
+          ? mainLive.stream.contextTokens
+          : currentSessionId && this.fgLiveUsage?.sessionId === currentSessionId
+            ? this.fgLiveUsage.contextTokens
+            : undefined;
+    const liveContextWindow = taskLive
+      ? taskLive.stream.contextWindow
+      : activeLive
+        ? activeLive.stream.contextWindow
+        : mainLive
+          ? mainLive.stream.contextWindow
+          : currentSessionId && this.fgLiveUsage?.sessionId === currentSessionId
+            ? this.fgLiveUsage.contextWindow
+            : undefined;
     const sessionTokens =
       liveContextTokens !== undefined && liveContextTokens > 0
         ? liveContextTokens
@@ -3940,7 +4100,7 @@ export class OrcTuiController {
   }
 
   private saveCurrentFeedSnapshot(sessionId = this.activeFeedSessionId): void {
-    if (!sessionId) return;
+    if (!sessionId || sessionId.startsWith('task:')) return;
     const items = this.feed.snapshot({ pruneTransient: true });
     const dbMessages = this.app.chat.listMessages(sessionId);
     const lastMsg = dbMessages[dbMessages.length - 1];
@@ -4111,25 +4271,61 @@ export class OrcTuiController {
   private loadActiveSessionHistory(options?: {
     readonly deferLiveAttach?: boolean;
     readonly skipSavePrevious?: boolean;
+    readonly forceReload?: boolean;
   }): void {
     const targetSessionId = this.currentSessionId();
+    const isVirtualTaskSession = targetSessionId.startsWith('task:');
     const switchedSession =
       Boolean(this.activeFeedSessionId) && this.activeFeedSessionId !== targetSessionId;
-    if (switchedSession && !options?.skipSavePrevious) {
+    const switchedTask = this.activeFeedTaskId !== this.attachedTask?.id;
+    if (
+      switchedSession &&
+      !options?.skipSavePrevious &&
+      !this.activeFeedSessionId.startsWith('task:')
+    ) {
       // Promote target session before saving previous snapshot so switching back to LRU never evicts it
-      this.getFeedCacheEntry(targetSessionId);
+      if (!isVirtualTaskSession) {
+        this.getFeedCacheEntry(targetSessionId);
+      }
       this.saveCurrentFeedSnapshot(this.activeFeedSessionId);
     }
-    if (switchedSession) {
+    if (switchedSession || switchedTask || options?.forceReload) {
       this.fgLiveUsage = undefined;
     }
     this.activeFeedSessionId = targetSessionId;
+    this.activeFeedTaskId = this.attachedTask?.id;
 
-    const messages = this.app.chat.listMessages(targetSessionId);
+    const targetTaskLive = this.attachedTask
+      ? this.app.sessionTasks.getTaskLiveView(this.attachedTask.id)
+      : undefined;
+    const targetWorkSessionLive =
+      !this.attachedTask && this.activeWorkSession
+        ? this.app.workSessionRunner.getLiveView(this.activeWorkSession.id)
+        : undefined;
+    const targetMainLive =
+      !this.attachedTask && !this.activeWorkSession
+        ? this.app.mainRunner.getLiveView(this.domain.id)
+        : undefined;
+    const expectedLiveStream =
+      targetTaskLive?.stream ?? targetWorkSessionLive?.stream ?? targetMainLive?.stream;
+
+    const messages = isVirtualTaskSession ? [] : this.app.chat.listMessages(targetSessionId);
     const trackMode = this.currentTrackMode();
     this.feed.setHideToolLogs(this.shouldHideFeedToolLogs());
     this.feed.setCompactLongUserMessages(this.shouldCompactLongUserMessages());
-    const cached = this.getFeedCacheEntry(targetSessionId);
+    const rawCached =
+      isVirtualTaskSession || options?.forceReload
+        ? undefined
+        : this.getFeedCacheEntry(targetSessionId);
+    // For attached tasks (including sticky workers sharing a workerSessionId), reject cached
+    // snapshots carrying a liveSource belonging to another task or a finished live stream.
+    const cachedHasForeignLiveSource = Boolean(
+      this.attachedTask &&
+        rawCached?.items.some(
+          (i) => i.kind === 'assistant' && i.liveSource && i.liveSource !== expectedLiveStream,
+        ),
+    );
+    const cached = cachedHasForeignLiveSource ? undefined : rawCached;
     const excludeCode = this.activeWorkSession?.code;
     let domainSessionsCache: readonly WorkSession[] | undefined;
     const resolveUserTasks = (msg: StoredMessage): readonly FeedTaskRef[] | undefined => {
@@ -4162,8 +4358,13 @@ export class OrcTuiController {
         syncedDbMessageCount: messages.length,
         ...(lastMsg ? { lastSyncedMessageId: lastMsg.id } : {}),
       });
-    } else if (!switchedSession && this.feed.getItems().length > 0) {
-      // Same session already mounted: keep in-memory feed intact
+    } else if (
+      !switchedSession &&
+      !switchedTask &&
+      !options?.forceReload &&
+      this.feed.getItems().length > 0
+    ) {
+      // Same session and same task already mounted: keep in-memory feed intact
     } else if (messages.length > 0) {
       const label =
         this.attachedTask && this.activeWorkSession
@@ -4189,32 +4390,40 @@ export class OrcTuiController {
       );
     }
 
+    // For attached tasks, ensure no stale liveSource from another sibling task or finished run remains mounted
+    if (this.attachedTask) {
+      this.feed.detachBackgroundLiveView(expectedLiveStream);
+    }
+
     if (!options?.deferLiveAttach) {
-      if (this.activeWorkSession && !this.attachedTask) {
-        const liveView = this.app.workSessionRunner.getLiveView(this.activeWorkSession.id);
-        if (liveView) {
-          this.feed.attachBackgroundLiveView(liveView, trackMode);
-          if (liveView.queuedFollowUps.length > 0) {
-            this.syncQueuedFollowUpNotice(this.activeWorkSession.code, liveView.queuedFollowUps);
+      if (this.attachedTask) {
+        if (targetTaskLive) {
+          this.feed.attachBackgroundLiveView(targetTaskLive, trackMode);
+        }
+      } else if (this.activeWorkSession) {
+        if (targetWorkSessionLive) {
+          this.feed.attachBackgroundLiveView(targetWorkSessionLive, trackMode);
+          if (targetWorkSessionLive.queuedFollowUps.length > 0) {
+            this.syncQueuedFollowUpNotice(
+              this.activeWorkSession.code,
+              targetWorkSessionLive.queuedFollowUps,
+            );
           }
         }
-      } else if (!this.activeWorkSession && !this.attachedTask) {
-        const mainLive = this.app.mainRunner.getLiveView(this.domain.id);
-        if (mainLive) {
-          this.feed.attachBackgroundLiveView(
-            { userInput: mainLive.userInput, stream: mainLive.stream },
-            trackMode,
-            {
-              compactUserMessage: true,
-              onUserMessageAdded: (item) =>
-                this.scheduleMainUserMessageSummary(this.mainSession.id, item),
-            },
-          );
-        }
+      } else if (targetMainLive) {
+        this.feed.attachBackgroundLiveView(
+          { userInput: targetMainLive.userInput, stream: targetMainLive.stream },
+          trackMode,
+          {
+            compactUserMessage: true,
+            onUserMessageAdded: (item) =>
+              this.scheduleMainUserMessageSummary(this.mainSession.id, item),
+          },
+        );
       }
     }
 
-    if (switchedSession) {
+    if (switchedSession || switchedTask || options?.forceReload) {
       this.workspaceLayout.resetScrollFloor();
       this.tui.requestRender(true);
     }
@@ -5294,9 +5503,50 @@ export class OrcTuiController {
         this.selectEntity({ kind: 'work_session', id: action.sessionCode });
         this.openPlanViewer();
         return;
-      case 'view_task':
-        this.showTaskDetailInUi(action.taskId, action.sessionCode);
+      case 'view_task': {
+        const task = this.app.store.getSessionTaskById(action.taskId);
+        if (!task || task.scopeType !== 'work_session') {
+          this.showTaskDetailInUi(action.taskId, action.sessionCode);
+          return;
+        }
+        if (this.isContainerTaskNode(task)) {
+          this.showTaskDetailInUi(action.taskId, action.sessionCode, {
+            fallbackHint:
+              getActiveLocale() === 'zh-CN'
+                ? '容器任务节点无独立 worker 会话，已展示任务详情（可回车进入具体子任务）。'
+                : 'Container task node has no worker session; showing task details (open a child task instead).',
+          });
+          return;
+        }
+        const liveView = this.app.sessionTasks.getTaskLiveView(task.id);
+        if (!task.workerSessionId && !liveView) {
+          this.showTaskDetailInUi(action.taskId, action.sessionCode, {
+            fallbackHint:
+              getActiveLocale() === 'zh-CN'
+                ? '该任务尚未运行，暂无独立 worker 会话，已展示任务详情（可先运行任务或用 $attach 进入）。'
+                : 'Task has not run yet (no worker session); showing task details (run it first or use $attach).',
+          });
+          return;
+        }
+        if (this.busy) {
+          this.feed.addNotice(
+            'warn',
+            'Cannot switch to task worker session while a turn is running',
+            'Wait for completion or press Esc to cancel.',
+            { dedupKey: 'hint:busy-blocked', transient: true },
+          );
+          this.refreshUi();
+          return;
+        }
+        this.setSidebarFocused(false);
+        if (!this.activeWorkSession || this.activeWorkSession.id !== task.scopeId) {
+          this.selectEntity({ kind: 'work_session', id: action.sessionCode });
+        }
+        if (this.activeWorkSession?.id === task.scopeId) {
+          this.selectEntity({ kind: 'task', id: task.key ?? task.id });
+        }
         return;
+      }
       case 'run_task': {
         const ws = this.app.store.getWorkSessionByRef(action.sessionCode);
         const task = this.app.store.getSessionTaskById(action.taskId);
@@ -9962,7 +10212,26 @@ export class OrcTuiController {
     this.feed.addNotice('info', `${ov.session.code}: ${ov.session.title}`, lines.join('\n'));
   }
 
-  private showTaskDetailInUi(taskId: string, sessionCode: string): void {
+  private isContainerTaskNode(task: SessionTask): boolean {
+    const tree = this.app.sessionTasks.getTree(task.scopeType, task.scopeId);
+    const findNode = (nodes: readonly SessionTaskTreeNode[]): SessionTaskTreeNode | undefined => {
+      for (const node of nodes) {
+        if (node.id === task.id) return node;
+        if (node.children.length > 0) {
+          const found = findNode(node.children);
+          if (found) return found;
+        }
+      }
+      return undefined;
+    };
+    return Boolean(findNode(tree.roots)?.isContainer);
+  }
+
+  private showTaskDetailInUi(
+    taskId: string,
+    sessionCode: string,
+    options?: { readonly fallbackHint?: string },
+  ): void {
     const task = this.app.store.getSessionTaskById(taskId);
     if (!task) {
       this.feed.addNotice('warn', `Task not found in ${sessionCode}`, taskId);
@@ -9971,6 +10240,7 @@ export class OrcTuiController {
     }
     const taskTok = this.app.sessionTasks.getTaskTokenUsage(task.id);
     const lines = [
+      ...(options?.fallbackHint ? [`Hint: ${options.fallbackHint}`] : []),
       `Status: ${task.status}  |  Attempts: ${task.attempts}${task.roleId ? `  |  Role: @${task.roleId}` : ''}`,
       `Session: ${sessionCode}${task.workerSessionId ? `  |  Worker session: ${task.workerSessionId}` : ''}`,
       `Binding: ${formatBinding(task.binding)}`,
@@ -10021,11 +10291,19 @@ export class OrcTuiController {
         }
         void this.refreshWorkspaceAndDiagnostics();
       } else if (target.kind === 'task' && this.activeWorkSession) {
-        const task = this.app.store.getSessionTaskByKey(
+        const byKey = this.app.store.getSessionTaskByKey(
           'work_session',
           this.activeWorkSession.id,
           target.id,
         );
+        const byId = !byKey ? this.app.store.getSessionTaskById(target.id) : undefined;
+        const task =
+          byKey ??
+          (byId &&
+          byId.scopeType === 'work_session' &&
+          byId.scopeId === this.activeWorkSession.id
+            ? byId
+            : undefined);
         if (task) {
           this.attachedTask = task;
           this.loadActiveSessionHistory();
@@ -12154,6 +12432,9 @@ export class OrcTuiController {
     }
 
     if (this.attachedTask && this.activeWorkSession) {
+      if (this.rejectIfAttachedTaskRunning('message')) {
+        return;
+      }
       await this.sendMainTurn(trimmed);
       return;
     }
@@ -12852,8 +13133,8 @@ export class OrcTuiController {
       const res = await this.app.delegations.runSpecialist(roleId, prompt, {
         domainSlug: this.domain.slug,
         cwd: this.currentCwd(),
-        parentSessionId: this.currentSessionId(),
-        persistToSessionId: this.currentSessionId(),
+        parentSessionId: this.currentSession().id,
+        persistToSessionId: this.currentSession().id,
         displayInput,
         ...(activeWsIdForSpecialist
           ? {
@@ -12943,8 +13224,8 @@ export class OrcTuiController {
       const res = await this.app.delegations.runCouncil(prompt, {
         domainSlug: this.domain.slug,
         cwd: this.currentCwd(),
-        parentSessionId: this.currentSessionId(),
-        persistToSessionId: this.currentSessionId(),
+        parentSessionId: this.currentSession().id,
+        persistToSessionId: this.currentSession().id,
         displayInput,
         ...(this.activeWorkSession ? { workSessionId: this.activeWorkSession.id } : {}),
         ...(preset ? { preset } : {}),
@@ -13276,7 +13557,7 @@ export class OrcTuiController {
         domainSlug: this.domain.slug,
         cwd: parsed.cwd ?? this.currentCwd(),
         ...(this.activeWorkSession ? { workSessionId: this.activeWorkSession.id } : {}),
-        parentSessionId: this.currentSessionId(),
+        parentSessionId: this.currentSession().id,
         ...(parsed.mode ? { mode: parsed.mode } : {}),
         ...(parsed.commit ? { commit: parsed.commit } : {}),
         ...(parsed.fromRef ? { fromRef: parsed.fromRef } : {}),
@@ -14146,6 +14427,9 @@ export class OrcTuiController {
 
     // Direct task-worker takeover stays synchronous on the task worker session
     if (this.attachedTask && this.activeWorkSession) {
+      if (this.rejectIfAttachedTaskRunning('message')) {
+        return;
+      }
       const ac = new AbortController();
       this.activeAbort = ac;
       const startedAt = Date.now();
@@ -14225,6 +14509,9 @@ export class OrcTuiController {
         );
         if (this.attachedTask?.id === result.task.id) {
           this.attachedTask = result.task;
+          if (result.task.workerSessionId) {
+            this.activeFeedSessionId = result.task.workerSessionId;
+          }
         }
         this.cachedSessionUsageForId = '';
         this.invalidateTokenUsageCaches(this.activeWorkSession.id);
@@ -17122,6 +17409,9 @@ export class OrcTuiController {
           if (!this.activeWorkSession || !this.attachedTask) {
             this.feed.addNotice('warn', 'Use $done while attached to a task worker ($attach <key>).');
             this.refreshUi();
+            return;
+          }
+          if (this.rejectIfAttachedTaskRunning('done')) {
             return;
           }
           const summary = rest || 'Completed interactively via $attach.';

@@ -59,6 +59,7 @@ import {
   detectExternalSideEffect,
   extractStructuredFailureEvidence,
   formatFailureEvidenceForBrief,
+  formatToolCompletedOutput,
   type StructuredFailureEvidence,
 } from '../domain/tool-error-summary.js';
 import {
@@ -142,6 +143,11 @@ import {
   type TaskWaitResult,
   type YieldWaitAcceptedResult,
 } from './task-dispatch-manager.js';
+import {
+  applyUsageToLiveStream,
+  type WorkSessionLiveStream,
+  type WorkSessionLiveTool,
+} from './work-session-runner.js';
 import type { WorkSessionService } from './work-session-service.js';
 import type { WorktreeService } from './worktree-service.js';
 
@@ -461,6 +467,8 @@ export type SessionTaskServiceEvent =
       readonly task: SessionTask;
       readonly effectiveRoleId?: SpecialistRoleId;
       readonly reason?: string;
+      /** False when emitted eagerly on AbortSignal before ChatService settles and persists partial progress. */
+      readonly settled?: boolean;
     };
 
 export interface SplitDynamicSubTaskInput {
@@ -485,6 +493,37 @@ export interface TaskPendingApprovalInfo {
   readonly requestedAt: string;
   readonly expiresAt?: string;
   readonly remainingMs?: number;
+}
+
+export interface TaskLiveView {
+  readonly taskId: string;
+  readonly taskKey?: string;
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly workerSessionId: string;
+  readonly userInput: string;
+  readonly startedAt: number;
+  readonly lastActivityAt: number;
+  readonly activeToolName?: string;
+  readonly waitingApproval: boolean;
+  readonly stream: WorkSessionLiveStream;
+}
+
+interface ActiveTaskLiveState {
+  readonly view: {
+    readonly taskId: string;
+    readonly taskKey?: string;
+    readonly workSessionId: string;
+    readonly sessionCode: string;
+    readonly workerSessionId: string;
+    readonly userInput: string;
+    readonly startedAt: number;
+    lastActivityAt: number;
+    activeToolName?: string;
+    waitingApproval: boolean;
+    readonly stream: WorkSessionLiveStream;
+  };
+  readonly toolById: Map<string, WorkSessionLiveTool>;
 }
 
 export interface GetTaskOutputOptions {
@@ -919,6 +958,7 @@ export class SessionTaskService {
   private readonly dispatchManager = new TaskDispatchManager();
   private readonly activeWorkerSessionIds = new Set<string>();
   private readonly activeTaskByWorkerSession = new Map<string, string>();
+  private readonly activeTaskLiveByTaskId = new Map<string, ActiveTaskLiveState>();
   private readonly stickyWorkerTaskHistory = new Map<string, string[]>();
   private readonly pendingApprovalsByTaskId = new Map<
     string,
@@ -1254,6 +1294,216 @@ export class SessionTaskService {
 
   getActiveTaskIdForWorkerSession(workerSessionId: string): string | undefined {
     return this.activeTaskByWorkerSession.get(workerSessionId);
+  }
+
+  isTaskRunning(taskId: string): boolean {
+    if (this.activeTaskLiveByTaskId.has(taskId)) return true;
+    for (const activeTaskId of this.activeTaskByWorkerSession.values()) {
+      if (activeTaskId === taskId) return true;
+    }
+    return false;
+  }
+
+  getTaskLiveView(taskId: string): TaskLiveView | undefined {
+    const active = this.activeTaskLiveByTaskId.get(taskId);
+    if (!active) return undefined;
+    return {
+      taskId: active.view.taskId,
+      ...(active.view.taskKey ? { taskKey: active.view.taskKey } : {}),
+      workSessionId: active.view.workSessionId,
+      sessionCode: active.view.sessionCode,
+      workerSessionId: active.view.workerSessionId,
+      userInput: active.view.userInput,
+      startedAt: active.view.startedAt,
+      lastActivityAt: active.view.lastActivityAt,
+      ...(active.view.activeToolName ? { activeToolName: active.view.activeToolName } : {}),
+      waitingApproval: active.view.waitingApproval,
+      stream: active.view.stream,
+    };
+  }
+
+  private applyTaskLiveEvent(taskId: string, event: HarnessEvent): void {
+    const active = this.activeTaskLiveByTaskId.get(taskId);
+    if (!active) return;
+    const { view } = active;
+    const { stream } = view;
+    view.lastActivityAt = Date.now();
+
+    if (event.type === 'text.delta') {
+      stream.text += event.text;
+      stream.suspectedStuck = false;
+      stream.livenessNote = undefined;
+      return;
+    }
+
+    if (event.type === 'thought.delta') {
+      stream.thinking += event.text;
+      stream.suspectedStuck = false;
+      stream.livenessNote = undefined;
+      return;
+    }
+
+    if (event.type === 'tool.started') {
+      const tool: WorkSessionLiveTool = {
+        id: event.toolCallId,
+        name: event.toolName,
+        ...(event.title ? { title: event.title } : {}),
+        ...(event.input !== undefined ? { input: event.input } : {}),
+        status: 'running',
+        startedAt: Date.now(),
+      };
+      active.toolById.set(event.toolCallId, tool);
+      stream.tools.push(tool);
+      view.activeToolName = event.title ? `${event.toolName}(${event.title})` : event.toolName;
+      stream.suspectedStuck = false;
+      stream.livenessNote = undefined;
+      return;
+    }
+
+    if (event.type === 'tool.updated') {
+      const tool = active.toolById.get(event.toolCallId);
+      if (tool) {
+        if (event.title) tool.title = event.title;
+        if (event.output !== undefined) {
+          const outText =
+            typeof event.output === 'string' ? event.output : JSON.stringify(event.output);
+          if (outText) {
+            tool.output = `${tool.output ?? ''}${outText}`.slice(-1200);
+          }
+        }
+      }
+      return;
+    }
+
+    if (event.type === 'tool.completed') {
+      const tool = active.toolById.get(event.toolCallId);
+      if (tool) {
+        tool.status = event.isError ? 'error' : 'ok';
+        tool.durationMs = Date.now() - tool.startedAt;
+        if (event.content) {
+          tool.output = formatToolCompletedOutput(event.content, {
+            isError: event.isError,
+            toolName: tool.name,
+          });
+        }
+      }
+      const stillRunning = [...active.toolById.values()].filter((t) => t.status === 'running');
+      const tail = stillRunning[stillRunning.length - 1];
+      if (tail) {
+        view.activeToolName = tail.title ? `${tail.name}(${tail.title})` : tail.name;
+      } else {
+        delete view.activeToolName;
+      }
+      return;
+    }
+
+    if (event.type === 'usage.updated') {
+      applyUsageToLiveStream(stream, event.usage);
+      return;
+    }
+
+    if (event.type === 'permission.requested') {
+      view.waitingApproval = true;
+      return;
+    }
+
+    if (event.type === 'permission.resolved') {
+      view.waitingApproval = false;
+      if (event.decision.outcome === 'deny') {
+        const matched =
+          active.toolById.get(event.requestId) ??
+          [...active.toolById.values()]
+            .reverse()
+            .find((t) => t.status === 'running' || !t.deniedReason);
+        if (matched) {
+          matched.deniedReason = event.decision.reason ?? 'denied';
+          matched.status = 'error';
+        }
+      }
+      return;
+    }
+
+    if (event.type === 'plan.updated') {
+      stream.planEntries = event.entries;
+      return;
+    }
+
+    if (event.type === 'agent.liveness') {
+      const suspicious =
+        event.liveness.status === 'suspected_stuck' || Boolean(event.liveness.waitingForInput);
+      stream.livenessNote =
+        event.liveness.status === 'active'
+          ? undefined
+          : (event.liveness.message ?? 'ACP agent active');
+      stream.suspectedStuck = suspicious ? true : false;
+      return;
+    }
+
+    if (event.type === 'run.started') {
+      stream.livenessNote = undefined;
+      stream.suspectedStuck = false;
+      return;
+    }
+
+    if (event.type === 'run.completed') {
+      stream.livenessNote = undefined;
+      stream.suspectedStuck = false;
+      if (event.result.usage) {
+        applyUsageToLiveStream(stream, event.result.usage);
+      }
+      return;
+    }
+
+    if (event.type === 'run.failed') {
+      stream.livenessNote = undefined;
+      stream.suspectedStuck = false;
+      stream.status = 'error';
+      stream.errorMessage = event.error.message;
+      return;
+    }
+
+    const raw = event as {
+      readonly type?: string;
+      readonly text?: unknown;
+      readonly message?: unknown;
+    };
+    if (raw.type === 'thinking.delta' && typeof raw.text === 'string') {
+      stream.thinking += raw.text;
+      stream.suspectedStuck = false;
+      stream.livenessNote = undefined;
+    } else if (raw.type === 'warning' && typeof raw.message === 'string' && raw.message.trim()) {
+      if (!stream.warnings.includes(raw.message)) {
+        stream.warnings.push(raw.message);
+      }
+    }
+  }
+
+  private finalizeTaskLiveView(
+    taskId: string,
+    status: 'done' | 'cancelled' | 'error',
+    options?: { readonly errorMessage?: string; readonly warnings?: readonly string[] },
+  ): void {
+    const active = this.activeTaskLiveByTaskId.get(taskId);
+    if (!active) return;
+    this.activeTaskLiveByTaskId.delete(taskId);
+    const { view } = active;
+    const { stream } = view;
+    view.waitingApproval = false;
+    delete view.activeToolName;
+    stream.livenessNote = undefined;
+    stream.suspectedStuck = false;
+    stream.durationMs = Date.now() - view.startedAt;
+    if (options?.warnings) {
+      for (const warning of options.warnings) {
+        if (warning && !stream.warnings.includes(warning)) {
+          stream.warnings.push(warning);
+        }
+      }
+    }
+    if (status === 'error' && options?.errorMessage) {
+      stream.errorMessage = options.errorMessage;
+    }
+    stream.status = status;
   }
 
   getPendingApprovalForTask(taskId: string): TaskPendingApprovalInfo | undefined {
@@ -3926,10 +4176,57 @@ export class SessionTaskService {
     this.activeWorkerSessionIds.add(sid);
     this.activeTaskByWorkerSession.set(sid, started.id);
     this.taskHandoffEvidenceByTaskId.delete(started.id);
-    let emittedCancel = false;
-    const emitTaskCancelled = (reason?: string): void => {
-      if (emittedCancel) return;
-      emittedCancel = true;
+    const brief = this.buildWorkerBrief(
+      session,
+      plan,
+      started,
+      allTasks,
+      reusedFromKeys,
+      effectiveRoleId,
+      contextReuseDecision?.mode,
+    );
+    const liveAgentLabel = effectiveRoleId
+      ? `@${effectiveRoleId} · ${bindingLabel}`
+      : resolved.agentRef;
+    this.activeTaskLiveByTaskId.set(started.id, {
+      view: {
+        taskId: started.id,
+        ...(started.key ? { taskKey: started.key } : {}),
+        workSessionId: session.id,
+        sessionCode: session.code,
+        workerSessionId: sid,
+        userInput: brief,
+        startedAt: startedAtMs,
+        lastActivityAt: startedAtMs,
+        waitingApproval: false,
+        stream: {
+          agentLabel: liveAgentLabel,
+          thinking: '',
+          text: '',
+          tools: [],
+          planEntries: [],
+          warnings: [],
+          status: 'streaming',
+        },
+      },
+      toolById: new Map(),
+    });
+    let emittedEarlyCancel = false;
+    let emittedSettledCancel = false;
+    const emitTaskCancelled = (
+      reason?: string,
+      opts?: { readonly settled?: boolean },
+    ): void => {
+      const settled = opts?.settled !== false;
+      if (settled) {
+        if (emittedSettledCancel) return;
+        emittedSettledCancel = true;
+        emittedEarlyCancel = true;
+        this.finalizeTaskLiveView(started.id, 'cancelled');
+      } else {
+        if (emittedEarlyCancel || emittedSettledCancel) return;
+        emittedEarlyCancel = true;
+      }
       const latestTask = this.store.getSessionTaskById(started.id) ?? started;
       this.emit({
         kind: 'task_cancelled',
@@ -3938,10 +4235,11 @@ export class SessionTaskService {
         task: latestTask.workerSessionId ? latestTask : { ...latestTask, workerSessionId: sid },
         ...(effectiveRoleId ? { effectiveRoleId } : {}),
         ...(reason ? { reason } : {}),
+        settled,
       });
     };
     const onSignalAbort = (): void => {
-      emitTaskCancelled('Task execution aborted by caller');
+      emitTaskCancelled('Task execution aborted by caller', { settled: false });
     };
     options.signal?.addEventListener('abort', onSignalAbort, { once: true });
 
@@ -3958,15 +4256,6 @@ export class SessionTaskService {
       });
       this.emitTasksChanged('work_session', session.id);
       options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
-      const brief = this.buildWorkerBrief(
-        session,
-        plan,
-        started,
-        allTasks,
-        reusedFromKeys,
-        effectiveRoleId,
-        contextReuseDecision?.mode,
-      );
       const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, started);
       const effectiveOnAskPermission =
         this.defaultTaskAskPermissionProvider?.(session, started) ??
@@ -3999,6 +4288,7 @@ export class SessionTaskService {
               : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onEvent: async (ev) => {
+          this.applyTaskLiveEvent(started.id, ev);
           if (ev.type === 'permission.resolved') {
             this.pendingApprovalsByTaskId.delete(started.id);
             const cur = this.store.getSessionTaskById(started.id);
@@ -4049,12 +4339,22 @@ export class SessionTaskService {
                   requestedAt: new Date(nowMs).toISOString(),
                   ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
                 });
+                const activeLive = this.activeTaskLiveByTaskId.get(started.id);
+                if (activeLive) {
+                  activeLive.view.waitingApproval = true;
+                  activeLive.view.lastActivityAt = nowMs;
+                }
                 this.store.updateSessionTask(started.id, { status: 'waiting_approval' });
                 this.emitTasksChanged('work_session', session.id);
                 try {
                   return await effectiveOnAskPermission(req, kind, meta);
                 } finally {
                   this.pendingApprovalsByTaskId.delete(started.id);
+                  const liveAfter = this.activeTaskLiveByTaskId.get(started.id);
+                  if (liveAfter) {
+                    liveAfter.view.waitingApproval = false;
+                    liveAfter.view.lastActivityAt = Date.now();
+                  }
                   const cur = this.store.getSessionTaskById(started.id);
                   if (cur && cur.status === 'waiting_approval') {
                     this.store.updateSessionTask(started.id, { status: 'in_progress' });
@@ -4084,7 +4384,7 @@ export class SessionTaskService {
           });
           this.emitTasksChanged('work_session', session.id);
         }
-        emitTaskCancelled('Task execution aborted by caller');
+        emitTaskCancelled('Task execution aborted by caller', { settled: true });
         throw new Error('Task execution aborted by caller');
       }
 
@@ -4110,6 +4410,7 @@ export class SessionTaskService {
           error: reason,
           finishedAt: new Date().toISOString(),
         });
+        this.finalizeTaskLiveView(started.id, 'error', { errorMessage: reason });
         this.emit({
           kind: 'task_failed',
           workSessionId: session.id,
@@ -4288,6 +4589,7 @@ export class SessionTaskService {
       } else if (!this.stickyWorkerTaskHistory.has(sid)) {
         this.stickyWorkerTaskHistory.set(sid, baseHistory);
       }
+      this.finalizeTaskLiveView(started.id, 'done', { warnings: allWarnings });
       this.emit({
         kind: 'task_finished',
         workSessionId: session.id,
@@ -4320,7 +4622,10 @@ export class SessionTaskService {
           });
           this.emitTasksChanged('work_session', session.id);
         }
-        emitTaskCancelled(err instanceof Error ? err.message : 'Task execution aborted by caller');
+        emitTaskCancelled(
+          err instanceof Error ? err.message : 'Task execution aborted by caller',
+          { settled: true },
+        );
         throw err;
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -4346,6 +4651,7 @@ export class SessionTaskService {
           error: message,
           finishedAt: new Date().toISOString(),
         });
+        this.finalizeTaskLiveView(started.id, 'error', { errorMessage: message });
         this.emit({
           kind: 'task_failed',
           workSessionId: session.id,
@@ -4356,6 +4662,8 @@ export class SessionTaskService {
         });
         this.emitTasksChanged('work_session', session.id);
         options.callbacks?.onTaskError?.(failedTask, message);
+      } else {
+        this.finalizeTaskLiveView(started.id, 'error', { errorMessage: message });
       }
 
       const nextStreak = (this.consecutiveFailuresBySession.get(session.id) ?? 0) + 1;
@@ -4384,6 +4692,11 @@ export class SessionTaskService {
       }
       throw err;
     } finally {
+      if (this.activeTaskLiveByTaskId.has(started.id)) {
+        emitTaskCancelled('Task execution aborted by caller', { settled: true });
+      } else {
+        this.finalizeTaskLiveView(started.id, 'cancelled');
+      }
       this.pendingApprovalsByTaskId.delete(started.id);
       options.signal?.removeEventListener('abort', onSignalAbort);
       this.activeWorkerSessionIds.delete(sid);
@@ -5447,12 +5760,17 @@ export class SessionTaskService {
     for (const [workerSessionId, taskId] of this.activeTaskByWorkerSession.entries()) {
       const task = this.store.getSessionTaskById(taskId);
       if (task && task.scopeType === 'work_session' && task.scopeId === workSessionId) {
+        const hasActiveLive = this.activeTaskLiveByTaskId.has(task.id);
+        if (!hasActiveLive) {
+          this.finalizeTaskLiveView(task.id, 'cancelled');
+        }
         this.emit({
           kind: 'task_cancelled',
           workSessionId,
           sessionCode: sessionCode || workSessionId,
           task: task.workerSessionId ? task : { ...task, workerSessionId },
           reason: 'Work session active dispatches cancelled',
+          ...(hasActiveLive ? { settled: false } : { settled: true }),
         });
       }
     }
@@ -6821,11 +7139,34 @@ export class SessionTaskService {
     const session = this.workSessions.getWorkSession(sessionRef);
     const found = this.resolveScopedTask('work_session', session.id, taskRef);
     if (!found) throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
+    if (this.isTaskRunning(found.id) || this.activeTaskLiveByTaskId.has(found.id)) {
+      throw new Error(
+        `Task '${found.key ?? found.id}' is currently running; wait for it to finish or cancel it before sending a direct message.`,
+      );
+    }
+    if (found.workerSessionId && this.activeWorkerSessionIds.has(found.workerSessionId)) {
+      const ownerTaskId = this.activeTaskByWorkerSession.get(found.workerSessionId);
+      const ownerTask = ownerTaskId ? this.store.getSessionTaskById(ownerTaskId) : undefined;
+      const ownerLabel = ownerTask ? (ownerTask.key ?? ownerTask.id) : ownerTaskId ?? 'another task';
+      throw new Error(
+        `Worker session for task '${found.key ?? found.id}' is currently busy running '${ownerLabel}'; wait for it to finish or cancel it first.`,
+      );
+    }
     const task = this.ensureWorkerSession(session, found).task;
+    const workerSid = task.workerSessionId!;
+    if (this.activeWorkerSessionIds.has(workerSid)) {
+      const ownerTaskId = this.activeTaskByWorkerSession.get(workerSid);
+      const ownerTask = ownerTaskId ? this.store.getSessionTaskById(ownerTaskId) : undefined;
+      const ownerLabel = ownerTask ? (ownerTask.key ?? ownerTask.id) : ownerTaskId ?? 'another task';
+      throw new Error(
+        `Worker session '${workerSid}' is currently busy running '${ownerLabel}'; wait for it to finish or cancel it first.`,
+      );
+    }
+    this.activeWorkerSessionIds.add(workerSid);
+    this.activeTaskByWorkerSession.set(workerSid, task.id);
     const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, task);
     const effectiveOnAskPermission =
       this.defaultTaskAskPermissionProvider?.(session, task) ?? options?.onAskPermission;
-    const workerSid = task.workerSessionId!;
     let emittedCancel = false;
     const emitTaskCancelled = (reason?: string): void => {
       if (emittedCancel) return;
@@ -6873,6 +7214,10 @@ export class SessionTaskService {
       throw err;
     } finally {
       options?.signal?.removeEventListener('abort', onSignalAbort);
+      this.activeWorkerSessionIds.delete(workerSid);
+      if (this.activeTaskByWorkerSession.get(workerSid) === task.id) {
+        this.activeTaskByWorkerSession.delete(workerSid);
+      }
     }
   }
 

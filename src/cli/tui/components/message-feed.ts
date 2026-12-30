@@ -757,6 +757,32 @@ export class MessageFeedComponent implements Component {
     return this.items.some((i) => i.kind === 'assistant' && i.liveSource === stream);
   }
 
+  /**
+   * Removes live background assistant items (items carrying `liveSource`) except an optional
+   * `keepStream` reference. Returns true if any item was removed.
+   */
+  detachBackgroundLiveView(keepStream?: WorkSessionLiveStream): boolean {
+    let removed = false;
+    const next: FeedItem[] = [];
+    for (const item of this.items) {
+      if (
+        item.kind === 'assistant' &&
+        item.liveSource &&
+        (!keepStream || item.liveSource !== keepStream)
+      ) {
+        this.mdCache.delete(item.id);
+        this.itemRenderCache.delete(item.id);
+        removed = true;
+        continue;
+      }
+      next.push(item);
+    }
+    if (removed) {
+      this.items = next;
+    }
+    return removed;
+  }
+
   startShellEntry(command: string, injected: boolean): ShellFeedItem {
     const item: ShellFeedItem = {
       kind: 'shell',
