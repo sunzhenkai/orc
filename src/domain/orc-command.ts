@@ -207,6 +207,7 @@ const READONLY_ORC_COMMAND_PREFIXES: readonly string[] = [
   '$role council show',
   '$roles',
   '$provider list',
+  '$usage',
   '$review inspect',
   '$review probe',
   '$kb list',

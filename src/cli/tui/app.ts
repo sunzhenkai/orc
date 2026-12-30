@@ -238,6 +238,10 @@ import {
   wrapOrcPromptForTurn,
 } from '../../domain/orc-command.js';
 import { formatSettingUsage, resolveSettingCommand } from '../../domain/setting-command.js';
+import {
+  formatUsageReport,
+  parseUsageCommandArgs,
+} from '../../domain/usage-command.js';
 import { formatOrcConfigSummary } from '../../plugins/orc-control-plugin.js';
 import { normalizePluginToolName } from '../../plugins/registry.js';
 import type {
@@ -554,6 +558,7 @@ export function classifyBusySubmission(
     case 'inbox':
     case 'do':
     case 'agents':
+    case 'usage':
     case 'logs':
     case 'issue':
     case 'bug':
@@ -2860,6 +2865,7 @@ export class OrcTuiController {
         : {}),
       taskKeys: sessionTasks.map((t) => t.key ?? t.id),
       providerIds: this.app.agents.listProviders().map((p) => p.id),
+      acpAgentIds: Object.keys(this.app.agents.getHarnixSettings().acp.agents),
     };
   }
 
@@ -14616,6 +14622,22 @@ export class OrcTuiController {
               autoCreated: false,
             });
           }
+          return;
+        }
+
+        case 'usage': {
+          const parsed = parseUsageCommandArgs(rest);
+          if (parsed.scope !== 'local') {
+            this.feed.addNotice('info', 'Querying provider & ACP agent usage…');
+            this.refreshUi();
+          }
+          const report = await this.app.usage.queryUsage(parsed);
+          const title =
+            parsed.scope === 'local'
+              ? 'Local Token Usage'
+              : `Usage (${report.cached ? 'cached' : 'live'})`;
+          this.feed.addNotice('info', title, formatUsageReport(report));
+          this.refreshUi();
           return;
         }
 

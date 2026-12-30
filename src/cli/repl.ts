@@ -81,6 +81,10 @@ import {
   parseTaskRunArgs,
 } from '../domain/task-command.js';
 import {
+  formatUsageReport,
+  parseUsageCommandArgs,
+} from '../domain/usage-command.js';
+import {
   formatOutputModeDescription,
   parseOutputMode,
   toggleOutputMode,
@@ -890,6 +894,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         fmt.bold(t('repl.help.secAgent')),
         '  $agent [list|discover|probe [kind]|<preset|kind:id[@model]>]  Switch/inspect harnesses (aliases: $agents, $discover, $probe)',
         '  $model [list|<modelId>]                       Inspect or switch active model',
+        '  $usage [all|agents|providers|local|<id>] [--all] [--used] [--refresh]  Inspect provider/ACP quota & local token stats',
         '  $council <question> | @council <question>     Parallel multi-model consensus synthesis',
         '  $review [uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]',
         '  @explorer / @oracle / @reviewer / @designer / @fixer <q>  Invoke a bound specialist role directly',
@@ -3070,6 +3075,18 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 `${fmt.dim(`Expanded prompt template '${expanded.template.name}'`)}\n`,
               );
               await runChatTurn(expanded.prompt);
+              continue;
+            }
+
+            case 'usage': {
+              const parsed = parseUsageCommandArgs(rest);
+              const report = await withWorking((signal) =>
+                app.usage.queryUsage({
+                  ...parsed,
+                  signal,
+                }),
+              );
+              process.stdout.write(`${formatUsageReport(report)}\n\n`);
               continue;
             }
 

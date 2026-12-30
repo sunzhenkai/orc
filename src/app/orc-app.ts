@@ -8,6 +8,7 @@ import { McpClientManager } from '../adapters/mcp/mcp-client-manager.js';
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
 import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
 import { LEASE_STALE_TTL_MS, SqliteStore } from '../adapters/storage/sqlite-store.js';
+import type { UsageAdapterDeps } from '../adapters/usage/usage-adapters.js';
 import {
   normalizeLanguagePreference,
   resolveEffectiveLocale,
@@ -91,6 +92,7 @@ import { RoleService } from './role-service.js';
 import { SessionHandoffService } from './session-handoff-service.js';
 import { SessionTaskService } from './session-task-service.js';
 import { TaskHealthObserver } from './task-health-observer.js';
+import { UsageService } from './usage-service.js';
 import { UserMessageSummarizer } from './user-message-summarizer.js';
 import { WorkSessionRunner } from './work-session-runner.js';
 import { WorkSessionService } from './work-session-service.js';
@@ -109,6 +111,7 @@ export interface CreateOrcAppOptions {
   readonly githubIssueClient?: GithubIssueClient;
   readonly senvLoader?: SenvProviderLoader;
   readonly catalog?: ModelsDevCatalog;
+  readonly usageAdapterDeps?: UsageAdapterDeps;
   readonly handoffDistillTimeoutMs?: number;
   readonly userMessageSummaryTimeoutMs?: number;
   readonly healthInspectTimeoutMs?: number;
@@ -156,6 +159,7 @@ export class OrcApp {
   readonly postCompletion: PostCompletionService;
   readonly issueLog: IssueLogService;
   readonly diagnostics: DiagnosticsService;
+  readonly usage: UsageService;
 
   constructor(options: CreateOrcAppOptions = {}) {
     this.instanceToken = `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -414,6 +418,21 @@ export class OrcApp {
       bridge: this.bridge,
       ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
     });
+    const mergedUsageAdapterDeps: UsageAdapterDeps | undefined =
+      options.usageAdapterDeps || options.homeDir
+        ? {
+            ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+            ...(options.usageAdapterDeps ?? {}),
+          }
+        : undefined;
+    this.usage = new UsageService(
+      this.store,
+      this.agents,
+      this.roles,
+      this.decisions,
+      this.secrets,
+      mergedUsageAdapterDeps ? { adapterDeps: mergedUsageAdapterDeps } : undefined,
+    );
 
     this.plugins.register(createOrcControlPlugin(this));
     this.plugins.register(createKnowledgePlugin(this));
