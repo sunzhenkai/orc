@@ -18,6 +18,7 @@ import {
   OrcAutocompleteProvider,
 } from '../src/cli/tui/commands.js';
 import { FuzzyPickerModal } from '../src/cli/tui/components/pickers.js';
+import { SettingsOverlayComponent } from '../src/cli/tui/components/settings-overlay.js';
 import { getActiveLocale, setActiveLocale } from '../src/domain/i18n.js';
 import { isReadOnlyOrcSlashCommand, ORC_CONFIG_SECTIONS } from '../src/domain/orc-command.js';
 import {
@@ -724,25 +725,26 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
 
       const term = new MemoryTerminal();
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
-      let capturedModal: FuzzyPickerModal<string> | undefined;
+      let capturedModal: SettingsOverlayComponent | undefined;
       const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
       ctrl.tui.showOverlay = ((comp, opts) => {
-        if (comp instanceof FuzzyPickerModal) {
-          capturedModal = comp as FuzzyPickerModal<string>;
+        if (comp instanceof SettingsOverlayComponent) {
+          capturedModal = comp;
         }
         return origShow(comp, opts);
       }) as typeof ctrl.tui.showOverlay;
 
       ctrl.tui.start();
       try {
-        // $setting opens Settings Hub modal cleanly
+        // $setting opens fixed-size tabbed Settings modal cleanly
         await ctrl.handleSubmit('$setting');
         expect(capturedModal).toBeDefined();
         const modalRendered = stripAnsi(capturedModal!.render(96).join('\n'));
-        expect(modalRendered).toContain('Settings Hub ($setting)');
-        expect(modalRendered).toContain('output');
-        expect(modalRendered).toContain('lang');
-        expect(modalRendered).toContain('role');
+        expect(modalRendered).toContain('Settings');
+        expect(modalRendered).toContain('Preferences');
+        expect(modalRendered).toContain('Language');
+        expect(modalRendered).toContain('Output Mode');
+        expect(modalRendered).toContain('Agents');
         ctrl.tui.hideOverlay();
 
         // $setting output minimal

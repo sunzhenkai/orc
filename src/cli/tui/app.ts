@@ -215,6 +215,7 @@ import {
   type AgentBinding,
   type AgentPreset,
   type BoardTab,
+  type DecisionMode,
   type Domain,
   type LlmHarnessKind,
   type MainReasoningEffort,
@@ -310,6 +311,12 @@ import {
 } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
 import { PlanViewerComponent } from './components/plan-viewer.js';
+import {
+  SettingsOverlayComponent,
+  type SettingsItemId,
+  type SettingsOverlayData,
+  type SettingsTabId,
+} from './components/settings-overlay.js';
 import {
   MIN_SPLIT_WIDTH,
   SplitWorkspaceComponent,
@@ -1103,6 +1110,7 @@ export class OrcTuiController {
     | { readonly overlay: HandoffHistoryOverlayComponent; readonly workSessionId: string }
     | undefined;
   private activeArchiveConfirmDialog: ConfirmDialogComponent | undefined;
+  private activeSettingsOverlay: SettingsOverlayComponent | undefined;
 
   // Dirty-flag snapshot caches: prevents SQLite storms on 80ms spinner ticks & streaming deltas
   private sessionsDirty = true;
@@ -1602,6 +1610,10 @@ export class OrcTuiController {
 
   getBoardOverlay(): BoardOverlayComponent | undefined {
     return this.activeBoardOverlay;
+  }
+
+  getSettingsOverlay(): SettingsOverlayComponent | undefined {
+    return this.activeSettingsOverlay;
   }
 
   isArchiveConfirmOpen(): boolean {
@@ -4454,7 +4466,8 @@ export class OrcTuiController {
             if (
               this.activeInboxOverlay ||
               this.activeHistoryOverlay ||
-              this.activeBoardOverlay
+              this.activeBoardOverlay ||
+              this.activeSettingsOverlay
             ) {
               return undefined;
             }
@@ -5680,6 +5693,8 @@ export class OrcTuiController {
     this.activeInboxOverlay = undefined;
     this.activeHistoryOverlay = undefined;
     this.activeArchiveConfirmDialog = undefined;
+    this.activeSettingsOverlay?.dispose();
+    this.activeSettingsOverlay = undefined;
     if (this.activeOverlay) {
       const closingOverlay = this.activeOverlay;
       closingOverlay.hide();
@@ -10711,7 +10726,7 @@ export class OrcTuiController {
     this.openOverlay(modal, '80%');
   }
 
-  private openPresetPicker(): void {
+  private openPresetPicker(options?: { readonly onReturn?: () => void }): void {
     const presets = this.app.agents.listAgentPresets();
     const activePreset = this.resolveActivePreset();
     const items: PickerItem<string>[] = [
@@ -10755,8 +10770,15 @@ export class OrcTuiController {
           this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
           this.refreshUi();
         }
+        options?.onReturn?.();
       },
-      () => this.closeOverlay(),
+      () => {
+        if (options?.onReturn) {
+          options.onReturn();
+        } else {
+          this.closeOverlay();
+        }
+      },
       () => this.tui.requestRender(),
       presets.length > 0
         ? `${presets.length} preset(s) · Shift+Tab cycles in order`
@@ -11303,7 +11325,7 @@ export class OrcTuiController {
     this.openOverlay(modal, '82%');
   }
 
-  private async openProviderHub(): Promise<void> {
+  private async openProviderHub(options?: { readonly onReturn?: () => void }): Promise<void> {
     const providers = this.app.agents.listProviders();
     const activeId = this.app.agents.getActiveProviderId();
     const catStatus = this.app.agents.getCatalogStatus();
@@ -11364,9 +11386,16 @@ export class OrcTuiController {
         if (picked.value.startsWith('use:')) {
           const targetId = picked.value.slice(4);
           this.activateProviderInUi(targetId);
+          options?.onReturn?.();
         }
       },
-      () => this.closeOverlay(),
+      () => {
+        if (options?.onReturn) {
+          options.onReturn();
+        } else {
+          this.closeOverlay();
+        }
+      },
       () => this.tui.requestRender(),
       activeId ? `Active: ${activeId}` : 'Select or add a provider',
     );
@@ -11601,7 +11630,7 @@ export class OrcTuiController {
     return items;
   }
 
-  private openRoleStudioPicker(): void {
+  private openRoleStudioPicker(options?: { readonly onReturn?: () => void }): void {
     const roles = this.app.roles.listRoles(this.domain);
     const items: PickerItem<RoleId>[] = roles.map((r) => ({
       id: r.id,
@@ -11617,20 +11646,32 @@ export class OrcTuiController {
       items,
       (picked) => {
         this.closeOverlay();
+        const childReturn = options?.onReturn
+          ? { onReturn: () => this.openRoleStudioPicker(options) }
+          : undefined;
         if (picked.value === 'council') {
-          this.openCouncilManagerPicker();
+          this.openCouncilManagerPicker(childReturn);
         } else if (isSingleBindingRoleId(picked.value)) {
-          this.openRoleBindingPicker(picked.value);
+          this.openRoleBindingPicker(picked.value, childReturn);
         }
       },
-      () => this.closeOverlay(),
+      () => {
+        if (options?.onReturn) {
+          options.onReturn();
+        } else {
+          this.closeOverlay();
+        }
+      },
       () => this.tui.requestRender(),
       'Select a role to bind harness+model or manage Council seats',
     );
     this.openOverlay(modal, '88%');
   }
 
-  private openRoleBindingPicker(roleId: SingleBindingRoleId): void {
+  private openRoleBindingPicker(
+    roleId: SingleBindingRoleId,
+    options?: { readonly onReturn?: () => void },
+  ): void {
     const spec = BUILT_IN_ROLE_SPECS[roleId];
     const currentBinding = this.app.roles.getRoleBinding(roleId);
     const items = this.buildCandidateBindingItems({
@@ -11656,15 +11697,22 @@ export class OrcTuiController {
           this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
         }
         this.refreshUi();
+        options?.onReturn?.();
       },
-      () => this.closeOverlay(),
+      () => {
+        if (options?.onReturn) {
+          options.onReturn();
+        } else {
+          this.closeOverlay();
+        }
+      },
       () => this.tui.requestRender(),
       'Pick a saved preset or harness+model combination (or inherit)',
     );
     this.openOverlay(modal, '86%');
   }
 
-  private openCouncilManagerPicker(): void {
+  private openCouncilManagerPicker(options?: { readonly onReturn?: () => void }): void {
     const view = this.app.roles.getRoleView('council', this.domain);
     const council = view.council!;
     type CouncilMenuChoice =
@@ -11718,6 +11766,9 @@ export class OrcTuiController {
           this.app.roles.removeCouncilSeat(picked.value.name, { domain: this.domain });
           this.feed.addNotice('ok', `Removed Council seat '${picked.value.name}'.`);
           this.refreshUi();
+          if (options?.onReturn) {
+            this.openCouncilManagerPicker(options);
+          }
           return;
         }
         if (picked.value.action === 'set_master') {
@@ -11743,8 +11794,17 @@ export class OrcTuiController {
                 this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
               }
               this.refreshUi();
+              if (options?.onReturn) {
+                this.openCouncilManagerPicker(options);
+              }
             },
-            () => this.closeOverlay(),
+            () => {
+              if (options?.onReturn) {
+                this.openCouncilManagerPicker(options);
+              } else {
+                this.closeOverlay();
+              }
+            },
             () => this.tui.requestRender(),
           );
           this.openOverlay(subModal, '86%');
@@ -11757,7 +11817,12 @@ export class OrcTuiController {
           candidates,
           (choice) => {
             this.closeOverlay();
-            if (choice.value.kind !== 'binding') return;
+            if (choice.value.kind !== 'binding') {
+              if (options?.onReturn) {
+                this.openCouncilManagerPicker(options);
+              }
+              return;
+            }
             try {
               const existingNames = new Set(council.seats.map((s) => s.name.toLowerCase()));
               const defaults = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
@@ -11776,13 +11841,28 @@ export class OrcTuiController {
               this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
             }
             this.refreshUi();
+            if (options?.onReturn) {
+              this.openCouncilManagerPicker(options);
+            }
           },
-          () => this.closeOverlay(),
+          () => {
+            if (options?.onReturn) {
+              this.openCouncilManagerPicker(options);
+            } else {
+              this.closeOverlay();
+            }
+          },
           () => this.tui.requestRender(),
         );
         this.openOverlay(subModal, '86%');
       },
-      () => this.closeOverlay(),
+      () => {
+        if (options?.onReturn) {
+          options.onReturn();
+        } else {
+          this.closeOverlay();
+        }
+      },
       () => this.tui.requestRender(),
     );
     this.openOverlay(modal, '88%');
@@ -13880,429 +13960,396 @@ export class OrcTuiController {
     );
   }
 
-  private openSettingsHubPicker(): void {
+  private buildSettingsOverlayData(overview?: {
+    readonly text?: string;
+    readonly loading?: boolean;
+  }): SettingsOverlayData {
     const prefs = this.app.getUiPreferences();
     const localeInfo = this.app.getLocaleInfo(this.options.language);
-    const wtEnabled = this.app.worktrees.isAutoWorktreeEnabled();
+    const cliLangPref =
+      this.options.language !== undefined
+        ? parseLanguagePreference(this.options.language)
+        : undefined;
+    const envLangRaw = process.env['ORC_LANG']?.trim();
+    const envLangPref = envLangRaw ? parseLanguagePreference(envLangRaw) : undefined;
+    const languageOverrideSource: 'cli' | 'env' | undefined =
+      localeInfo.source === 'cli' || cliLangPref !== undefined
+        ? 'cli'
+        : localeInfo.source === 'env' || envLangPref !== undefined
+          ? 'env'
+          : undefined;
+    const wtPrefEnabled = this.app.worktrees.getPreferenceEnabled();
+    const wtEnvOverride = this.app.worktrees.getEnvOverride();
+    const wtDomainOverride = this.domain.policy?.safety?.useWorktree;
+    const roles = this.app.roles.listRoles(this.domain);
+    const roleCustomCount = roles.filter((r) => !r.inherited).length;
     const presetCount = this.app.agents.listAgentPresets().length;
+    const activePreset = this.resolveActivePreset();
     const activeProvider = this.app.agents.getActiveProvider()?.id;
     const providerCount = this.app.agents.listProviders().length;
-    const decisionCfg = this.app.decisions.getEffectiveStatus(this.domain.slug).config;
-    const kbCount = this.app.knowledge.getRegistryConfig().sources.length;
-    const mcpCfg = this.app.getExternalMcpConfig();
-    const hookCount = this.app.lifecycleHooks.listHooks().length;
-    const skillPolicyCount = this.app.listSkillPolicies().length;
     const reviewPrefs = this.app.review.getPreferences();
+    const decisionCfg = this.app.decisions.getEffectiveStatus(this.domain.slug).config;
     const wrapCfg = this.app.postCompletion.getConfig();
+    const wrapHookCount = Object.keys(wrapCfg.hooks ?? {}).length;
+    const kbCfg = this.app.knowledge.getRegistryConfig();
+    const mcpCfg = this.app.getExternalMcpConfig();
+    const hooks = this.app.lifecycleHooks.listHooks();
+    const hookEnabledCount = hooks.filter((h) => h.enabled).length;
+    const skillPolicyCount = this.app.listSkillPolicies().length;
 
-    type SettingsHubAction =
-      | 'output'
-      | 'lang'
-      | 'permission'
-      | 'delivery'
-      | 'context'
-      | 'worktree'
-      | 'role'
-      | 'preset'
-      | 'provider'
-      | 'main'
-      | 'decision'
-      | 'kb'
-      | 'mcp'
-      | 'hook'
-      | 'skill'
-      | 'review'
-      | 'wrap'
-      | 'show';
+    return {
+      domainSlug: this.domain.slug,
+      locale: localeInfo.locale,
+      languagePreference: prefs.language,
+      ...(languageOverrideSource ? { languageOverrideSource } : {}),
+      outputMode: this.outputMode,
+      permissionMode: this.permissionMode,
+      dangerGuard: prefs.dangerGuard,
+      deliveryMode: prefs.deliveryMode,
+      injectWorkspaceContext: this.injectWorkspaceContext,
+      autoWorktree: wtPrefEnabled,
+      ...(wtEnvOverride !== undefined ? { worktreeEnvOverride: wtEnvOverride } : {}),
+      ...(wtDomainOverride !== undefined ? { worktreeDomainOverride: wtDomainOverride } : {}),
+      ...(prefs.mainBinding ? { mainBindingLabel: formatBinding(prefs.mainBinding) } : {}),
+      mainReasoningEffort: prefs.mainReasoningEffort,
+      defaultSessionStyle: prefs.defaultSessionStyle,
+      roleTotalCount: roles.length,
+      roleCustomCount,
+      presetCount,
+      ...(activePreset ? { activePresetId: activePreset.id } : {}),
+      providerCount,
+      ...(activeProvider ? { activeProviderId: activeProvider } : {}),
+      ...(reviewPrefs.defaultEngine ? { reviewDefaultEngine: reviewPrefs.defaultEngine } : {}),
+      reviewSaveByDefault: reviewPrefs.saveByDefault ?? false,
+      decisionEnabled: decisionCfg.enabled,
+      decisionMode: decisionCfg.mode,
+      ...(decisionCfg.binding ? { decisionBindingLabel: formatBinding(decisionCfg.binding) } : {}),
+      wrapShowDoneQuickActions: wrapCfg.showDoneQuickActions,
+      wrapIssueRepo: wrapCfg.issueRepo ?? null,
+      wrapHookCount,
+      kbSourceCount: kbCfg.sources.length,
+      ...(kbCfg.defaultSourceId ? { kbDefaultSourceId: kbCfg.defaultSourceId } : {}),
+      mcpServerCount: mcpCfg.servers.length,
+      mcpProfileCount: mcpCfg.profiles.length,
+      hookTotalCount: hooks.length,
+      hookEnabledCount,
+      skillPolicyCount,
+      ...(overview?.text !== undefined ? { overviewText: overview.text } : {}),
+      ...(overview?.loading !== undefined ? { overviewLoading: overview.loading } : {}),
+    };
+  }
 
-    const items: PickerItem<SettingsHubAction>[] = [
-      {
-        id: 'setting:output',
-        group: 'PREFERENCES',
-        label: 'output',
-        description: `Current: ${this.outputMode} · Toggle standard / minimal`,
-        value: 'output',
-      },
-      {
-        id: 'setting:lang',
-        group: 'PREFERENCES',
-        label: 'lang',
-        description: `Current: ${localeInfo.locale} (${localeInfo.preference})`,
-        value: 'lang',
-      },
-      {
-        id: 'setting:permission',
-        group: 'PREFERENCES',
-        label: 'permission',
-        description: `Current: ${this.permissionMode} · DangerGuard: ${prefs.dangerGuard ? 'on' : 'off'}`,
-        value: 'permission',
-      },
-      {
-        id: 'setting:delivery',
-        group: 'PREFERENCES',
-        label: 'delivery',
-        description: `Current: ${prefs.deliveryMode}`,
-        value: 'delivery',
-      },
-      {
-        id: 'setting:context',
-        group: 'PREFERENCES',
-        label: 'context',
-        description: `Auto-inject: ${this.injectWorkspaceContext ? 'ON' : 'OFF'}`,
-        value: 'context',
-      },
-      {
-        id: 'setting:worktree',
-        group: 'PREFERENCES',
-        label: 'worktree',
-        description: `Default auto-worktree: ${wtEnabled ? 'on' : 'off'}`,
-        value: 'worktree',
-      },
-      {
-        id: 'setting:role',
-        group: 'AGENTS & ROLES',
-        label: 'role',
-        description: 'Configure 8 specialist roles & Council seats',
-        value: 'role',
-      },
-      {
-        id: 'setting:preset',
-        group: 'AGENTS & ROLES',
-        label: 'preset',
-        description: `${presetCount} saved · Shift+Tab cycle`,
-        value: 'preset',
-      },
-      {
-        id: 'setting:provider',
-        group: 'AGENTS & ROLES',
-        label: 'provider',
-        description: `Active: ${activeProvider ?? 'none'} · ${providerCount} configured`,
-        value: 'provider',
-      },
-      {
-        id: 'setting:main',
-        group: 'MAIN & ENGINE',
-        label: 'main',
-        description: `think=${prefs.mainReasoningEffort} · style=${prefs.defaultSessionStyle}`,
-        value: 'main',
-      },
-      {
-        id: 'setting:decision',
-        group: 'MAIN & ENGINE',
-        label: 'decision',
-        description: `${decisionCfg.enabled ? 'on' : 'off'} · mode=${decisionCfg.mode}`,
-        value: 'decision',
-      },
-      {
-        id: 'setting:kb',
-        group: 'WORKFLOWS & KB',
-        label: 'kb',
-        description: `${kbCount} source(s) configured`,
-        value: 'kb',
-      },
-      {
-        id: 'setting:mcp',
-        group: 'WORKFLOWS & KB',
-        label: 'mcp',
-        description: `${mcpCfg.servers.length} server(s) · ${mcpCfg.profiles.length} profile(s)`,
-        value: 'mcp',
-      },
-      {
-        id: 'setting:hook',
-        group: 'WORKFLOWS & KB',
-        label: 'hook',
-        description: `${hookCount} lifecycle hook(s) configured`,
-        value: 'hook',
-      },
-      {
-        id: 'setting:skill',
-        group: 'WORKFLOWS & KB',
-        label: 'skill',
-        description: `${skillPolicyCount} global skill policy(ies)`,
-        value: 'skill',
-      },
-      {
-        id: 'setting:review',
-        group: 'WORKFLOWS & KB',
-        label: 'review',
-        description: `engine=${reviewPrefs.defaultEngine ?? 'auto'} · save=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
-        value: 'review',
-      },
-      {
-        id: 'setting:wrap',
-        group: 'WORKFLOWS & KB',
-        label: 'wrap',
-        description: `quick=${wrapCfg.showDoneQuickActions ? 'on' : 'off'} · repo=${wrapCfg.issueRepo ?? 'off'}`,
-        value: 'wrap',
-      },
-      {
-        id: 'setting:show',
-        group: 'INSPECT',
-        label: 'show',
-        description: 'Print full sanitized configuration snapshot',
-        value: 'show',
-      },
-    ];
+  private openSettingsHubPicker(
+    initialTab: SettingsTabId = 'preferences',
+    initialSelectedIndex?: number,
+  ): void {
+    let overviewText: string | undefined;
+    let overviewLoading = false;
+    let overviewGeneration = 0;
 
-    const modal = new FuzzyPickerModal<SettingsHubAction>(
-      'Settings Hub ($setting)',
-      items,
-      (picked) => {
-        this.closeOverlay();
-        switch (picked.value) {
-          case 'output':
-            void this.handleSlashCommand('$output');
-            return;
+    const refreshModalData = (modal: SettingsOverlayComponent): void => {
+      modal.updateData(
+        this.buildSettingsOverlayData({
+          ...(overviewText !== undefined ? { text: overviewText } : {}),
+          loading: overviewLoading,
+        }),
+      );
+    };
 
-          case 'lang': {
-            const langItems: PickerItem<string>[] = [
-              {
-                id: 'lang:auto',
-                group: 'LANGUAGE',
-                label: 'auto',
-                description: 'Follow system / environment locale',
-                ...(localeInfo.preference === 'auto' ? { badge: 'current' } : {}),
-                value: 'auto',
-              },
-              {
-                id: 'lang:zh-CN',
-                group: 'LANGUAGE',
-                label: 'zh-CN',
-                description: '简体中文',
-                ...(localeInfo.preference === 'zh-CN' ? { badge: 'current' } : {}),
-                value: 'zh-CN',
-              },
-              {
-                id: 'lang:en-US',
-                group: 'LANGUAGE',
-                label: 'en-US',
-                description: 'English (US)',
-                ...(localeInfo.preference === 'en-US' ? { badge: 'current' } : {}),
-                value: 'en-US',
-              },
-            ];
-            const subModal = new FuzzyPickerModal<string>(
-              'Language ($setting lang)',
-              langItems,
-              (choice) => {
-                this.closeOverlay();
-                void this.handleSlashCommand(`$lang ${choice.value}`);
-              },
-              () => this.closeOverlay(),
-              () => this.tui.requestRender(),
-              `Current: ${localeInfo.locale} (${localeInfo.preference})`,
-            );
-            this.openOverlay(subModal, '68%');
+    const loadOverviewSnapshot = (modal: SettingsOverlayComponent): void => {
+      const gen = ++overviewGeneration;
+      overviewLoading = true;
+      refreshModalData(modal);
+      void formatOrcConfigSummary(this.app, this.currentCwd(), 'all')
+        .then((summary) => {
+          if (this.closed || gen !== overviewGeneration || this.activeSettingsOverlay !== modal) {
             return;
           }
-
-          case 'permission': {
-            const permItems: PickerItem<string>[] = [
-              {
-                id: 'perm:readonly',
-                group: 'MODE',
-                label: 'readonly',
-                description: 'Read-only workspace tools',
-                ...(this.permissionMode === 'readonly' ? { badge: 'current' } : {}),
-                value: 'readonly',
-              },
-              {
-                id: 'perm:ask',
-                group: 'MODE',
-                label: 'ask',
-                description: 'Prompt before mutating actions',
-                ...(this.permissionMode === 'ask' ? { badge: 'current' } : {}),
-                value: 'ask',
-              },
-              {
-                id: 'perm:auto',
-                group: 'MODE',
-                label: 'auto',
-                description: 'Auto-approve standard tool calls',
-                ...(this.permissionMode === 'auto' ? { badge: 'current' } : {}),
-                value: 'auto',
-              },
-              {
-                id: 'perm:guard-on',
-                group: 'DANGER GUARD',
-                label: 'guard on',
-                description: 'Require confirmation for high-risk commands',
-                ...(prefs.dangerGuard ? { badge: 'current' } : {}),
-                value: 'guard on',
-              },
-              {
-                id: 'perm:guard-off',
-                group: 'DANGER GUARD',
-                label: 'guard off',
-                description: 'Disable extra high-risk command guard',
-                ...(!prefs.dangerGuard ? { badge: 'current' } : {}),
-                value: 'guard off',
-              },
-            ];
-            const subModal = new FuzzyPickerModal<string>(
-              'Permission & DangerGuard ($setting permission)',
-              permItems,
-              (choice) => {
-                this.closeOverlay();
-                void this.handleSlashCommand(`$permission ${choice.value}`);
-              },
-              () => this.closeOverlay(),
-              () => this.tui.requestRender(),
-              `Current: ${this.permissionMode} · DangerGuard: ${prefs.dangerGuard ? 'on' : 'off'}`,
-            );
-            this.openOverlay(subModal, '72%');
+          overviewText = summary;
+          overviewLoading = false;
+          refreshModalData(modal);
+        })
+        .catch(() => {
+          if (this.closed || gen !== overviewGeneration || this.activeSettingsOverlay !== modal) {
             return;
           }
+          overviewLoading = false;
+          refreshModalData(modal);
+        });
+    };
 
-          case 'delivery': {
-            const deliveryItems: PickerItem<string>[] = [
-              {
-                id: 'delivery:auto_local_confirm_remote',
-                group: 'DELIVERY MODE',
-                label: 'auto_local_confirm_remote',
-                description: t('cmd.arg.deliveryAutoLocal'),
-                ...(prefs.deliveryMode === 'auto_local_confirm_remote' ? { badge: 'current' } : {}),
-                value: 'auto_local_confirm_remote',
-              },
-              {
-                id: 'delivery:confirm_all',
-                group: 'DELIVERY MODE',
-                label: 'confirm_all',
-                description: t('cmd.arg.deliveryConfirmAll'),
-                ...(prefs.deliveryMode === 'confirm_all' ? { badge: 'current' } : {}),
-                value: 'confirm_all',
-              },
-            ];
-            const subModal = new FuzzyPickerModal<string>(
-              'Delivery Mode ($setting delivery)',
-              deliveryItems,
-              (choice) => {
-                this.closeOverlay();
-                void this.handleSlashCommand(`$delivery ${choice.value}`);
-              },
-              () => this.closeOverlay(),
-              () => this.tui.requestRender(),
-              `Current: ${prefs.deliveryMode}`,
-            );
-            this.openOverlay(subModal, '74%');
-            return;
+    const formatOnOff = (enabled: boolean): string =>
+      enabled ? t('tui.settings.on') : t('tui.settings.off');
+
+    const handleActivateItem = (modal: SettingsOverlayComponent, itemId: SettingsItemId): void => {
+      const invalidateOverview = (): void => {
+        overviewText = undefined;
+      };
+
+      switch (itemId) {
+        case 'lang': {
+          const langOrder: readonly LanguagePreference[] = ['auto', 'zh-CN', 'en-US'];
+          const curPref = this.app.getUiPreferences().language;
+          const nextPref = langOrder[(langOrder.indexOf(curPref) + 1) % langOrder.length]!;
+          this.app.updateUiPreferences({ language: nextPref });
+          this.app.syncActiveLocale(this.options.language);
+          this.launchDeck.invalidate();
+          this.missionStrip.invalidate();
+          this.taskSidebar.invalidate();
+          this.statusLine.invalidate();
+          this.composer.invalidate();
+          this.feed.invalidate();
+          modal.invalidate();
+          invalidateOverview();
+          refreshModalData(modal);
+          const nextLangDisplay = nextPref === 'auto' ? t('tui.settings.auto') : nextPref;
+          modal.showSavedFeedback(`${t('tui.settings.item.lang.label')} → ${nextLangDisplay}`);
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        case 'output': {
+          this.outputMode = toggleOutputMode(this.outputMode);
+          this.app.updateUiPreferences({ outputMode: this.outputMode });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(`${t('tui.settings.item.output.label')} → ${this.outputMode}`);
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        case 'permission': {
+          const nextMode =
+            PERM_CYCLE[(PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length]!;
+          this.setPermissionMode(nextMode);
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(`${t('tui.settings.item.permission.label')} → ${nextMode}`);
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        case 'dangerGuard': {
+          const nextGuard = !this.app.getUiPreferences().dangerGuard;
+          this.app.updateUiPreferences({ dangerGuard: nextGuard });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.dangerGuard.label')} → ${formatOnOff(nextGuard)}`,
+          );
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        case 'delivery': {
+          const curDelivery = this.app.getUiPreferences().deliveryMode;
+          const nextDelivery =
+            curDelivery === 'auto_local_confirm_remote'
+              ? 'confirm_all'
+              : 'auto_local_confirm_remote';
+          this.app.updateUiPreferences({ deliveryMode: nextDelivery });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(`${t('tui.settings.item.delivery.label')} → ${nextDelivery}`);
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        case 'context': {
+          this.injectWorkspaceContext = !this.injectWorkspaceContext;
+          this.app.updateUiPreferences({ injectWorkspaceContext: this.injectWorkspaceContext });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.context.label')} → ${formatOnOff(this.injectWorkspaceContext)}`,
+          );
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        case 'worktree': {
+          const nextWt = !this.app.worktrees.getPreferenceEnabled();
+          this.app.worktrees.setPreferenceEnabled(nextWt);
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.worktree.label')} → ${formatOnOff(nextWt)}`,
+          );
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        case 'main_think': {
+          const effortCycle: readonly MainReasoningEffort[] = [...EFFORT_CYCLE, 'inherit'];
+          const curEffort = this.app.getUiPreferences().mainReasoningEffort;
+          const nextEffort =
+            effortCycle[(effortCycle.indexOf(curEffort) + 1) % effortCycle.length]!;
+          this.mainReasoningEffort = nextEffort;
+          this.app.updateUiPreferences({ mainReasoningEffort: nextEffort });
+          invalidateOverview();
+          refreshModalData(modal);
+          const nextEffortDisplay =
+            nextEffort === 'inherit' ? t('tui.settings.inherit') : nextEffort;
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.mainThink.label')} → ${nextEffortDisplay}`,
+          );
+          this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+          return;
+        }
+        case 'main_style': {
+          const curStyle = this.app.getUiPreferences().defaultSessionStyle;
+          const nextStyle: SessionStyle = curStyle === 'sage' ? 'orchestrator' : 'sage';
+          this.setDefaultSessionStyle(nextStyle);
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(`${t('tui.settings.item.mainStyle.label')} → ${nextStyle}`);
+          return;
+        }
+        case 'main_binding': {
+          this.closeOverlay();
+          void this.handleSlashCommand('$main show');
+          this.composer.editor.setText('$setting main agent ');
+          this.tui.requestRender();
+          return;
+        }
+        case 'role': {
+          const returnIdx = modal.getSelectedIndex('agents');
+          this.openRoleStudioPicker({
+            onReturn: () => this.openSettingsHubPicker('agents', returnIdx),
+          });
+          return;
+        }
+        case 'preset': {
+          const returnIdx = modal.getSelectedIndex('agents');
+          this.openPresetPicker({
+            onReturn: () => this.openSettingsHubPicker('agents', returnIdx),
+          });
+          return;
+        }
+        case 'provider': {
+          const returnIdx = modal.getSelectedIndex('agents');
+          void this.openProviderHub({
+            onReturn: () => this.openSettingsHubPicker('agents', returnIdx),
+          });
+          return;
+        }
+        case 'review_engine': {
+          const curEngine = this.app.review.getPreferences().defaultEngine;
+          const nextEngine =
+            curEngine === undefined ? 'builtin' : curEngine === 'builtin' ? 'acp' : null;
+          this.app.review.updatePreferences({ defaultEngine: nextEngine });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.reviewEngine.label')} → ${nextEngine ?? t('tui.settings.auto')}`,
+          );
+          return;
+        }
+        case 'review_save': {
+          const nextSave = !(this.app.review.getPreferences().saveByDefault ?? false);
+          this.app.review.updatePreferences({ saveByDefault: nextSave });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.reviewSave.label')} → ${formatOnOff(nextSave)}`,
+          );
+          return;
+        }
+        case 'decision_enabled': {
+          const curEnabled = this.app.decisions.getEffectiveStatus(this.domain.slug).config.enabled;
+          this.app.decisions.updateConfig({ enabled: !curEnabled });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.decisionEnabled.label')} → ${formatOnOff(!curEnabled)}`,
+          );
+          return;
+        }
+        case 'decision_mode': {
+          const decisionCfg = this.app.decisions.getConfig();
+          const modes: readonly DecisionMode[] = decisionCfg.binding
+            ? ['auto', 'inherit', 'dedicated']
+            : ['auto', 'inherit'];
+          const curIdx = modes.indexOf(decisionCfg.mode);
+          const nextMode = modes[(curIdx + 1) % modes.length]!;
+          this.app.decisions.updateConfig({ mode: nextMode });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(`${t('tui.settings.item.decisionMode.label')} → ${nextMode}`);
+          return;
+        }
+        case 'wrap_quick': {
+          const curQuick = this.app.postCompletion.getConfig().showDoneQuickActions;
+          this.app.postCompletion.updateConfig({ showDoneQuickActions: !curQuick });
+          invalidateOverview();
+          refreshModalData(modal);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.wrapQuick.label')} → ${formatOnOff(!curQuick)}`,
+          );
+          return;
+        }
+        case 'wrap_repo': {
+          this.closeOverlay();
+          void this.handleSlashCommand('$wrap config');
+          this.composer.editor.setText('$setting wrap ');
+          this.tui.requestRender();
+          return;
+        }
+        case 'kb': {
+          this.closeOverlay();
+          void this.handleSlashCommand('$kb list');
+          this.composer.editor.setText('$setting kb ');
+          this.tui.requestRender();
+          return;
+        }
+        case 'mcp': {
+          this.closeOverlay();
+          void this.handleSlashCommand('$mcp list');
+          this.composer.editor.setText('$setting mcp ');
+          this.tui.requestRender();
+          return;
+        }
+        case 'hook': {
+          this.closeOverlay();
+          void this.handleSlashCommand('$hook list');
+          this.composer.editor.setText('$setting hook ');
+          this.tui.requestRender();
+          return;
+        }
+        case 'skill': {
+          this.closeOverlay();
+          void this.handleSlashCommand('$skill policy list');
+          this.composer.editor.setText('$setting skill ');
+          this.tui.requestRender();
+          return;
+        }
+      }
+    };
+
+    const modal = new SettingsOverlayComponent(
+      this.buildSettingsOverlayData({ loading: initialTab === 'overview' }),
+      (action) => {
+        if (action.type === 'close') {
+          this.closeOverlay();
+          return;
+        }
+        if (action.type === 'tab_changed') {
+          if (action.tab === 'overview' && overviewText === undefined && !overviewLoading) {
+            loadOverviewSnapshot(modal);
           }
-
-          case 'context': {
-            const ctxItems: PickerItem<string>[] = [
-              {
-                id: 'ctx:list',
-                group: 'WORKSPACE CONTEXT',
-                label: 'list',
-                description: 'Inspect discovered context files & skills',
-                value: 'list',
-              },
-              {
-                id: 'ctx:on',
-                group: 'WORKSPACE CONTEXT',
-                label: 'on',
-                description: 'Enable workspace context auto-injection',
-                ...(this.injectWorkspaceContext ? { badge: 'current' } : {}),
-                value: 'on',
-              },
-              {
-                id: 'ctx:off',
-                group: 'WORKSPACE CONTEXT',
-                label: 'off',
-                description: 'Disable workspace context auto-injection',
-                ...(!this.injectWorkspaceContext ? { badge: 'current' } : {}),
-                value: 'off',
-              },
-            ];
-            const subModal = new FuzzyPickerModal<string>(
-              'Workspace Context ($setting context)',
-              ctxItems,
-              (choice) => {
-                this.closeOverlay();
-                void this.handleSlashCommand(`$context ${choice.value}`);
-              },
-              () => this.closeOverlay(),
-              () => this.tui.requestRender(),
-              `Auto-inject: ${this.injectWorkspaceContext ? 'ON' : 'OFF'}`,
-            );
-            this.openOverlay(subModal, '68%');
-            return;
-          }
-
-          case 'worktree':
-            void this.handleSlashCommand(wtEnabled ? '$worktree off' : '$worktree on');
-            return;
-
-          case 'role':
-            this.openRoleStudioPicker();
-            return;
-
-          case 'preset':
-            this.openPresetPicker();
-            return;
-
-          case 'provider':
-            void this.openProviderHub();
-            return;
-
-          case 'main':
-            void this.handleSlashCommand('$main show');
-            this.composer.editor.setText('$setting main ');
-            this.tui.requestRender();
-            return;
-
-          case 'decision':
-            void this.handleSlashCommand('$decision show');
-            this.composer.editor.setText('$setting decision ');
-            this.tui.requestRender();
-            return;
-
-          case 'kb':
-            void this.handleSlashCommand('$kb list');
-            this.composer.editor.setText('$setting kb ');
-            this.tui.requestRender();
-            return;
-
-          case 'mcp':
-            void this.handleSlashCommand('$mcp list');
-            this.composer.editor.setText('$setting mcp ');
-            this.tui.requestRender();
-            return;
-
-          case 'hook':
-            void this.handleSlashCommand('$hook list');
-            this.composer.editor.setText('$setting hook ');
-            this.tui.requestRender();
-            return;
-
-          case 'skill':
-            void this.handleSlashCommand('$skill policy list');
-            this.composer.editor.setText('$setting skill ');
-            this.tui.requestRender();
-            return;
-
-          case 'review':
-            void this.handleSlashCommand('$review prefs show');
-            this.composer.editor.setText('$setting review ');
-            this.tui.requestRender();
-            return;
-
-          case 'wrap':
-            void this.handleSlashCommand('$wrap config');
-            this.composer.editor.setText('$setting wrap ');
-            this.tui.requestRender();
-            return;
-
-          case 'show':
-            void this.handleSettingSlashCommand('show');
-            return;
+          return;
+        }
+        if (action.type === 'refresh_overview') {
+          loadOverviewSnapshot(modal);
+          return;
+        }
+        if (action.type === 'activate_item') {
+          handleActivateItem(modal, action.itemId);
         }
       },
-      () => this.closeOverlay(),
       () => this.tui.requestRender(),
-      'Enter select · / filter · Esc close · $setting <subcmd>',
+      initialTab,
+      initialSelectedIndex,
     );
-    this.openOverlay(modal, '84%');
+
+    this.openOverlay(modal, '86%', { maxHeightPct: 82, minWidth: 56 });
+    this.activeSettingsOverlay = modal;
+    if (initialTab === 'overview') {
+      loadOverviewSnapshot(modal);
+    }
   }
 
   private async handleReviewSlashCommand(rest: string): Promise<void> {
@@ -17950,6 +17997,8 @@ export class OrcTuiController {
     this.herdrReleasePromise = this.herdr.release();
     this.clearAutoSummaryTimer();
     this.clearCopyNoticeTimer();
+    this.activeSettingsOverlay?.dispose();
+    this.activeSettingsOverlay = undefined;
     if (this.streamRedrawTimer) {
       clearTimeout(this.streamRedrawTimer);
       this.streamRedrawTimer = undefined;
