@@ -146,7 +146,7 @@ describe('S362 — TUI CPU throttling & MessageFeed render cache preservation', 
     expect(mdRenderSpy.mock.calls.length).toBeGreaterThan(beforeResize);
   });
 
-  it('keeps historical mdCache untouched during OrcTuiController live spinner ticks and throttles background-only spinner to 250ms', async () => {
+  it('keeps historical mdCache untouched during OrcTuiController live spinner ticks and uses unified 80ms spinner for foreground and background', async () => {
     const cwd = makeTempDir('orc-s362-cwd-');
     const orcHome = makeTempDir('orc-s362-home-');
     const hold = new Deferred<ExecuteAgentResponse>();
@@ -182,6 +182,13 @@ describe('S362 — TUI CPU throttling & MessageFeed render cache preservation', 
     });
     openControllers.push(controller);
 
+    const internals = controller as unknown as {
+      spinnerIntervalMs: number;
+      setBusy: (busy: boolean, label?: string) => void;
+      syncSpinnerTimer: () => void;
+      renderLiveTick: () => void;
+    };
+
     // Seed completed messages into the feed and prime render cache
     const done1 = controller.feed.startAssistantMessage('native:openai@gpt-4o');
     done1.text = '## Completed History\n\nStable markdown paragraph.';
@@ -208,10 +215,10 @@ describe('S362 — TUI CPU throttling & MessageFeed render cache preservation', 
 
     // Trigger syncSpinnerTimer and several live ticks
     controller.refreshUi();
-    expect((controller as unknown as { spinnerIntervalMs: number }).spinnerIntervalMs).toBe(250);
+    expect(internals.spinnerIntervalMs).toBe(80);
 
     for (let i = 0; i < 20; i += 1) {
-      (controller as unknown as { renderLiveTick: () => void }).renderLiveTick();
+      internals.renderLiveTick();
       controller.feed.render(100);
     }
 
@@ -220,5 +227,34 @@ describe('S362 — TUI CPU throttling & MessageFeed render cache preservation', 
 
     hold.resolve(makeOk('bg done'));
     await app.workSessionRunner.waitForSessions([ws.code]);
+    controller.refreshUi();
+    expect(internals.spinnerIntervalMs).toBe(0);
+
+    // Re-prime feed at width 100 after await flushed TUI's scheduled render at terminal width
+    controller.feed.render(100);
+    mdRenderSpy.mockClear();
+
+    // Foreground busy (without streaming item) also uses 80ms and preserves historical mdCache
+    internals.setBusy(true, 'Foreground busy');
+    expect(internals.spinnerIntervalMs).toBe(80);
+    internals.renderLiveTick();
+    controller.feed.render(100);
+    expect(mdInvalidateSpy).toHaveBeenCalledTimes(0);
+    expect(mdRenderSpy).toHaveBeenCalledTimes(0);
+
+    // Foreground streaming also uses 80ms and only renders the active streaming item
+    const live = controller.feed.startAssistantMessage('native:openai@gpt-4o');
+    live.text = 'Foreground streaming chunk';
+    internals.syncSpinnerTimer();
+    expect(internals.spinnerIntervalMs).toBe(80);
+    internals.renderLiveTick();
+    controller.feed.render(100);
+    expect(mdInvalidateSpy).toHaveBeenCalledTimes(0);
+    expect(mdRenderSpy).toHaveBeenCalledTimes(1);
+
+    // Stopping foreground activity resets spinnerIntervalMs back to 0
+    live.status = 'done';
+    internals.setBusy(false);
+    expect(internals.spinnerIntervalMs).toBe(0);
   });
 });

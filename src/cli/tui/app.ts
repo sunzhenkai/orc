@@ -440,6 +440,7 @@ export interface TuiOptions {
 const EFFORT_CYCLE: readonly ReasoningEffort[] = REASONING_EFFORTS;
 const PERM_CYCLE: readonly PermissionMode[] = ['readonly', 'ask', 'auto'];
 const STREAM_REDRAW_THROTTLE_MS = 50;
+export const SPINNER_TICK_INTERVAL_MS = 80;
 
 export type BusyOutcome = 'completed' | 'cancelled' | 'error';
 
@@ -1063,7 +1064,7 @@ export class OrcTuiController {
     | undefined;
   private activeArchiveConfirmDialog: ConfirmDialogComponent | undefined;
 
-  // Dirty-flag snapshot caches: prevents SQLite storms on 120ms spinner ticks & streaming deltas
+  // Dirty-flag snapshot caches: prevents SQLite storms on 80ms spinner ticks & streaming deltas
   private sessionsDirty = true;
   private inboxDirty = true;
   private completionsDirty = true;
@@ -4485,8 +4486,7 @@ export class OrcTuiController {
         this.app.delegations.getRunningDelegationCount() > 0 ||
         this.app.review.getActiveReviewCount() > 0);
     if (shouldTick) {
-      const targetIntervalMs =
-        this.busy || this.feed.hasActiveStreamingItem() ? 120 : 250;
+      const targetIntervalMs = SPINNER_TICK_INTERVAL_MS;
       if (!this.spinnerTimer || this.spinnerIntervalMs !== targetIntervalMs) {
         if (this.spinnerTimer) {
           clearInterval(this.spinnerTimer);
