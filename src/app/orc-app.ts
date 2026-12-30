@@ -20,14 +20,24 @@ import {
   canTransitionWorkSession,
   clampMainOffloadElapsedMs,
   clampMainOffloadSteps,
+  CREDENTIAL_HELPERS_SETTING_KEY,
+  DEFAULT_CREDENTIAL_HELPER_TIMEOUT_MS,
   DEFAULT_UI_PREFERENCES,
   isMainReasoningEffort,
+  isReservedCredentialScheme,
+  normalizeCredentialHelpersConfig,
   normalizeDeliveryMode,
   normalizeSafeReadonlyScripts,
   normalizeSessionStyle,
+  parseSecretRefScheme,
   SessionApprovalStore,
   TurnDangerGrantStore,
+  validateCredentialHelperInput,
   type AgentBinding,
+  type CredentialHelperConfig,
+  type CredentialHelperInput,
+  type CredentialHelpersConfig,
+  type CredentialHelperTestResult,
   type UiPreferences,
 } from '../domain/types.js';
 import { createKnowledgePlugin } from '../plugins/knowledge-plugin.js';
@@ -135,6 +145,9 @@ export class OrcApp {
       options.secrets ??
       new FileSecretStore(options.orcHome, {
         senvResolver: (ref) => senvLoader.resolveCredentialSync(ref),
+        senvAsyncResolver: (ref, opts) =>
+          senvLoader.resolveCredentialAsync(ref, DEFAULT_CREDENTIAL_HELPER_TIMEOUT_MS, opts?.signal),
+        getCredentialHelpers: () => this.listCredentialHelpers(),
       });
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
     this.permissionApprovals = new SessionApprovalStore();
@@ -551,6 +564,105 @@ export class OrcApp {
       this.syncActiveLocale();
     }
     return next;
+  }
+
+  listCredentialHelpers(): readonly CredentialHelperConfig[] {
+    const raw = this.store.getSetting<unknown>(CREDENTIAL_HELPERS_SETTING_KEY);
+    return normalizeCredentialHelpersConfig(raw).helpers;
+  }
+
+  upsertCredentialHelper(input: CredentialHelperInput): CredentialHelperConfig {
+    const validated = validateCredentialHelperInput(input);
+    const current = this.listCredentialHelpers();
+    const next = [
+      ...current.filter((h) => h.scheme !== validated.scheme),
+      validated,
+    ].sort((a, b) => a.scheme.localeCompare(b.scheme));
+    const config: CredentialHelpersConfig = { helpers: next };
+    this.store.setSetting(CREDENTIAL_HELPERS_SETTING_KEY, config);
+    this.secrets.clearSecretCache?.();
+    return validated;
+  }
+
+  removeCredentialHelper(schemeRaw: string): boolean {
+    const scheme = schemeRaw.trim().toLowerCase();
+    if (!scheme) return false;
+    const current = this.listCredentialHelpers();
+    const next = current.filter((h) => h.scheme !== scheme);
+    if (next.length === current.length) {
+      return false;
+    }
+    const config: CredentialHelpersConfig = { helpers: next };
+    this.store.setSetting(CREDENTIAL_HELPERS_SETTING_KEY, config);
+    this.secrets.clearSecretCache?.();
+    return true;
+  }
+
+  async testCredentialHelper(secretRef: string): Promise<CredentialHelperTestResult> {
+    const startedAt = Date.now();
+    const trimmedRef = secretRef.trim();
+    const scheme = parseSecretRefScheme(trimmedRef) ?? '';
+
+    if (!scheme) {
+      return {
+        ok: false,
+        scheme: '',
+        secretRef: trimmedRef,
+        latencyMs: Date.now() - startedAt,
+        error: "Invalid secret reference: expected '<scheme>:<payload>'.",
+      };
+    }
+
+    if (isReservedCredentialScheme(scheme)) {
+      return {
+        ok: false,
+        scheme,
+        secretRef: trimmedRef,
+        latencyMs: Date.now() - startedAt,
+        error: `Scheme '${scheme}' is reserved for local secrets and cannot be resolved via an external credential helper.`,
+      };
+    }
+
+    const helpers = this.listCredentialHelpers();
+    const isConfigured = scheme === 'senv' || helpers.some((h) => h.scheme === scheme);
+    if (!isConfigured) {
+      return {
+        ok: false,
+        scheme,
+        secretRef: trimmedRef,
+        latencyMs: Date.now() - startedAt,
+        error: `No credential helper registered for scheme '${scheme}'. Register one with 'orc secret helper add ${scheme} --command <bin> -- ...'.`,
+      };
+    }
+
+    try {
+      const value = await this.secrets.resolveSecretAsync(trimmedRef, { bypassCache: true });
+      const latencyMs = Date.now() - startedAt;
+      if (!value) {
+        return {
+          ok: false,
+          scheme,
+          secretRef: trimmedRef,
+          latencyMs,
+          error: `Credential helper '${scheme}' returned an empty secret.`,
+        };
+      }
+      return {
+        ok: true,
+        scheme,
+        secretRef: trimmedRef,
+        length: value.length,
+        latencyMs,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        scheme,
+        secretRef: trimmedRef,
+        latencyMs: Date.now() - startedAt,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   private closed = false;

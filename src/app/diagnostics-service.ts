@@ -7,6 +7,8 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import type { WorkspaceSnapshot } from '../adapters/workspace/workspace-inspector.js';
 import {
   formatBinding,
+  isExternalSecretRef,
+  parseSecretRefScheme,
   type AgentBinding,
   type DecisionLogRecord,
   type DecisionStatsSummary,
@@ -287,22 +289,56 @@ export class DiagnosticsService {
       if (hasKey) {
         readyProviderCount += 1;
       } else {
-        const isSenv = Boolean(provider.secretRef?.startsWith('senv:'));
-        items.push({
-          severity: 'warn',
-          category: 'provider',
-          title: `Provider '${provider.id}' is missing API credentials`,
-          detail: isSenv
-            ? (resolveError ?? `Unable to resolve ${provider.secretRef} from senv.`)
-            : provider.apiKeyEnv
-              ? `Environment variable ${provider.apiKeyEnv} is not set.`
-              : 'No apiKeyEnv or local secret configured.',
-          fixHint: isSenv
-            ? 'Unlock your senv session or run $senv sync to refresh.'
-            : provider.apiKeyEnv
-              ? `Export ${provider.apiKeyEnv} or run \`orc provider add ${provider.id} ...\`.`
-              : `Run \`orc provider add ${provider.id} --api-key-env ...\`.`,
-        });
+        const secretRef = provider.secretRef?.trim();
+        const isSenv = Boolean(secretRef?.startsWith('senv:'));
+        const isRegisteredExternal = Boolean(
+          secretRef && this.secrets.isExternalSecretRef?.(secretRef),
+        );
+        const isUnregisteredExternal = Boolean(
+          secretRef && !isRegisteredExternal && isExternalSecretRef(secretRef),
+        );
+        if (isRegisteredExternal && !isSenv && !resolveError) {
+          items.push({
+            severity: 'info',
+            category: 'provider',
+            title: `Provider '${provider.id}' uses async credential helper (${secretRef})`,
+            detail: `External credential '${secretRef}' is resolved asynchronously on demand and not yet cached in this process.`,
+            fixHint: `Run \`orc secret helper test ${secretRef}\` to verify resolution.`,
+          });
+        } else if (isRegisteredExternal && !isSenv && resolveError) {
+          items.push({
+            severity: 'warn',
+            category: 'provider',
+            title: `Provider '${provider.id}' credential helper error`,
+            detail: resolveError,
+            fixHint: `Run \`orc secret helper test ${secretRef}\` or update the helper via \`orc secret helper add\`.`,
+          });
+        } else if (isUnregisteredExternal && secretRef) {
+          const scheme = parseSecretRefScheme(secretRef) ?? 'custom';
+          items.push({
+            severity: 'warn',
+            category: 'provider',
+            title: `Provider '${provider.id}' is missing API credentials`,
+            detail: `No credential helper registered for external reference '${secretRef}'.`,
+            fixHint: `Register a helper via \`orc secret helper add ${scheme} --command <bin> -- ...\`.`,
+          });
+        } else {
+          items.push({
+            severity: 'warn',
+            category: 'provider',
+            title: `Provider '${provider.id}' is missing API credentials`,
+            detail: isSenv
+              ? (resolveError ?? `Unable to resolve ${secretRef} from senv.`)
+              : provider.apiKeyEnv
+                ? `Environment variable ${provider.apiKeyEnv} is not set.`
+                : 'No apiKeyEnv or local secret configured.',
+            fixHint: isSenv
+              ? 'Unlock your senv session or run $senv sync to refresh.'
+              : provider.apiKeyEnv
+                ? `Export ${provider.apiKeyEnv} or run \`orc provider add ${provider.id} ...\`.`
+                : `Run \`orc provider add ${provider.id} --api-key-env ...\`.`,
+          });
+        }
       }
     }
 

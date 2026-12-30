@@ -380,7 +380,7 @@ export class KnowledgeService {
     return {
       cwd,
       resolveSecret: (source) =>
-        this.secrets.resolveProviderApiKey({
+        this.secrets.resolveProviderApiKeyAsync({
           ...(source.apiKeyEnv ? { apiKeyEnv: source.apiKeyEnv } : {}),
           ...(source.secretRef ? { secretRef: source.secretRef } : {}),
         }),
