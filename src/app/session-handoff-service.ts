@@ -216,6 +216,12 @@ const MAX_CONTEXTUAL_REPLY_ACTIONS = 5;
 const MAX_RAW_LLM_QUICK_ACTIONS = 8;
 const CHOICE_CONTEXT_CUE_RE =
   /(?:是否|请确认|请选择|请决定|选哪个|选项|方案|建议|回复|确认一下|需要确认|待确认|拍板|请告知|请指定|可选|怎么处理|如何处理|怎么处置|如何处置|choose|select|option|prefer|recommend|which\s+one|[?？])/iu;
+const PLAIN_NUMBERED_CHOICE_CUE_RE =
+  /(?:请选择|二选一|三选一|选哪个|选哪项|选哪种|请确认选择|请拍板选择|请回复|回复编号|选项|可选|可选项|待选项|choose\s+(?:an?\s+)?option|select\s+(?:an?\s+)?option|which\s+option|which\s+one|\bchoices?\b|\boptions?\b)/iu;
+const INLINE_CHOICE_CONNECTOR_ONLY_RE =
+  /^(?:至|到|~|-|—|–|和|与|或|或者|还是|or|and)$/iu;
+const PURE_URL_RE = /^https?:\/\/\S+$/iu;
+const MARKDOWN_REF_LINK_DEF_RE = /^\[\d\]:\s*<?https?:\/\/\S+/iu;
 const RECOMMENDED_MARKER_RE =
   /(?:^\s*[\[(（]?\s*(?:recommended|推荐)\s*[\])）]?\s*[:：-]?\s*|\s*[\[(（]\s*(?:recommended|推荐)\s*[\])）]\s*$)/iu;
 const COMPLETED_STEP_PREFIX_RE = /^(?:✓|✔|✅|\[x\]|已完成|done\b)/iu;
@@ -612,6 +618,22 @@ function trimQuickActionLabel(raw: string, maxLen = QUICK_ACTION_LABEL_MAX_LEN):
   return clipQuickActionLabelText(clean, maxLen);
 }
 
+function normalizeWrappedExplicitMarkers(text: string): string {
+  return text
+    .replace(
+      /`(\s*(?:\[\d\]|[①②③④⑤⑥⑦⑧⑨])(?:\s*(?:[\[(（]\s*(?:recommended|推荐)\s*[\])）]|(?:recommended|推荐)))?\s*[:：]?\s*)`/giu,
+      '$1',
+    )
+    .replace(
+      /\*\*(\s*(?:\[\d\]|[①②③④⑤⑥⑦⑧⑨])(?:\s*(?:[\[(（]\s*(?:recommended|推荐)\s*[\])）]|(?:recommended|推荐)))?\s*[:：]?\s*)\*\*/giu,
+      '$1',
+    )
+    .replace(
+      /__(\s*(?:\[\d\]|[①②③④⑤⑥⑦⑧⑨])(?:\s*(?:[\[(（]\s*(?:recommended|推荐)\s*[\])）]|(?:recommended|推荐)))?\s*[:：]?\s*)__/giu,
+      '$1',
+    );
+}
+
 /**
  * Deterministically extracts user-selectable reply options (e.g. `- [1] (Recommended) ...`,
  * `- [2] ...`, question-cued `1. ...` / `2. ...`, or inline `1) ...；2) ...`) from raw task
@@ -633,28 +655,104 @@ export function extractReplyQuickActionsFromText(rawText?: string): SessionQuick
     readonly lineIdx: number;
   }
 
-  const bracketRe =
-    /^\s*(?:[-*•]\s+)?(?:\*\*)?\[(\d)\](?:\*\*)?\s*(.+?)\s*$/u;
+  const unwrapLeadingMarkerWrappers = (withoutBullet: string): string => {
+    let normalized = withoutBullet;
+    for (let pass = 0; pass < 2; pass += 1) {
+      const wrapped =
+        /^(?:`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__)\s*(.*)$/u.exec(normalized);
+      if (!wrapped) break;
+      const inner = (wrapped[1] ?? wrapped[2] ?? wrapped[3] ?? '').trim();
+      const outer = (wrapped[4] ?? '').trim();
+      if (!/^(?:(?:\*\*|__|`)\s*)?(?:\[\d\]|[①②③④⑤⑥⑦⑧⑨])/u.test(inner)) {
+        break;
+      }
+      const cleanOuter = outer.replace(/^(?:[:：、—–]\s*|-\s+)/u, '');
+      normalized = cleanOuter ? `${inner} ${cleanOuter}` : inner;
+    }
+    return normalized;
+  };
+
+  const parseBracketStandaloneLine = (
+    line: string,
+  ): { readonly num: number; readonly body: string } | null => {
+    const withoutBullet = line.replace(/^\s*(?:[-*•]\s+)?/u, '').trim();
+    if (!withoutBullet) return null;
+    const normalized = unwrapLeadingMarkerWrappers(withoutBullet);
+    // Reject Markdown reference-style link definitions like `[1]: https://example.com`
+    if (MARKDOWN_REF_LINK_DEF_RE.test(normalized)) return null;
+
+    const m = /^\[(\d)\]\s*(?:[:：、]\s*)?(.+?)\s*$/u.exec(normalized);
+    if (!m?.[1] || !m[2]) return null;
+    const num = Number.parseInt(m[1], 10);
+    if (num < 1 || num > 9) return null;
+    const body = m[2].trim();
+    if (body.length < 2) return null;
+    // Do not misparse markdown links `[1](https://...)` or bare URLs as choices
+    if (/^\((?:https?:\/\/|\/|#)/iu.test(body)) return null;
+    if (PURE_URL_RE.test(body) || PURE_URL_RE.test(stripMarkdownNoise(body))) return null;
+    // Leave single lines containing multiple inline choices (`[1] A [2] B`) to inline splitter
+    if (new RegExp(`\\[${num + 1}\\]`, 'u').test(body)) return null;
+    return { num, body };
+  };
+
+  const parseCircledStandaloneLine = (
+    line: string,
+  ): { readonly num: number; readonly body: string } | null => {
+    const withoutBullet = line.replace(/^\s*(?:[-*•]\s+)?/u, '').trim();
+    if (!withoutBullet) return null;
+    const normalized = unwrapLeadingMarkerWrappers(withoutBullet);
+
+    const m = /^([①②③④⑤⑥⑦⑧⑨])\s*(?:[:：、]\s*)?(.+?)\s*$/u.exec(normalized);
+    if (!m?.[1] || !m[2]) return null;
+    const num = DISPOSITION_CIRCLED_OR_ZH_NUM[m[1]];
+    if (!num || num < 1 || num > 9) return null;
+    const body = m[2].trim();
+    if (body.length < 2) return null;
+    if (COMPLETED_STEP_PREFIX_RE.test(body)) return null;
+    if (PURE_URL_RE.test(body) || PURE_URL_RE.test(stripMarkdownNoise(body))) return null;
+    // Leave single lines containing multiple inline choices (`① A ② B`) to inline splitter
+    if (/[②③④⑤⑥⑦⑧⑨]/u.test(body)) return null;
+    return { num, body };
+  };
+
   const numberedRe =
     /^\s*(?:[-*•]\s+)?(?:选项|方案|Option\s*)?(\d)[.)、:：]\s+(.+?)\s*$/iu;
 
-  const parseCandidates = (useBracket: boolean): CandidateOption[] => {
+  type StandaloneCandidateKind = 'bracket' | 'circled' | 'plain';
+
+  const parseStandaloneCandidates = (kind: StandaloneCandidateKind): CandidateOption[] => {
     const found: CandidateOption[] = [];
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i]!;
-      const m = useBracket ? bracketRe.exec(line) : numberedRe.exec(line);
-      if (!m?.[1] || !m[2]) continue;
-      const num = Number.parseInt(m[1], 10);
-      if (num < 1 || num > 9) continue;
-      const body = m[2].trim();
-      if (body.length < 2) continue;
-      if (!useBracket && COMPLETED_STEP_PREFIX_RE.test(body)) continue;
+      let num: number;
+      let body: string;
+      if (kind === 'bracket') {
+        const parsed = parseBracketStandaloneLine(line);
+        if (!parsed) continue;
+        num = parsed.num;
+        body = parsed.body;
+      } else if (kind === 'circled') {
+        const parsed = parseCircledStandaloneLine(line);
+        if (!parsed) continue;
+        num = parsed.num;
+        body = parsed.body;
+      } else {
+        const m = numberedRe.exec(line);
+        if (!m?.[1] || !m[2]) continue;
+        num = Number.parseInt(m[1], 10);
+        if (num < 1 || num > 9) continue;
+        body = m[2].trim();
+        if (body.length < 2) continue;
+        if (COMPLETED_STEP_PREFIX_RE.test(body)) continue;
+        if (PURE_URL_RE.test(body) || PURE_URL_RE.test(stripMarkdownNoise(body))) continue;
+      }
+      const plainBody = stripMarkdownNoise(body);
       const recommended =
-        RECOMMENDED_MARKER_RE.test(body) || /(?:recommended|推荐)/iu.test(body.slice(0, 24));
+        RECOMMENDED_MARKER_RE.test(plainBody) || /(?:recommended|推荐)/iu.test(plainBody.slice(0, 24));
       found.push({
         num,
         text: body,
-        bracketed: useBracket,
+        bracketed: kind === 'bracket',
         recommended,
         lineIdx: i,
       });
@@ -686,11 +784,30 @@ export function extractReplyQuickActionsFromText(rawText?: string): SessionQuick
     return best;
   };
 
-  const extractInlineNumberedChoices = (): CandidateOption[] => {
+  const selectBestCuedStandaloneSequence = (
+    candidates: readonly CandidateOption[],
+  ): CandidateOption[] => {
+    const seq = selectBestSequence(candidates);
+    if (seq.length < 2) return [];
+    const firstLineIdx = seq[0]!.lineIdx;
+    const lastLineIdx = seq[seq.length - 1]!.lineIdx;
+    const precedingText = lines.slice(Math.max(0, firstLineIdx - 3), firstLineIdx).join('\n');
+    const followingText = lines.slice(lastLineIdx + 1, lastLineIdx + 3).join('\n');
+    const hasCue =
+      seq.some((o) => o.recommended) ||
+      PLAIN_NUMBERED_CHOICE_CUE_RE.test(precedingText) ||
+      PLAIN_NUMBERED_CHOICE_CUE_RE.test(followingText);
+    return hasCue ? seq : [];
+  };
+
+  const extractInlineNumberedChoices = (
+    mode: 'bracket_only' | 'non_bracket',
+  ): CandidateOption[] => {
     const inlineMarkerRe =
-      /(?<![\dA-Za-z_])(?:\[(\d)\]|[(（](\d)[)）]|(\d)[)）]|(\d)[.、](?=\s))/gu;
+      /(?:([①②③④⑤⑥⑦⑧⑨])|(?<![\dA-Za-z_])(?:\[(\d)\]|[(（](\d)[)）]|(\d)[)）]|(\d)[.、](?=\s)))/gu;
     const trailingSentenceEndRe = /[。！？!?]|\.\s+(?=[A-Z\u4e00-\u9fff])/u;
-    const validAfterMarkerRe = /^(?:\s+|[\u4e00-\u9fffA-Za-z「『“"‘'【])/u;
+    const validAfterPlainMarkerRe = /^(?:\s+|[\u4e00-\u9fffA-Za-z「『“"‘'【])/u;
+    const validAfterExplicitMarkerRe = /^(?:\s+|[\u4e00-\u9fffA-Za-z「『“"‘'【（(`*、.．:：])/u;
     const bulletLineRe = /^\s*[-*•]\s+/u;
 
     const hasUnclosedParenBefore = (line: string, pos: number): boolean => {
@@ -711,31 +828,57 @@ export function extractReplyQuickActionsFromText(rawText?: string): SessionQuick
       return !/[：:；;]$/.test(between);
     };
 
+    type InlineMarkerStyle = 'circled' | 'bracket' | 'paren' | 'plain';
+
     for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]!;
+      const rawLine = lines[i]!;
+      const line = normalizeWrappedExplicitMarkers(rawLine);
+      if (MARKDOWN_REF_LINK_DEF_RE.test(line.trim())) continue;
       const markers: Array<{
         readonly num: number;
         readonly index: number;
         readonly endIndex: number;
         readonly bracketed: boolean;
+        readonly style: InlineMarkerStyle;
       }> = [];
       let m: RegExpExecArray | null;
       inlineMarkerRe.lastIndex = 0;
       while ((m = inlineMarkerRe.exec(line)) !== null) {
-        const rawNum = m[1] ?? m[2] ?? m[3] ?? m[4];
-        if (!rawNum) continue;
-        const num = Number.parseInt(rawNum, 10);
-        if (num < 1 || num > 9) continue;
+        const circled = m[1];
+        const rawNum = m[2] ?? m[3] ?? m[4] ?? m[5];
+        const num = circled
+          ? DISPOSITION_CIRCLED_OR_ZH_NUM[circled]
+          : rawNum
+            ? Number.parseInt(rawNum, 10)
+            : undefined;
+        if (!num || num < 1 || num > 9) continue;
+        const style: InlineMarkerStyle = circled
+          ? 'circled'
+          : m[2]
+            ? 'bracket'
+            : m[3] || m[4]
+              ? 'paren'
+              : 'plain';
+        if (mode === 'bracket_only' && style !== 'bracket') continue;
+        if (mode === 'non_bracket' && style === 'bracket') continue;
         const endIndex = m.index + m[0].length;
+        const after = line.slice(endIndex);
         // Reject closing parens of parenthetical annotations like `(ahead 1)、foo(ahead 2)`
-        if (m[3] && hasUnclosedParenBefore(line, m.index)) continue;
+        if (m[4] && hasUnclosedParenBefore(line, m.index)) continue;
+        // Reject markdown links `[1](https://...)` and reference links `[1]: https://...`
+        if (m[2] && /^(?:\((?:https?:\/\/|\/|#)|:\s*<?https?:\/\/)/iu.test(after)) continue;
+        const isExplicitSyntax = Boolean(circled || m[2]);
         // Reject markers immediately followed by list/clause separators like `(ahead 1)、`
-        if (!validAfterMarkerRe.test(line.slice(endIndex))) continue;
+        if (!(isExplicitSyntax ? validAfterExplicitMarkerRe : validAfterPlainMarkerRe).test(after)) {
+          continue;
+        }
         markers.push({
           num,
           index: m.index,
           endIndex,
-          bracketed: Boolean(m[1]),
+          // Only bracketed `[1]/[2]` is semantically cue-free; free-text `①②③` still requires a choice cue
+          bracketed: Boolean(m[2]),
+          style,
         });
       }
       if (markers.length < 2) continue;
@@ -747,6 +890,7 @@ export function extractReplyQuickActionsFromText(rawText?: string): SessionQuick
         let expected = 2;
         for (let b = a + 1; b < markers.length && seq.length < MAX_RAW_LLM_QUICK_ACTIONS; b += 1) {
           const next = markers[b]!;
+          if (next.style !== seq[0]!.style) continue;
           if (next.index - seq[seq.length - 1]!.endIndex > 240) break;
           if (next.num === expected) {
             seq.push(next);
@@ -775,17 +919,30 @@ export function extractReplyQuickActionsFromText(rawText?: string): SessionQuick
             segment = segment.slice(0, endPos);
           }
         }
-        const cleaned = segment
+        let cleaned = segment
           .trim()
-          .replace(/[；;，,、。.\s]+$/u, '')
-          .replace(/(?:[；;，,、\s]+)(?:或|或者|or|and)$/iu, '')
-          .trim();
-        if (cleaned.length < 2 || (!cur.bracketed && COMPLETED_STEP_PREFIX_RE.test(cleaned))) {
+          .replace(/^[、.．:：\s]+/u, '')
+          .replace(/[；;，,、。.\s]+$/u, '');
+        if (k + 1 < bestSeq.length) {
+          cleaned = cleaned
+            .replace(/(?:[；;，,、\s]*(?:或者|还是|或)|[；;，,、\s]+(?:or|and))$/iu, '')
+            .replace(/[；;，,、。.\s]+$/u, '');
+        }
+        cleaned = cleaned.trim();
+        const plainCleaned = stripMarkdownNoise(cleaned);
+        if (
+          cleaned.length < 2 ||
+          INLINE_CHOICE_CONNECTOR_ONLY_RE.test(cleaned) ||
+          PURE_URL_RE.test(cleaned) ||
+          PURE_URL_RE.test(plainCleaned) ||
+          (!cur.bracketed && COMPLETED_STEP_PREFIX_RE.test(cleaned))
+        ) {
           valid = false;
           break;
         }
         const recommended =
-          RECOMMENDED_MARKER_RE.test(cleaned) || /(?:recommended|推荐)/iu.test(cleaned.slice(0, 24));
+          RECOMMENDED_MARKER_RE.test(plainCleaned) ||
+          /(?:recommended|推荐)/iu.test(plainCleaned.slice(0, 24));
         items.push({
           num: cur.num,
           text: cleaned,
@@ -818,23 +975,27 @@ export function extractReplyQuickActionsFromText(rawText?: string): SessionQuick
     return [];
   };
 
-  let chosen = selectBestSequence(parseCandidates(true));
+  // Tier 1 (unconditional highest priority): explicit bracket `[1]/[2]`
+  // (standalone `[1]` first, then inline `style === 'bracket'` `[1]...[2]...`)
+  let chosen = selectBestSequence(parseStandaloneCandidates('bracket'));
   if (chosen.length === 0) {
-    const numberedSeq = selectBestSequence(parseCandidates(false));
-    if (numberedSeq.length >= 2) {
-      const firstLineIdx = numberedSeq[0]!.lineIdx;
-      const precedingText = lines.slice(Math.max(0, firstLineIdx - 6), firstLineIdx).join('\n');
-      const hasCue =
-        numberedSeq.some((o) => o.recommended) ||
-        CHOICE_CONTEXT_CUE_RE.test(precedingText) ||
-        CHOICE_CONTEXT_CUE_RE.test(lines.slice(numberedSeq[numberedSeq.length - 1]!.lineIdx + 1).join('\n'));
-      if (hasCue) {
-        chosen = numberedSeq;
-      }
-    }
+    chosen = extractInlineNumberedChoices('bracket_only');
   }
+
+  // Tier 2 (cued candidates): non-bracket inline (`①②`, `1)/2)`) vs cued standalone (`①②`, `1./2.`),
+  // competing by trailing `lineIdx` so choices closer to the end of the reply win.
   if (chosen.length === 0) {
-    chosen = extractInlineNumberedChoices();
+    const tier2Candidates: CandidateOption[][] = [
+      selectBestCuedStandaloneSequence(parseStandaloneCandidates('circled')),
+      selectBestCuedStandaloneSequence(parseStandaloneCandidates('plain')),
+      extractInlineNumberedChoices('non_bracket'),
+    ].filter((seq) => seq.length >= 2);
+    if (tier2Candidates.length > 0) {
+      tier2Candidates.sort(
+        (a, b) => b[b.length - 1]!.lineIdx - a[a.length - 1]!.lineIdx,
+      );
+      chosen = tier2Candidates[0]!;
+    }
   }
 
   const rawExtracted: SessionQuickAction[] = [];
@@ -842,7 +1003,7 @@ export function extractReplyQuickActionsFromText(rawText?: string): SessionQuick
     const cleanRaw = stripMarkdownNoise(opt.text).replace(RECOMMENDED_MARKER_RE, '').trim();
     const cleanFull = stripQuestionOptionLead(cleanRaw);
     const label = cleanQuickActionLabelText(cleanFull);
-    if (!label) continue;
+    if (!label || PURE_URL_RE.test(label) || PURE_URL_RE.test(cleanFull)) continue;
     rawExtracted.push({
       id: String(opt.num),
       label,
@@ -894,15 +1055,15 @@ const STRUCTURED_SECTION_HEADER_RE =
 
 const DISPOSITION_RECOMMENDED_TAG_RE = /(?:推荐|recommended)/iu;
 const DISPOSITION_CHOICE_TAG_RE =
-  /(?:推荐|recommended|可选|optional|备选|建议|二选一|三选一|选一|优先)/iu;
+  /(?:推荐|recommended|可选|optional|备选|建议|二选一|三选一|选一|优先|待拍板|待选择|待确认|待决定)/iu;
 const DISPOSITION_TARGET_OPTION_NUM_RE =
   /(?:\[(\d)\]|【(\d)】|(?:方案|选项|option)\s*(\d)(?!\d)|(?:方案|选项)\s*([一二三四五六七八九])|(?:^|\s)([①②③④⑤⑥⑦⑧⑨])(?:\s|$))/iu;
 const DISPOSITION_ACTION_OPTION_NUM_RE =
   /^\s*(?:\[(\d)\]|【(\d)】|(?:方案|选项|option)\s*(\d)(?!\d)\s*[:：.)、-]?|(?:方案|选项)\s*([一二三四五六七八九])\s*[:：.)、-]?)/iu;
 const DISPOSITION_LEADING_PLAN_BOILERPLATE_RE =
-  /^(?:(?:方案|选项|option)\s*(?:\d+|[一二三四五六七八九十A-Za-z])?|处置方案|处理方案|建议方案|建议操作|建议动作|推荐方案|可选方案)\s*[:：—–-]\s*/iu;
+  /^(?:(?:方案|选项|选择|option)\s*(?:\d+|[一二三四五六七八九十A-Za-z])?|处置方案|处理方案|建议方案|建议操作|建议动作|推荐方案|可选方案)\s*[:：—–-]\s*/iu;
 const DISPOSITION_GENERIC_TARGET_STEM_RE =
-  /^(?:修复方向|修复方案|处理方向|处理方案|处置方向|处置方案|方案|选项|建议|option|choice|approach|plan)$/iu;
+  /^(?:修复方向|修复方案|处理方向|处理方案|处理方式|处置方向|处置方案|处置方式|方案选择|选择方式|决策项|待选项|下一步|方案|选项|建议|option|choice|approach|plan)$/iu;
 const DISPOSITION_SECTION_HEADER_RE =
   /^\s*\*\*(?:处置方案|Dispositions?)\*\*\s*[：:]\s*(.*)$/iu;
 const DISPOSITION_EXTRA_SECTION_STOP_RE =
@@ -968,10 +1129,101 @@ function cleanDispositionActionText(rawAction: string): string {
     .trim();
 }
 
+function splitInlineDispositionChoices(
+  rawAction: string,
+): Array<{ readonly num: number; readonly text: string; readonly recommended: boolean }> {
+  const normalized = normalizeWrappedExplicitMarkers(rawAction).trim();
+  if (!normalized) return [];
+
+  const extractByPattern = (
+    re: RegExp,
+    parseNum: (m: RegExpExecArray) => number | undefined,
+  ): Array<{ readonly num: number; readonly text: string; readonly recommended: boolean }> => {
+    const markers: Array<{ readonly num: number; readonly index: number; readonly endIndex: number }> =
+      [];
+    let m: RegExpExecArray | null;
+    re.lastIndex = 0;
+    while ((m = re.exec(normalized)) !== null) {
+      const num = parseNum(m);
+      if (!num || num < 1 || num > 9) continue;
+      markers.push({ num, index: m.index, endIndex: m.index + m[0].length });
+    }
+    if (markers.length < 2) return [];
+
+    let bestSeq: typeof markers = [];
+    for (let a = 0; a < markers.length; a += 1) {
+      if (markers[a]!.num !== 1) continue;
+      const seq = [markers[a]!];
+      let expected = 2;
+      for (let b = a + 1; b < markers.length && seq.length < MAX_RAW_LLM_QUICK_ACTIONS; b += 1) {
+        const next = markers[b]!;
+        if (next.num === expected) {
+          seq.push(next);
+          expected += 1;
+        } else if (next.num === 1) {
+          break;
+        }
+      }
+      if (seq.length >= 2) {
+        bestSeq = seq;
+      }
+    }
+    if (bestSeq.length < 2) return [];
+
+    const out: Array<{ readonly num: number; readonly text: string; readonly recommended: boolean }> =
+      [];
+    for (let k = 0; k < bestSeq.length; k += 1) {
+      const cur = bestSeq[k]!;
+      const rawSeg =
+        k + 1 < bestSeq.length
+          ? normalized.slice(cur.endIndex, bestSeq[k + 1]!.index)
+          : normalized.slice(cur.endIndex);
+      let seg = rawSeg
+        .trim()
+        .replace(/^[、.．:：\s]+/u, '')
+        .replace(/[；;，,、。.\s]+$/u, '');
+      if (k + 1 < bestSeq.length) {
+        seg = seg
+          .replace(/(?:[；;，,、\s]*(?:或者|还是|或)|[；;，,、\s]+(?:or|and))$/iu, '')
+          .replace(/[；;，,、。.\s]+$/u, '');
+      }
+      seg = seg.trim();
+      if (seg.length < 2 || INLINE_CHOICE_CONNECTOR_ONLY_RE.test(seg)) {
+        return [];
+      }
+      const plainSeg = stripMarkdownNoise(seg);
+      const recommended =
+        RECOMMENDED_MARKER_RE.test(plainSeg) ||
+        /(?:recommended|推荐)/iu.test(plainSeg.slice(0, 24));
+      const cleanText =
+        cleanDispositionActionText(seg) || plainSeg.replace(RECOMMENDED_MARKER_RE, '').trim();
+      if (!cleanText || cleanText.length < 2) {
+        return [];
+      }
+      out.push({ num: cur.num, text: cleanText, recommended });
+    }
+    return out.length >= 2 ? out : [];
+  };
+
+  const fromCircled = extractByPattern(
+    /([①②③④⑤⑥⑦⑧⑨])/gu,
+    (m) => DISPOSITION_CIRCLED_OR_ZH_NUM[m[1]!],
+  );
+  if (fromCircled.length >= 2) return fromCircled;
+
+  return extractByPattern(
+    /(?<![\dA-Za-z_])\[(\d)\](?!\((?:https?:\/\/|\/|#))/giu,
+    (m) => Number.parseInt(m[1]!, 10),
+  );
+}
+
 /**
  * Converts selectable structured dispositions into contextual `reply` quick actions.
- * Requires either >=2 items with choice/recommendation signals (sequential option numbers
- * or choice/recommendation tags) or a single item explicitly tagged as recommended.
+ * Supports:
+ * - single or multi-item dispositions whose `action` contains inline `① ... ② ...` / `[1] ... [2] ...`
+ *   sequential choices (even when tag is `待选择`/`待拍板`/`待确认`/`待决定` or missing),
+ * - >=2 items with choice/recommendation signals (sequential option numbers or choice/recommendation tags),
+ * - a single item explicitly tagged as recommended.
  */
 export function extractReplyQuickActionsFromDispositions(
   dispositions: readonly HandoffDispositionItem[],
@@ -989,6 +1241,7 @@ export function extractReplyQuickActionsFromDispositions(
     const hasExplicitRecTag = Boolean(cleanTag && DISPOSITION_RECOMMENDED_TAG_RE.test(cleanTag));
     const hasChoiceTag = Boolean(cleanTag && DISPOSITION_CHOICE_TAG_RE.test(cleanTag));
     const recommended = hasExplicitRecTag || RECOMMENDED_MARKER_RE.test(item.action);
+    const inlineChoices = splitInlineDispositionChoices(item.action);
     const { stem, shortName } = normalizeDispositionTargetStem(item.target);
     return {
       item,
@@ -996,6 +1249,7 @@ export function extractReplyQuickActionsFromDispositions(
       hasExplicitRecTag,
       hasChoiceTag,
       recommended,
+      inlineChoices,
       targetStem: stem,
       targetShort: shortName,
     };
@@ -1006,27 +1260,41 @@ export function extractReplyQuickActionsFromDispositions(
     numberedItems.length >= 2 &&
     numberedItems.every((entry, idx) => entry.optionNum === idx + 1);
   const choiceTaggedItems = analyzed.filter(
-    (entry) => entry.hasChoiceTag || entry.recommended,
+    (entry) => entry.hasChoiceTag || entry.recommended || entry.inlineChoices.length >= 2,
   );
 
   let selected: typeof analyzed;
   if (analyzed.length === 1) {
-    if (!analyzed[0]!.hasExplicitRecTag) return [];
-    selected = analyzed;
+    if (analyzed[0]!.inlineChoices.length >= 2 || analyzed[0]!.hasExplicitRecTag) {
+      selected = analyzed;
+    } else {
+      return [];
+    }
   } else if (hasSequentialOptionNums) {
     selected = analyzed.filter(
-      (entry) => entry.optionNum !== undefined || entry.hasChoiceTag || entry.recommended,
+      (entry) =>
+        entry.optionNum !== undefined ||
+        entry.hasChoiceTag ||
+        entry.recommended ||
+        entry.inlineChoices.length >= 2,
     );
   } else if (choiceTaggedItems.length >= 2) {
     selected = choiceTaggedItems;
   } else {
-    return [];
+    const inlineOnly = analyzed.filter((entry) => entry.inlineChoices.length >= 2);
+    if (inlineOnly.length >= 1) {
+      selected = inlineOnly;
+    } else {
+      return [];
+    }
   }
 
   if (selected.length === 0) return [];
 
+  const anyInlineExpanded = selected.some((entry) => entry.inlineChoices.length >= 2);
   const explicitNums = selected.map((entry) => entry.optionNum);
   const useExplicitNums =
+    !anyInlineExpanded &&
     explicitNums.every((n): n is number => n !== undefined) &&
     new Set(explicitNums).size === explicitNums.length &&
     explicitNums.every((n, idx) => n === idx + 1);
@@ -1041,20 +1309,51 @@ export function extractReplyQuickActionsFromDispositions(
       : stems.every((s) => s.length > 0) && new Set(stems).size === stems.length;
 
   const rawExtracted: SessionQuickAction[] = [];
+  let seqId = 1;
   for (let idx = 0; idx < selected.length; idx += 1) {
     const entry = selected[idx]!;
-    const id = useExplicitNums ? String(entry.optionNum!) : String(idx + 1);
+    const includeTargetPrefix =
+      hasDistinctTargets &&
+      Boolean(entry.targetShort) &&
+      !DISPOSITION_GENERIC_TARGET_STEM_RE.test(entry.targetStem);
+
+    if (entry.inlineChoices.length >= 2) {
+      for (const choice of entry.inlineChoices) {
+        const id = String(seqId);
+        seqId += 1;
+        const targetAlreadyInAction =
+          includeTargetPrefix &&
+          choice.text.toLowerCase().includes(entry.targetShort.toLowerCase());
+        const textBody =
+          includeTargetPrefix && !targetAlreadyInAction
+            ? `${entry.targetShort}：${choice.text}`
+            : choice.text;
+        const label = cleanQuickActionLabelText(textBody);
+        if (!label) continue;
+        rawExtracted.push({
+          id,
+          label,
+          kind: 'reply',
+          prompt: `选 ${id}：${textBody}`,
+          description: clipText(textBody, 88),
+          ...(choice.recommended ? { recommended: true } : {}),
+        });
+      }
+      continue;
+    }
+
+    const id = useExplicitNums ? String(entry.optionNum!) : String(seqId);
+    seqId += 1;
     const actionClean =
       cleanDispositionActionText(entry.item.action) ||
       stripMarkdownNoise(entry.item.action).replace(RECOMMENDED_MARKER_RE, '').trim();
     if (!actionClean) continue;
 
     const targetAlreadyInAction =
-      hasDistinctTargets &&
-      entry.targetShort.length > 0 &&
+      includeTargetPrefix &&
       actionClean.toLowerCase().includes(entry.targetShort.toLowerCase());
     const textBody =
-      hasDistinctTargets && entry.targetShort && !targetAlreadyInAction
+      includeTargetPrefix && !targetAlreadyInAction
         ? `${entry.targetShort}：${actionClean}`
         : actionClean;
     const label = cleanQuickActionLabelText(textBody);
@@ -1812,9 +2111,7 @@ export function resolveEffectiveQuickActions(
           return buildLiveActions(recoveredReplies);
         }
       } else if (!hasPendingDraftPlan && handoff.currentSessionStatus !== 'cancelled') {
-        const recoveredReplies = extractReplyQuickActionsFromDispositionSection(
-          handoff.summaryMarkdown,
-        );
+        const recoveredReplies = recoverFromSummary(true);
         if (recoveredReplies.length > 0) {
           return buildLiveActions(recoveredReplies);
         }
@@ -3178,9 +3475,15 @@ export class SessionHandoffService {
       input.directSummary,
       ...artifactList,
     ]);
-    const extractedReplies = extractReplyQuickActionsFromText(
-      input.replyText ?? input.directSummary,
-    );
+    const extractedReplies = (() => {
+      const fromReplyText = extractReplyQuickActionsFromText(input.replyText);
+      if (fromReplyText.length > 0) return fromReplyText;
+      const fromReplyDispositions = extractReplyQuickActionsFromDispositionSection(input.replyText);
+      if (fromReplyDispositions.length > 0) return fromReplyDispositions;
+      const fromDirectText = extractReplyQuickActionsFromText(input.directSummary);
+      if (fromDirectText.length > 0) return fromDirectText;
+      return extractReplyQuickActionsFromDispositionSection(input.directSummary);
+    })();
     const isAwaitingDraftPlanApproval =
       session.status === 'waiting' &&
       confirmCtx.hasPendingDraftPlan &&
@@ -3586,7 +3889,7 @@ export class SessionHandoffService {
       '   - usage：当状态为最终完成（done）且新增/修改了功能、命令、快捷键、配置、CLI 参数或接入方式，或原回复中已显式给出 Usage/使用方式/接入说明（包括 awaiting_action/waiting 交付 MR 后等待合入/确认的场景）时，如实提炼保留；纯排查/调研/无新用法时严禁强行编造，必须输出 []。',
       '   - outputs：仅保留有价值的补充细节；若 conclusion/deliverables 已覆盖或仅为无意义占位，输出 []。',
       '   - nextStep：仅写明确待用户确认/拍板的事项；若会话已 done 且无待确认项，必须输出 ""（严禁把“重启生效/如何使用”或“可标已读/归档”写进 nextStep）。',
-      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。当 dispositions 包含待用户选择的方案（如 推荐/可选/备选/待二选一）时，即使会话为 done，quickActions 也必须同步输出对应的可执行选项并保留 recommended 标记。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true；若明确推荐多项一并执行，可同时将多个对应选项标为 recommended: true。',
+      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。当 dispositions 包含待用户选择的方案（无论是多条可选项，还是单条内含 ① ② ③ 多选方案，标签如 推荐/可选/备选/待二选一/待选择/待拍板/待确认/待决定）或原文列出 [1]/[2]/①/② 供用户抉择时，无论会话处于 waiting 还是 done，quickActions 都必须逐项同步输出对应的可执行选项并保留 recommended 标记，严禁留空 quickActions: []；同时严禁把普通实施方案/步骤列表（1. 2. 3.）误当成 quickActions。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true；若明确推荐多项一并执行，可同时将多个对应选项标为 recommended: true。',
       ...(confirmCtx.hasPendingDraftPlan
         ? [
             '   - 当前会话已有待审方案草案：若方案已定稿且无互斥分支需用户拍板，请输出 quickActions: []（系统会自动提供「批准方案并执行」按钮）；若用户仍需在多个具体选项/方案间抉择（如方案一/方案二），则仅输出这些具体选项，切勿再额外添加通用的「批准方案并执行」按钮。',
@@ -3742,9 +4045,9 @@ export class SessionHandoffService {
         : (() => {
             const fromNextStep = extractReplyQuickActionsFromText(parsed.nextStep);
             if (fromNextStep.length > 0) return fromNextStep;
-            const fromRawReply = extractReplyQuickActionsFromText(rawReply);
-            if (fromRawReply.length > 0) return fromRawReply;
-            return extractReplyQuickActionsFromDispositions(cleanDispositions);
+            const fromDispositions = extractReplyQuickActionsFromDispositions(cleanDispositions);
+            if (fromDispositions.length > 0) return fromDispositions;
+            return extractReplyQuickActionsFromText(rawReply);
           })();
     const isAwaitingDraftPlanApproval =
       session.status === 'waiting' &&
