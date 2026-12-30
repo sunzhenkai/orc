@@ -111,6 +111,11 @@ export interface AgentPluginContext {
    * signals `buildSystemPrompt` to emit only invariant static rules.
    */
   readonly splitDynamicSystemPrompt?: boolean;
+  /**
+   * When true, includes deferred administrative/diagnostic tools in `wireTools` even
+   * when `ORC_EXP_TIERED_TOOLS` is enabled.
+   */
+  readonly includeDeferredTools?: boolean;
   readonly processControl?: OrcProcessControlPort;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly onAskPermission?: InteractivePermissionPrompt;
@@ -131,9 +136,13 @@ export interface RegisteredPluginToolAnnotations {
   readonly openWorldHint?: boolean;
 }
 
+export type PluginToolExposureTier = 'core' | 'deferred';
+
 export interface RegisteredPluginTool extends HarnessTool {
   readonly pluginId: string;
   readonly tier: PluginToolTier;
+  /** Exposure tier for D5 tiered tool schema filtering (`core` always exposed; `deferred` omitted from routine work_session/task_worker wire schemas). */
+  readonly exposureTier?: PluginToolExposureTier;
   /** External MCP server identifier when proxied via `external-mcp` plugin. */
   readonly externalServerId?: string;
   /** Original upstream tool name on the external MCP server (before `ext_<server>__` namespacing). */

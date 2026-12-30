@@ -257,9 +257,9 @@ function mergePositiveField(
  * with `undefined` or placeholder `0`s.
  */
 export function mergeLiveHarnessUsage(
-  base: HarnessUsage | undefined,
-  patch: HarnessUsage | undefined,
-): HarnessUsage | undefined {
+  base: UsageRecordInput | undefined,
+  patch: UsageRecordInput | undefined,
+): UsageRecordInput | undefined {
   if (!patch) return base;
   const turns = mergePositiveField(base?.turns, patch.turns);
   const toolCalls = mergePositiveField(base?.toolCalls, patch.toolCalls);
@@ -271,6 +271,8 @@ export function mergeLiveHarnessUsage(
   const thoughtTokens = mergePositiveField(base?.thoughtTokens, patch.thoughtTokens);
   const contextTokens = mergePositiveField(base?.contextTokens, patch.contextTokens);
   const contextWindow = mergePositiveField(base?.contextWindow, patch.contextWindow);
+  const externalContext =
+    patch.externalContext === true || base?.externalContext === true ? true : undefined;
 
   if (
     turns === undefined &&
@@ -282,7 +284,8 @@ export function mergeLiveHarnessUsage(
     cacheWriteTokens === undefined &&
     thoughtTokens === undefined &&
     contextTokens === undefined &&
-    contextWindow === undefined
+    contextWindow === undefined &&
+    externalContext === undefined
   ) {
     return base;
   }
@@ -298,6 +301,7 @@ export function mergeLiveHarnessUsage(
     ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(externalContext !== undefined ? { externalContext } : {}),
   };
 }
 

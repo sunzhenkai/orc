@@ -53,9 +53,14 @@ import {
 } from '../domain/types.js';
 import {
   resolvePromptSlimEnabled,
+  resolveTieredToolsEnabled,
   resolveToolSchemaSlimEnabled,
 } from '../domain/efficiency-flags.js';
-import { slimToolSchema, type SlimToolSchemaOverride } from './registry.js';
+import {
+  WORK_SESSION_DEFERRED_TOOLS,
+  slimToolSchema,
+  type SlimToolSchemaOverride,
+} from './registry.js';
 import type { AgentPlugin, RegisteredPluginTool } from './types.js';
 
 const ORC_CONTROL_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>> = {
@@ -369,6 +374,13 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
 
     buildSystemPrompt(ctx) {
       if (!ctx.processControl && !app) return undefined;
+      const tieredTools = app ? app.isTieredToolsEnabled() : resolveTieredToolsEnabled();
+      if (tieredTools && !ctx.includeDeferredTools && ctx.mode === 'work_session') {
+        return [
+          '## Live orc Control',
+          '- Global orc configuration/admin commands (global harness/provider/preset/role bindings are blocked in WorkSessions) belong in Layer 1 Main.',
+        ].join('\n');
+      }
       const slimPrompt = app ? app.isPromptSlimEnabled() : resolvePromptSlimEnabled();
       if (slimPrompt && ctx.mode === 'work_session') {
         const lines = ['## Live orc Control (Internal MCP)'];
@@ -1973,11 +1985,21 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
       };
       tools.push(execCommandTool);
 
+      const taggedTools = tools.map((tool) =>
+        tool.exposureTier
+          ? tool
+          : {
+              ...tool,
+              exposureTier: WORK_SESSION_DEFERRED_TOOLS.has(tool.name.toLowerCase())
+                ? ('deferred' as const)
+                : ('core' as const),
+            },
+      );
       const slimSchema = app ? app.isToolSchemaSlimEnabled() : resolveToolSchemaSlimEnabled();
       if (!slimSchema) {
-        return tools;
+        return taggedTools;
       }
-      return tools.map((tool) => slimToolSchema(tool, ORC_CONTROL_SLIM_SCHEMAS[tool.name]));
+      return taggedTools.map((tool) => slimToolSchema(tool, ORC_CONTROL_SLIM_SCHEMAS[tool.name]));
     },
   };
 }

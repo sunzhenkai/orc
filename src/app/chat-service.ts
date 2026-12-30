@@ -3,6 +3,8 @@ import {
   inferToolKind,
   type HarnessEvent,
   type HarnessMessage,
+  type HarnessToolCall,
+  type HarnessToolMessage,
   type HarnessUsage,
   type PermissionRequest,
 } from 'harnix';
@@ -17,8 +19,11 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { clipHeadTail } from '../domain/delivery-preflight.js';
 import {
   resolveContextBudgetEnabled,
+  resolveHistoryCompactEnabled,
+  resolveShortTaskFastPathEnabled,
   resolveStablePromptPrefixEnabled,
 } from '../domain/efficiency-flags.js';
+import { compactHistoryMessages } from '../domain/history-compactor.js';
 import {
   applyAcpTurnOutputModeDirective,
   buildOutputModeSystemPrompt,
@@ -86,6 +91,7 @@ export const EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX =
 
 export const MAX_WORKSPACE_CONTEXT_CHARS_BUDGETED = 6000;
 export const MAX_WORKER_WORKSPACE_CONTEXT_CHARS_BUDGETED = 4000;
+export const DEFAULT_CHAT_PREFLIGHT_TIMEOUT_MS = 1200;
 
 function budgetContextFilesSection(contextPart: string, maxChars: number): string {
   if (contextPart.length <= maxChars) return contextPart;
@@ -292,20 +298,149 @@ export interface SendMessageResult {
   readonly stopReason?: string;
 }
 
-export function storedMessagesToHistory(messages: readonly StoredMessage[]): HarnessMessage[] {
+export interface StoredMessagesToHistoryOptions {
+  /**
+   * When true, maps paired `assistant.toolCalls` + immediately following matching `role: 'tool'`
+   * rows into wire-valid OpenAI/DeepSeek/Anthropic tool-call sequences (never emitting orphan
+   * `role: 'tool'` messages or unmatched `assistant.toolCalls`).
+   * When false (baseline / `ORC_EXP_HISTORY_COMPACT=0`), preserves exact pre-D6 behavior
+   * (`user`, `assistant`, `system` only).
+   */
+  readonly includeToolMessages?: boolean;
+}
+
+function normalizeStoredAssistantToolCalls(
+  rawToolCalls: readonly unknown[] | undefined,
+): HarnessToolCall[] {
+  if (!rawToolCalls || rawToolCalls.length === 0) return [];
+  const calls: HarnessToolCall[] = [];
+  const seenIds = new Set<string>();
+  for (const item of rawToolCalls) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawId =
+      typeof rec['id'] === 'string'
+        ? rec['id'].trim()
+        : typeof rec['toolCallId'] === 'string'
+          ? rec['toolCallId'].trim()
+          : '';
+    const rawName =
+      typeof rec['name'] === 'string'
+        ? rec['name'].trim()
+        : typeof rec['toolName'] === 'string'
+          ? rec['toolName'].trim()
+          : '';
+    if (!rawId || !rawName || seenIds.has(rawId)) continue;
+    const rawArgs = rec['arguments'] ?? rec['input'];
+    const args =
+      rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+    seenIds.add(rawId);
+    calls.push({ id: rawId, name: rawName, arguments: args });
+  }
+  return calls;
+}
+
+function extractStoredToolResultMeta(m: StoredMessage): {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly isError?: boolean;
+} | null {
+  const meta =
+    m.toolCalls && m.toolCalls.length > 0 && m.toolCalls[0] && typeof m.toolCalls[0] === 'object'
+      ? (m.toolCalls[0] as Record<string, unknown>)
+      : undefined;
+  const toolCallId =
+    typeof meta?.['toolCallId'] === 'string' && meta['toolCallId'].trim()
+      ? meta['toolCallId'].trim()
+      : typeof meta?.['id'] === 'string' && meta['id'].trim()
+        ? meta['id'].trim()
+        : '';
+  if (!toolCallId) return null;
+  const toolName =
+    typeof meta?.['toolName'] === 'string' && meta['toolName'].trim()
+      ? meta['toolName'].trim()
+      : typeof meta?.['name'] === 'string' && meta['name'].trim()
+        ? meta['name'].trim()
+        : 'tool';
+  const isError = typeof meta?.['isError'] === 'boolean' ? meta['isError'] : undefined;
+  return {
+    toolCallId,
+    toolName,
+    ...(isError !== undefined ? { isError } : {}),
+  };
+}
+
+export function storedMessagesToHistory(
+  messages: readonly StoredMessage[],
+  options?: StoredMessagesToHistoryOptions,
+): HarnessMessage[] {
+  const includeToolMessages = options?.includeToolMessages === true;
   const history: HarnessMessage[] = [];
-  for (const m of messages) {
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]!;
     if (m.role === 'user') {
       history.push({ role: 'user', content: m.content });
     } else if (m.role === 'assistant') {
+      if (!includeToolMessages) {
+        history.push({
+          role: 'assistant',
+          content: m.content,
+          ...(m.thinking ? { thinking: m.thinking } : {}),
+        });
+        continue;
+      }
+
+      const parsedCalls = normalizeStoredAssistantToolCalls(m.toolCalls);
+      if (parsedCalls.length === 0) {
+        history.push({
+          role: 'assistant',
+          content: m.content,
+          ...(m.thinking ? { thinking: m.thinking } : {}),
+        });
+        continue;
+      }
+
+      const callById = new Map(parsedCalls.map((c) => [c.id, c]));
+      const matchedToolMessages: HarnessToolMessage[] = [];
+      const matchedIds = new Set<string>();
+      let j = i + 1;
+      while (j < messages.length && messages[j]!.role === 'tool') {
+        const tm = messages[j]!;
+        const meta = extractStoredToolResultMeta(tm);
+        if (meta && callById.has(meta.toolCallId) && !matchedIds.has(meta.toolCallId)) {
+          matchedIds.add(meta.toolCallId);
+          matchedToolMessages.push({
+            role: 'tool',
+            toolCallId: meta.toolCallId,
+            toolName: meta.toolName || callById.get(meta.toolCallId)!.name,
+            content: tm.content,
+            ...(meta.isError !== undefined ? { isError: meta.isError } : {}),
+          });
+        }
+        j += 1;
+      }
+
+      // Only emit toolCalls that have a matching immediately-following tool result,
+      // guaranteeing strict OpenAI/DeepSeek/Anthropic wire validity (zero orphan tools,
+      // zero dangling unmatched assistant.toolCalls).
+      const matchedCalls = parsedCalls.filter((c) => matchedIds.has(c.id));
       history.push({
         role: 'assistant',
         content: m.content,
         ...(m.thinking ? { thinking: m.thinking } : {}),
+        ...(matchedCalls.length > 0 ? { toolCalls: matchedCalls } : {}),
       });
+      for (const toolMsg of matchedToolMessages) {
+        history.push(toolMsg);
+      }
+      i = j - 1;
     } else if (m.role === 'system') {
       history.push({ role: 'system', content: m.content });
     }
+    // Standalone / orphan `role: 'tool'` messages without a preceding matching assistant.toolCalls
+    // are intentionally omitted so providers never reject the request with HTTP 400.
   }
   return history;
 }
@@ -315,6 +450,7 @@ export class ChatService {
   private readonly lastAppliedPhaseGateBySession = new Map<string, WorkSessionPhaseGate>();
   private readonly lastAppliedShapeFirstTurnBySession = new Map<string, boolean>();
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
+  private readonly preflightTimeoutMs: number;
 
   constructor(
     private readonly store: SqliteStore,
@@ -329,9 +465,16 @@ export class ChatService {
     private readonly issueLog?: IssueLogService,
     private readonly approvalStore?: SessionApprovalStore,
     private turnDangerGrants?: TurnDangerGrantStore,
-    options?: { readonly env?: Readonly<Record<string, string | undefined>> },
+    options?: {
+      readonly env?: Readonly<Record<string, string | undefined>>;
+      readonly preflightTimeoutMs?: number;
+    },
   ) {
     this.envOverride = options?.env;
+    this.preflightTimeoutMs =
+      options?.preflightTimeoutMs !== undefined
+        ? Math.max(10, Math.trunc(options.preflightTimeoutMs))
+        : DEFAULT_CHAT_PREFLIGHT_TIMEOUT_MS;
   }
 
   isStablePromptPrefixEnabled(): boolean {
@@ -342,6 +485,18 @@ export class ChatService {
 
   isContextBudgetEnabled(): boolean {
     return resolveContextBudgetEnabled(
+      this.envOverride ? { env: this.envOverride } : undefined,
+    );
+  }
+
+  isHistoryCompactEnabled(): boolean {
+    return resolveHistoryCompactEnabled(
+      this.envOverride ? { env: this.envOverride } : undefined,
+    );
+  }
+
+  isShortTaskFastPathEnabled(): boolean {
+    return resolveShortTaskFastPathEnabled(
       this.envOverride ? { env: this.envOverride } : undefined,
     );
   }
@@ -618,7 +773,13 @@ export class ChatService {
     });
 
     const priorMessages = this.store.listMessages(session.id);
-    const history = storedMessagesToHistory(priorMessages);
+    const historyCompactEnabled = this.isHistoryCompactEnabled();
+    const rawHistory = storedMessagesToHistory(priorMessages, {
+      includeToolMessages: historyCompactEnabled,
+    });
+    const history = compactHistoryMessages(rawHistory, {
+      enabled: historyCompactEnabled,
+    });
     const persistedUserText = options.displayInput ?? options.input;
     const injectWorkspaceContext =
       options.injectWorkspaceContext ?? this.resolveDefaultContextInjection();
@@ -633,6 +794,76 @@ export class ChatService {
     let activatedSkills: readonly string[] = [];
     let skillActiveMcpProfiles: readonly string[] = [];
     const preWarnings: string[] = [];
+
+    const shortTaskFastPath = this.isShortTaskFastPathEnabled();
+    const runBoundedPrewarm = async (profileIds: readonly string[]): Promise<void> => {
+      if (options.disablePlugins || !this.mcpClients) return;
+      if (!shortTaskFastPath) {
+        await this.mcpClients.prewarmForSession({
+          domainSlug: domain.slug,
+          ...(profileIds.length > 0 ? { activeProfileIds: profileIds } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        return;
+      }
+      const prewarmController = new AbortController();
+      const onParentAbort = () => prewarmController.abort(options.signal?.reason);
+      if (options.signal?.aborted) {
+        prewarmController.abort(options.signal.reason);
+        return;
+      }
+      options.signal?.addEventListener('abort', onParentAbort, { once: true });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const prewarmPromise = this.mcpClients
+          .prewarmForSession({
+            domainSlug: domain.slug,
+            ...(profileIds.length > 0 ? { activeProfileIds: profileIds } : {}),
+            signal: prewarmController.signal,
+          })
+          .catch(() => {});
+        await Promise.race([
+          prewarmPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              prewarmController.abort(new Error('D7 short-task prewarm timeout'));
+              resolve();
+            }, this.preflightTimeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onParentAbort);
+      }
+    };
+
+    const baseActiveMcpProfiles = [
+      ...new Set([
+        ...(options.turnHooks?.activeMcpProfiles ?? []),
+        ...(options.activeMcpProfiles ?? []),
+      ]),
+    ];
+    const baseCapabilityPrewarmProfiles =
+      shortTaskFastPath && this.capabilities
+        ? this.capabilities.getPrewarmMcpProfileIdsForDomain(
+            domain.slug,
+            this.workspace?.getSkillPoliciesConfig(),
+            baseActiveMcpProfiles,
+            effectiveAgentMode,
+          )
+        : [];
+    const basePrewarmProfileIds = [
+      ...new Set([...baseActiveMcpProfiles, ...baseCapabilityPrewarmProfiles]),
+    ];
+
+    // Under D7 (ORC_EXP_SHORT_TASK_FASTPATH), parallelize independent baseline MCP prewarm
+    // with workspace context discovery under a tight timeout budget so slow optional preflight
+    // lookups never stall Turn 1.
+    const parallelBasePrewarmPromise =
+      shortTaskFastPath && !options.disablePlugins && this.mcpClients
+        ? runBoundedPrewarm(basePrewarmProfileIds)
+        : undefined;
 
     if (this.workspace) {
       const runtimeCtx = await this.workspace.buildRuntimeContext(effectiveCwd, {
@@ -660,6 +891,10 @@ export class ChatService {
         agentMode: effectiveAgentMode,
         eagerSkillNames: runtimeCtx.eagerSkills.map((s) => s.name),
       });
+    }
+
+    if (parallelBasePrewarmPromise) {
+      await parallelBasePrewarmPromise;
     }
 
     if (!options.skipUserMessagePersist) {
@@ -729,11 +964,15 @@ export class ChatService {
     ];
 
     if (!options.disablePlugins && this.mcpClients) {
-      await this.mcpClients.prewarmForSession({
-        domainSlug: domain.slug,
-        ...(prewarmProfileIds.length > 0 ? { activeProfileIds: prewarmProfileIds } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
+      if (shortTaskFastPath) {
+        const baseSet = new Set(basePrewarmProfileIds);
+        const extraProfiles = prewarmProfileIds.filter((id) => !baseSet.has(id));
+        if (extraProfiles.length > 0) {
+          await runBoundedPrewarm(extraProfiles);
+        }
+      } else {
+        await runBoundedPrewarm(prewarmProfileIds);
+      }
     }
 
     const wrappedOnAskPermission: InteractivePermissionPrompt | undefined = options.onAskPermission
@@ -1030,7 +1269,7 @@ export class ChatService {
         ...(resolved.provider ? { provider: resolved.provider } : {}),
         ...(pluginBundle && pluginBundle.tools.length > 0
           ? {
-              extraTools: pluginBundle.tools,
+              extraTools: pluginBundle.wireTools,
               toolTierResolver: (toolName: string) =>
                 resolveToolTierFromMap(toolName, pluginBundle.toolTierByName),
               toolMetaResolver: (toolName: string) => {

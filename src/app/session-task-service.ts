@@ -53,6 +53,7 @@ import {
   resolveContextBudgetEnabled,
   resolveDynamicBackfillEnabled,
   resolvePromptSlimEnabled,
+  resolveShortTaskFastPathEnabled,
   resolveSmartContextReuseEnabled,
   resolveToolSchemaSlimEnabled,
   type EfficiencyFlags,
@@ -694,6 +695,8 @@ export interface ContextReuseStats {
   readonly estimatedWarmCacheReadTokensTotal: number;
 }
 
+export const DEFAULT_TASK_PREFLIGHT_TIMEOUT_MS = 1200;
+
 export interface SessionTaskServiceOptions {
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
@@ -711,6 +714,8 @@ export interface SessionTaskServiceOptions {
   readonly partialRerunEnabled?: boolean;
   readonly dynamicBackfillEnabled?: boolean;
   readonly smartContextReuseEnabled?: boolean;
+  readonly shortTaskFastPathEnabled?: boolean;
+  readonly preflightTimeoutMs?: number;
   readonly standardCheckProcessRunner?: StandardCheckProcessRunner;
   readonly issueLog?: RuntimeErrorLogger;
 }
@@ -959,6 +964,8 @@ export class SessionTaskService {
   private readonly artifactHandoffEnabledOverride: boolean | undefined;
   private readonly dynamicBackfillEnabledOverride: boolean | undefined;
   private readonly smartContextReuseEnabledOverride: boolean | undefined;
+  private readonly shortTaskFastPathEnabledOverride: boolean | undefined;
+  private readonly preflightTimeoutMs: number;
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
   private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
@@ -1029,6 +1036,11 @@ export class SessionTaskService {
     this.artifactHandoffEnabledOverride = options.artifactHandoffEnabled;
     this.dynamicBackfillEnabledOverride = options.dynamicBackfillEnabled;
     this.smartContextReuseEnabledOverride = options.smartContextReuseEnabled;
+    this.shortTaskFastPathEnabledOverride = options.shortTaskFastPathEnabled;
+    this.preflightTimeoutMs =
+      options.preflightTimeoutMs !== undefined
+        ? Math.max(10, Math.trunc(options.preflightTimeoutMs))
+        : DEFAULT_TASK_PREFLIGHT_TIMEOUT_MS;
     this.issueLog = options.issueLog;
     this.standardCheckExecutor = new StandardCheckExecutor({
       ...(options.env ? { env: options.env } : {}),
@@ -1076,6 +1088,41 @@ export class SessionTaskService {
 
   isContextBudgetEnabled(): boolean {
     return resolveContextBudgetEnabled(this.envOverride ? { env: this.envOverride } : undefined);
+  }
+
+  isShortTaskFastPathEnabled(): boolean {
+    return resolveShortTaskFastPathEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.shortTaskFastPathEnabledOverride !== undefined
+        ? { override: this.shortTaskFastPathEnabledOverride }
+        : {}),
+    });
+  }
+
+  private async resolveOptionalBridgeWithBudget<T>(
+    provider: (() => Promise<T | undefined> | T | undefined) | undefined,
+    requireBridge: boolean,
+  ): Promise<T | undefined> {
+    if (!provider) return undefined;
+    const raw = provider();
+    if (!raw || typeof (raw as PromiseLike<T | undefined>).then !== 'function') {
+      return raw as T | undefined;
+    }
+    if (requireBridge || !this.isShortTaskFastPathEnabled()) {
+      return await raw;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.resolve(raw).catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), this.preflightTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   isToolSchemaSlimEnabled(): boolean {
@@ -4541,7 +4588,12 @@ export class SessionTaskService {
       });
       this.emitTasksChanged('work_session', session.id);
       options.callbacks?.onTaskStart?.(started, resolved.agentRef, resolved.binding.model);
-      const taskMcp = await this.defaultTaskMcpBridgeProvider?.(session, started);
+      const taskMcp = await this.resolveOptionalBridgeWithBudget(
+        this.defaultTaskMcpBridgeProvider
+          ? () => this.defaultTaskMcpBridgeProvider!(session, started)
+          : undefined,
+        resolved.binding.harnessKind === 'acp',
+      );
       const effectiveOnAskPermission =
         this.defaultTaskAskPermissionProvider?.(session, started) ??
         options.callbacks?.onAskPermission;
@@ -5120,7 +5172,12 @@ export class SessionTaskService {
     ];
 
     try {
-      const wsMcp = await this.defaultWorkSessionMcpBridgeProvider?.(active);
+      const wsMcp = await this.resolveOptionalBridgeWithBudget(
+        this.defaultWorkSessionMcpBridgeProvider
+          ? () => this.defaultWorkSessionMcpBridgeProvider!(active)
+          : undefined,
+        true,
+      );
       const res = await this.chat.sendMessage({
         sessionId: active.transcriptSessionId,
         workSessionId: active.id,
