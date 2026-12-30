@@ -366,6 +366,7 @@ export const TUI_EN = {
 
   // Inbox summary formatter
   'tui.inboxFmt.secConclusion': 'Conclusion',
+  'tui.inboxFmt.secDeliverables': 'Deliverables',
   'tui.inboxFmt.secDispositions': 'Dispositions',
   'tui.inboxFmt.secQuickActions': 'Quick Actions',
   'tui.inboxFmt.secQuickActionsHint': '(type {hint} or Shift+Tab to choose)',
@@ -376,6 +377,10 @@ export const TUI_EN = {
   'tui.inboxFmt.secArtifacts': 'Artifacts',
   'tui.inboxFmt.countItems': '({count} items)',
   'tui.inboxFmt.reasonPrefix': 'Reason: ',
+  'tui.inboxFmt.secondaryExpandHint': '(Ctrl+E expand)',
+  'tui.inboxFmt.secondaryCollapseHint': '(Ctrl+E collapse)',
+  'tui.inboxFmt.collapsedOutputsCount': 'Key Outputs ({count})',
+  'tui.inboxFmt.collapsedArtifactsCount': 'Artifacts ({count})',
 
   // TaskInboxOverlay
   'tui.inbox.noDistinctFullReply': 'No separate full reply (summary already contains the full reply).',
@@ -409,8 +414,21 @@ export const TUI_EN = {
   'tui.inbox.composerPlaceholderCustomInputCombo':
     'Type custom note to submit with {count} selected action(s) (Esc to return)…',
   'tui.inbox.composerBottomLeft': 'Enter send to bg · Shift+Enter newline',
-  'tui.inbox.composerBottomRight': 'Ctrl+O view · Wheel/PgUp/Dn scroll',
+  'tui.inbox.composerBottomRight': 'Ctrl+O view · Ctrl+L links · Ctrl+E fold · Wheel/PgUp/Dn',
   'tui.inbox.completionsHeader': 'Completions  ↑↓ select · Tab/Enter apply · Esc close',
+  'tui.inbox.linksHeader': 'Links & Commands ({count})',
+  'tui.inbox.linksHint': '↑↓/1-9 select · Enter open/copy · c copy · Esc/Ctrl+L back',
+  'tui.inbox.linksEmpty': 'No actionable URLs or Usage commands found in this report.',
+  'tui.inbox.linksFooter': 'Links & Commands · Enter open URL / copy cmd · c copy · 1-9 jump · Esc back',
+  'tui.inbox.urlOpened': 'Opened link in browser: {label}',
+  'tui.inbox.urlOpenHeadless': 'Headless session (no GUI); copied URL instead: {url}',
+  'tui.inbox.urlOpenHeadlessNoClip': 'Headless session with no clipboard; open manually: {url}',
+  'tui.inbox.urlOpenFailed': 'Could not open link ({reason}); press c to copy URL.',
+  'tui.inbox.copiedItem': 'Copied {label} ({chars} chars)',
+  'tui.inbox.copyUnavailable': 'No clipboard available (OSC 52/native); copy manually: {preview}',
+  'tui.inbox.actionPreviewSend': '↳ ↵ send: {preview}',
+  'tui.inbox.actionPreviewSendMulti': '↳ ↵ send ({count}): {preview}',
+  'tui.inbox.actionPreviewRun': '↳ ↵ {label}: {preview}',
   'tui.inbox.emptyTitle': 'No pending background task reports.',
   'tui.inbox.emptyDesc':
     'Finished background turns will produce structured summaries & quick actions here.',
@@ -988,6 +1006,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
 
   // Inbox summary formatter
   'tui.inboxFmt.secConclusion': '结论',
+  'tui.inboxFmt.secDeliverables': '交付产物',
   'tui.inboxFmt.secDispositions': '处置方案',
   'tui.inboxFmt.secQuickActions': '快捷处置',
   'tui.inboxFmt.secQuickActionsHint': '(敲 {hint} 或 Shift+Tab 选择)',
@@ -998,6 +1017,10 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inboxFmt.secArtifacts': '产物',
   'tui.inboxFmt.countItems': '({count} 项)',
   'tui.inboxFmt.reasonPrefix': '依据：',
+  'tui.inboxFmt.secondaryExpandHint': '(按 Ctrl+E 展开)',
+  'tui.inboxFmt.secondaryCollapseHint': '(按 Ctrl+E 折叠)',
+  'tui.inboxFmt.collapsedOutputsCount': '关键产出 ({count} 项)',
+  'tui.inboxFmt.collapsedArtifactsCount': '产物 ({count} 项)',
 
   // TaskInboxOverlay
   'tui.inbox.noDistinctFullReply': '当前任务无独立完整回复（简报已包含全部回复内容）。',
@@ -1026,8 +1049,21 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.composerPlaceholderCustomInput': '输入自定义内容后按 Enter 提交（Esc 返回动作条）…',
   'tui.inbox.composerPlaceholderCustomInputCombo': '输入补充内容，按 Enter 与已选 {count} 项一并提交（Esc 返回）…',
   'tui.inbox.composerBottomLeft': 'Enter 后台继续 · Shift+Enter 换行',
-  'tui.inbox.composerBottomRight': 'Ctrl+O 切简报/完整 · 滚轮/PgUp/Dn 滚屏',
+  'tui.inbox.composerBottomRight': 'Ctrl+O 切视图 · Ctrl+L 链接 · Ctrl+E 折叠 · 滚轮/PgUp/Dn',
   'tui.inbox.completionsHeader': '补全  ↑↓ 选择 · Tab/Enter 应用 · Esc 关闭',
+  'tui.inbox.linksHeader': '链接与命令 ({count} 项)',
+  'tui.inbox.linksHint': '↑↓/1-9 选择 · Enter 打开/复制 · c 复制 · Esc/Ctrl+L 返回',
+  'tui.inbox.linksEmpty': '当前汇报暂无可操作的外部链接或 Usage 命令。',
+  'tui.inbox.linksFooter': '链接与命令面板 · Enter 打开链接/复制命令 · c 复制 · 1-9 快选 · Esc 返回',
+  'tui.inbox.urlOpened': '已在浏览器打开：{label}',
+  'tui.inbox.urlOpenHeadless': '无图形环境无法直接打开浏览器，已复制链接：{url}',
+  'tui.inbox.urlOpenHeadlessNoClip': '无图形环境且无可用剪贴板，请手动打开：{url}',
+  'tui.inbox.urlOpenFailed': '打开链接失败（{reason}），可按 c 复制链接。',
+  'tui.inbox.copiedItem': '已复制 {label}（{chars} 字符）',
+  'tui.inbox.copyUnavailable': '当前环境无可用剪贴板，请手动复制：{preview}',
+  'tui.inbox.actionPreviewSend': '↳ ↵发送：{preview}',
+  'tui.inbox.actionPreviewSendMulti': '↳ ↵合并发送 ({count} 项)：{preview}',
+  'tui.inbox.actionPreviewRun': '↳ ↵{label}：{preview}',
   'tui.inbox.emptyTitle': '当前没有待处置的后台任务汇报。',
   'tui.inbox.emptyDesc': '后台任务单轮或全任务结束后，会生成简报与快捷处置汇入主会话与这里。',
   'tui.inbox.emptyRightTitle': 'Ctrl+N / Esc 关闭',

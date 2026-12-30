@@ -758,7 +758,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
       expect(cancelled.hadRunningJob).toBe(true);
       const finished = await handle.promise;
       expect(finished.session.status).toBe('cancelled');
-      expect(app.handoffs.listPending('personal')).toHaveLength(0);
+      expect(app.handoffs.listPending('default')).toHaveLength(0);
     } finally {
       await app.close();
     }
@@ -894,7 +894,7 @@ describe('Slice 42: PhaseGate Read-Only Shell Safety, ACP Empty-Turn Auto-Recove
     // 4. Session Inbox single-item header displays BOTH semantic status badge AND Briefed badge
     const overlay = new TaskInboxOverlayComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         busy: false,
         handoffs: [legacyEpicHandoff],
       },

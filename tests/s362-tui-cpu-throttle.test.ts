@@ -173,7 +173,7 @@ describe('S362 — TUI CPU throttling & MessageFeed render cache preservation', 
     });
     app.agents.useProvider('openai');
     app.agents.setDefaultHarnessKind('native');
-    app.domains.update('personal', { defaultCwd: cwd });
+    app.domains.update('default', { defaultCwd: cwd });
 
     const controller = new OrcTuiController(app, {
       cwd,
@@ -200,7 +200,7 @@ describe('S362 — TUI CPU throttling & MessageFeed render cache preservation', 
 
     // Dispatch a background WorkSession while Main stays focused (no foreground streaming item)
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Background job',
       goal: 'HOLD_BG',
       cwd,

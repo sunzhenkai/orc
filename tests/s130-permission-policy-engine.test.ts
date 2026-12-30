@@ -170,7 +170,7 @@ describe('S-130 Permission Policy Engine, Shared Approval Cache, IPC Grey-Zone A
       getContext: (scope) => ({
         mode: currentAgentMode,
         domainId: 'dom_1',
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: scope?.sessionId ?? 'sess_A',
         ...(scope?.workSessionId ? { workSessionId: scope.workSessionId } : {}),
         cwd: process.cwd(),
@@ -422,7 +422,7 @@ describe('S-130 Permission Policy Engine, Shared Approval Cache, IPC Grey-Zone A
       getContext: () => ({
         mode: 'work_session',
         domainId: app.domains.getActive().id,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: 'sess_grey',
         workSessionId: 'ws_grey',
         cwd: dir,
@@ -481,7 +481,7 @@ describe('S-130 Permission Policy Engine, Shared Approval Cache, IPC Grey-Zone A
       getContext: () => ({
         mode: 'work_session',
         domainId: app.domains.getActive().id,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: 'sess_fast',
         cwd: dir,
         permissionMode: 'auto',
@@ -512,7 +512,7 @@ describe('S-130 Permission Policy Engine, Shared Approval Cache, IPC Grey-Zone A
       getContext: () => ({
         mode: 'work_session',
         domainId: app.domains.getActive().id,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: 'sess_abort',
         cwd: dir,
         permissionMode: 'auto',
@@ -672,7 +672,7 @@ describe('S-130 Permission Policy Engine, Shared Approval Cache, IPC Grey-Zone A
     const app = createOrcApp({ orcHome: dir, bridge: fakeBridge });
     seedProvider(app);
     try {
-      const mainSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      const mainSession = app.chat.createMainSession({ domainSlug: 'default', cwd: dir });
       const res = await app.chat.sendMessage({
         sessionId: mainSession.id,
         input: 'run deploy',
@@ -751,7 +751,7 @@ describe('S-130 Permission Policy Engine, Shared Approval Cache, IPC Grey-Zone A
     seedProvider(app);
     try {
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Multi-turn ask cache test',
         goal: 'Verify cross-turn ask approval reuse and clear',
         cwd: dir,
@@ -801,7 +801,7 @@ describe('S-130 Permission Policy Engine, Shared Approval Cache, IPC Grey-Zone A
 
       // DelegationService passes app.permissionApprovals with workSessionId scope
       const dlgRes = await app.delegations.runSpecialist('fixer', 'fix demo.ts', {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         workSessionId: ws.id,
         parentSessionId: ws.transcriptSessionId,

@@ -144,9 +144,9 @@ describe('S363 — run_events truncation, redaction, retention pruning & migrati
     });
     app.agents.useProvider('openai');
     app.agents.setDefaultHarnessKind('native');
-    app.domains.update('personal', { defaultCwd: cwd });
+    app.domains.update('default', { defaultCwd: cwd });
 
-    const sess = app.chat.createMainSession({ domainSlug: 'personal', cwd });
+    const sess = app.chat.createMainSession({ domainSlug: 'default', cwd });
     const res = await app.chat.sendMessage({ sessionId: sess.id, input: 'edit file' });
     const events = app.store.listRunEvents(res.runId);
 

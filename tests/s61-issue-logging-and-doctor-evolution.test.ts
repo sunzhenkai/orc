@@ -147,10 +147,10 @@ describe('s61: Issue logging (manual snapshots + auto runtime errors) & doctor s
     const app = createOrcApp({ orcHome: dir, bridge: failingBridge });
     try {
       seedProvider(app);
-      app.domains.update('personal', { defaultCwd: wsDir });
+      app.domains.update('default', { defaultCwd: wsDir });
 
       // 1. Failing chat turn triggers automatic runtime error log
-      const mainSession = app.chat.getOrCreateMainSession('personal');
+      const mainSession = app.chat.getOrCreateMainSession('default');
       await expect(
         app.chat.sendMessage({
           sessionId: mainSession.id,
@@ -167,7 +167,7 @@ describe('s61: Issue logging (manual snapshots + auto runtime errors) & doctor s
           activeSessions: [],
           pendingHandoffs: [],
         },
-        { domainSlug: 'personal', sessionId: mainSession.id },
+        { domainSlug: 'default', sessionId: mainSession.id },
       );
       expect(dec.source).toBe('fallback');
 
@@ -181,7 +181,7 @@ describe('s61: Issue logging (manual snapshots + auto runtime errors) & doctor s
 
       // 3. Create a WorkSession + task so snapshot captures full orchestration context
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Debug gateway retries',
         goal: 'Fix 502 retries',
         cwd: wsDir,
@@ -258,7 +258,7 @@ describe('s61: Issue logging (manual snapshots + auto runtime errors) & doctor s
     const app = createOrcApp({ orcHome: dir, bridge });
     try {
       seedProvider(app);
-      app.domains.update('personal', { defaultCwd: wsDir });
+      app.domains.update('default', { defaultCwd: wsDir });
       const domain = app.domains.getActive();
 
       // Seed rich context: runtime errors, manual issue, failed WorkSession, wrapup lesson
@@ -360,7 +360,7 @@ describe('s61: Issue logging (manual snapshots + auto runtime errors) & doctor s
     const makeApp = () => {
       const app = createOrcApp({ orcHome: dir, bridge: new FakeBridge() });
       seedProvider(app);
-      app.domains.update('personal', { defaultCwd: wsDir });
+      app.domains.update('default', { defaultCwd: wsDir });
       return app;
     };
 
@@ -444,8 +444,8 @@ describe('s61: Issue logging (manual snapshots + auto runtime errors) & doctor s
       const { tools } = app.plugins.resolve({
         mode: 'main',
         domainId: app.domains.getActive().id,
-        domainSlug: 'personal',
-        sessionId: app.chat.getOrCreateMainSession('personal').id,
+        domainSlug: 'default',
+        sessionId: app.chat.getOrCreateMainSession('default').id,
         cwd: wsDir,
         permissionMode: 'auto',
       });
@@ -489,7 +489,7 @@ describe('s61: Issue logging (manual snapshots + auto runtime errors) & doctor s
       });
       const replOut = await captureOutput(async () => {
         const replPromise = startChatRepl(app, {
-          domainSlug: 'personal',
+          domainSlug: 'default',
           cwd: wsDir,
           input,
           output,

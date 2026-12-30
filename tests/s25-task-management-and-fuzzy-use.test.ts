@@ -147,23 +147,23 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       app.workSessions.completeWorkSession(s1.id, { verificationSummary: 'done' });
 
       // 1. WorkSessionService fuzzy resolution
-      expect(app.workSessions.resolveWorkSessionQuery('s-2', { domainSlug: 'personal' })).toMatchObject({
+      expect(app.workSessions.resolveWorkSessionQuery('s-2', { domainSlug: 'default' })).toMatchObject({
         kind: 'exact',
         session: { code: s2.code },
       });
-      expect(app.workSessions.resolveWorkSessionQuery('s2', { domainSlug: 'personal' })).toMatchObject({
+      expect(app.workSessions.resolveWorkSessionQuery('s2', { domainSlug: 'default' })).toMatchObject({
         kind: 'unique',
         session: { code: s2.code },
       });
-      expect(app.workSessions.resolveWorkSessionQuery('host-a 清理', { domainSlug: 'personal' })).toMatchObject({
+      expect(app.workSessions.resolveWorkSessionQuery('host-a 清理', { domainSlug: 'default' })).toMatchObject({
         kind: 'unique',
         session: { code: s1.code },
       });
-      expect(app.workSessions.resolveWorkSessionQuery('oa2', { domainSlug: 'personal' })).toMatchObject({
+      expect(app.workSessions.resolveWorkSessionQuery('oa2', { domainSlug: 'default' })).toMatchObject({
         kind: 'unique',
         session: { code: s3.code },
       });
-      const amb = app.workSessions.resolveWorkSessionQuery('磁盘', { domainSlug: 'personal' });
+      const amb = app.workSessions.resolveWorkSessionQuery('磁盘', { domainSlug: 'default' });
       expect(amb.kind).toBe('ambiguous');
       if (amb.kind === 'ambiguous') {
         expect(amb.matches.map((m) => m.item.code)).toEqual([s2.code, s1.code]);
@@ -250,7 +250,7 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       term.sendInput('y');
       expect(ctrl.isArchiveConfirmOpen()).toBe(false);
       expect(app.store.getWorkSessionByRef('S-2')?.archivedAt).toBeDefined();
-      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).not.toContain('S-2');
+      expect(app.workSessions.listWorkSessions('default').map((s) => s.code)).not.toContain('S-2');
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
       ctrl.stop();
@@ -302,7 +302,7 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       }) as typeof ctrl.tui.showOverlay;
       void ctrl.run();
 
-      const mainSessionId = app.chat.listMainSessions('personal')[0]!.id;
+      const mainSessionId = app.chat.listMainSessions('default')[0]!.id;
 
       // Launch 2 concurrent background WorkSessions (S-1 host-a, S-2 host-b)
       await ctrl.handleSubmit('梳理 host-a 磁盘清理方案');
@@ -436,7 +436,7 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       // 2. Mission Board Sessions tab: 'x' is blocked, 'a' archives; 3.Archive tab allows 2-step delete confirmation!
       await ctrl.handleSubmit('$board sessions');
       expect(capturedBoard).toBeDefined();
-      const boardBefore = app.workSessions.listWorkSessions('personal');
+      const boardBefore = app.workSessions.listWorkSessions('default');
       const boardTopCode = boardBefore[0]!.code;
 
       capturedBoard!.handleInput('x');
@@ -474,7 +474,7 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
       // 3. $session rename, $session cancel & TUI $session prune guard + service pruneClosedSessions on archived only
-      const remaining = app.workSessions.listWorkSessions('personal');
+      const remaining = app.workSessions.listWorkSessions('default');
       const openOne = remaining.find((s) => s.status === 'active') ?? app.workSessions.createWorkSession({
         title: 'Fresh open session',
         goal: 'test',
@@ -506,13 +506,13 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
       app.workSessionRunner.archiveSession(openOne.id);
       app.workSessionRunner.archiveSession(fSession.id);
 
-      app.workSessionRunner.pruneClosedSessions({ domainSlug: 'personal' });
+      app.workSessionRunner.pruneClosedSessions({ domainSlug: 'default' });
       expect(app.store.getWorkSessionByRef(cSession.code)).toBeUndefined();
       expect(app.store.getWorkSessionByRef(openOne.code)).toBeUndefined();
       expect(app.store.getWorkSessionByRef(fSession.code)).toBeDefined();
       expect(app.store.getWorkSessionByRef(keepSession.code)).toBeDefined();
 
-      app.workSessionRunner.pruneClosedSessions({ domainSlug: 'personal', includeFailed: true });
+      app.workSessionRunner.pruneClosedSessions({ domainSlug: 'default', includeFailed: true });
       expect(app.store.getWorkSessionByRef(fSession.code)).toBeUndefined();
       expect(app.store.getWorkSessionByRef(keepSession.code)).toBeDefined();
 
@@ -668,7 +668,7 @@ describe('Slice 25: WorkSession Management (abort/delete, cancel, prune, rename)
 
       // Unarchived pluginTarget cannot be deleted directly; plugin `session_archive` archives it cleanly, then delete succeeds
       expect(() => app.workSessions.deleteWorkSession(pluginTarget.id)).toThrow(/Archive it first/u);
-      const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
+      const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('default'), dir);
       await app.chat.sendMessage({
         sessionId: mainSes.id,
         agentMode: 'main',

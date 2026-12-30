@@ -213,7 +213,7 @@ describe('s60: Reviewer specialist role, SQLite v14 migration & ReviewService in
       });
       expect(res.delegation.roleId).toBe('reviewer');
 
-      const all = app.delegations.listDelegations({ domainSlug: 'personal' });
+      const all = app.delegations.listDelegations({ domainSlug: 'default' });
       expect(all.map((d) => d.id)).toContain('dlg_legacy_1');
       expect(all.map((d) => d.roleId)).toContain('reviewer');
     } finally {
@@ -238,7 +238,7 @@ describe('s60: Reviewer specialist role, SQLite v14 migration & ReviewService in
     const app = createOrcApp({ orcHome, bridge });
     try {
       seedProvidersAndAcp(app);
-      app.domains.update('personal', { defaultCwd: repoDir });
+      app.domains.update('default', { defaultCwd: repoDir });
 
       // 1. When reviewer role is NOT configured, activeBinding is preserved (zero regression)
       const r1 = await app.review.runReview({
@@ -303,12 +303,12 @@ describe('s60: Reviewer specialist role, SQLite v14 migration & ReviewService in
     const app = createOrcApp({ orcHome, bridge });
     try {
       seedProvidersAndAcp(app);
-      app.domains.update('personal', { defaultCwd: repoDir });
+      app.domains.update('default', { defaultCwd: repoDir });
       app.roles.setRoleBinding('reviewer', parseBindingSpec('native:anthropic@claude-opus-4'));
       app.roles.setRoleBinding('oracle', parseBindingSpec('native:openai@gpt-5-mini'));
 
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Reviewer Plugin Test',
         goal: 'Verify reviewer across MCP tools and DAG tasks',
         cwd: repoDir,
@@ -317,7 +317,7 @@ describe('s60: Reviewer specialist role, SQLite v14 migration & ReviewService in
       const bundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: app.domains.getActive().id,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: ws.transcriptSessionId,
         workSessionId: ws.id,
         sessionCode: ws.code,

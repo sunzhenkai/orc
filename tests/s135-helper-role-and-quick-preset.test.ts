@@ -126,7 +126,7 @@ describe('S-135: Helper specialist role & $quick single-layer preset', () => {
     expect(bridge.calls[0]?.binding.permissionMode).toBe('auto');
     expect(bridge.calls[0]?.binding.model).toBe('gpt-5-mini');
     expect(bridge.calls[0]?.reasoningEffort).toBe('low');
-    expect(app.delegations.listDelegations({ domainSlug: 'personal' }).map((d) => d.roleId)).toContain(
+    expect(app.delegations.listDelegations({ domainSlug: 'default' }).map((d) => d.roleId)).toContain(
       'helper',
     );
 
@@ -237,7 +237,7 @@ describe('S-135: Helper specialist role & $quick single-layer preset', () => {
       activeMode: 'main',
       promptTemplates: [],
       acpCommands: [],
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: [],
       taskKeys: [],
       providerIds: ['openai'],

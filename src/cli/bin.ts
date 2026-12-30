@@ -22,6 +22,9 @@ import {
   formatDecisionStatusReport,
 } from '../app/decision-service.js';
 import {
+  formatDomainDetailLines,
+} from '../app/domain-service.js';
+import {
   formatEvolutionHistory,
   type DiagnosticsReport,
   type DoctorEvolutionMode,
@@ -109,15 +112,20 @@ import {
   EMPTY_TOKEN_USAGE_STATS,
   formatAgentPresetSpec,
   formatBinding,
+  formatDomainPolicySummary,
   formatTokenUsageCompact,
   formatTokenUsageDetailed,
   formatWorkSessionPolicyCompact,
   formatWorkSessionUsageBreakdown,
   isExternalSecretRef,
   isWorkSessionWorkspaceWriteGated,
+  mergeDomainPolicy,
   parseBindingSpec,
   parseDecisionConfidenceStrict,
   parseDecisionScenarioStrict,
+  parseDomainDangerGuardModeStrict,
+  parseDomainDeliveryModeStrict,
+  parseDomainMergeStrategyStrict,
   parseMainReasoningEffortStrict,
   parsePermissionModeStrict,
   parseReasoningEffortStrict,
@@ -128,7 +136,13 @@ import {
   parseWorkSessionStatusStrict,
   parseWorkSessionVerificationModeStrict,
   stripBindingPermission,
+  validateDomainPolicy,
   type AgentBinding,
+  type DomainDeliveryPolicyPatch,
+  type DomainPolicy,
+  type DomainPolicyPatch,
+  type DomainReviewPolicyPatch,
+  type DomainSafetyPolicyPatch,
   type OutputMode,
   type PermissionMode,
   type ProviderKind,
@@ -663,6 +677,28 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   // ---- domain ----
+  const parseCsvList = (raw: string): string[] =>
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const parseTriStateBoolFlag = (raw: string, flagName: string): boolean | null => {
+    const cleaned = raw.trim().toLowerCase();
+    if (cleaned === '' || cleaned === 'clear' || cleaned === 'inherit' || cleaned === 'unset') {
+      return null;
+    }
+    if (cleaned === 'true' || cleaned === 'on' || cleaned === '1' || cleaned === 'yes') {
+      return true;
+    }
+    if (cleaned === 'false' || cleaned === 'off' || cleaned === '0' || cleaned === 'no') {
+      return false;
+    }
+    throw new Error(
+      `Invalid value '${raw}' for ${flagName}. Expected true/false (or on/off/clear).`,
+    );
+  };
+
   const domainCmd = program.command('domain').description(t('cli.cmd.domain'));
 
   domainCmd
@@ -683,6 +719,7 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               t('cli.col.slug'),
               t('cli.col.name'),
               t('cli.col.defaultAgent'),
+              t('cli.col.policy'),
               t('cli.col.allowedProviders'),
               t('cli.col.defaultCwd'),
             ],
@@ -691,10 +728,30 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
               d.slug,
               d.name,
               formatBinding(d.defaultBinding),
+              formatDomainPolicySummary(d.policy),
               d.allowedProviders?.join(',') ?? '*',
               d.defaultCwd ?? '-',
             ]),
           )}\n`,
+        );
+      });
+    });
+
+  domainCmd
+    .command('show <slug>')
+    .description('Inspect domain configuration, linked counts, and effective policy')
+    .option('--json', t('cli.opt.json'))
+    .action(async (slug: string, opts) => {
+      await withApp(async (app) => {
+        const domain = app.domains.resolve(slug);
+        const linkedCounts = app.domains.getLinkedCounts(domain.slug);
+        const effectivePolicy = app.domains.resolveEffectivePolicy(domain);
+        if (opts.json) {
+          printJson({ domain, linkedCounts, effectivePolicy });
+          return;
+        }
+        process.stdout.write(
+          `${formatDomainDetailLines(domain, effectivePolicy, linkedCounts).join('\n')}\n`,
         );
       });
     });
@@ -708,9 +765,23 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     .option('--system-prompt <text>', 'Domain-level system prompt')
     .option('--agent <spec>', 'Default agent binding (<native|pi|acp>:<id>[@model])')
     .option('--allowed-providers <ids>', 'Comma-separated allowed provider ids')
+    .option('--env-passthrough <vars>', 'Comma-separated environment variable names to pass through')
+    .option('--policy-json <json>', 'Initial DomainPolicy as JSON object')
     .option('--json', 'Output JSON')
     .action(async (slug: string, opts) => {
       await withApp(async (app) => {
+        let initialPolicy: DomainPolicy | undefined;
+        if (opts.policyJson !== undefined) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(String(opts.policyJson));
+          } catch (err) {
+            throw new Error(
+              `Invalid --policy-json: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          initialPolicy = validateDomainPolicy(parsed);
+        }
         const created = app.domains.create({
           slug,
           name: opts.name,
@@ -719,13 +790,12 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
           ...(opts.systemPrompt ? { systemPrompt: opts.systemPrompt } : {}),
           ...(opts.agent ? { defaultBinding: parseBindingSpec(opts.agent) } : {}),
           ...(opts.allowedProviders
-            ? {
-                allowedProviders: String(opts.allowedProviders)
-                  .split(',')
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-              }
+            ? { allowedProviders: parseCsvList(String(opts.allowedProviders)) }
             : {}),
+          ...(opts.envPassthrough
+            ? { envPassthrough: parseCsvList(String(opts.envPassthrough)) }
+            : {}),
+          ...(initialPolicy ? { policy: initialPolicy } : {}),
         });
         if (opts.json) {
           printJson(created);
@@ -751,18 +821,171 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
     });
 
   domainCmd
+    .command('delete <slug>')
+    .description('Delete a domain (guards last/active domain and linked sessions)')
+    .option('--reassign-to <slug>', 'Reassign linked sessions and records to another domain')
+    .option('--force', 'Cascade delete linked sessions without reassigning')
+    .option('--json', t('cli.opt.json'))
+    .action(async (slug: string, opts) => {
+      await withApp(async (app) => {
+        const result = app.domains.delete(slug, {
+          ...(opts.reassignTo ? { reassignTo: String(opts.reassignTo) } : {}),
+          ...(opts.force ? { force: true } : {}),
+        });
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        const msg = result.reassignedToSlug
+          ? t('cli.domain.deletedReassigned', {
+              slug: result.deletedSlug,
+              workSessions: result.reassignedWorkSessions,
+              sessions: result.reassignedSessions,
+              target: result.reassignedToSlug,
+            })
+          : t('cli.domain.deleted', { slug: result.deletedSlug });
+        process.stdout.write(`${fmt.green(msg)}\n`);
+      });
+    });
+
+  domainCmd
     .command('config <slug>')
-    .description('Update domain-specific defaults and overrides')
+    .description('Update domain-specific defaults, env passthrough, and per-domain policy overrides')
     .option('--name <name>', 'Display name')
     .option('--description <text>', 'Description')
     .option('--cwd <dir>', 'Default working directory')
     .option('--system-prompt <text>', 'Domain-level system prompt')
     .option('--agent <spec>', 'Default agent binding (<native|pi|acp>:<id>[@model])')
     .option('--allowed-providers <ids>', 'Comma-separated allowed provider ids (empty to allow all)')
+    .option('--env-passthrough <vars>', 'Comma-separated env var names (empty to clear)')
+    .option('--policy-json <json>', 'Replace DomainPolicy from JSON object')
+    .option('--clear-policy', 'Clear all per-domain policy overrides (inherit global defaults)')
+    .option(
+      '--delivery-mode <mode>',
+      'Delivery mode: confirm_all | auto_local_confirm_remote | auto_all | mr_required (empty to clear)',
+    )
+    .option(
+      '--merge-strategy <strategy>',
+      'Merge strategy: direct_merge | mr_only | squash_mr (empty to clear)',
+    )
+    .option(
+      '--protect-default-branch <on|off|clear>',
+      'Protect default branch from direct merge/push (on|off|clear)',
+    )
+    .option('--release-stages <csv>', 'Comma-separated release stages (empty to clear)')
+    .option('--approval-stages <csv>', 'Comma-separated approval-required stages (empty to clear)')
+    .option('--permission-mode <mode>', 'Permission mode: readonly | ask | auto (empty to clear)')
+    .option('--danger-guard <mode>', 'Danger guard: strict | standard | off (empty to clear)')
+    .option('--use-worktree <on|off|clear>', 'Auto Git worktree isolation (on|off|clear)')
+    .option('--review-required <on|off|clear>', 'Require code review before delivery (on|off|clear)')
+    .option('--review-engine <engine>', 'Preferred review engine (e.g. builtin, acp; empty to clear)')
+    .option('--guidelines <text>', 'Domain-specific behavioral guidelines (empty to clear)')
     .option('--json', 'Output JSON')
     .action(async (slug: string, opts) => {
       await withApp(async (app) => {
-        const updated = app.domains.update(slug, {
+        const existing = app.domains.resolve(slug);
+
+        let policyTouched = false;
+        let policyBase: DomainPolicy | undefined = existing.policy;
+
+        if (opts.clearPolicy) {
+          policyTouched = true;
+          policyBase = undefined;
+        }
+        if (opts.policyJson !== undefined) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(String(opts.policyJson));
+          } catch (err) {
+            throw new Error(
+              `Invalid --policy-json: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          policyTouched = true;
+          policyBase = validateDomainPolicy(parsed);
+        }
+
+        const deliveryPatch: Record<string, unknown> = {};
+        if (opts.deliveryMode !== undefined) {
+          const raw = String(opts.deliveryMode).trim();
+          deliveryPatch['mode'] = raw ? parseDomainDeliveryModeStrict(raw) : null;
+        }
+        if (opts.mergeStrategy !== undefined) {
+          const raw = String(opts.mergeStrategy).trim();
+          deliveryPatch['mergeStrategy'] = raw ? parseDomainMergeStrategyStrict(raw) : null;
+        }
+        if (opts.protectDefaultBranch !== undefined) {
+          deliveryPatch['protectDefaultBranch'] = parseTriStateBoolFlag(
+            String(opts.protectDefaultBranch),
+            '--protect-default-branch',
+          );
+        }
+        if (opts.releaseStages !== undefined) {
+          const raw = String(opts.releaseStages).trim();
+          deliveryPatch['releaseStages'] = raw ? parseCsvList(raw) : null;
+        }
+        if (opts.approvalStages !== undefined) {
+          const raw = String(opts.approvalStages).trim();
+          deliveryPatch['approvalRequiredStages'] = raw ? parseCsvList(raw) : null;
+        }
+
+        const safetyPatch: Record<string, unknown> = {};
+        if (opts.permissionMode !== undefined) {
+          const raw = String(opts.permissionMode).trim();
+          safetyPatch['permissionMode'] = raw ? parsePermissionModeStrict(raw) : null;
+        }
+        if (opts.dangerGuard !== undefined) {
+          const raw = String(opts.dangerGuard).trim();
+          safetyPatch['dangerGuard'] = raw ? parseDomainDangerGuardModeStrict(raw) : null;
+        }
+        if (opts.useWorktree !== undefined) {
+          safetyPatch['useWorktree'] = parseTriStateBoolFlag(
+            String(opts.useWorktree),
+            '--use-worktree',
+          );
+        }
+
+        const reviewPatch: Record<string, unknown> = {};
+        if (opts.reviewRequired !== undefined) {
+          reviewPatch['requiredBeforeDelivery'] = parseTriStateBoolFlag(
+            String(opts.reviewRequired),
+            '--review-required',
+          );
+        }
+        if (opts.reviewEngine !== undefined) {
+          const raw = String(opts.reviewEngine).trim();
+          reviewPatch['engine'] = raw || null;
+        }
+
+        const hasFlagPatch =
+          Object.keys(deliveryPatch).length > 0 ||
+          Object.keys(safetyPatch).length > 0 ||
+          Object.keys(reviewPatch).length > 0 ||
+          opts.guidelines !== undefined;
+
+        let nextPolicy: DomainPolicy | null | undefined;
+        if (hasFlagPatch) {
+          policyTouched = true;
+          const flagPatch: DomainPolicyPatch = {
+            ...(Object.keys(deliveryPatch).length > 0
+              ? { delivery: deliveryPatch as DomainDeliveryPolicyPatch }
+              : {}),
+            ...(Object.keys(safetyPatch).length > 0
+              ? { safety: safetyPatch as DomainSafetyPolicyPatch }
+              : {}),
+            ...(Object.keys(reviewPatch).length > 0
+              ? { review: reviewPatch as DomainReviewPolicyPatch }
+              : {}),
+            ...(opts.guidelines !== undefined
+              ? { guidelines: String(opts.guidelines).trim() || null }
+              : {}),
+          };
+          nextPolicy = mergeDomainPolicy(policyBase, flagPatch) ?? null;
+        } else if (policyTouched) {
+          nextPolicy = policyBase ?? null;
+        }
+
+        const updated = app.domains.update(existing.slug, {
           ...(opts.name ? { name: opts.name } : {}),
           ...(opts.description !== undefined ? { description: opts.description } : {}),
           ...(opts.cwd ? { defaultCwd: opts.cwd } : {}),
@@ -773,12 +996,18 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
                 allowedProviders:
                   String(opts.allowedProviders).trim() === ''
                     ? null
-                    : String(opts.allowedProviders)
-                        .split(',')
-                        .map((s) => s.trim())
-                        .filter(Boolean),
+                    : parseCsvList(String(opts.allowedProviders)),
               }
             : {}),
+          ...(opts.envPassthrough !== undefined
+            ? {
+                envPassthrough:
+                  String(opts.envPassthrough).trim() === ''
+                    ? null
+                    : parseCsvList(String(opts.envPassthrough)),
+              }
+            : {}),
+          ...(policyTouched ? { policy: nextPolicy ?? null } : {}),
         });
         if (opts.json) {
           printJson(updated);

@@ -422,9 +422,10 @@ export class OrcApp {
         capabilities: this.capabilities,
       },
     );
-    this.handoffs.setShowDonePostCompletionActionsProvider(
-      () => this.postCompletion.getConfig().showDoneQuickActions,
-    );
+    this.handoffs.setShowDonePostCompletionActionsProvider((domainId) => {
+      const domain = domainId ? this.domains.getById(domainId) : undefined;
+      return this.domains.resolveEffectivePolicy(domain).postCompletion.enabled;
+    });
     this.diagnostics = new DiagnosticsService(this.agents, this.secrets, {
       store: this.store,
       decisions: this.decisions,

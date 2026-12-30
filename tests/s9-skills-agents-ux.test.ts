@@ -477,7 +477,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       );
 
       // 1. Native harness: receives AGENTS.md + <available_skills> in system message and <activated_skill> in user message
-      const nativeSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: projectDir });
+      const nativeSession = app.chat.createMainSession({ domainSlug: 'default', cwd: projectDir });
       const nativeRes = await app.chat.sendMessage({
         sessionId: nativeSession.id,
         input: '/code-audit inspect src/index.ts',
@@ -500,7 +500,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       expect(storedNativeMsgs[0]?.content).not.toContain('AUDIT_SKILL_INSTRUCTIONS_V1');
 
       // 2. Built-in Pi harness: also receives AGENTS.md + <available_skills> + <activated_skill>
-      const piSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: projectDir });
+      const piSession = app.chat.createMainSession({ domainSlug: 'default', cwd: projectDir });
       await app.chat.sendMessage({
         sessionId: piSession.id,
         input: '/code-audit check pi path',
@@ -520,7 +520,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       // 3. Real ACP harness across 2 turns:
       //    Turn 1 receives <available_skills> without duplicating workspace AGENTS.md
       //    Turn 2 (historyReplayed === true) still receives full <activated_skill> on explicit /code-audit
-      const acpSession = app.chat.createMainSession({ domainSlug: 'personal', cwd: projectDir });
+      const acpSession = app.chat.createMainSession({ domainSlug: 'default', cwd: projectDir });
       await app.chat.sendMessage({
         sessionId: acpSession.id,
         input: 'Hello ACP first turn',
@@ -916,7 +916,7 @@ describe('S9: Universal skills & AGENTS.md loading across native/pi/acp + TUI / 
       promptTemplates: [],
       acpCommands: acpPayload,
       skills: discovered,
-      domainSlugs: ['personal'],
+      domainSlugs: ['default'],
       sessionCodes: [],
       taskKeys: [],
       providerIds: ['openai'],

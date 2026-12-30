@@ -165,7 +165,7 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
         pendingHandoffs: [],
         cwd: dir,
       },
-      { domainSlug: 'personal', cwd: dir, skipAudit: true },
+      { domainSlug: 'default', cwd: dir, skipAudit: true },
     );
     expect(workflowRoute.source).toBe('decision_llm');
     expect(workflowRoute.result.action).toBe('dispatch_new');
@@ -181,7 +181,7 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
         reason: 'workspace_write_attempt',
         toolNotes: [],
       },
-      { domainSlug: 'personal', cwd: dir, skipAudit: true },
+      { domainSlug: 'default', cwd: dir, skipAudit: true },
     );
     expect(shapeOffload1.source).toBe('fast_path');
     expect(shapeOffload1.result.preset).toBe('shape');
@@ -193,7 +193,7 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
         reason: 'workspace_write_attempt',
         toolNotes: [],
       },
-      { domainSlug: 'personal', cwd: dir, skipAudit: true },
+      { domainSlug: 'default', cwd: dir, skipAudit: true },
     );
     expect(shapeOffload2.result.preset).toBe('shape');
 
@@ -203,7 +203,7 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
         reason: 'workspace_write_attempt',
         toolNotes: [],
       },
-      { domainSlug: 'personal', cwd: dir, skipAudit: true },
+      { domainSlug: 'default', cwd: dir, skipAudit: true },
     );
     expect(smallShipOffload.result.preset).toBe('ship');
 
@@ -213,7 +213,7 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
         reason: 'workspace_write_attempt',
         toolNotes: [],
       },
-      { domainSlug: 'personal', cwd: dir, skipAudit: true },
+      { domainSlug: 'default', cwd: dir, skipAudit: true },
     );
     expect(bugOffload.result.preset).toBe('fix');
   });
@@ -461,7 +461,7 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
     const capturedInboxActions: TaskInboxAction[] = [];
     const overlay = new TaskInboxOverlayComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         busy: false,
         handoffs: [epicHandoff, shapeHandoff],
       },
@@ -562,7 +562,7 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
     }) as typeof process.stdout.write;
     try {
       const replPromise = startChatRepl(app, {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         cwd: dir,
         input: replIn,
         output: replOutStream,

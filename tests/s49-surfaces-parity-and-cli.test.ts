@@ -342,7 +342,7 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       app.agents.activateAgentPreset('codex-deep');
 
       // Direct resolveBinding (used by CLI & REPL) now preserves ACP model + reasoningEffort!
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const resolved = app.agents.resolveBinding({ domain });
       expect(resolved.binding.harnessKind).toBe('acp');
       expect(resolved.binding.acpAgentId).toBe('codex');
@@ -350,7 +350,7 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       expect(resolved.binding.reasoningEffort).toBe('high');
 
       // ChatService.sendMessage forwards both model and reasoningEffort without TUI
-      const ses = app.chat.createMainSession({ domainSlug: 'personal', cwd: dir });
+      const ses = app.chat.createMainSession({ domainSlug: 'default', cwd: dir });
       await app.chat.sendMessage({ sessionId: ses.id, input: 'check preset' });
       expect(observed[0]).toEqual({
         model: 'gpt-5-codex',
@@ -664,7 +664,7 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
 
       // B10: Running background WorkSession + queued follow-up requires confirmation on $exit and preserves follow-up in checkpoint
       const handle = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Long bg session',
         goal: 'HOLD_BG',
         input: 'HOLD_BG',

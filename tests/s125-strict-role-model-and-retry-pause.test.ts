@@ -83,7 +83,7 @@ describe('Slice 125: Strict role model binding, 2-retry cap, auto-pause with rea
     const wsBundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,
@@ -92,7 +92,7 @@ describe('Slice 125: Strict role model binding, 2-retry cap, auto-pause with rea
       processControl: {
         getState: () => ({
           activeView: 'work_session',
-          domain: { id: ws.domainId, slug: 'personal', name: 'Personal', cwd: dir },
+          domain: { id: ws.domainId, slug: 'default', name: 'Personal', cwd: dir },
           sessionId: ws.transcriptSessionId,
           permissionMode: 'auto',
           reasoningEffort: 'medium',
@@ -184,7 +184,7 @@ describe('Slice 125: Strict role model binding, 2-retry cap, auto-pause with rea
     const mainBundle = app.plugins.resolve({
       mode: 'main',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: 'ses_main_125',
       cwd: dir,
       permissionMode: 'auto',
@@ -229,7 +229,7 @@ describe('Slice 125: Strict role model binding, 2-retry cap, auto-pause with rea
     const bundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,
@@ -377,7 +377,7 @@ describe('Slice 125: Strict role model binding, 2-retry cap, auto-pause with rea
     const bundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,
@@ -523,7 +523,7 @@ describe('Slice 125: Strict role model binding, 2-retry cap, auto-pause with rea
     const bundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,

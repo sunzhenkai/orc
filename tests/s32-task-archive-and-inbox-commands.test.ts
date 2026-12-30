@@ -388,8 +388,8 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       app.sessionTasks.pauseSession(sPaused.id, 'wait review');
       app.workSessionRunner.archiveSession(sPaused.id);
 
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
-      expect(app.workSessions.listArchivedWorkSessions('personal')).toHaveLength(4);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
+      expect(app.workSessions.listArchivedWorkSessions('default')).toHaveLength(4);
 
       const term = new MemoryTerminal(130, 34);
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
@@ -407,7 +407,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       const resumedDone = app.workSessions.getWorkSession(sDone.id);
       expect(resumedDone.archivedAt).toBeUndefined();
       expect(resumedDone.status).toBe('waiting');
-      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toContain(sDone.code);
+      expect(app.workSessions.listWorkSessions('default').map((s) => s.code)).toContain(sDone.code);
       expect(stripAnsi(ctrl.feed.render(120).join('\n'))).toContain(`Resumed ${sDone.code}`);
 
       // 2. Archive Page (`$board archive`) pressing `r` on an archived session -> unarchives & resumes!
@@ -423,7 +423,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       expect(app.workSessions.getWorkSession(boardResumedCode).status).toBe('waiting');
 
       // 3. MCP `session_resume` on cancelled archived session -> unarchives cleanly
-      const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('personal'), dir);
+      const mainSes = app.chat.getOrCreateMainSession(app.domains.resolve('default'), dir);
       await app.chat.sendMessage({
         sessionId: mainSes.id,
         agentMode: 'main',
@@ -492,7 +492,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
 
       // Pure helper check: desc vs asc order
       const rowsDesc = buildFlattenedArchiveRows(
-        app.workSessions.listArchivedWorkSessions('personal').map((session) => ({
+        app.workSessions.listArchivedWorkSessions('default').map((session) => ({
           session,
           completedTasks: 0,
           totalTasks: 0,
@@ -507,7 +507,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       expect(sessionCodesDesc).toEqual([sNew2.code, sNew1.code, sMid.code, sOld.code]);
 
       const rowsAsc = buildFlattenedArchiveRows(
-        app.workSessions.listArchivedWorkSessions('personal').map((session) => ({
+        app.workSessions.listArchivedWorkSessions('default').map((session) => ({
           session,
           completedTasks: 0,
           totalTasks: 0,
@@ -593,8 +593,8 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       // Press 'u' -> unarchives sMid cleanly back to active list without running
       board!.handleInput('u');
       expect(app.workSessions.getWorkSession(sMid.id).archivedAt).toBeUndefined();
-      expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toContain(sMid.code);
-      expect(app.workSessions.listArchivedWorkSessions('personal').map((s) => s.code)).not.toContain(sMid.code);
+      expect(app.workSessions.listWorkSessions('default').map((s) => s.code)).toContain(sMid.code);
+      expect(app.workSessions.listArchivedWorkSessions('default').map((s) => s.code)).not.toContain(sMid.code);
 
       ctrl.stop();
     } finally {
@@ -615,7 +615,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const s1 = app.workSessions.createWorkSession({
         title: '排查网关超时',
         goal: 'Check gateway timeout',
@@ -699,7 +699,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       term.sendInput('y');
       await waitFor(() => Boolean(app.store.getWorkSessionByRef(firstCode)?.archivedAt));
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
-      expect(app.handoffs.listPending('personal')).toHaveLength(2);
+      expect(app.handoffs.listPending('default')).toHaveLength(2);
       expect(inbox.getSelectedHandoff()?.sessionCode).not.toBe(firstCode);
       expect(inbox.getFeedback()?.level).toBe('ok');
       expect(inbox.getFeedback()?.message).toContain(
@@ -709,7 +709,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       // 5. Explicit `$session archive <otherCode>` confirms and archives the other session without touching currently selected session
       const currentCode = inbox.getSelectedHandoff()!.sessionCode;
       const otherCode = app.handoffs
-        .listPending('personal')
+        .listPending('default')
         .find((h) => h.sessionCode !== currentCode)!.sessionCode;
       for (const ch of `$session archive ${otherCode}`) term.sendInput(ch);
       term.sendInput('\r');
@@ -745,7 +745,7 @@ describe('Slice 32: WorkSession Archiving, Anti-Misdelete Gate, Archive Page (So
       term.sendInput('y');
       await waitFor(() => !ctrl.isInboxOverlayOpen());
       expect(app.store.getWorkSessionByRef(currentCode)?.archivedAt).toBeDefined();
-      expect(app.handoffs.listPending('personal')).toHaveLength(0);
+      expect(app.handoffs.listPending('default')).toHaveLength(0);
 
       busyGate.resolve('main done');
       await busyPromise;

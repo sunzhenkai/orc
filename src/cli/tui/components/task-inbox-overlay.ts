@@ -25,8 +25,10 @@ import {
   resolveEffectiveQuickActions,
 } from '../../../app/session-handoff-service.js';
 import {
+  extractInboxActionableItems,
   normalizePostCompletionActions,
   parsePostCompletionActions,
+  type InboxActionableItem,
   type PostCompletionActionKind,
   type SessionHandoffView,
   type SessionQuickAction,
@@ -164,6 +166,21 @@ export type TaskInboxAction =
       readonly action: PostCompletionActionKind;
       readonly actions?: readonly PostCompletionActionKind[];
       readonly userNote?: string;
+    }
+  | {
+      readonly type: 'open_url';
+      readonly handoffId: string;
+      readonly sessionCode: string;
+      readonly url: string;
+      readonly label?: string;
+    }
+  | {
+      readonly type: 'copy_text';
+      readonly handoffId: string;
+      readonly sessionCode: string;
+      readonly text: string;
+      readonly label: string;
+      readonly kind: 'url' | 'command';
     }
   | {
       readonly type: 'run_command';
@@ -399,6 +416,61 @@ function isPrintableChar(data: string): boolean {
   return code >= 0x20 && code !== 0x7f;
 }
 
+// eslint-disable-next-line no-control-regex
+const OSC8_URL_RE = /\x1b\]8;[^;\x07\x1b]*;(https?:\/\/[^\x07\x1b]+)(?:\x07|\x1b\\)/u;
+const BARE_LINE_URL_RE = /https?:\/\/[^\s<>()[\]{}"'`\u3000\u3001\u3002\uff0c\uff1b\uff1a\uff08\uff09\u3010\u3011]+/u;
+
+function extractUrlFromRenderedLine(line: string): string | undefined {
+  const osc8 = OSC8_URL_RE.exec(line);
+  if (osc8?.[1]) return osc8[1];
+  // eslint-disable-next-line no-control-regex
+  const plain = line.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, '');
+  const bare = BARE_LINE_URL_RE.exec(plain);
+  if (!bare?.[0]) return undefined;
+  return bare[0].replace(/[,.;:!?`'")\]}>，。；：！？）】」』]+$/u, '');
+}
+
+function formatActionableCategoryTag(category: InboxActionableItem['category']): string {
+  switch (category) {
+    case 'mr':
+      return palette.bold(palette.task('[MR]'));
+    case 'pr':
+      return palette.bold(palette.task('[PR]'));
+    case 'issue':
+      return palette.bold(palette.warn('[ISSUE]'));
+    case 'preview':
+      return palette.bold(palette.ok('[PREVIEW]'));
+    case 'doc':
+      return palette.bold(palette.info('[DOC]'));
+    case 'usage_cmd':
+      return palette.bold(palette.ok('[CMD]'));
+    default:
+      return palette.info('[LINK]');
+  }
+}
+
+interface TabHitZone {
+  readonly mode: TaskInboxDetailView;
+  readonly row: number;
+  readonly minCol: number;
+  readonly maxCol: number;
+}
+
+interface LinkHitZone {
+  readonly url: string;
+  readonly label: string;
+  readonly row: number;
+  readonly minCol: number;
+  readonly maxCol: number;
+}
+
+interface LinksPanelHitZone {
+  readonly itemIndex: number;
+  readonly row: number;
+  readonly minCol: number;
+  readonly maxCol: number;
+}
+
 /**
  * Interactive Task Handoff Inbox overlay (`Ctrl+N` / `$inbox`):
  * - Always-visible full dialogue composer (`pi-tui` `Editor`) at the bottom, focused on open,
@@ -415,6 +487,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private data: TaskInboxData;
   private selectedIdx = 0;
   private detailScrollOffset = 0;
+  private readonly scrollOffsetByKey = new Map<string, number>();
   private lastDetailViewportHeight = 12;
   private lastMaxDetailScrollOffset: number | undefined;
   private viewMode: TaskInboxDetailView = 'summary';
@@ -423,6 +496,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private readonly selectedReplyIds = new Set<string>();
   private selectedSystemActionId: string | undefined;
   private customInputSelected = false;
+  private secondaryCollapsed = false;
+  private linksPanelOpen = false;
+  private selectedLinkIdx = 0;
+  private linksScrollOffset = 0;
+  private tabHitZones: TabHitZone[] = [];
+  private linkHitZones: LinkHitZone[] = [];
+  private linksPanelHitZones: LinksPanelHitZone[] = [];
+  private secondaryToggleRow: number | undefined;
   private mdCache: { readonly key: string; readonly component: Markdown } | undefined;
   private summaryLinesCache: { readonly key: string; readonly lines: readonly string[] } | undefined;
   private maxHeightProvider: (() => number) | undefined;
@@ -633,8 +714,41 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     return this.detailScrollOffset;
   }
 
+  getTabScrollOffset(mode: TaskInboxDetailView): number {
+    const selected = this.getSelectedHandoff();
+    if (!selected) return 0;
+    const resolved = this.resolveDetailMarkdown(selected);
+    if (resolved.activeMode === mode) {
+      return this.detailScrollOffset;
+    }
+    return this.scrollOffsetByKey.get(`${selected.id}:${mode}`) ?? 0;
+  }
+
   isShowingFullReply(): boolean {
     return this.viewMode === 'full';
+  }
+
+  isSecondaryCollapsed(): boolean {
+    return this.secondaryCollapsed;
+  }
+
+  isLinksPanelOpen(): boolean {
+    return this.linksPanelOpen;
+  }
+
+  getSelectedLinkIndex(): number {
+    return this.selectedLinkIdx;
+  }
+
+  getActionableItems(): readonly InboxActionableItem[] {
+    const selected = this.getSelectedHandoff();
+    if (!selected) return [];
+    const fallbackReplyText = this.data.fullReplyByWorkSessionId?.get(selected.workSessionId);
+    return extractInboxActionableItems({
+      summaryMarkdown: selected.summaryMarkdown,
+      ...(fallbackReplyText ? { fallbackReplyText } : {}),
+      artifacts: selected.artifacts,
+    });
   }
 
   invalidate(): void {
@@ -644,9 +758,152 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.editor.invalidate();
   }
 
+  private saveScrollPosition(handoffId: string, mode: TaskInboxDetailView, offset: number): void {
+    const key = `${handoffId}:${mode}`;
+    if (!this.scrollOffsetByKey.has(key) && this.scrollOffsetByKey.size >= 100) {
+      const oldest = this.scrollOffsetByKey.keys().next().value;
+      if (oldest !== undefined) this.scrollOffsetByKey.delete(oldest);
+    }
+    this.scrollOffsetByKey.set(key, Math.max(0, offset));
+  }
+
+  private saveCurrentScrollPosition(): void {
+    const selected = this.getSelectedHandoff();
+    if (!selected) return;
+    const resolved = this.resolveDetailMarkdown(selected);
+    this.saveScrollPosition(selected.id, resolved.activeMode, this.detailScrollOffset);
+  }
+
+  private restoreScrollPosition(handoffId: string, mode: TaskInboxDetailView): void {
+    this.detailScrollOffset = this.scrollOffsetByKey.get(`${handoffId}:${mode}`) ?? 0;
+    this.lastMaxDetailScrollOffset = undefined;
+  }
+
   private syncEditorFocus(): void {
     this.editor.focused =
-      this._focused && this.focusArea === 'composer' && this.data.handoffs.length > 0;
+      this._focused &&
+      this.focusArea === 'composer' &&
+      !this.linksPanelOpen &&
+      this.data.handoffs.length > 0;
+  }
+
+  private toggleLinksPanel(): void {
+    const selected = this.getSelectedHandoff();
+    if (!selected) return;
+    if (this.linksPanelOpen) {
+      this.linksPanelOpen = false;
+      this.feedback = undefined;
+      this.syncEditorFocus();
+      this.onChange();
+      return;
+    }
+    const items = this.getActionableItems();
+    if (items.length === 0) {
+      this.feedback = { level: 'info', message: t('tui.inbox.linksEmpty') };
+      this.onChange();
+      return;
+    }
+    if (this.editor.isShowingAutocomplete()) {
+      const internal = this.editor as unknown as { cancelAutocomplete?: () => void };
+      internal.cancelAutocomplete?.();
+    }
+    this.linksPanelOpen = true;
+    this.selectedLinkIdx = 0;
+    this.linksScrollOffset = 0;
+    this.feedback = undefined;
+    this.syncEditorFocus();
+    this.onChange();
+  }
+
+  private toggleSecondaryCollapsed(): void {
+    this.secondaryCollapsed = !this.secondaryCollapsed;
+    this.summaryLinesCache = undefined;
+    this.lastMaxDetailScrollOffset = undefined;
+    this.feedback = undefined;
+    this.onChange();
+  }
+
+  private triggerActionableItem(
+    selected: SessionHandoffView,
+    item: InboxActionableItem,
+    forceCopy = false,
+  ): void {
+    if (!forceCopy && item.kind === 'url') {
+      this.onAction({
+        type: 'open_url',
+        handoffId: selected.id,
+        sessionCode: selected.sessionCode,
+        url: item.value,
+        label: item.label,
+      });
+      return;
+    }
+    this.onAction({
+      type: 'copy_text',
+      handoffId: selected.id,
+      sessionCode: selected.sessionCode,
+      text: item.value,
+      label: item.label,
+      kind: item.kind,
+    });
+  }
+
+  /**
+   * Handles a left mouse click routed from TUI App in overlay-local 0-based coordinates
+   * (`localCol`, `localRow` relative to the rendered overlay frame).
+   * Supports switching Summary / Full Reply / Task Context tabs, clicking URLs/links,
+   * toggling secondary fold, and selecting/activating rows in the Ctrl+L Links panel.
+   */
+  handleOverlayClick(localCol: number, localRow: number): boolean {
+    const selected = this.getSelectedHandoff();
+    if (!selected || this.pendingArchiveConfirm) return false;
+
+    if (this.linksPanelOpen) {
+      const hit = this.linksPanelHitZones.find(
+        (z) => localRow === z.row && localCol >= z.minCol && localCol <= z.maxCol,
+      );
+      if (!hit) return false;
+      const items = this.getActionableItems();
+      const item = items[hit.itemIndex];
+      if (!item) return false;
+      const alreadySelected = this.selectedLinkIdx === hit.itemIndex;
+      this.selectedLinkIdx = hit.itemIndex;
+      if (alreadySelected) {
+        this.triggerActionableItem(selected, item, false);
+      } else {
+        this.onChange();
+      }
+      return true;
+    }
+
+    const tabHit = this.tabHitZones.find(
+      (z) => localRow === z.row && localCol >= z.minCol && localCol <= z.maxCol,
+    );
+    if (tabHit) {
+      this.setViewMode(tabHit.mode);
+      return true;
+    }
+
+    if (this.secondaryToggleRow !== undefined && localRow === this.secondaryToggleRow) {
+      this.toggleSecondaryCollapsed();
+      return true;
+    }
+
+    const linkHit = this.linkHitZones.find(
+      (z) => localRow === z.row && localCol >= z.minCol && localCol <= z.maxCol,
+    );
+    if (linkHit) {
+      this.onAction({
+        type: 'open_url',
+        handoffId: selected.id,
+        sessionCode: selected.sessionCode,
+        url: linkHit.url,
+        label: linkHit.label,
+      });
+      return true;
+    }
+
+    return false;
   }
 
   private hasCustomInputSlot(actions: readonly SessionQuickAction[]): boolean {
@@ -938,8 +1195,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (next.handoffs.length === 0) {
       this.selectedIdx = 0;
       this.detailScrollOffset = 0;
+      this.scrollOffsetByKey.clear();
       this.viewMode = 'summary';
       this.focusArea = 'composer';
+      this.linksPanelOpen = false;
       this.clearAllSelections();
       this.editor.setText('');
       selectionChanged = prevSelectedId !== undefined;
@@ -974,6 +1233,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       prevSelectedId && nextSelected && nextSelected.id !== prevSelectedId,
     );
     if (nextSelected && nextSelected.workSessionId !== prevWorkSessionId) {
+      this.linksPanelOpen = false;
       const restoredDraft = this.draftByWorkSessionId.get(nextSelected.workSessionId) ?? '';
       this.editor.setText(restoredDraft);
       if (restoredDraft.length > 0) {
@@ -986,6 +1246,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     } else if (nextSelected && nextSelected.workSessionId === prevWorkSessionId && handoffReplaced) {
       this.detailScrollOffset = 0;
       this.viewMode = 'summary';
+      this.linksPanelOpen = false;
       this.feedback = undefined;
       this.applyDefaultRecommendedSelection();
       selectionChanged = true;
@@ -1005,6 +1266,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (nextIdx === this.selectedIdx || nextIdx < 0 || nextIdx >= this.data.handoffs.length) {
       return;
     }
+    this.saveCurrentScrollPosition();
     const prev = this.getSelectedHandoff();
     if (prev) {
       const draft = this.editor.getText();
@@ -1015,11 +1277,16 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
     }
     this.selectedIdx = nextIdx;
-    this.detailScrollOffset = 0;
-    this.lastMaxDetailScrollOffset = undefined;
     this.viewMode = 'summary';
+    this.linksPanelOpen = false;
     this.feedback = undefined;
     const next = this.getSelectedHandoff();
+    if (next) {
+      this.restoreScrollPosition(next.id, 'summary');
+    } else {
+      this.detailScrollOffset = 0;
+      this.lastMaxDetailScrollOffset = undefined;
+    }
     const restoredDraft = next ? (this.draftByWorkSessionId.get(next.workSessionId) ?? '') : '';
     this.editor.setText(restoredDraft);
     if (restoredDraft.length > 0) {
@@ -1028,6 +1295,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     } else {
       this.applyDefaultRecommendedSelection();
     }
+    this.syncEditorFocus();
     this.onSelectionChanged?.(next);
     this.onChange();
   }
@@ -1039,6 +1307,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
     if (next !== this.detailScrollOffset) {
       this.detailScrollOffset = next;
+      this.saveCurrentScrollPosition();
       this.onChange();
     }
   }
@@ -1051,11 +1320,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (resolved.hasDistinctFullReply) available.push('full');
     if (resolved.hasContext) available.push('context');
     if (available.length <= 1) return;
+    this.saveScrollPosition(selected.id, resolved.activeMode, this.detailScrollOffset);
     const curIdx = available.indexOf(resolved.activeMode);
     const nextMode = available[(curIdx + step + available.length) % available.length]!;
     this.viewMode = nextMode;
-    this.detailScrollOffset = 0;
-    this.lastMaxDetailScrollOffset = undefined;
+    this.restoreScrollPosition(selected.id, nextMode);
     this.feedback = undefined;
     this.onChange();
   }
@@ -1080,9 +1349,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.onChange();
       return;
     }
+    if (resolved.activeMode === target) return;
+    this.saveScrollPosition(selected.id, resolved.activeMode, this.detailScrollOffset);
     this.viewMode = target;
-    this.detailScrollOffset = 0;
-    this.lastMaxDetailScrollOffset = undefined;
+    this.restoreScrollPosition(selected.id, target);
     this.feedback = undefined;
     this.onChange();
   }
@@ -1401,6 +1671,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         this.setViewMode('context');
         return;
       }
+      if (cmd === 'links' || cmd === 'link' || cmd === 'urls' || cmd === 'url') {
+        this.toggleLinksPanel();
+        return;
+      }
       if (cmd === 'open' || cmd === 'inspect') {
         this.clearAllSelections();
         this.onAction({
@@ -1561,6 +1835,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const mouse = parseMouseInput(data);
     if (mouse) {
       if (this.data.handoffs.length > 0) {
+        if (this.linksPanelOpen) {
+          const items = this.getActionableItems();
+          if (items.length > 0) {
+            if (mouse.kind === 'wheel_up') {
+              this.selectedLinkIdx = Math.max(0, this.selectedLinkIdx - 1);
+              this.onChange();
+            } else if (mouse.kind === 'wheel_down') {
+              this.selectedLinkIdx = Math.min(items.length - 1, this.selectedLinkIdx + 1);
+              this.onChange();
+            }
+          }
+          return;
+        }
         if (mouse.kind === 'wheel_up') {
           this.scrollDetail(-MOUSE_WHEEL_SCROLL_LINES);
         } else if (mouse.kind === 'wheel_down') {
@@ -1609,13 +1896,91 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     const selected = this.data.handoffs[this.selectedIdx]!;
+
+    // Always-on Links & Commands panel (`Ctrl+L`)
+    if (matchesKey(data, 'ctrl+l')) {
+      if (!isKeyRepeat(data)) {
+        this.toggleLinksPanel();
+      }
+      return;
+    }
+
+    // ---- Ctrl+L Links & Commands modal focus mode ----
+    if (this.linksPanelOpen) {
+      const items = this.getActionableItems();
+      if (items.length === 0) {
+        this.linksPanelOpen = false;
+        this.syncEditorFocus();
+        this.onChange();
+        return;
+      }
+      if (this.selectedLinkIdx >= items.length) {
+        this.selectedLinkIdx = items.length - 1;
+      }
+      if (matchesKey(data, 'escape') || data === 'q' || data === 'Q') {
+        if (!isKeyRepeat(data)) {
+          this.linksPanelOpen = false;
+          this.feedback = undefined;
+          this.syncEditorFocus();
+          this.onChange();
+        }
+        return;
+      }
+      if (matchesKey(data, 'ctrl+c')) return;
+      if (matchesKey(data, 'up') || data === 'k' || matchesKey(data, 'shift+tab')) {
+        this.selectedLinkIdx = (this.selectedLinkIdx - 1 + items.length) % items.length;
+        this.onChange();
+        return;
+      }
+      if (matchesKey(data, 'down') || data === 'j' || matchesKey(data, 'tab')) {
+        this.selectedLinkIdx = (this.selectedLinkIdx + 1) % items.length;
+        this.onChange();
+        return;
+      }
+      if (matchesKey(data, 'enter')) {
+        const picked = items[this.selectedLinkIdx];
+        if (picked) {
+          this.triggerActionableItem(selected, picked, false);
+        }
+        return;
+      }
+      if (data === 'c' || data === 'C') {
+        const picked = items[this.selectedLinkIdx];
+        if (picked) {
+          this.triggerActionableItem(selected, picked, true);
+        }
+        return;
+      }
+      if (data === 'o' || data === 'O') {
+        const picked = items[this.selectedLinkIdx];
+        if (picked) {
+          this.triggerActionableItem(selected, picked, false);
+        }
+        return;
+      }
+      if (data.length === 1 && data >= '1' && data <= '9') {
+        const idx = Number.parseInt(data, 10) - 1;
+        if (idx < items.length) {
+          this.selectedLinkIdx = idx;
+          this.onChange();
+        }
+      }
+      return;
+    }
+
     const acOpen = this.focusArea === 'composer' && this.editor.isShowingAutocomplete();
     const pageStep = Math.max(4, this.lastDetailViewportHeight - 2);
 
-    // Always-on context cycling (`Ctrl+O`)
+    // Always-on context cycling (`Ctrl+O`) and secondary section fold/unfold (`Ctrl+E`)
     if (matchesKey(data, 'ctrl+o')) {
       if (!isKeyRepeat(data)) {
         this.cycleViewMode();
+      }
+      return;
+    }
+    if (matchesKey(data, 'ctrl+e')) {
+      if (!isKeyRepeat(data)) {
+        this.toggleSecondaryCollapsed();
       }
       return;
     }
@@ -2048,6 +2413,67 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       : fitWidth(leftPart, innerWidth);
   }
 
+  private renderQuickActionPreviewLine(
+    selected: SessionHandoffView,
+    innerWidth: number,
+  ): string {
+    const actions = resolveEffectiveQuickActions(selected, {
+      includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+    });
+    this.pruneSelections(actions);
+    if (actions.length === 0) return '';
+
+    if (this.selectedReplyIds.size > 0) {
+      const pickedReplies = actions.filter(
+        (a) => a.kind === 'reply' && this.selectedReplyIds.has(a.id),
+      );
+      if (pickedReplies.length > 0) {
+        const composed = composeQuickReplySubmission(
+          pickedReplies,
+          this.customInputSelected ? this.getExpandedEditorText().trim() || undefined : undefined,
+        );
+        const rawPreview = sanitizeInlineText(composed?.prompt ?? pickedReplies.map((a) => a.label).join(' + '));
+        const label =
+          pickedReplies.length === 1
+            ? t('tui.inbox.actionPreviewSend', { preview: rawPreview })
+            : t('tui.inbox.actionPreviewSendMulti', {
+                count: pickedReplies.length,
+                preview: rawPreview,
+              });
+        return fitWidth(palette.info(label), innerWidth);
+      }
+      const pickedPost = actions.filter(
+        (a) => isPostCompletionQuickAction(a) && this.selectedReplyIds.has(a.id),
+      );
+      if (pickedPost.length > 0) {
+        const label = t('tui.inbox.actionPreviewSendMulti', {
+          count: pickedPost.length,
+          preview: pickedPost.map((a) => a.label).join(' + '),
+        });
+        return fitWidth(palette.info(label), innerWidth);
+      }
+    }
+
+    if (this.isCustomInputSlotIndex(actions, this.selectedActionIdx)) {
+      const customNote = sanitizeInlineText(this.getExpandedEditorText().trim());
+      const preview = customNote
+        ? t('tui.inbox.actionPreviewSend', { preview: customNote })
+        : t('tui.inbox.customInputEmptyPrompt');
+      return fitWidth(palette.info(preview), innerWidth);
+    }
+
+    const focused = actions[this.selectedActionIdx] ?? actions[0]!;
+    if (focused.kind === 'reply') {
+      const preview = sanitizeInlineText(focused.prompt ?? focused.label);
+      return fitWidth(palette.info(t('tui.inbox.actionPreviewSend', { preview })), innerWidth);
+    }
+    const desc = sanitizeInlineText(focused.description ?? focused.label);
+    return fitWidth(
+      palette.muted(t('tui.inbox.actionPreviewRun', { label: focused.label, preview: desc })),
+      innerWidth,
+    );
+  }
+
   private buildComposerSectionLines(
     selected: SessionHandoffView,
     innerWidth: number,
@@ -2267,25 +2693,113 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
     const selected = this.data.handoffs[this.selectedIdx]!;
     const detail = this.resolveDetailMarkdown(selected);
+    this.tabHitZones = [];
+    this.linkHitZones = [];
+    this.linksPanelHitZones = [];
+    this.secondaryToggleRow = undefined;
 
-    // Build bottom chrome (divider + Quick Action Bar + Always-On Composer) first so exact height is reserved
+    // ---- Ctrl+L Links & Commands panel view ----
+    if (this.linksPanelOpen) {
+      const items = this.getActionableItems();
+      if (items.length === 0) {
+        this.linksPanelOpen = false;
+      } else {
+        if (this.selectedLinkIdx >= items.length) {
+          this.selectedLinkIdx = items.length - 1;
+        }
+        const headerLine = joinLeftRight(
+          `${palette.info('▌')} ${palette.bold(palette.info(t('tui.inbox.linksHeader', { count: items.length })))}`,
+          palette.subtle(t('tui.inbox.linksHint')),
+          innerWidth,
+        );
+        lines.push(headerLine);
+        lines.push('');
+
+        const availRows = Math.max(4, innerBudget - lines.length);
+        const rowsPerItem = 2;
+        const maxVisibleItems = Math.max(1, Math.floor(availRows / rowsPerItem));
+        if (this.selectedLinkIdx < this.linksScrollOffset) {
+          this.linksScrollOffset = this.selectedLinkIdx;
+        } else if (this.selectedLinkIdx >= this.linksScrollOffset + maxVisibleItems) {
+          this.linksScrollOffset = this.selectedLinkIdx - maxVisibleItems + 1;
+        }
+        const visibleSlice = items.slice(
+          this.linksScrollOffset,
+          this.linksScrollOffset + maxVisibleItems,
+        );
+        const contentLeftCol = 1 + padX;
+        const contentRightCol = safeWidth - 2 - padX;
+
+        for (let i = 0; i < visibleSlice.length; i += 1) {
+          const item = visibleSlice[i]!;
+          const absIdx = this.linksScrollOffset + i;
+          const isSel = absIdx === this.selectedLinkIdx;
+          const pointer = isSel ? palette.bold(palette.task('▸')) : ' ';
+          const num = absIdx < 9 ? palette.muted(`${absIdx + 1}`) : ' ';
+          const cat = formatActionableCategoryTag(item.category);
+          const detailSuffix = item.detail ? ` ${palette.muted(`(${sanitizeInlineText(item.detail)})`)}` : '';
+          const titleRow = `${pointer}${num} ${cat} ${isSel ? palette.bold(palette.brightInk(sanitizeInlineText(item.label))) : palette.ink(sanitizeInlineText(item.label))}${detailSuffix}`;
+          const valueRow =
+            item.kind === 'url'
+              ? `     ${palette.info(sanitizeInlineText(item.value))}`
+              : `     ${palette.code(sanitizeInlineText(item.value))}`;
+          const row1PanelIdx = 1 + lines.length;
+          const fittedTitle = fitWidth(titleRow, innerWidth);
+          lines.push(isSel ? palette.selectedRow(fittedTitle) : fittedTitle);
+          const row2PanelIdx = 1 + lines.length;
+          const fittedValue = fitWidth(valueRow, innerWidth);
+          lines.push(isSel ? palette.selectedRow(fittedValue) : fittedValue);
+          this.linksPanelHitZones.push(
+            { itemIndex: absIdx, row: row1PanelIdx, minCol: contentLeftCol, maxCol: contentRightCol },
+            { itemIndex: absIdx, row: row2PanelIdx, minCol: contentLeftCol, maxCol: contentRightCol },
+          );
+        }
+
+        const summarizedCount = this.data.handoffs.filter((h) => Boolean(h.digestedSessionId)).length;
+        const sumHint =
+          summarizedCount > 0
+            ? t('tui.inbox.summarizedCount', { done: summarizedCount, total: count })
+            : '';
+        const busyHint = this.data.busy ? ` · ${palette.warn(t('tui.inbox.mainBusy'))}` : '';
+        const leftTitle = `${palette.amberPill(' ✦ Session Inbox ')} ${palette.muted(t('tui.inbox.titleCount', { count, domain: this.data.domainSlug, sumHint }))}${busyHint}`;
+        return renderPanel({
+          width: safeWidth,
+          lines: lines.slice(0, innerBudget),
+          leftTitle,
+          rightTitle: palette.muted(`${selected.sessionCode} · Ctrl+L`),
+          leftFooter: palette.info(t('tui.inbox.linksFooter')),
+          borderFn: palette.info,
+          paddingX: padX,
+          opaqueBg: true,
+          bgCode: palette.backdropBgCode,
+        });
+      }
+    }
+
+    // Build bottom chrome (divider + Quick Action Bar + optional 1-line action preview + Always-On Composer)
     const minDetailRows = acOpen ? 2 : 4;
     const headerReserve = acOpen && innerBudget < 22 ? 1 : 2;
-    const actionBarRows = 2; // divider + quick action bar
+    const showActionPreview = this.focusArea === 'actions';
+    const actionBarRows = showActionPreview ? 3 : 2;
     const maxComposerRows = Math.max(
       3,
       innerBudget - lines.length - headerReserve - minDetailRows - actionBarRows,
     );
     const quickBarLine = this.renderQuickActionBarLine(selected, innerWidth);
+    const actionPreviewLine = showActionPreview
+      ? this.renderQuickActionPreviewLine(selected, innerWidth)
+      : '';
     const composerLines = this.buildComposerSectionLines(selected, innerWidth, maxComposerRows);
     const bottomBlock = [
       palette.border('─'.repeat(innerWidth)),
       quickBarLine,
+      ...(actionPreviewLine ? [actionPreviewLine] : []),
       ...composerLines,
     ];
 
     // Render scrollable detail lines (structured semantic summary view vs Markdown full/context view)
     let renderedDetailLines: string[];
+    const fullReplyText = this.data.fullReplyByWorkSessionId?.get(selected.workSessionId);
     if (detail.activeMode === 'summary') {
       const quickActions = resolveEffectiveQuickActions(selected, {
         includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
@@ -2295,16 +2809,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         .map((a) => `${a.id}:${a.label}:${a.description ?? ''}:${a.recommended ? '1' : '0'}`)
         .join('|');
       const noColorKey = Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb' ? '1' : '0';
-      const summaryCacheKey = `${selected.id}:${selected.outcome}:${selected.currentSessionStatus}:${innerWidth}:${noColorKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
+      const foldKey = this.secondaryCollapsed ? '1' : '0';
+      const fallbackLenKey = fullReplyText ? String(fullReplyText.length) : '0';
+      const summaryCacheKey = `${selected.id}:${selected.outcome}:${selected.currentSessionStatus}:${innerWidth}:${noColorKey}:${foldKey}:${fallbackLenKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
       if (this.summaryLinesCache && this.summaryLinesCache.key === summaryCacheKey) {
         renderedDetailLines = [...this.summaryLinesCache.lines];
       } else {
         renderedDetailLines = renderInboxSummaryLines({
           summaryMarkdown: selected.summaryMarkdown,
           artifacts: selected.artifacts,
+          ...(fullReplyText ? { fallbackReplyText: fullReplyText } : {}),
           quickActions,
           outcome: selected.outcome,
           workSessionStatus: selected.currentSessionStatus,
+          collapseSecondary: this.secondaryCollapsed,
+          showCollapseHint: true,
           width: innerWidth,
           markdownTheme: mdTheme,
         });
@@ -2377,19 +2896,49 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const tabSummary = t('tui.inbox.tabSummary');
     const tabFull = t('tui.inbox.tabFull');
     const tabContext = t('tui.inbox.tabContext');
-    const tabParts: string[] = [
-      detail.activeMode === 'summary' ? palette.bold(palette.task(`[${tabSummary}]`)) : palette.subtle(tabSummary),
+    const tabEntries: Array<{ readonly mode: TaskInboxDetailView; readonly text: string }> = [
+      {
+        mode: 'summary',
+        text:
+          detail.activeMode === 'summary'
+            ? palette.bold(palette.task(`[${tabSummary}]`))
+            : palette.subtle(tabSummary),
+      },
     ];
     if (detail.hasDistinctFullReply) {
-      tabParts.push(
-        detail.activeMode === 'full' ? palette.bold(palette.info(`[${tabFull}]`)) : palette.subtle(tabFull),
-      );
+      tabEntries.push({
+        mode: 'full',
+        text:
+          detail.activeMode === 'full'
+            ? palette.bold(palette.info(`[${tabFull}]`))
+            : palette.subtle(tabFull),
+      });
     }
     if (detail.hasContext) {
-      tabParts.push(
-        detail.activeMode === 'context' ? palette.bold(palette.info(`[${tabContext}]`)) : palette.subtle(tabContext),
-      );
+      tabEntries.push({
+        mode: 'context',
+        text:
+          detail.activeMode === 'context'
+            ? palette.bold(palette.info(`[${tabContext}]`))
+            : palette.subtle(tabContext),
+      });
     }
+    const tabParts = tabEntries.map((e) => e.text);
+    const recordTabHitZonesAt = (panelRow: number, startCol: number): void => {
+      let col = startCol;
+      for (const entry of tabEntries) {
+        const w = visibleWidth(entry.text);
+        this.tabHitZones.push({
+          mode: entry.mode,
+          row: panelRow,
+          minCol: col,
+          maxCol: col + Math.max(0, w - 1),
+        });
+        col += w + 1;
+      }
+    };
+    const contentLeftCol = 1 + padX;
+    const contentRightCol = safeWidth - 2 - padX;
     const lineMeta =
       totalDetailLines > detailViewportRows
         ? palette.muted(
@@ -2420,28 +2969,36 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         lines.push('');
       }
     } else if (visibleWidth(detailRightFull) + 28 <= innerWidth) {
+      const tabRow = 1 + lines.length;
+      const rightStartCol = contentLeftCol + Math.max(0, innerWidth - visibleWidth(detailRightFull));
+      recordTabHitZonesAt(tabRow, rightStartCol);
       lines.push(joinLeftRight(detailLeft, detailRightFull, innerWidth));
       if (headerReserve >= 2) {
         lines.push('');
       }
     } else if (headerReserve >= 2) {
       lines.push(fitWidth(detailLeft, innerWidth));
-      const tabStripWithHint = `${palette.subtle(t('tui.inbox.viewPrefix'))}${tabsInline} ${palette.muted(`(${switchHintLong})`)}`;
+      const tabRow = 1 + lines.length;
+      const viewPrefixStr = palette.subtle(t('tui.inbox.viewPrefix'));
+      const tabStripWithHint = `${viewPrefixStr}${tabsInline} ${palette.muted(`(${switchHintLong})`)}`;
       const tabStripCompact = `${tabsInline} ${palette.muted('(Ctrl+O)')}`;
-      const stripLeft =
-        visibleWidth(tabStripWithHint) + visibleWidth(lineMeta) + 2 <= innerWidth
-          ? tabStripWithHint
-          : tabStripCompact;
+      const useWithHint = visibleWidth(tabStripWithHint) + visibleWidth(lineMeta) + 2 <= innerWidth;
+      const stripLeft = useWithHint ? tabStripWithHint : tabStripCompact;
+      recordTabHitZonesAt(tabRow, contentLeftCol + (useWithHint ? visibleWidth(viewPrefixStr) : 0));
       lines.push(joinLeftRight(stripLeft, lineMeta, innerWidth));
     } else {
+      const tabRow = 1 + lines.length;
       const compactRight =
         visibleWidth(detailRightCompact) + 18 <= innerWidth
           ? detailRightCompact
           : `${tabsInline} ${palette.muted('(Ctrl+O)')}`;
+      const rightStartCol = contentLeftCol + Math.max(0, innerWidth - visibleWidth(compactRight));
+      recordTabHitZonesAt(tabRow, rightStartCol);
       lines.push(joinLeftRight(detailLeft, compactRight, innerWidth));
     }
 
     const renderedBodyBlock: string[] = [];
+    const bodyStartPanelRow = 1 + lines.length;
     if (finalHasAbove) {
       renderedBodyBlock.push(
         fitWidth(
@@ -2450,8 +3007,29 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         ),
       );
     }
+    const expandHintText = t('tui.inboxFmt.secondaryExpandHint');
+    const collapseHintText = t('tui.inboxFmt.secondaryCollapseHint');
     for (const l of slice) {
-      renderedBodyBlock.push(fitWidth(l, innerWidth));
+      const panelRow = bodyStartPanelRow + renderedBodyBlock.length;
+      const fitted = fitWidth(l, innerWidth);
+      renderedBodyBlock.push(fitted);
+      const url = extractUrlFromRenderedLine(l);
+      if (url) {
+        this.linkHitZones.push({
+          url,
+          label: url,
+          row: panelRow,
+          minCol: contentLeftCol,
+          maxCol: contentRightCol,
+        });
+      }
+      if (detail.activeMode === 'summary' && this.secondaryToggleRow === undefined) {
+        // eslint-disable-next-line no-control-regex
+        const plainLine = l.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '');
+        if (plainLine.includes(expandHintText) || plainLine.includes(collapseHintText)) {
+          this.secondaryToggleRow = panelRow;
+        }
+      }
     }
     if (finalHasBelow) {
       const remBelow = Math.max(0, totalDetailLines - (this.detailScrollOffset + slice.length));

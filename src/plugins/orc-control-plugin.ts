@@ -26,6 +26,7 @@ import {
   DECISION_SCENARIOS,
   formatAgentPresetSpec,
   formatBinding,
+  formatDomainPolicySummary,
   isExternalSecretRef,
   isMainReasoningEffort,
   normalizeSafeReadonlyScripts,
@@ -41,9 +42,11 @@ import {
   parsePostCompletionActionStrict,
   parseReasoningEffortStrict,
   parseSessionStyleStrict,
+  validateDomainPolicy,
   type AgentBinding,
   type DecisionConfigPatch,
   type DecisionScenario,
+  type DomainPolicy,
   type KnowledgeRetrievalConfigPatch,
   type ReasoningEffort,
   type UiPreferences,
@@ -179,11 +182,15 @@ export async function buildOrcConfigSnapshot(
     out['domains'] = app.domains.list().map((d) => ({
       slug: d.slug,
       name: d.name,
+      description: d.description,
       isActive: d.isActive,
       defaultCwd: d.defaultCwd ?? null,
       defaultBinding: d.defaultBinding ? formatBinding(d.defaultBinding) : null,
       allowedProviders: d.allowedProviders ?? null,
+      envPassthrough: d.envPassthrough ?? null,
       hasSystemPrompt: Boolean(d.systemPrompt?.trim()),
+      policy: d.policy ?? null,
+      effectivePolicy: app.domains.resolveEffectivePolicy(d),
     }));
   }
 
@@ -253,7 +260,7 @@ export async function formatOrcConfigSummary(
     `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
     `Roles: ${roles.map((r) => `${r.id}=${r.effectiveLabel}`).join(' | ')}`,
     `Decision: ${decisionStatus.config.enabled ? 'on' : 'off'}  mode=${decisionStatus.config.mode}  effective=${decisionStatus.effectiveLabel}  think=${decisionStatus.config.reasoningEffort}  minConf=${decisionStatus.config.minConfidence}`,
-    `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd})`,
+    `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd}, policy: ${formatDomainPolicySummary(activeDomain.policy)})`,
     `Review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
     `Knowledge (${kbCfg.sources.length}): default=${kbCfg.defaultSourceId ?? '-'}  [${kbCfg.sources.map((s) => `${s.id}:${s.kind}${s.enabled ? '' : '(off)'}`).join(', ') || 'none'}]`,
     `Knowledge Retrieval: ${krCfg.enabled ? 'on' : 'off'}  timeout=${krCfg.timeoutMs}ms  hits=${krCfg.maxWrapupHits}w/${krCfg.maxKbHits}kb  budget=${krCfg.maxContextChars}/${krCfg.maxWorkerBriefChars}chars  decisionQuery=${krCfg.useDecisionQuery ? 'on' : 'off'}  quickExternalKb=${krCfg.includeQuickExternalKb ? 'on' : 'off'}`,
@@ -449,7 +456,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               domain: {
                 type: 'object',
                 description:
-                  'Manage domains: { action: "use"|"create"|"update", slug, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders? }',
+                  'Manage domains: { action: "use"|"create"|"update"|"delete", slug, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders?, envPassthrough?, policy?: DomainPolicy|null, reassignTo?, force? }',
               },
               preset: {
                 type: 'object',
@@ -712,6 +719,10 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   const active = app.domains.use(slug);
                   applied.push(`domain.use(${active.slug})`);
                 } else if (action === 'create') {
+                  const initialPolicy =
+                    domainArg['policy'] !== undefined && domainArg['policy'] !== null
+                      ? validateDomainPolicy(domainArg['policy'])
+                      : undefined;
                   const created = app.domains.create({
                     slug,
                     name:
@@ -738,9 +749,23 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                             .filter(Boolean),
                         }
                       : {}),
+                    ...(Array.isArray(domainArg['envPassthrough'])
+                      ? {
+                          envPassthrough: domainArg['envPassthrough']
+                            .map((v) => String(v).trim())
+                            .filter(Boolean),
+                        }
+                      : {}),
+                    ...(initialPolicy ? { policy: initialPolicy } : {}),
                   });
                   applied.push(`domain.create(${created.slug})`);
                 } else if (action === 'update') {
+                  const validatedPolicy =
+                    domainArg['policy'] === null
+                      ? null
+                      : domainArg['policy'] !== undefined
+                        ? (validateDomainPolicy(domainArg['policy']) ?? null)
+                        : undefined;
                   const updated = app.domains.update(slug, {
                     ...(typeof domainArg['name'] === 'string' && domainArg['name'].trim()
                       ? { name: domainArg['name'].trim() }
@@ -771,11 +796,30 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                               .filter(Boolean),
                           }
                         : {}),
+                    ...(domainArg['envPassthrough'] === null
+                      ? { envPassthrough: null }
+                      : Array.isArray(domainArg['envPassthrough'])
+                        ? {
+                            envPassthrough: domainArg['envPassthrough']
+                              .map((v) => String(v).trim())
+                              .filter(Boolean),
+                          }
+                        : {}),
+                    ...(validatedPolicy !== undefined ? { policy: validatedPolicy } : {}),
                   });
                   applied.push(`domain.update(${updated.slug})`);
+                } else if (action === 'delete') {
+                  const deleted = app.domains.delete(slug, {
+                    ...(typeof domainArg['reassignTo'] === 'string' &&
+                    domainArg['reassignTo'].trim()
+                      ? { reassignTo: domainArg['reassignTo'].trim() }
+                      : {}),
+                    ...(domainArg['force'] === true ? { force: true } : {}),
+                  });
+                  applied.push(`domain.delete(${deleted.deletedSlug})`);
                 } else {
                   throw new Error(
-                    `Invalid domain action '${action}'. Expected 'use', 'create', or 'update'.`,
+                    `Invalid domain action '${action}'. Expected 'use', 'create', 'update', or 'delete'.`,
                   );
                 }
               }

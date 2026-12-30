@@ -607,7 +607,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
         activeWorkSession: { code: 'S-1', title: 'Demo', status: 'active' },
         promptTemplates: [],
         acpCommands: [],
-        domainSlugs: ['personal'],
+        domainSlugs: ['default'],
         sessionCodes: ['S-1'],
         taskKeys: [],
         providerIds: ['openai'],
@@ -651,14 +651,14 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
 
       // Bare $shape shows usage warning and does NOT create an empty session
       await handleSlash('$shape');
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
       const warnNotice = ctrl.feed.getItems().at(-1);
       expect(warnNotice?.kind === 'notice' && warnNotice.title).toContain('Usage: $shape');
 
       // $ship creates a fast-delivery background work session without hijacking focus
       await handleSlash('$ship 修复按钮文案 :: 改为“保存”');
       await waitFor(() => app.workSessionRunner.getRunningCount() === 0);
-      const sessionsAfterShip = app.workSessions.listWorkSessions('personal');
+      const sessionsAfterShip = app.workSessions.listWorkSessions('default');
       expect(sessionsAfterShip).toHaveLength(1);
       expect(sessionsAfterShip[0]!.policy.preset).toBe('ship');
       expect(sessionsAfterShip[0]!.policy.verificationMode).toBe('quick');
@@ -668,7 +668,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       await handleSlash('$main style sage');
       await handleSlash('$shape 重做首页布局');
       await waitFor(() => app.workSessionRunner.getRunningCount() === 0);
-      const shapeSession = app.workSessions.listWorkSessions('personal').find((s) => s.policy.preset === 'shape');
+      const shapeSession = app.workSessions.listWorkSessions('default').find((s) => s.policy.preset === 'shape');
       expect(shapeSession).toBeDefined();
       expect(shapeSession!.status).toBe('waiting');
       expect(shapeSession!.policy.phaseGate).toBe('none');
@@ -687,12 +687,12 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       await waitFor(() => app.workSessionRunner.getRunningCount() === 0);
       expect(
         app.workSessions
-          .listWorkSessions('personal')
+          .listWorkSessions('default')
           .some((s) => s.policy.preset === 'fix' && s.policy.verificationMode === 'strict'),
       ).toBe(true);
 
       await handleSlash('$session new --preset epic 多租户权限架构');
-      const epicSession = app.workSessions.listWorkSessions('personal').find((s) => s.policy.preset === 'epic');
+      const epicSession = app.workSessions.listWorkSessions('default').find((s) => s.policy.preset === 'epic');
       expect(epicSession?.policy.phaseGate).toBe('plan_approval');
       expect(epicSession?.policy.verificationMode).toBe('strict');
       const epicStripText = stripAnsi(ctrl.missionStrip.render(120).join('\n'));
@@ -703,7 +703,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
 
       // 4. Plugin tools support preset & phaseGate
       const plugin = createWorkSessionsPlugin(app);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
       const tools = plugin.createTools({
         mode: 'main',
         domainId: domain.id,
@@ -744,7 +744,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       };
       try {
         const replPromise = startChatRepl(app, {
-          domainSlug: 'personal',
+          domainSlug: 'default',
           cwd: dir,
           input: replInput,
           output: replOutput,
@@ -753,7 +753,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
         await sendReplLine('$fix');
         replInput.write('$ship REPL快速改动\n');
         await waitFor(() =>
-          app.workSessions.listWorkSessions('personal').some(
+          app.workSessions.listWorkSessions('default').some(
             (s) => s.title === 'REPL快速改动' && s.status === 'waiting',
           ),
         );
@@ -766,7 +766,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
       expect(replOut).toContain('Usage: $fix');
       expect(replOut).toContain('Launched $ship session');
       expect(
-        app.workSessions.listWorkSessions('personal').some((s) => s.title === 'REPL快速改动' && s.policy.preset === 'ship'),
+        app.workSessions.listWorkSessions('default').some((s) => s.title === 'REPL快速改动' && s.policy.preset === 'ship'),
       ).toBe(true);
     } finally {
       await app.close();

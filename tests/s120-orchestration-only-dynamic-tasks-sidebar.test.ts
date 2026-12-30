@@ -310,7 +310,7 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
     const wsBundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,
@@ -441,7 +441,7 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
       const bundle = app.plugins.resolve({
         mode: 'work_session',
         domainId: ws.domainId,
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: ws.transcriptSessionId,
         workSessionId: ws.id,
         sessionCode: ws.code,
@@ -718,7 +718,7 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
     const bundle = app.plugins.resolve({
       mode: 'work_session',
       domainId: ws.domainId,
-      domainSlug: 'personal',
+      domainSlug: 'default',
       sessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
       sessionCode: ws.code,
@@ -929,7 +929,7 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
 
     const sidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: false, isActive: false },
         sessions: [row],
         activeWorkSessionId: ws.id,
@@ -976,16 +976,16 @@ describe('S-120: WorkSession Orchestration-Only, Sidebar Task Roles & Dynamic Ta
     });
     openApps.push(app);
     seedProvider(app);
-    app.domains.update('personal', { defaultCwd: dir });
+    app.domains.update('default', { defaultCwd: dir });
 
     const liveWs = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: '侧边栏实时联动验证',
       goal: '验证任务和运行角色实时展示',
       cwd: dir,
     });
     const ctrl = new OrcTuiController(app, {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       workSessionRef: liveWs.code,
       terminal: new MemoryTerminal(132, 30),

@@ -501,7 +501,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         // AND injects S-1's summary + quickActions into systemPrompt!
         mainTurnCalls.length = 0;
         await ctrl.handleSubmit('$orc 帮我确认一下 S-1 选 1 有没有风险再推送');
-        expect(app.workSessions.listWorkSessions('personal').map((s) => s.code)).toEqual(['S-1']);
+        expect(app.workSessions.listWorkSessions('default').map((s) => s.code)).toEqual(['S-1']);
         expect(mainTurnCalls).toHaveLength(1);
         expect(mainTurnCalls[0]!.systemPrompt ?? '').toContain('S-1');
         expect(mainTurnCalls[0]!.systemPrompt ?? '').toContain('可用快捷处置');
@@ -519,7 +519,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
           activeMode: 'main',
           promptTemplates: [],
           acpCommands: [],
-          domainSlugs: ['personal'],
+          domainSlugs: ['default'],
           sessionCodes: ['S-1'],
           pendingQuickDispositions: [
             {
@@ -656,7 +656,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
 
         // 2. Review Focus: background session finishes while typing -> updateData preserves S-2 selection & draft!
         const s3Handle = app.workSessionRunner.dispatchTurn({
-          domainSlug: 'personal',
+          domainSlug: 'default',
           title: '任务三并发完成',
           goal: '任务三并发',
           input: '任务三并发',
@@ -772,7 +772,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
               fb: overlay.getFeedback(),
               sel: overlay.getSelectedHandoff()?.sessionCode,
               focus: overlay.getFocusArea(),
-              pending: app.handoffs.listPending('personal').map((h) => h.sessionCode),
+              pending: app.handoffs.listPending('default').map((h) => h.sessionCode),
             }),
         );
         await app.workSessionRunner.waitForSessions(['S-1']);
@@ -1233,7 +1233,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const domain = app.domains.resolve('personal');
+      const domain = app.domains.resolve('default');
 
       // S-1: done session
       const s1 = app.workSessions.createWorkSession({
@@ -1382,7 +1382,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(mainTurnCalls.length).toBe(callsBefore);
         expect(app.store.getWorkSessionById(s2.id)?.archivedAt).toBeDefined();
         expect(app.workSessions.getWorkSession(s2.id).status).toBe('failed');
-        expect(app.handoffs.listPending('personal').map((h) => h.sessionCode)).toEqual([s3.code]);
+        expect(app.handoffs.listPending('default').map((h) => h.sessionCode)).toEqual([s3.code]);
 
         busyGate.resolve('main done');
         await busyPromise;

@@ -158,7 +158,7 @@ function createTestApp(bridge: AgentExecutionPort, cwd: string): OrcApp {
   });
   app.agents.useProvider('openai');
   app.agents.setDefaultHarnessKind('native');
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update('default', { defaultCwd: cwd });
   openApps.push(app);
   return app;
 }
@@ -191,14 +191,14 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     const app = createTestApp(new FakeBridge(async () => makeOkResponse('ok')), cwd);
 
     const s1 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Sidebar tasks feature',
       goal: 'Display tasks under session',
       cwd,
       style: 'sage',
     });
     const s2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Secondary session',
       goal: 'Second work session',
       cwd,
@@ -231,7 +231,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     const makeSidebar = (spinnerTick: number) =>
       new TaskSidebarComponent(
         {
-          domainSlug: 'personal',
+          domainSlug: 'default',
           main: { running: false, isActive: false },
           sessions: [
             {
@@ -385,14 +385,14 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     });
 
     const sOpen = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Long running session',
       goal: '10-step rollout',
       cwd,
     });
     const sDone = app.workSessions.transitionWorkSession(
       app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Long completed session',
         goal: '10 completed steps',
         cwd,
@@ -445,7 +445,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
       const openTree = app.sessionTasks.getTree('work_session', sOpen.id);
       const doneTree = app.sessionTasks.getTree('work_session', sDone.id);
       return {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: false, isActive: false },
         sessions: [
           {
@@ -578,7 +578,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
 
     // 6. Search matching a hidden task auto-expands the session and restores compact on Esc
     const sSearch = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Searchable session',
       goal: 'Search test',
       cwd,
@@ -590,7 +590,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     const searchTree = app.sessionTasks.getTree('work_session', sSearch.id);
     const searchSidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: false, isActive: false },
         sessions: [
           {
@@ -623,13 +623,13 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     const app = createTestApp(new FakeBridge(async () => makeOkResponse('ok')), cwd);
 
     const s1 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Session Alpha',
       goal: 'Alpha',
       cwd,
     });
     const s2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Session Beta',
       goal: 'Beta',
       cwd,
@@ -650,7 +650,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
 
     const sidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: { running: false, isActive: false },
         sessions: [
           { session: s1, completedTasks: 1, totalTasks: 3, taskTree: t1.roots, isActive: true },
@@ -708,14 +708,14 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     const app = createTestApp(new FakeBridge(async () => makeOkResponse('ok')), cwd);
 
     const sRun = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Running session',
       goal: 'Running',
       cwd,
     });
     const sDone = app.workSessions.transitionWorkSession(
       app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Done session',
         goal: 'Done',
         cwd,
@@ -738,7 +738,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
       runSession = sRun,
       doneSession = sDone,
     ) => ({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       main: { running: false, isActive: true },
       sessions: [
         {
@@ -821,13 +821,13 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
     const app = createTestApp(new FakeBridge(async () => makeOkResponse('ok')), cwd);
 
     const s1 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Click Target One',
       goal: 'One',
       cwd,
     });
     const s2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Click Target Two',
       goal: 'Two',
       cwd,
@@ -937,7 +937,7 @@ describe('S59 — Sessions Sidebar Indented Session Tasks & Live Status', () => 
 
     // 2. WorkSession tasks via $task add / $task done refresh immediately in sidebar
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'DAG live session',
       goal: 'Run background DAG task',
       cwd,

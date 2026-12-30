@@ -2,6 +2,7 @@ import {
   DEFAULT_EFFICIENCY_FLAGS,
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
+import { sanitizeArtifacts } from '../domain/handoff-content.js';
 import { formatToolCompletedOutput } from '../domain/tool-error-summary.js';
 import crypto from 'node:crypto';
 import {
@@ -1001,10 +1002,12 @@ export class WorkSessionRunner {
       const eventPaths = runId
         ? extractTouchedPathsFromRunEvents(this.store.listRunEvents(runId), session.cwd)
         : [];
-      const taskArtifacts = this.store
-        .listSessionTasks('work_session', session.id)
-        .flatMap((t) => t.artifacts);
-      const merged = [...new Set([...toolPaths, ...eventPaths, ...taskArtifacts])];
+      const taskArtifacts = sanitizeArtifacts(
+        this.store
+          .listSessionTasks('work_session', session.id)
+          .flatMap((t) => t.artifacts),
+      );
+      const merged = sanitizeArtifacts([...toolPaths, ...eventPaths, ...taskArtifacts]);
       if (merged.length === 0 && session.worktree?.status !== 'active') {
         return { touchedPaths: merged };
       }
@@ -1387,6 +1390,10 @@ export class WorkSessionRunner {
           currentSession,
           currentOptions,
         );
+        const turnDomain = this.store.getDomainById(currentSession.domainId);
+        const effectiveDomainPolicy = turnDomain
+          ? this.domains.resolveEffectivePolicy(turnDomain)
+          : undefined;
 
         try {
           while (true) {
@@ -1408,6 +1415,9 @@ export class WorkSessionRunner {
                 currentSession.id,
                 currentOptions.permissionMode,
               ),
+              ...(effectiveDomainPolicy
+                ? { dangerGuard: effectiveDomainPolicy.safety.dangerGuard }
+                : {}),
               ...(effectiveTurnEffort.reasoningEffort
                 ? { reasoningEffort: effectiveTurnEffort.reasoningEffort }
                 : {}),

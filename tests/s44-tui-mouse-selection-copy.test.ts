@@ -488,7 +488,7 @@ describe('Slice 44: TUI split-pane & overlay drag text selection and clipboard c
       ctrl.feed.addNotice('info', 'BACKDROP_SHOULD_NOT_LEAK');
 
       const handle = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'OverlayCopySession',
         goal: 'check copy',
         input: 'check copy',

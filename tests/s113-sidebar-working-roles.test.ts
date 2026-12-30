@@ -181,7 +181,7 @@ describe('S-113: Session sidebar active working role visibility', () => {
     const actions: TaskSidebarAction[] = [];
     const sidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         main: {
           running: false,
           isActive: false,
@@ -292,7 +292,7 @@ describe('S-113: Session sidebar active working role visibility', () => {
 
     const sidebar = new TaskSidebarComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessions: [row],
         activeWorkSessionId: ws.id,
         currentPermissionMode: 'auto',
@@ -368,17 +368,17 @@ describe('S-113: Session sidebar active working role visibility', () => {
     seedProvider(app);
     app.roles.setRoleBinding('oracle', parseBindingSpec('native:openai@gpt-4o'));
     app.roles.setRoleBinding('reviewer', parseBindingSpec('native:openai@gpt-4o'));
-    app.domains.update('personal', { defaultCwd: dir });
+    app.domains.update('default', { defaultCwd: dir });
 
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: '评审与架构检查',
       goal: '测试侧边栏显示工作中的角色',
       cwd: dir,
     });
 
     const ctrl = new OrcTuiController(app, {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       workSessionRef: ws.code,
       terminal: new MemoryTerminal(132, 30),
@@ -393,7 +393,7 @@ describe('S-113: Session sidebar active working role visibility', () => {
 
     // 1. Running specialist delegation (@oracle) linked to ws appears live in sidebar
     const consultPromise = app.delegations.runSpecialist('oracle', 'check cache architecture', {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       parentSessionId: ws.transcriptSessionId,
       workSessionId: ws.id,
@@ -407,7 +407,7 @@ describe('S-113: Session sidebar active working role visibility', () => {
 
     // 2. Running code review (@reviewer) linked to ws appears live in sidebar and clears on finish
     const reviewPromise = app.review.runReview({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: dir,
       workSessionId: ws.id,
       mode: 'uncommitted',

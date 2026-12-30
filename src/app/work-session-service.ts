@@ -272,7 +272,11 @@ export class WorkSessionService {
     return updated;
   }
 
-  private resolveDefaultPermissionMode(): PermissionMode {
+  private resolveDefaultPermissionMode(domainId?: string): PermissionMode {
+    const domain = domainId ? this.domains.getById(domainId) : undefined;
+    if (domain) {
+      return this.domains.resolveEffectivePolicy(domain).safety.permissionMode;
+    }
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return normalizePermissionMode(raw?.permissionMode) ?? DEFAULT_UI_PREFERENCES.permissionMode;
   }
@@ -285,7 +289,7 @@ export class WorkSessionService {
   resolvePermissionMode(sessionRef: string, override?: PermissionMode): PermissionMode {
     if (override) return override;
     const ws = this.getWorkSession(sessionRef);
-    return ws.permissionMode ?? this.resolveDefaultPermissionMode();
+    return ws.permissionMode ?? this.resolveDefaultPermissionMode(ws.domainId);
   }
 
   setPermissionMode(sessionRef: string, permissionMode: PermissionMode): WorkSession {
@@ -296,6 +300,7 @@ export class WorkSessionService {
 
   createWorkSession(options: CreateWorkSessionOptions): WorkSession {
     const domain = this.domains.resolve(options.domainSlug);
+    const effectiveDomainPolicy = this.domains.resolveEffectivePolicy(domain);
     const cwd = this.domains.resolveCwd(domain, options.cwd);
     const defaultStyle = options.style ?? this.resolveDefaultSessionStyle();
 
@@ -329,8 +334,10 @@ export class WorkSessionService {
         ? resolveWorkSessionPolicy(rawPolicy, { complexity: null })
         : rawPolicy;
 
+    const domainDisablesWorktree =
+      options.useWorktree === undefined && domain.policy?.safety?.useWorktree === false;
     const finalPolicy: WorkSessionPolicy =
-      options.useWorktree === false
+      options.useWorktree === false || domainDisablesWorktree
         ? { ...cleanedPolicy, noWorktree: true }
         : options.useWorktree === true && cleanedPolicy.noWorktree
           ? resolveWorkSessionPolicy(cleanedPolicy, { noWorktree: false })
@@ -344,7 +351,9 @@ export class WorkSessionService {
       options.autoTitle !== undefined ? options.autoTitle : !explicitTitle;
     const routeReason = presetResolved?.routeReason ?? options.routeReason;
     const permissionMode =
-      options.permissionMode ?? options.binding?.permissionMode ?? this.resolveDefaultPermissionMode();
+      options.permissionMode ??
+      options.binding?.permissionMode ??
+      effectiveDomainPolicy.safety.permissionMode;
 
     const created = this.store.createWorkSession({
       domainId: domain.id,

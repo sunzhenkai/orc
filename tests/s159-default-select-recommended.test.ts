@@ -314,7 +314,7 @@ describe('S-159: Default selection of recommended dispositions (including multi-
     const emitted: TaskInboxAction[] = [];
     const overlay = new TaskInboxOverlayComponent(
       {
-        domainSlug: 'personal',
+        domainSlug: 'default',
         busy: false,
         handoffs: [hofMulti, hofSystem, hofSingle],
         fullReplyByWorkSessionId: new Map([
@@ -348,7 +348,7 @@ describe('S-159: Default selection of recommended dispositions (including multi-
 
     // 2. Same-handoff metadata refresh preserves user-edited ['3'] and selectedActionIdx
     overlay.updateData({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       busy: false,
       handoffs: [{ ...hofMulti, digestedSessionId: 'ses_main_1' }, hofSystem, hofSingle],
       fullReplyByWorkSessionId: new Map([
@@ -403,7 +403,7 @@ describe('S-159: Default selection of recommended dispositions (including multi-
       ],
     });
     overlay.updateData({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       busy: false,
       handoffs: [hofMultiV2, hofSystem, hofSingle],
       fullReplyByWorkSessionId: new Map([
@@ -434,7 +434,7 @@ describe('S-159: Default selection of recommended dispositions (including multi-
     for (const testCase of clearCases) {
       // Re-seed default selection via handoff replacement with fresh id
       overlay.updateData({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         busy: false,
         handoffs: [{ ...hofMultiV2, id: `hof_reset_${testCase.expectedType}` }],
       });
@@ -629,7 +629,7 @@ describe('S-159: Default selection of recommended dispositions (including multi-
       //    $do opens with 0 checked items, cursor on `ack`, and Enter dismisses immediately
       mode = 'done_sys';
       const s3 = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: '系统推荐动作验证',
         goal: '验证 done 推荐 ack',
         cwd: dir,

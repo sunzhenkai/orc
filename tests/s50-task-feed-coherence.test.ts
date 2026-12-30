@@ -451,16 +451,16 @@ describe('Slice 50: Task Window Feed Coherence, Cross-Task Dispatch Isolation & 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvider(app);
-      const mainSession = app.chat.getOrCreateMainSession('personal', dir);
+      const mainSession = app.chat.getOrCreateMainSession('default', dir);
       const handle = app.mainRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         sessionId: mainSession.id,
         input: RAW_P28_QUOTED_PROMPT,
       });
       const res = await handle.promise;
       expect(res.outcome).toBe('completed');
       expect(res.offloadedWorkSession).toBeUndefined();
-      expect(app.workSessions.listWorkSessions('personal')).toHaveLength(0);
+      expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
       // Creating a standard WorkSession from the prompt never inflates phaseGate or verificationMode
       const ws = app.workSessions.createWorkSession({

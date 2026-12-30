@@ -449,9 +449,27 @@ export interface HandoffDistillQuickAction {
   readonly recommended?: boolean;
 }
 
+export const HANDOFF_DELIVERABLE_KINDS = [
+  'mr',
+  'pr',
+  'issue',
+  'preview',
+  'doc',
+  'link',
+] as const;
+export type HandoffDeliverableKind = (typeof HANDOFF_DELIVERABLE_KINDS)[number];
+
+export interface HandoffDistillDeliverable {
+  readonly label: string;
+  readonly url: string;
+  readonly kind?: HandoffDeliverableKind;
+  readonly detail?: string;
+}
+
 export interface HandoffDistillDecision {
   readonly headline: string;
   readonly conclusion: string;
+  readonly deliverables?: readonly HandoffDistillDeliverable[];
   readonly dispositions?: readonly HandoffDistillDisposition[];
   readonly outputs?: readonly string[];
   readonly usage?: readonly string[];

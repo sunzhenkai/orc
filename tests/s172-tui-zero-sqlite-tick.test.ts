@@ -91,7 +91,7 @@ function createTestHarness() {
   });
   app.agents.useProvider('openai');
   app.agents.setDefaultHarnessKind('native');
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update('default', { defaultCwd: cwd });
 
   const controller = new OrcTuiController(app, {
     cwd,
@@ -162,7 +162,7 @@ describe('S172 — TUI zero-SQLite renderLiveTick and Feed LRU cap', () => {
 
     // Create an active WorkSession with tasks, plan, checkpoint, running delegations, and handoff
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Zero-SQLite tick session',
       goal: 'Verify live tick does zero SQLite queries',
       cwd,
@@ -314,7 +314,7 @@ describe('S172 — TUI zero-SQLite renderLiveTick and Feed LRU cap', () => {
 
     // Switch to a second WorkSession and verify refreshUi() updates the MissionStrip snapshot cleanly
     const ws2 = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Second session',
       goal: 'Separate snapshot',
       cwd,
@@ -348,7 +348,7 @@ describe('S172 — TUI zero-SQLite renderLiveTick and Feed LRU cap', () => {
     const sessions: WorkSession[] = [];
     for (let i = 0; i < totalSessions; i += 1) {
       const ws = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: `LRU session ${i}`,
         goal: `Goal ${i}`,
         cwd,
@@ -451,7 +451,7 @@ describe('S172 — TUI zero-SQLite renderLiveTick and Feed LRU cap', () => {
 
     // Create WorkSession with a task and seed persisted orchestrator (1000) + task (600) tokens
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'Token cache invalidation session',
       goal: 'Preserve persisted token totals across renderLiveTick',
       cwd,

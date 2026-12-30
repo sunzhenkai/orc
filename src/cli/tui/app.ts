@@ -1,3 +1,4 @@
+import { sanitizeArtifacts } from '../../domain/handoff-content.js';
 import { isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
 import {
   isTaskActivelyExecuting,
@@ -87,6 +88,10 @@ import type {
   WorkSessionRunnerEvent,
 } from '../../app/work-session-runner.js';
 import type { WorkSessionServiceEvent } from '../../app/work-session-service.js';
+import {
+  formatDomainDetailLines,
+  parseDomainDeleteSlashArgs,
+} from '../../app/domain-service.js';
 import {
   formatDomainWorktreesReport,
   formatSessionWorktreeLine,
@@ -179,6 +184,7 @@ import {
   findMatchingAgentPreset,
   formatAgentPresetSpec,
   formatBinding,
+  formatDomainPolicySummary,
   formatWorkSessionPolicyCompact,
   formatWorkSessionPresetBadge,
   getWorkSessionLaunchPreset,
@@ -318,6 +324,7 @@ import {
   type TaskSidebarState,
 } from './components/task-sidebar.js';
 import { copyTextToClipboard, type ClipboardCopyResult } from './clipboard.js';
+import { openUrlInBrowser, type OpenUrlResult } from './external-open.js';
 import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety.js';
 import {
   DISABLE_MOUSE_TRACKING_SEQ,
@@ -441,6 +448,8 @@ export interface TuiOptions {
   readonly herdrReporter?: HerdrAgentReporter;
   /** Optional custom clipboard writer (tests can inject this to capture copied text). */
   readonly clipboardWriter?: (text: string) => ClipboardCopyResult;
+  /** Optional custom external URL opener (tests can inject this to avoid spawning OS browsers). */
+  readonly urlOpener?: (url: string) => OpenUrlResult;
   /** Automatically trigger a Main summary when background work sessions finish while Main is idle (default: false). */
   readonly autoSummaryOnFinish?: boolean;
   /** Debounce window in milliseconds to coalesce concurrent background session completions into one Main summary (default: 2000). */
@@ -842,14 +851,16 @@ export function classifyBusySubmission(
             reason: 'Interactive prompt picker is unavailable while busy; pass $prompt <template> [args].',
           };
 
-    case 'domain':
-      return rest.toLowerCase() === 'list'
+    case 'domain': {
+      const lower = rest.toLowerCase();
+      return lower === 'list' || lower === 'show' || lower.startsWith('show ')
         ? { kind: 'immediate', affectsNextTurn: false }
         : {
             kind: 'blocked',
             command: '$domain',
-            reason: 'Switching or creating domains is unavailable while a turn is running.',
+            reason: 'Switching, creating, or deleting domains is unavailable while a turn is running.',
           };
+    }
 
     case 'session': {
       if (
@@ -3534,10 +3545,11 @@ export class OrcTuiController {
           ctxParts.push(t('tui.app.ctxBlockers', { blockers: checkpoint.blockers.join('; ') }));
         }
       }
-      if (h.artifacts.length > 0) {
+      const cleanHandoffArtifacts = sanitizeArtifacts(h.artifacts);
+      if (cleanHandoffArtifacts.length > 0) {
         ctxParts.push(
           t('tui.app.ctxArtifacts', {
-            artifacts: h.artifacts.slice(0, 10).map((a) => `\`${a}\``).join(', '),
+            artifacts: cleanHandoffArtifacts.slice(0, 10).map((a) => `\`${a}\``).join(', '),
           }),
         );
       }
@@ -4237,6 +4249,20 @@ export class OrcTuiController {
               this.taskSidebar.clearClickState();
               this.copySelectedText(res.text);
               this.tui.requestRender();
+            } else if (
+              res.kind === 'click' &&
+              overlayOpen &&
+              res.paneId === 'overlay' &&
+              this.activeInboxOverlay
+            ) {
+              const rect = this.selection.getOverlayRect();
+              if (rect) {
+                const localCol = mouse.col - 1 - rect.col;
+                const localRow = mouse.row - 1 - rect.row;
+                if (this.activeInboxOverlay.handleOverlayClick(localCol, localRow)) {
+                  this.tui.requestRender();
+                }
+              }
             } else if (res.kind === 'click' && !overlayOpen && res.paneId === 'sidebar') {
               this.taskSidebar.handleRowClick(mouse.row);
             } else if (!overlayOpen && res.paneId !== 'sidebar') {
@@ -7182,6 +7208,66 @@ export class OrcTuiController {
           overlay?.setFeedback({
             level: 'ok',
             message: `已触发 ${labelZh} ($${cmdText}) → ${action.sessionCode}`,
+          });
+        }
+        return;
+      }
+
+      case 'open_url': {
+        const overlay = this.activeInboxOverlay;
+        const result = this.options.urlOpener
+          ? this.options.urlOpener(action.url)
+          : openUrlInBrowser(action.url);
+        if (result.ok) {
+          overlay?.setFeedback({
+            level: 'ok',
+            message: t('tui.inbox.urlOpened', { label: action.label || action.url }),
+          });
+        } else if (result.reason === 'headless') {
+          const copyRes = this.options.clipboardWriter
+            ? this.options.clipboardWriter(action.url)
+            : copyTextToClipboard(action.url, {
+                writeTerminal: (seq) => this.tui.terminal.write(seq),
+                enableNativeFallback: !this.options.terminal,
+              });
+          overlay?.setFeedback({
+            level: 'warn',
+            message:
+              copyRes.osc52Sent || copyRes.nativeAttempted
+                ? t('tui.inbox.urlOpenHeadless', { url: action.url })
+                : t('tui.inbox.urlOpenHeadlessNoClip', { url: action.url }),
+          });
+        } else {
+          overlay?.setFeedback({
+            level: 'warn',
+            message: t('tui.inbox.urlOpenFailed', { reason: result.reason ?? 'unknown' }),
+          });
+        }
+        return;
+      }
+
+      case 'copy_text': {
+        const overlay = this.activeInboxOverlay;
+        const copyRes = this.options.clipboardWriter
+          ? this.options.clipboardWriter(action.text)
+          : copyTextToClipboard(action.text, {
+              writeTerminal: (seq) => this.tui.terminal.write(seq),
+              enableNativeFallback: !this.options.terminal,
+            });
+        if (copyRes.osc52Sent || copyRes.nativeAttempted) {
+          overlay?.setFeedback({
+            level: 'ok',
+            message: t('tui.inbox.copiedItem', {
+              label: action.label,
+              chars: copyRes.charCount,
+            }),
+          });
+        } else {
+          overlay?.setFeedback({
+            level: 'warn',
+            message: t('tui.inbox.copyUnavailable', {
+              preview: sanitizeInlineText(action.text).slice(0, 80),
+            }),
           });
         }
         return;
@@ -15428,7 +15514,7 @@ export class OrcTuiController {
                 id: d.slug,
                 group: d.isActive ? 'ACTIVE' : 'DOMAIN',
                 label: d.slug,
-                description: `${d.name} · ${formatBinding(d.defaultBinding)}`,
+                description: `${d.name} · ${formatBinding(d.defaultBinding)} · ${formatDomainPolicySummary(d.policy)}`,
                 value: d.slug,
               })),
               (picked) => {
@@ -15442,15 +15528,24 @@ export class OrcTuiController {
             return;
           }
           const parts = rest.split(/\s+/u);
-          const sub = parts[0];
+          const sub = (parts[0] ?? '').toLowerCase();
           if (sub === 'list') {
             const lines = this.app.domains
               .list()
               .map(
                 (d) =>
-                  `${d.isActive ? '●' : '○'} ${d.slug.padEnd(12)} ${d.name.padEnd(14)} ${formatBinding(d.defaultBinding)}  ${d.defaultCwd ?? '-'}`,
+                  `${d.isActive ? '●' : '○'} ${d.slug.padEnd(12)} ${d.name.padEnd(14)} ${formatBinding(d.defaultBinding)}  [${formatDomainPolicySummary(d.policy)}]  ${d.defaultCwd ?? '-'}`,
               );
             this.feed.addNotice('info', 'Domains', lines.join('\n'));
+          } else if (sub === 'show') {
+            const target = this.app.domains.resolve(parts[1] || this.domain.slug);
+            const linkedCounts = this.app.domains.getLinkedCounts(target.slug);
+            const effectivePolicy = this.app.domains.resolveEffectivePolicy(target);
+            this.feed.addNotice(
+              'info',
+              `Domain · ${target.slug}`,
+              formatDomainDetailLines(target, effectivePolicy, linkedCounts).join('\n'),
+            );
           } else if (sub === 'use' && parts[1]) {
             this.selectEntity({ kind: 'domain', id: parts[1] });
             return;
@@ -15459,8 +15554,27 @@ export class OrcTuiController {
             const name = parts.slice(2).join(' ') || slug;
             const created = this.app.domains.create({ slug, name });
             this.feed.addNotice('ok', `Created domain '${created.slug}' (${created.name})`);
+          } else if (sub === 'delete' || sub === 'rm' || sub === 'remove') {
+            const parsed = parseDomainDeleteSlashArgs(parts.slice(1));
+            if (!parsed.slug) {
+              this.feed.addNotice('warn', t('cli.domain.usage'));
+            } else {
+              const res = this.app.domains.delete(parsed.slug, {
+                ...(parsed.reassignTo ? { reassignTo: parsed.reassignTo } : {}),
+                ...(parsed.force ? { force: true } : {}),
+              });
+              const msg = res.reassignedToSlug
+                ? t('cli.domain.deletedReassigned', {
+                    slug: res.deletedSlug,
+                    workSessions: res.reassignedWorkSessions,
+                    sessions: res.reassignedSessions,
+                    target: res.reassignedToSlug,
+                  })
+                : t('cli.domain.deleted', { slug: res.deletedSlug });
+              this.feed.addNotice('ok', msg);
+            }
           } else {
-            this.feed.addNotice('warn', 'Usage: $domain [list | use <slug> | new <slug> <name>]');
+            this.feed.addNotice('warn', t('cli.domain.usage'));
           }
           this.refreshUi();
           return;

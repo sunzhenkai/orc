@@ -15,6 +15,10 @@ import {
 } from '../adapters/ipc/ipc-scope-policy.js';
 import { executeDecisionSlashCommand } from '../app/decision-service.js';
 import {
+  formatDomainDetailLines,
+  parseDomainDeleteSlashArgs,
+} from '../app/domain-service.js';
+import {
   formatEvolutionHistory,
   parseDoctorCommandArgs,
 } from '../app/diagnostics-service.js';
@@ -109,6 +113,7 @@ import {
   formatWorkSessionUsageBreakdown,
   type TokenUsageStats,
   formatBinding,
+  formatDomainPolicySummary,
   formatKnowledgeRetrievalTransitionNote,
   formatPostCompletionActionsCommand,
   formatWorkSessionPolicyCompact,
@@ -869,7 +874,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         fmt.bold(t('repl.help.secDomain')),
         '  $orc <prompt> | init [--no-gitignore] | config                                   Chat directly in Main, init workspace, or inspect config',
         '  $switch [sage|orchestrator]                                                      Switch default WorkSession style',
-        '  $domain [list|use <slug>|new <slug> <name>]                                      Manage & switch domains',
+        '  $domain [list|show [slug]|use <slug>|new <slug> [name]|delete <slug>]           Manage domains & policies',
         '  $new [title]                                                                     Start a fresh Main session',
         '  $promote [title]                                                                 Promote current Main thread to a WorkSession',
         '',
@@ -1559,15 +1564,30 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 const list = app.domains.list();
                 process.stdout.write(
                   `${renderTable(
-                    ['Active', 'Slug', 'Name', 'Default Agent', 'Default CWD'],
+                    [
+                      t('cli.col.active'),
+                      t('cli.col.slug'),
+                      t('cli.col.name'),
+                      t('cli.col.defaultAgent'),
+                      t('cli.col.policy'),
+                      t('cli.col.defaultCwd'),
+                    ],
                     list.map((d) => [
                       d.isActive ? '*' : '',
                       d.slug,
                       d.name,
                       formatBinding(d.defaultBinding),
+                      formatDomainPolicySummary(d.policy),
                       d.defaultCwd ?? '-',
                     ]),
                   )}\n\n`,
+                );
+              } else if (sub === 'show') {
+                const target = app.domains.resolve(parts[1] || domain.slug);
+                const linkedCounts = app.domains.getLinkedCounts(target.slug);
+                const effectivePolicy = app.domains.resolveEffectivePolicy(target);
+                process.stdout.write(
+                  `${formatDomainDetailLines(target, effectivePolicy, linkedCounts).join('\n')}\n\n`,
                 );
               } else if (sub === 'use' && parts[1]) {
                 domain = app.domains.use(parts[1]);
@@ -1584,10 +1604,27 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 process.stdout.write(
                   `${fmt.green(`Created domain '${created.slug}'`)} (${created.name})\n\n`,
                 );
+              } else if (sub === 'delete' || sub === 'rm' || sub === 'remove') {
+                const parsed = parseDomainDeleteSlashArgs(parts.slice(1));
+                if (!parsed.slug) {
+                  process.stdout.write(`${fmt.yellow(t('cli.domain.usage'))}\n\n`);
+                } else {
+                  const res = app.domains.delete(parsed.slug, {
+                    ...(parsed.reassignTo ? { reassignTo: parsed.reassignTo } : {}),
+                    ...(parsed.force ? { force: true } : {}),
+                  });
+                  const msg = res.reassignedToSlug
+                    ? t('cli.domain.deletedReassigned', {
+                        slug: res.deletedSlug,
+                        workSessions: res.reassignedWorkSessions,
+                        sessions: res.reassignedSessions,
+                        target: res.reassignedToSlug,
+                      })
+                    : t('cli.domain.deleted', { slug: res.deletedSlug });
+                  process.stdout.write(`${fmt.green(msg)}\n\n`);
+                }
               } else {
-                process.stdout.write(
-                  `${fmt.yellow('Usage: $domain [list | use <slug> | new <slug> <name>]')}\n\n`,
-                );
+                process.stdout.write(`${fmt.yellow(t('cli.domain.usage'))}\n\n`);
               }
               continue;
             }

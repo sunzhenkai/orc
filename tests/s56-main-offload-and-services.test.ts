@@ -89,7 +89,7 @@ function createTestApp(bridge: AgentExecutionPort, cwd: string): OrcApp {
   });
   app.agents.useProvider('fake-openai');
   app.agents.setDefaultHarnessKind('native');
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update('default', { defaultCwd: cwd });
   openApps.push(app);
   return app;
 }
@@ -145,7 +145,7 @@ describe('S56 Slice 2 — Main Anti-Blocking Guard, WorkSessionRunner, SessionTa
     });
 
     const handle = app.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: 'Update README.md with architecture notes',
       permissionMode: 'auto',
@@ -168,8 +168,8 @@ describe('S56 Slice 2 — Main Anti-Blocking Guard, WorkSessionRunner, SessionTa
     expect(freshWs.worktree?.branch).toMatch(/^session\/s-1-/);
     expect(path.resolve(offloadedWorkSessionCwd)).toBe(path.resolve(freshWs.worktree!.worktreeCwd));
     // Persistent handoff created & surfaced via NotificationService
-    expect(app.notifications.getPendingCount('personal')).toBe(1);
-    expect(app.notifications.listAllPending({ domainSlug: 'personal' })[0]?.sessionCode).toBe('S-1');
+    expect(app.notifications.getPendingCount('default')).toBe(1);
+    expect(app.notifications.listAllPending({ domainSlug: 'default' })[0]?.sessionCode).toBe('S-1');
   });
 
   it('triggers readonly step budget fuse (> 5 readonly steps) without creating an unnecessary worktree', async () => {
@@ -203,7 +203,7 @@ describe('S56 Slice 2 — Main Anti-Blocking Guard, WorkSessionRunner, SessionTa
     app.updateUiPreferences({ mainOffloadMaxReadonlySteps: 5, useWorktree: true });
 
     const res = await app.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: 'Audit every file in the codebase',
     }).promise;
@@ -243,14 +243,14 @@ describe('S56 Slice 2 — Main Anti-Blocking Guard, WorkSessionRunner, SessionTa
 
     const appA = createTestApp(streamingBridge, repoDir);
     const resA = await appA.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: 'Explain the routing layer',
       offloadElapsedMsOverride: 40,
     }).promise;
     expect(resA.outcome).toBe('completed');
     expect(resA.offloadedWorkSession).toBeUndefined();
-    expect(appA.workSessions.listWorkSessions('personal')).toHaveLength(0);
+    expect(appA.workSessions.listWorkSessions('default')).toHaveLength(0);
 
     // Part B: Agent starts a readonly tool and stays silent (< 80 text chars) past budget -> MUST offload
     const stalledBridge = new FakeBridge(async (req) => {
@@ -274,7 +274,7 @@ describe('S56 Slice 2 — Main Anti-Blocking Guard, WorkSessionRunner, SessionTa
 
     const appB = createTestApp(stalledBridge, repoDir);
     const resB = await appB.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: 'Slow search across monorepo',
       offloadElapsedMsOverride: 40,
@@ -311,14 +311,14 @@ describe('S56 Slice 2 — Main Anti-Blocking Guard, WorkSessionRunner, SessionTa
     domainId = mainApp.domains.getActive().id;
 
     const res = await mainApp.mainRunner.dispatchTurn({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: repoDir,
       input: 'Refactor auth handler',
     }).promise;
 
     expect(res.outcome).toBe('offloaded');
     await mainApp.workSessionRunner.waitForSessions();
-    expect(mainApp.workSessions.listWorkSessions('personal')).toHaveLength(1);
+    expect(mainApp.workSessions.listWorkSessions('default')).toHaveLength(1);
   });
 
   it('wires ActiveTurnHookRegistry through real loopback OrcIpcServer and isolates sessionAllowedTiers', async () => {
@@ -405,7 +405,7 @@ describe('S56 Slice 2 — Main Anti-Blocking Guard, WorkSessionRunner, SessionTa
 
       // 3. Verify side_effect tier approval isolation between WorkSession A and WorkSession B
       const wsB = app.workSessions.createWorkSession({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'Session B',
         goal: 'Goal B',
         cwd: repoDir,
@@ -492,7 +492,7 @@ describe('S56 Slice 2 — Main Anti-Blocking Guard, WorkSessionRunner, SessionTa
 
     const app = createTestApp(bridge, repoDir);
     const ws = app.workSessions.createWorkSession({
-      domainSlug: 'personal',
+      domainSlug: 'default',
       title: 'DAG test session',
       goal: 'Run tasks in dependency order',
       cwd: repoDir,
