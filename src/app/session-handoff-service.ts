@@ -11,6 +11,17 @@ import {
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
 import {
+  clipPreservingDeliverablesAndUsage,
+  extractDeliverablesFromText,
+  formatDeliverableBullet,
+  isNoiseArtifact,
+  mergeDeliverables,
+  sanitizeArtifacts,
+  splitTopLevelArtifactList,
+  USAGE_SECTION_HEADER_RE,
+  USAGE_SECTION_STOP_RE,
+} from '../domain/handoff-content.js';
+import {
   buildSessionTaskTree,
   flattenActionableSessionTasks,
   summarizeSessionTasks,
@@ -20,6 +31,7 @@ import {
   formatWorkSessionPolicyCompact,
   normalizePostCompletionActions,
   parsePostCompletionActions,
+  type HandoffDistillDeliverable,
   type HandoffInterruptLevel,
   type PostCompletionActionKind,
   type SessionCheckpoint,
@@ -142,15 +154,9 @@ export function trimReplyForHandoffDistill(
   pruned = outLines.join('\n').replace(/\n{3,}/gu, '\n\n').trim();
   if (pruned.length <= maxChars) return pruned;
 
-  // 3. Enforce hard budget while preserving both opening conclusion and closing options/artifacts
-  const markerReserve = 48;
-  const usable = Math.max(200, maxChars - markerReserve);
-  const headChars = Math.floor(usable * 0.72);
-  const tailChars = Math.max(120, usable - headChars);
-  const omittedChars = Math.max(0, pruned.length - headChars - tailChars);
-  const marker = `\n...[已裁剪中间 ${omittedChars} 字符]...\n`;
-  const combined = `${pruned.slice(0, headChars).trimEnd()}${marker}${pruned.slice(-tailChars).trimStart()}`;
-  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+  // 3. Enforce budget while preserving opening conclusion, closing options/artifacts,
+  //    AND any omitted middle deliverable URLs (MR/PR/Issue/http(s)) or Usage sections.
+  return clipPreservingDeliverablesAndUsage(pruned, maxChars);
 }
 
 export interface SessionHandoffServiceOptions {
@@ -868,7 +874,7 @@ const GIT_DELIVERY_ACTION_RE =
 export const DEFAULT_HANDOFF_LEAD_MAX_CHARS = 450;
 const HANDOFF_LEAD_DETAIL_HINT = '（完整详情见 Ctrl+N 或 session_get_result）';
 const STRUCTURED_SECTION_HEADER_RE =
-  /^\*\*(结论|处置方案|Usage|关键产出|需关注与下一步)\*\*\s*[：:]/iu;
+  /^\*\*(结论|交付产物|交付物|处置方案|Usage|关键产出|需关注与下一步|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?)\*\*\s*[：:]/iu;
 
 /**
  * Classifies a persisted SessionHandoff into Outbox interrupt tiers:
@@ -1955,21 +1961,16 @@ function prepareStructuredMarkdownBody(raw: string, maxChars = HEURISTIC_MARKDOW
 
 function extractArtifactsFromText(text?: string): string[] {
   if (!text) return [];
-  const artifacts = new Set<string>();
+  const raw: string[] = [];
   for (const line of text.split(/\r?\n/u)) {
     const m = /^\s*(?:[-*]\s*)?(?:ARTIFACTS?|FILES?|OUTPUTS?|产物|变更文件)\s*[:：]\s*(.+)$/iu.exec(
       line,
     );
     if (m?.[1]) {
-      for (const piece of m[1].split(/[,;，；]/u)) {
-        const cleaned = piece.replace(/[`'"]/gu, '').trim();
-        if (cleaned && !/^(?:none|\(none\)|n\/a|null|无|-)$/iu.test(cleaned)) {
-          artifacts.add(cleaned);
-        }
-      }
+      raw.push(...splitTopLevelArtifactList(m[1]));
     }
   }
-  return [...artifacts];
+  return sanitizeArtifacts(raw);
 }
 
 function extractSummarySection(text?: string): string | undefined {
@@ -2022,15 +2023,9 @@ export function isPlaceholderSummaryText(text?: string): boolean {
   return nonEmptyLines.every(isSingleLinePlaceholderSummary);
 }
 
-const USAGE_BLOCK_HEADER_RE =
-  /^\s*(?:\*\*(?:Usage|使用方式|使用方法|使用说明|用法)\*\*\s*[:：]?|#{1,4}\s+(?:Usage|使用方式|使用方法|使用说明|用法)\s*[:：]?|(?:Usage|使用方式|使用方法|使用说明|用法)\s*[:：])\s*(.*)$/iu;
-
-const OTHER_SECTION_BOUNDARY_RE =
-  /^\s*(?:\*\*(?:结论|处置方案|关键产出|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]?|#{1,4}\s+\S)/iu;
-
 /**
- * Extracts an explicit `Usage` / `使用方式` section from raw assistant text so heuristic
- * `done` summaries can render it in the dedicated `Usage` block without duplicating it.
+ * Extracts an explicit `Usage` / `使用方式` section from raw assistant text so summaries
+ * can render it in the dedicated `Usage` block without duplicating it.
  */
 export function extractUsageSectionFromText(text?: string): {
   readonly items: readonly string[];
@@ -2068,14 +2063,14 @@ export function extractUsageSectionFromText(text?: string): {
     }
 
     if (!activeFenceChar) {
-      const usageMatch = USAGE_BLOCK_HEADER_RE.exec(line);
+      const usageMatch = USAGE_SECTION_HEADER_RE.exec(line);
       if (usageMatch) {
         inUsage = true;
         const inlineRest = (usageMatch[1] ?? '').trim();
         if (inlineRest) usageLines.push(inlineRest);
         continue;
       }
-      if (inUsage && OTHER_SECTION_BOUNDARY_RE.test(line)) {
+      if (inUsage && USAGE_SECTION_STOP_RE.test(line)) {
         inUsage = false;
       }
     }
@@ -2117,7 +2112,7 @@ export function extractUsageSectionFromText(text?: string): {
   }
 
   return {
-    items: items.slice(0, 6),
+    items: items.slice(0, 8),
     textWithoutUsage: keptLines.join('\n').trim(),
   };
 }
@@ -2262,6 +2257,7 @@ function formatDispositionBullet(item: HandoffDispositionItem): string {
 
 function formatStructuredMarkdown(parts: {
   readonly conclusion: string;
+  readonly deliverables?: readonly HandoffDistillDeliverable[];
   readonly dispositions?: readonly HandoffDispositionItem[];
   readonly outputs?: readonly string[];
   readonly usage?: readonly string[];
@@ -2272,6 +2268,16 @@ function formatStructuredMarkdown(parts: {
   if (conclusion && !isPlaceholderSummaryText(conclusion)) {
     blocks.push(
       conclusion.includes('\n') ? `**结论**：\n\n${conclusion}` : `**结论**：${conclusion}`,
+    );
+  }
+  const deliverables = (parts.deliverables ?? []).filter(
+    (d) => d.url.trim().length > 0 && /^https?:\/\//iu.test(d.url.trim()),
+  );
+  if (deliverables.length > 0) {
+    blocks.push(
+      ['**交付产物**：', ...deliverables.slice(0, 16).map((d) => formatDeliverableBullet(d))].join(
+        '\n',
+      ),
     );
   }
   const dispositions = (parts.dispositions ?? []).filter(
@@ -2293,7 +2299,7 @@ function formatStructuredMarkdown(parts: {
     } else if (usage.length === 1 && usage[0]!.includes('\n')) {
       blocks.push(`**Usage**：\n\n${usage[0]}`);
     } else {
-      blocks.push(['**Usage**：', ...usage.slice(0, 6).map((u) => `- ${u}`)].join('\n'));
+      blocks.push(['**Usage**：', ...usage.slice(0, 8).map((u) => `- ${u}`)].join('\n'));
     }
   }
   const outputs = (parts.outputs ?? [])
@@ -2441,6 +2447,7 @@ function parseLlmDistillationResponse(
 ): {
   readonly headline: string;
   readonly conclusion: string;
+  readonly deliverables?: readonly HandoffDistillDeliverable[];
   readonly dispositions?: readonly HandoffDispositionItem[];
   readonly outputs?: readonly string[];
   readonly usage?: readonly string[];
@@ -2465,6 +2472,62 @@ function parseLlmDistillationResponse(
       const headline = typeof parsed['headline'] === 'string' ? parsed['headline'].trim() : '';
       const conclusion =
         typeof parsed['conclusion'] === 'string' ? parsed['conclusion'].trim() : '';
+      const rawDeliverables = Array.isArray(parsed['deliverables'])
+        ? parsed['deliverables']
+            .map((entry): HandoffDistillDeliverable | null => {
+              if (typeof entry === 'string' && entry.trim()) {
+                return extractDeliverablesFromText(entry.trim(), { maxItems: 1 })[0] ?? null;
+              }
+              if (!entry || typeof entry !== 'object') return null;
+              const rec = entry as Record<string, unknown>;
+              const rawUrl =
+                (typeof rec['url'] === 'string' && rec['url'].trim()) ||
+                (typeof rec['href'] === 'string' && rec['href'].trim()) ||
+                (typeof rec['link'] === 'string' && rec['link'].trim()) ||
+                '';
+              const rawLabel =
+                (typeof rec['label'] === 'string' && rec['label'].trim()) ||
+                (typeof rec['title'] === 'string' && rec['title'].trim()) ||
+                (typeof rec['name'] === 'string' && rec['name'].trim()) ||
+                '';
+              const extracted = extractDeliverablesFromText(rawUrl || rawLabel, { maxItems: 1 })[0];
+              if (!extracted) return null;
+              const repo = typeof rec['repo'] === 'string' ? rec['repo'].trim() : '';
+              const label =
+                rawLabel && !/^https?:\/\//iu.test(rawLabel)
+                  ? repo && !rawLabel.toLowerCase().includes(repo.toLowerCase())
+                    ? `${repo} ${rawLabel}`.slice(0, 72)
+                    : rawLabel.slice(0, 72)
+                  : extracted.label;
+              const rawKind =
+                typeof rec['kind'] === 'string'
+                  ? rec['kind'].trim().toLowerCase()
+                  : typeof rec['type'] === 'string'
+                    ? rec['type'].trim().toLowerCase()
+                    : '';
+              const kind =
+                rawKind === 'mr' ||
+                rawKind === 'pr' ||
+                rawKind === 'issue' ||
+                rawKind === 'preview' ||
+                rawKind === 'doc' ||
+                rawKind === 'link'
+                  ? rawKind
+                  : extracted.kind;
+              const detail =
+                (typeof rec['detail'] === 'string' && rec['detail'].trim()) ||
+                (typeof rec['status'] === 'string' && rec['status'].trim()) ||
+                (typeof rec['description'] === 'string' && rec['description'].trim()) ||
+                undefined;
+              return {
+                label,
+                url: extracted.url,
+                ...(kind ? { kind } : {}),
+                ...(detail ? { detail: clipText(detail, 120) } : {}),
+              };
+            })
+            .filter((x): x is HandoffDistillDeliverable => x !== null)
+        : [];
       const rawDispositions = Array.isArray(parsed['dispositions'])
         ? parsed['dispositions']
             .map((entry): HandoffDispositionItem | null => {
@@ -2553,9 +2616,10 @@ function parseLlmDistillationResponse(
         return {
           headline: clipText(headline, 110),
           conclusion: clipText(conclusion, 800),
+          ...(rawDeliverables.length > 0 ? { deliverables: rawDeliverables.slice(0, 16) } : {}),
           ...(rawDispositions.length > 0 ? { dispositions: rawDispositions.slice(0, 10) } : {}),
           ...(outputs.length > 0 ? { outputs: outputs.slice(0, 10) } : {}),
-          ...(usage.length > 0 ? { usage: usage.slice(0, 6) } : {}),
+          ...(usage.length > 0 ? { usage: usage.slice(0, 8) } : {}),
           ...(nextStep ? { nextStep: clipText(nextStep, 500) } : {}),
           ...(rawQuickActions.length > 0 ? { quickActions: rawQuickActions.slice(0, MAX_RAW_LLM_QUICK_ACTIONS) } : {}),
         };
@@ -2683,17 +2747,22 @@ export class SessionHandoffService {
   ): StructuredSummaryResult {
     const confirmCtx = this.inspectSessionConfirmationContext(session);
     const keyedTasks = tasks.filter((t) => Boolean(t.key));
-    const artifacts = new Set<string>([
+    const rawArtifacts: string[] = [
       ...(input.directArtifacts ?? []),
       ...extractArtifactsFromText(input.replyText),
       ...extractArtifactsFromText(input.directSummary),
-    ]);
+    ];
     for (const item of keyedTasks) {
       for (const a of item.artifacts) {
-        if (a.trim()) artifacts.add(a.trim());
+        if (a.trim()) rawArtifacts.push(a.trim());
       }
     }
-    const artifactList = [...artifacts].slice(0, 12);
+    const artifactList = sanitizeArtifacts(rawArtifacts, { maxItems: 12 });
+    const heuristicDeliverables = mergeDeliverables(undefined, [
+      input.replyText,
+      input.directSummary,
+      ...artifactList,
+    ]);
     const extractedReplies = extractReplyQuickActionsFromText(
       input.replyText ?? input.directSummary,
     );
@@ -2842,13 +2911,13 @@ export class SessionHandoffService {
         rawReplySource ||
         session.verificationSummary?.trim() ||
         `已完成 ${taskSummary.done}/${taskSummary.total} 个子任务${taskSummary.skipped > 0 ? `（跳过 ${taskSummary.skipped} 个）` : ''}（当前状态：${session.status}）。`;
-      const extractedUsage =
-        outcome === 'done'
-          ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? conclusionSource)
-              .items
-          : [];
+      const allowHeuristicUsage = outcome === 'done' || outcome === 'awaiting_action';
+      const extractedUsage = allowHeuristicUsage
+        ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? conclusionSource)
+            .items
+        : [];
       const conclusionWithoutUsage =
-        outcome === 'done' && extractedUsage.length > 0
+        allowHeuristicUsage && extractedUsage.length > 0
           ? extractUsageSectionFromText(conclusionSource).textWithoutUsage.trim()
           : '';
       const conclusionForBody = conclusionWithoutUsage || conclusionSource;
@@ -2871,6 +2940,7 @@ export class SessionHandoffService {
         headline: clipText(stripMarkdownNoise(conclusionForBody) || stripMarkdownNoise(conclusionSource), 110),
         summaryMarkdown: formatStructuredMarkdown({
           conclusion: cleanConclusion,
+          ...(heuristicDeliverables.length > 0 ? { deliverables: heuristicDeliverables } : {}),
           ...(extractedUsage.length > 0 ? { usage: extractedUsage } : {}),
           outputs,
           ...(nextStep ? { nextStep } : {}),
@@ -2897,12 +2967,12 @@ export class SessionHandoffService {
       usableCheckpointSummary ||
       `${session.code} 本轮执行已结束（当前状态：${session.status}）。`;
 
-    const extractedUsageInfo =
-      outcome === 'done'
-        ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? rawSourceFull)
-        : { items: [] as readonly string[], textWithoutUsage: rawSourceFull };
+    const allowHeuristicUsage = outcome === 'done' || outcome === 'awaiting_action';
+    const extractedUsageInfo = allowHeuristicUsage
+      ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? rawSourceFull)
+      : { items: [] as readonly string[], textWithoutUsage: rawSourceFull };
     const rawSource =
-      outcome === 'done' &&
+      allowHeuristicUsage &&
       extractedUsageInfo.items.length > 0 &&
       extractUsageSectionFromText(rawSourceFull).textWithoutUsage.trim()
         ? extractUsageSectionFromText(rawSourceFull).textWithoutUsage
@@ -2927,6 +2997,7 @@ export class SessionHandoffService {
       headline: clipText(headlineBase, 110),
       summaryMarkdown: formatStructuredMarkdown({
         conclusion: structuredConclusion,
+        ...(heuristicDeliverables.length > 0 ? { deliverables: heuristicDeliverables } : {}),
         ...(extractedUsageInfo.items.length > 0 ? { usage: extractedUsageInfo.items } : {}),
         ...(outputs.length > 0 ? { outputs } : {}),
         ...(deliveryNextStep ? { nextStep: deliveryNextStep } : {}),
@@ -3082,13 +3153,14 @@ export class SessionHandoffService {
 
     const systemPrompt = [
       ORC_HANDOFF_SUMMARIZER_MARKER,
-      '你是 orc 工作会话结果的人话简报提炼器。将后台工作会话的原始输出整理成面向主会话用户、一眼能看出结论与处置方案的简体中文汇报。',
+      '你是 orc 工作会话结果的人话简报提炼器。将后台工作会话的原始输出整理成面向主会话用户、一眼能看出结论、交付入口与处置方案的简体中文汇报。',
       '严格要求：',
-      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"usage":["仅在最终完成(done)且新增/变更了用户可用的功能、命令、快捷键、配置项或接入步骤时填写，每条给出具体命令/键名/用法（1-5条）；未完结或无新用法时必须为空数组 []"],"outputs":["未被 conclusion/dispositions/usage 覆盖的实质补充事实、改动明细或验证结果，无展示必要则空数组 []"],"nextStep":"只写仍需用户拍板/确认的点（1-2句），无展示必要则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台会话的明确指令","recommended":true}]}。',
+      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","deliverables":[{"label":"仓库/文档名与编号如 api-service MR !11","url":"原文中的完整 http(s):// 链接（严禁截断或省略域名）","kind":"mr|pr|issue|preview|doc|link","detail":"状态或简注（可省）"}],"dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"usage":["当最终完成(done)且有新用法，或原回复/产物中已显式给出 Usage/使用方式/接入步骤（含 awaiting_action/waiting 交付 MR 态）时填写，每条给出具体命令/键名/用法（1-8条）；纯排查/调研或无新用法时必须为空数组 []"],"outputs":["未被 conclusion/deliverables/dispositions/usage 覆盖的实质补充事实、改动明细或验证结果，无展示必要则空数组 []"],"nextStep":"只写仍需用户拍板/确认的点（1-2句），无展示必要则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台会话的明确指令","recommended":true}]}。',
       '2. 极简隐藏原则（无展示必要一律置空，禁止凑数）：',
+      '   - deliverables：凡原文存在可操作的外部交付链接（MR/PR/Issue/工单/部署预览/文档 URL 等），必须逐条提取并完整保留原始 http(s):// URL，严禁省略或只留 !11/#42 短号；无此类链接时输出 []。',
       '   - dispositions：仅在存在针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户选择的方案时填写；若会话已最终完成（done）且无待选处置，或新增功能/配置的使用/接入步骤，严禁放入 dispositions（使用/接入步骤放 usage，确无处置时输出 []）。',
-      '   - usage：仅当当前状态为最终完成（done）且本次新增/修改了功能、命令、快捷键、配置、CLI 参数或接入方式时填写，简明说明怎么使用或生效；非 done 状态（waiting/paused/blocked/failed）或纯修 bug/重构/运维/调研无新用法时必须输出 []。',
-      '   - outputs：仅保留有价值的补充细节；若 conclusion 已覆盖或仅为无意义占位，输出 []。',
+      '   - usage：当状态为最终完成（done）且新增/修改了功能、命令、快捷键、配置、CLI 参数或接入方式，或原回复中已显式给出 Usage/使用方式/接入说明（包括 awaiting_action/waiting 交付 MR 后等待合入/确认的场景）时，如实提炼保留；纯排查/调研/无新用法时严禁强行编造，必须输出 []。',
+      '   - outputs：仅保留有价值的补充细节；若 conclusion/deliverables 已覆盖或仅为无意义占位，输出 []。',
       '   - nextStep：仅写明确待用户确认/拍板的事项；若会话已 done 且无待确认项，必须输出 ""（严禁把“重启生效/如何使用”或“可标已读/归档”写进 nextStep）。',
       '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true；若明确推荐多项一并执行，可同时将多个对应选项标为 recommended: true。',
       ...(confirmCtx.hasPendingDraftPlan
@@ -3098,8 +3170,8 @@ export class SessionHandoffService {
         : []),
       '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，必须在 conclusion 或 nextStep 中写清仓库/分支与状态，并给出可执行 quickActions。',
       '5. 并发会话隔离约束：如检测到与本会话改动无关的未推送提交，提醒可能是其他并发会话合入的无关提交，建议核对后再决定是否推送，切勿擅自推走无关改动。',
-      '6. 多轮会话最新优先：当会话包含历史子任务时，headline、conclusion、dispositions、nextStep 与 quickActions 必须严格基于「本轮最新回复原文」生成，禁止照搬过往轮次的处置内容。',
-      '7. 金字塔结构与长度硬约束：严格采用结论前置的金字塔汇报结构（先给核心结论与关键量化结果，再给待拍板/下一步，最后才放补充产出）；conclusion、dispositions、usage、outputs 与 nextStep 合并后的总长度严格控制在 450 字以内，做到一眼扫完即可决策。',
+      '6. 多轮会话最新优先：当会话包含历史子任务时，headline、conclusion、deliverables、dispositions、nextStep 与 quickActions 必须严格基于「本轮最新回复原文」生成，禁止照搬过往轮次的处置内容。',
+      '7. 金字塔结构与长度硬约束：严格采用结论前置的金字塔汇报结构（先给核心结论与关键量化结果，再给交付链接与待拍板/下一步，最后才放补充产出）；conclusion、dispositions、usage、outputs 与 nextStep 合并后的总长度严格控制在 450 字以内，但 deliverables 中的完整 URL 不计入 450 字正文预算，严禁为了控字数而丢弃或截断任何交付 URL。',
     ].join('\n');
 
     let parsed: ReturnType<typeof parseLlmDistillationResponse> = null;
@@ -3191,11 +3263,25 @@ export class SessionHandoffService {
 
     if (!parsed) return null;
 
+    const cleanArtifacts = sanitizeArtifacts(heuristic.artifacts, { maxItems: 12 });
+    const mergedDeliverables = mergeDeliverables(parsed.deliverables, [
+      rawReply,
+      input.directSummary,
+      ...cleanArtifacts,
+    ]);
     const baseOutputs = (parsed.outputs ?? []).filter((o) => !isPlaceholderSummaryText(o));
+    const llmUsage = (parsed.usage ?? []).filter((u) => !isPlaceholderSummaryText(u));
+    const explicitReplyUsage = extractUsageSectionFromText(rawReply ?? input.directSummary).items;
     const effectiveUsage =
-      outcome === 'done'
-        ? (parsed.usage ?? []).filter((u) => !isPlaceholderSummaryText(u))
-        : [];
+      outcome === 'done' || outcome === 'awaiting_action'
+        ? llmUsage.length > 0
+          ? llmUsage
+          : [...explicitReplyUsage]
+        : explicitReplyUsage.length > 0
+          ? llmUsage.length > 0
+            ? llmUsage
+            : [...explicitReplyUsage]
+          : [];
     const cleanDispositions = (parsed.dispositions ?? []).filter(
       (d) => d.action.trim().length > 0 && !isPlaceholderSummaryText(d.action),
     );
@@ -3270,12 +3356,13 @@ export class SessionHandoffService {
       headline: parsed.headline,
       summaryMarkdown: formatStructuredMarkdown({
         conclusion: parsed.conclusion,
+        ...(mergedDeliverables.length > 0 ? { deliverables: mergedDeliverables } : {}),
         ...(cleanDispositions.length > 0 ? { dispositions: cleanDispositions } : {}),
         ...(effectiveUsage.length > 0 ? { usage: effectiveUsage } : {}),
         ...(outputs ? { outputs } : {}),
         ...(nextStep ? { nextStep } : {}),
       }),
-      artifacts: heuristic.artifacts,
+      artifacts: cleanArtifacts,
       followUpHint: nextStep ?? fallbackFollowUpHint,
       quickActions,
       summarySource: 'llm',
@@ -3594,7 +3681,23 @@ export class SessionHandoffService {
       const outcomeZh = formatHandoffOutcomeLabel(h);
       const actions = resolveEffectiveQuickActions(h);
       const interruptLevel = classifyHandoffInterruptLevel(h);
-      const leadSummary = extractHandoffLeadParagraph(h, DEFAULT_HANDOFF_LEAD_MAX_CHARS);
+      const cleanedSummaryForLead = h.summaryMarkdown
+        .replace(/\r\n/gu, '\n')
+        .split('\n')
+        .filter((line) => {
+          const m = /^\s*(?:\*\*(?:产物|Artifacts?)\*\*\s*[:：]|(?:产物|Artifacts?)\s*[:：])\s*(.+)$/iu.exec(
+            line,
+          );
+          if (!m?.[1]) return true;
+          return sanitizeArtifacts(splitTopLevelArtifactList(m[1])).length > 0;
+        })
+        .join('\n')
+        .replace(/\n{3,}/gu, '\n\n')
+        .trim();
+      const leadSummary = extractHandoffLeadParagraph(
+        { ...h, summaryMarkdown: cleanedSummaryForLead },
+        DEFAULT_HANDOFF_LEAD_MAX_CHARS,
+      );
       const lines = [
         `### ${h.sessionCode}: ${h.sessionTitle}`,
         options?.autoSummary
@@ -3605,8 +3708,9 @@ export class SessionHandoffService {
       if (actions.length > 0) {
         lines.push(`- 可用快捷处置：${formatQuickActionsCompact(actions)}`);
       }
-      if (!options?.autoSummary && h.artifacts.length > 0) {
-        lines.push(`- 产物：${h.artifacts.join(', ')}`);
+      const cleanArtifacts = sanitizeArtifacts(h.artifacts);
+      if (!options?.autoSummary && cleanArtifacts.length > 0) {
+        lines.push(`- 产物：${cleanArtifacts.join(', ')}`);
       }
       return lines.join('\n');
     });
@@ -3707,7 +3811,7 @@ export class SessionHandoffService {
             deliveryState: latestHandoff.deliveryState,
             headline: latestHandoff.headline,
             summaryMarkdown: latestHandoff.summaryMarkdown,
-            artifacts: latestHandoff.artifacts,
+            artifacts: sanitizeArtifacts(latestHandoff.artifacts),
             quickActions: resolveEffectiveQuickActions(latestHandoff),
             summarySource: latestHandoff.summarySource,
             createdAt: latestHandoff.createdAt,
@@ -3722,15 +3826,18 @@ export class SessionHandoffService {
             nextAction: checkpoint.nextAction,
           }
         : null,
-      tasks: tasks.map((t) => ({
-        id: t.id,
-        ...(t.key ? { key: t.key } : {}),
-        title: t.title,
-        status: t.status,
-        ...(t.summary ? { summary: t.summary } : {}),
-        ...(t.artifacts.length > 0 ? { artifacts: t.artifacts } : {}),
-        ...(t.error ? { error: t.error } : {}),
-      })),
+      tasks: tasks.map((t) => {
+        const cleanTaskArtifacts = sanitizeArtifacts(t.artifacts);
+        return {
+          id: t.id,
+          ...(t.key ? { key: t.key } : {}),
+          title: t.title,
+          status: t.status,
+          ...(t.summary ? { summary: t.summary } : {}),
+          ...(cleanTaskArtifacts.length > 0 ? { artifacts: cleanTaskArtifacts } : {}),
+          ...(t.error ? { error: t.error } : {}),
+        };
+      }),
       transcriptMessageCount: messages.length,
     };
 

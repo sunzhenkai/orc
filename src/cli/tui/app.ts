@@ -1,3 +1,4 @@
+import { sanitizeArtifacts } from '../../domain/handoff-content.js';
 import { isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
 import {
   isTaskActivelyExecuting,
@@ -318,6 +319,7 @@ import {
   type TaskSidebarState,
 } from './components/task-sidebar.js';
 import { copyTextToClipboard, type ClipboardCopyResult } from './clipboard.js';
+import { openUrlInBrowser, type OpenUrlResult } from './external-open.js';
 import { installTuiLayoutGuards, type HeightAwareOverlay } from './layout-safety.js';
 import {
   DISABLE_MOUSE_TRACKING_SEQ,
@@ -441,6 +443,8 @@ export interface TuiOptions {
   readonly herdrReporter?: HerdrAgentReporter;
   /** Optional custom clipboard writer (tests can inject this to capture copied text). */
   readonly clipboardWriter?: (text: string) => ClipboardCopyResult;
+  /** Optional custom external URL opener (tests can inject this to avoid spawning OS browsers). */
+  readonly urlOpener?: (url: string) => OpenUrlResult;
   /** Automatically trigger a Main summary when background work sessions finish while Main is idle (default: false). */
   readonly autoSummaryOnFinish?: boolean;
   /** Debounce window in milliseconds to coalesce concurrent background session completions into one Main summary (default: 2000). */
@@ -3534,10 +3538,11 @@ export class OrcTuiController {
           ctxParts.push(t('tui.app.ctxBlockers', { blockers: checkpoint.blockers.join('; ') }));
         }
       }
-      if (h.artifacts.length > 0) {
+      const cleanHandoffArtifacts = sanitizeArtifacts(h.artifacts);
+      if (cleanHandoffArtifacts.length > 0) {
         ctxParts.push(
           t('tui.app.ctxArtifacts', {
-            artifacts: h.artifacts.slice(0, 10).map((a) => `\`${a}\``).join(', '),
+            artifacts: cleanHandoffArtifacts.slice(0, 10).map((a) => `\`${a}\``).join(', '),
           }),
         );
       }
@@ -4237,6 +4242,20 @@ export class OrcTuiController {
               this.taskSidebar.clearClickState();
               this.copySelectedText(res.text);
               this.tui.requestRender();
+            } else if (
+              res.kind === 'click' &&
+              overlayOpen &&
+              res.paneId === 'overlay' &&
+              this.activeInboxOverlay
+            ) {
+              const rect = this.selection.getOverlayRect();
+              if (rect) {
+                const localCol = mouse.col - 1 - rect.col;
+                const localRow = mouse.row - 1 - rect.row;
+                if (this.activeInboxOverlay.handleOverlayClick(localCol, localRow)) {
+                  this.tui.requestRender();
+                }
+              }
             } else if (res.kind === 'click' && !overlayOpen && res.paneId === 'sidebar') {
               this.taskSidebar.handleRowClick(mouse.row);
             } else if (!overlayOpen && res.paneId !== 'sidebar') {
@@ -7182,6 +7201,66 @@ export class OrcTuiController {
           overlay?.setFeedback({
             level: 'ok',
             message: `已触发 ${labelZh} ($${cmdText}) → ${action.sessionCode}`,
+          });
+        }
+        return;
+      }
+
+      case 'open_url': {
+        const overlay = this.activeInboxOverlay;
+        const result = this.options.urlOpener
+          ? this.options.urlOpener(action.url)
+          : openUrlInBrowser(action.url);
+        if (result.ok) {
+          overlay?.setFeedback({
+            level: 'ok',
+            message: t('tui.inbox.urlOpened', { label: action.label || action.url }),
+          });
+        } else if (result.reason === 'headless') {
+          const copyRes = this.options.clipboardWriter
+            ? this.options.clipboardWriter(action.url)
+            : copyTextToClipboard(action.url, {
+                writeTerminal: (seq) => this.tui.terminal.write(seq),
+                enableNativeFallback: !this.options.terminal,
+              });
+          overlay?.setFeedback({
+            level: 'warn',
+            message:
+              copyRes.osc52Sent || copyRes.nativeAttempted
+                ? t('tui.inbox.urlOpenHeadless', { url: action.url })
+                : t('tui.inbox.urlOpenHeadlessNoClip', { url: action.url }),
+          });
+        } else {
+          overlay?.setFeedback({
+            level: 'warn',
+            message: t('tui.inbox.urlOpenFailed', { reason: result.reason ?? 'unknown' }),
+          });
+        }
+        return;
+      }
+
+      case 'copy_text': {
+        const overlay = this.activeInboxOverlay;
+        const copyRes = this.options.clipboardWriter
+          ? this.options.clipboardWriter(action.text)
+          : copyTextToClipboard(action.text, {
+              writeTerminal: (seq) => this.tui.terminal.write(seq),
+              enableNativeFallback: !this.options.terminal,
+            });
+        if (copyRes.osc52Sent || copyRes.nativeAttempted) {
+          overlay?.setFeedback({
+            level: 'ok',
+            message: t('tui.inbox.copiedItem', {
+              label: action.label,
+              chars: copyRes.charCount,
+            }),
+          });
+        } else {
+          overlay?.setFeedback({
+            level: 'warn',
+            message: t('tui.inbox.copyUnavailable', {
+              preview: sanitizeInlineText(action.text).slice(0, 80),
+            }),
           });
         }
         return;

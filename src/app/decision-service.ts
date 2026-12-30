@@ -12,6 +12,10 @@ import {
   normalizeScenarioTimeouts,
 } from '../domain/decision.js';
 import {
+  clipPreservingDeliverablesAndUsage,
+  extractDeliverablesFromText,
+} from '../domain/handoff-content.js';
+import {
   assessDangerousAction,
   clampDecisionTimeoutMs,
   DANGEROUS_ACTION_CATEGORIES,
@@ -25,6 +29,7 @@ import {
   extractSuggestedSessionTitle,
   findReferencedSessionCodes,
   formatBinding,
+  HANDOFF_DELIVERABLE_KINDS,
   inferDefaultComplexityForPreset,
   isSafeReadOnlyShellCommand,
   meetsMinConfidence,
@@ -48,6 +53,7 @@ import {
   type DecisionStatsSummary,
   type Domain,
   type HandoffDistillDecision,
+  type HandoffDistillDeliverable,
   type KnowledgeQueryDecision,
   type MainOffloadDecision,
   type MainRouteDecision,
@@ -549,10 +555,58 @@ const HandoffQuickActionSchema = z
     ...(a.recommended === true ? { recommended: true } : {}),
   }));
 
+const HandoffDeliverableSchema = z.union([
+  z
+    .string()
+    .trim()
+    .min(1)
+    .transform((raw): HandoffDistillDeliverable | null => {
+      const extracted = extractDeliverablesFromText(raw, { maxItems: 1 });
+      return extracted[0] ?? null;
+    }),
+  z
+    .object({
+      label: z.string().trim().optional(),
+      title: z.string().trim().optional(),
+      name: z.string().trim().optional(),
+      repo: z.string().trim().optional(),
+      url: z.string().trim().optional(),
+      href: z.string().trim().optional(),
+      link: z.string().trim().optional(),
+      kind: optionalNormalizedEnum(HANDOFF_DELIVERABLE_KINDS),
+      type: optionalNormalizedEnum(HANDOFF_DELIVERABLE_KINDS),
+      detail: z.string().trim().optional(),
+      status: z.string().trim().optional(),
+      description: z.string().trim().optional(),
+    })
+    .transform((rec): HandoffDistillDeliverable | null => {
+      const rawUrl = rec.url || rec.href || rec.link || '';
+      const combined = rawUrl || rec.label || rec.title || rec.name || '';
+      const extracted = extractDeliverablesFromText(combined, { maxItems: 1 })[0];
+      if (!extracted) return null;
+      const explicitLabel = rec.label || rec.title || rec.name;
+      const label =
+        explicitLabel && !/^https?:\/\//iu.test(explicitLabel)
+          ? rec.repo && !explicitLabel.toLowerCase().includes(rec.repo.toLowerCase())
+            ? `${rec.repo} ${explicitLabel}`.slice(0, 72)
+            : explicitLabel.slice(0, 72)
+          : extracted.label;
+      const kind = rec.kind ?? rec.type ?? extracted.kind;
+      const detail = (rec.detail || rec.status || rec.description)?.trim();
+      return {
+        label,
+        url: extracted.url,
+        ...(kind ? { kind } : {}),
+        ...(detail ? { detail: detail.slice(0, 120) } : {}),
+      };
+    }),
+]);
+
 const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unknown> = z
   .object({
     headline: z.string().trim().min(1),
     conclusion: z.string().trim().min(1),
+    deliverables: z.array(z.unknown()).optional(),
     dispositions: z.array(z.unknown()).optional(),
     outputs: z.union([z.array(z.string()), z.string()]).optional(),
     usage: z.union([z.array(z.string()), z.string()]).optional(),
@@ -561,6 +615,12 @@ const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unkn
     confidence: ConfidenceSchema.optional(),
   })
   .transform((v): HandoffDistillDecision => {
+    const deliverables = (v.deliverables ?? [])
+      .map((item) => HandoffDeliverableSchema.safeParse(item))
+      .filter((r): r is { success: true; data: HandoffDistillDeliverable } => r.success && r.data !== null)
+      .map((r) => r.data)
+      .slice(0, 16);
+
     const dispositions = (v.dispositions ?? [])
       .map((item) => HandoffDispositionSchema.safeParse(item))
       .filter((r) => r.success)
@@ -587,7 +647,7 @@ const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unkn
     )
       .map((u) => u.trim())
       .filter((u) => u.length > 0 && !NULLISH_PLACEHOLDER_RE.test(u))
-      .slice(0, 6);
+      .slice(0, 8);
 
     const quickActions = (v.quickActions ?? [])
       .map((item) => HandoffQuickActionSchema.safeParse(item))
@@ -599,6 +659,7 @@ const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unkn
     return {
       headline: v.headline.slice(0, 110),
       conclusion: v.conclusion.slice(0, 800),
+      ...(deliverables.length > 0 ? { deliverables } : {}),
       ...(dispositions.length > 0 ? { dispositions } : {}),
       ...(outputs.length > 0 ? { outputs } : {}),
       ...(usage.length > 0 ? { usage } : {}),
@@ -702,12 +763,11 @@ export function classifyPermanentDecisionError(err: unknown): string | undefined
   return undefined;
 }
 
-function clipDecisionPromptBody(body: string, maxChars = DECISION_PROMPT_BODY_MAX_CHARS): string {
-  if (body.length <= maxChars) return body;
-  const headChars = Math.floor(maxChars * 0.72);
-  const tailChars = Math.max(200, maxChars - headChars - 64);
-  const omitted = Math.max(0, body.length - headChars - tailChars);
-  return `${body.slice(0, headChars).trimEnd()}\n\n...[已裁剪中间 ${omitted} 字符]...\n\n${body.slice(-tailChars).trimStart()}`;
+export function clipDecisionPromptBody(
+  body: string,
+  maxChars = DECISION_PROMPT_BODY_MAX_CHARS,
+): string {
+  return clipPreservingDeliverablesAndUsage(body, maxChars);
 }
 
 interface WarmAcpDecisionSlot {

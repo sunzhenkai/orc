@@ -879,7 +879,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     }
   });
 
-  it('hides unnecessary Inbox sections (placeholders, duplicates, covered artifacts, done-state nextStep) and gates Usage to final completion', () => {
+  it('hides unnecessary Inbox sections (placeholders, duplicates, covered artifacts, done-state nextStep) and preserves non-empty Usage in both waiting and done states', () => {
     // 1. Placeholder / empty / duplicate / already-mentioned sections are all hidden
     const noisySummary = [
       '**结论**：已完成 `src/cli/tui/inbox-summary-formatter.ts` 重构并通过测试。',
@@ -914,7 +914,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(cleanedPlain).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
     expect(cleanedPlain).not.toContain(`▌ ${t('tui.inboxFmt.secArtifacts')}`);
 
-    // 2. Usage is strictly hidden while waiting/awaiting_action, and shown only on final done
+    // 2. Non-empty Usage is preserved in both awaiting_action/waiting (e.g. post-MR delivery) and final done
     const featureSummaryWithUsage = [
       '**结论**：已新增 `$kb` 知识库命令与 `kb.yaml` 配置支持。',
       '',
@@ -952,8 +952,8 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
     expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
     expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
-    expect(waitingPlain).not.toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
-    expect(waitingPlain).not.toContain('orc kb add notes');
+    expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+    expect(waitingPlain).toContain('orc kb add notes');
 
     // Final done hides redundant nextStep (no pending reply actions) and shows Usage right under Conclusion
     const doneOverlay = new TaskInboxOverlayComponent(
@@ -989,7 +989,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(donePlain).not.toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
   });
 
-  it('distills Usage only on final completion (done), strips Usage on non-done turns, and preserves heuristic Usage on done', async () => {
+  it('preserves Usage on awaiting_action and done when present, omits Usage on pure investigation, and preserves heuristic Usage', async () => {
     const dir = await makeTempDir('orc-s71-usage-distill-');
     const distillInputs: string[] = [];
 
@@ -1052,7 +1052,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     try {
       seedProvider(app);
 
-      // 1. Non-done turn: even if LLM returned `usage`, service drops it (Usage only shown on final done)
+      // 1. Non-done turn with non-empty Usage: preserves Usage alongside nextStep while dropping placeholder outputs
       const hWaiting = app.workSessionRunner.dispatchTurn({
         title: '新增导出命令',
         goal: 'WAITING_WITH_USAGE',
@@ -1063,7 +1063,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       const waitingHof = app.handoffs.getLatestForSession(hWaiting.session.id)!;
       expect(waitingHof.outcome).toBe('awaiting_action');
       expect(waitingHof.summarySource).toBe('llm');
-      expect(waitingHof.summaryMarkdown).not.toContain('**Usage**');
+      expect(waitingHof.summaryMarkdown).toContain('**Usage**：运行 `$export json` 导出当前会话');
       expect(waitingHof.summaryMarkdown).not.toContain('**关键产出**');
       expect(waitingHof.summaryMarkdown).toContain('**需关注与下一步**：请确认是否提交并推送。');
 

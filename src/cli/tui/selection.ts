@@ -446,6 +446,7 @@ export class ScreenSelectionManager {
   private termWidth = 0;
   private termHeight = 0;
   private hadOverlay = false;
+  private overlayRect: OverlayFrameRect | undefined;
   private lastSplitActive = false;
   private lastMainWidth = 0;
   private panes: readonly SelectionPaneRect[] = [];
@@ -475,6 +476,7 @@ export class ScreenSelectionManager {
     this.termWidth = frame.termWidth;
     this.termHeight = frame.termHeight;
     this.hadOverlay = hasOverlay;
+    this.overlayRect = frame.overlayRect;
     if (!hasOverlay) {
       this.lastSplitActive = split.splitActive;
       this.lastMainWidth = split.mainWidth;
@@ -495,6 +497,10 @@ export class ScreenSelectionManager {
 
   hasOverlayFrame(): boolean {
     return this.hadOverlay;
+  }
+
+  getOverlayRect(): OverlayFrameRect | undefined {
+    return this.overlayRect;
   }
 
   getActiveSelection(): NormalizedSelection | null {

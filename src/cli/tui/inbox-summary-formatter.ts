@@ -3,7 +3,15 @@ import {
   isGenericFollowUpBoilerplate,
   isPlaceholderSummaryText,
 } from '../../app/session-handoff-service.js';
+import {
+  extractDeliverablesFromText,
+  isNoiseArtifact,
+  mergeDeliverables,
+  sanitizeArtifacts,
+  splitTopLevelArtifactList,
+} from '../../domain/handoff-content.js';
 import type {
+  HandoffDistillDeliverable,
   SessionHandoffOutcome,
   SessionQuickAction,
   WorkSessionStatus,
@@ -14,6 +22,7 @@ import { buildMarkdownTheme, palette } from './theme.js';
 
 type SummarySectionKind =
   | 'conclusion'
+  | 'deliverables'
   | 'dispositions'
   | 'outputs'
   | 'usage'
@@ -34,7 +43,7 @@ export interface ParsedDispositionCard {
 }
 
 const SECTION_HEADER_RE =
-  /^\s*(?:\*\*(结论|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]?|#{1,4}\s+(结论|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：]?|(结论|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：])\s*(.*)$/iu;
+  /^\s*(?:\*\*(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]?|#{1,4}\s+(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：]?|(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：])\s*(.*)$/iu;
 
 const BULLET_LINE_RE = /^\s*[-*•]\s+(.+)$/u;
 
@@ -45,7 +54,208 @@ const EXPLICIT_REASON_SPLIT_RE = /^(.*?)\s*(?:—|--)\s*(?:依据|原因|Reason)
 
 const DISPOSITION_TAG_PREFIX_RE = /^(?:\[([^\]\n]{1,20})\]|【([^】\n]{1,20})】)\s*[:：]?\s*(.*)$/u;
 
-const CIRCLED_CHOICE_RE = /([①②③④⑤])/gu;
+const CIRCLED_CHOICE_RE = /([①②③④⑤⑥⑦⑧⑨⑩])/gu;
+
+function isNoColorMode(): boolean {
+  return Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb';
+}
+
+/**
+ * Formats an OSC 8 terminal hyperlink wrapping visible text (defaulting to the full URL so
+ * users always see the complete URL while OSC 8 terminals make it directly clickable).
+ * Falls back to plain text under `NO_COLOR` or `TERM=dumb`.
+ */
+export function formatOsc8Hyperlink(url: string, visibleText = url): string {
+  const cleanUrl = url.trim();
+  if (!cleanUrl || isNoColorMode()) {
+    return visibleText;
+  }
+  return `\x1b]8;;${cleanUrl}\x07${palette.info(visibleText)}\x1b]8;;\x07`;
+}
+
+function wrapUrlWithPerLineOsc8(
+  url: string,
+  firstPrefix: string,
+  contPrefix: string,
+  width: number,
+): string[] {
+  const cleanUrl = url.trim();
+  const prefixW = visibleWidth(firstPrefix);
+  const contW = visibleWidth(contPrefix);
+  const avail = Math.max(12, width - Math.max(prefixW, contW));
+  const chunks: string[] = [];
+  for (let i = 0; i < cleanUrl.length; i += avail) {
+    chunks.push(cleanUrl.slice(i, i + avail));
+  }
+  if (chunks.length === 0) return [];
+  return chunks.map((chunk, idx) => {
+    const prefix = idx === 0 ? firstPrefix : contPrefix;
+    return `${prefix}${formatOsc8Hyperlink(cleanUrl, chunk)}`;
+  });
+}
+
+function renderDeliverableItemLines(item: HandoffDistillDeliverable, width: number): string[] {
+  const label = item.label.trim() || item.url;
+  const detail = item.detail?.trim();
+  const url = item.url.trim();
+  const detailSuffix = detail ? ` ${palette.muted(`(${detail})`)}` : '';
+  const leadPrefix = `  ${palette.info('▸')} `;
+  const styledLabel = `${palette.bold(palette.brightInk(label))}${detailSuffix}`;
+
+  // Place label + full visible URL on one line when it fits comfortably; otherwise stack cleanly
+  const singleLinePrefix = `${leadPrefix}${styledLabel}  `;
+  if (visibleWidth(singleLinePrefix) + visibleWidth(url) <= width) {
+    return [`${singleLinePrefix}${formatOsc8Hyperlink(url, url)}`];
+  }
+
+  const out: string[] = [];
+  out.push(...wrapPrefixedLines(leadPrefix, '    ', styledLabel, width));
+  out.push(...wrapUrlWithPerLineOsc8(url, '    ', '    ', width));
+  return out;
+}
+
+/**
+ * Splits dense inline multi-step lists inside `Next / Pending Confirmation` (e.g.
+ * `① ... ② ... ③ ...` or `1) ... 2) ... 3) ...` / `(1) ... (2) ...` / `1. ... 2. ...`)
+ * into an optional lead sentence followed by clean indented step lines.
+ */
+export function splitInlineMultiStepText(text: string): {
+  readonly lead?: string;
+  readonly steps: readonly string[];
+} | null {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n')) return null;
+
+  // 1. Inline circled numerals: ① ... ② ... (require at least 2 distinct circled markers)
+  const circledMatches: Array<{ readonly marker: string; readonly index: number }> = [];
+  const circledRe = /[①②③④⑤⑥⑦⑧⑨⑩]/gu;
+  let cm: RegExpExecArray | null;
+  while ((cm = circledRe.exec(trimmed)) !== null) {
+    circledMatches.push({ marker: cm[0]!, index: cm.index });
+  }
+  if (circledMatches.length >= 2) {
+    // Reject range expressions like `第 ① 至 ⑤ 项` where consecutive markers have <= 3 chars between them
+    const validMarkers = circledMatches.filter((m, idx) => {
+      const next = circledMatches[idx + 1];
+      if (!next) return true;
+      const between = trimmed.slice(m.index + m.marker.length, next.index).trim();
+      return between.length >= 3 && !/^(?:至|到|~|-|—|–|和|与)$/u.test(between);
+    });
+    if (validMarkers.length >= 2 && validMarkers.length === circledMatches.length) {
+      const lead = trimmed
+        .slice(0, validMarkers[0]!.index)
+        .replace(/[\s,，;；]+$/u, '')
+        .trim();
+      const steps: string[] = [];
+      for (let i = 0; i < validMarkers.length; i += 1) {
+        const cur = validMarkers[i]!;
+        const end = i + 1 < validMarkers.length ? validMarkers[i + 1]!.index : trimmed.length;
+        const body = trimmed
+          .slice(cur.index + cur.marker.length, end)
+          .replace(/^[、.．:：\s]+/u, '')
+          .replace(/[;；,，、\s]+$/u, '')
+          .trim();
+        if (body) {
+          steps.push(`${cur.marker} ${body}`);
+        }
+      }
+      if (steps.length >= 2) {
+        return { ...(lead ? { lead } : {}), steps };
+      }
+    }
+  }
+
+  // 2. Inline sequential numbered steps: `1) ... 2) ...`, `(1) ... (2) ...`, `1. ... 2. ...`
+  const numRe = /(?<![\dA-Za-z_./])(?:\((\d)\)|（(\d)）|(\d)[)）]|(\d)\.(?=\s+[^\d]))/gu;
+  const numMatches: Array<{
+    readonly num: number;
+    readonly token: string;
+    readonly index: number;
+    readonly end: number;
+  }> = [];
+  let nm: RegExpExecArray | null;
+  while ((nm = numRe.exec(trimmed)) !== null) {
+    const rawNum = nm[1] ?? nm[2] ?? nm[3] ?? nm[4];
+    if (!rawNum) continue;
+    const num = Number.parseInt(rawNum, 10);
+    if (num < 1 || num > 9) continue;
+    numMatches.push({
+      num,
+      token: nm[0]!,
+      index: nm.index,
+      end: nm.index + nm[0]!.length,
+    });
+  }
+  const firstOneIdx = numMatches.findIndex((m) => m.num === 1);
+  if (firstOneIdx >= 0) {
+    const seq = [numMatches[firstOneIdx]!];
+    let expected = 2;
+    for (let i = firstOneIdx + 1; i < numMatches.length; i += 1) {
+      if (numMatches[i]!.num === expected) {
+        seq.push(numMatches[i]!);
+        expected += 1;
+      }
+    }
+    if (seq.length >= 2) {
+      const lead = trimmed
+        .slice(0, seq[0]!.index)
+        .replace(/[\s,，;；]+$/u, '')
+        .trim();
+      const steps: string[] = [];
+      for (let i = 0; i < seq.length; i += 1) {
+        const cur = seq[i]!;
+        const end = i + 1 < seq.length ? seq[i + 1]!.index : trimmed.length;
+        const body = trimmed
+          .slice(cur.end, end)
+          .replace(/^[\s:：、]+/u, '')
+          .replace(/[;；,，、\s]+$/u, '')
+          .trim();
+        if (body.length >= 2) {
+          steps.push(`${cur.token} ${body}`);
+        }
+      }
+      if (steps.length >= 2) {
+        return { ...(lead ? { lead } : {}), steps };
+      }
+    }
+  }
+
+  return null;
+}
+
+function countBulletOrContentItems(rawLines: readonly string[], fallbackText: string): number {
+  const { bullets, nonBullets } = collectBulletItems(rawLines);
+  const validBullets = bullets.filter((b) => !isPlaceholderSummaryText(b));
+  if (validBullets.length > 0) return validBullets.length;
+  const nonEmpty = nonBullets
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !isPlaceholderSummaryText(l));
+  if (nonEmpty.length > 0) return nonEmpty.length;
+  return fallbackText.trim() ? 1 : 0;
+}
+
+function countArtifactEntries(
+  rawArtifactLines: readonly string[],
+  unmentionedArtifacts: readonly string[],
+): number {
+  if (rawArtifactLines.length > 0) {
+    let count = 0;
+    for (const rawLine of rawArtifactLines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const bulletMatch = BULLET_LINE_RE.exec(rawLine);
+      if (bulletMatch?.[1]) {
+        if (!isNoiseArtifact(bulletMatch[1]) && !isPlaceholderSummaryText(bulletMatch[1])) {
+          count += 1;
+        }
+      } else {
+        count += sanitizeArtifacts(splitTopLevelArtifactList(trimmed)).length;
+      }
+    }
+    if (count > 0) return count;
+  }
+  return unmentionedArtifacts.length;
+}
 
 export function buildInboxMarkdownTheme(): MarkdownTheme {
   return {
@@ -57,6 +267,9 @@ export function buildInboxMarkdownTheme(): MarkdownTheme {
 function mapSectionName(name: string): SummarySectionKind {
   const lower = name.trim().toLowerCase();
   if (lower === '结论' || lower === 'conclusion') return 'conclusion';
+  if (lower === '交付产物' || lower === '交付物' || lower.startsWith('deliverable')) {
+    return 'deliverables';
+  }
   if (lower === '处置方案' || lower.startsWith('disposition')) return 'dispositions';
   if (
     lower === 'usage' ||
@@ -538,11 +751,11 @@ function filterUnmentionedArtifacts(
   artifacts: readonly string[] | undefined,
   summaryMarkdown: string,
 ): string[] {
-  if (!artifacts || artifacts.length === 0) return [];
+  const cleanedArtifacts = sanitizeArtifacts(artifacts);
+  if (cleanedArtifacts.length === 0) return [];
   const out: string[] = [];
-  for (const raw of artifacts) {
-    const clean = raw.trim();
-    if (!clean || isPlaceholderSummaryText(clean)) continue;
+  for (const clean of cleanedArtifacts) {
+    if (isPlaceholderSummaryText(clean)) continue;
     if (summaryMarkdown.includes(clean)) continue;
     const base = clean.replace(/\\/gu, '/').split('/').pop() ?? '';
     if (base.length >= 4 && base.includes('.') && summaryMarkdown.includes(base)) continue;
@@ -551,12 +764,36 @@ function filterUnmentionedArtifacts(
   return out;
 }
 
+function sanitizeArtifactsSectionLines(lines: readonly string[]): string {
+  const kept: string[] = [];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const bulletMatch = BULLET_LINE_RE.exec(rawLine);
+    if (bulletMatch?.[1]) {
+      const content = bulletMatch[1].trim();
+      if (!isNoiseArtifact(content) && !isPlaceholderSummaryText(content)) {
+        kept.push(`- ${content}`);
+      }
+      continue;
+    }
+    const tokens = splitTopLevelArtifactList(trimmed);
+    const cleanedTokens = sanitizeArtifacts(tokens);
+    if (cleanedTokens.length > 0) {
+      kept.push(cleanedTokens.map((tok) => (tok.startsWith('`') ? tok : `\`${tok}\``)).join(', '));
+    }
+  }
+  return kept.join('\n').trim();
+}
+
 /**
  * Renders a Task Inbox handoff summary into visually structured, scannable terminal lines:
- * - Distinct semantic section headers (`▌ 结论`, `▌ 处置方案`, `▌ Usage`, `▌ 快捷处置`, `▌ 待确认 / 下一步`, `▌ 关键产出`, `▌ 产物`)
+ * - First-screen pyramid order: `▌ 结论` → `▌ 交付产物` (OSC 8 + visible full URL) → `▌ 处置方案`
+ *   → `▌ 快捷处置` → `▌ 待确认 / 下一步` (auto-splits multi-step lists) → `▌ Usage`
+ *   → Secondary sections (`▌ 关键产出` / `▌ 产物`, collapsible via `Ctrl+E`)
  * - Automatically hides any section that has no necessary display content (empty, placeholder,
- *   boilerplate, duplicate of conclusion, or `Usage` before final completion)
- * - Action-first ordering so disposition plans & pending user decisions sit above long factual lists
+ *   boilerplate, duplicate of conclusion, or read-only artifact noise)
+ * - Preserves `Usage` whenever non-empty (both `done` and `awaiting_action`/`waiting`)
  * - Automatic extraction & highlighting for BOTH new `**处置方案**：` summaries and legacy persisted
  *   summaries whose `关键产出` bullets embed inline `；方案：...` / `；方案二选一：...` / `；建议：...`
  * - Untruncated contextual quick-action (`$1`/`$2`/`$3`) descriptions when available
@@ -564,9 +801,12 @@ function filterUnmentionedArtifacts(
 export function renderInboxSummaryLines(options: {
   readonly summaryMarkdown: string;
   readonly artifacts?: readonly string[];
+  readonly fallbackReplyText?: string;
   readonly quickActions?: readonly SessionQuickAction[];
   readonly outcome?: SessionHandoffOutcome;
   readonly workSessionStatus?: WorkSessionStatus;
+  readonly collapseSecondary?: boolean;
+  readonly showCollapseHint?: boolean;
   readonly width: number;
   readonly markdownTheme?: MarkdownTheme;
 }): string[] {
@@ -574,18 +814,24 @@ export function renderInboxSummaryLines(options: {
   const mdTheme = options.markdownTheme ?? buildInboxMarkdownTheme();
   const replyActions = (options.quickActions ?? []).filter((a) => a.kind === 'reply');
   const isExplicitlyDone = options.outcome === 'done' || options.workSessionStatus === 'done';
-  const isExplicitlyNotDone =
-    (options.outcome !== undefined && options.outcome !== 'done') ||
-    (options.outcome === undefined &&
-      options.workSessionStatus !== undefined &&
-      options.workSessionStatus !== 'done');
-  const allowUsage = !isExplicitlyNotDone;
 
   const { preamble, sections } = parseSummarySections(options.summaryMarkdown);
 
-  // Free-form non-structured summary: preserve clean Markdown rendering + optional contextual quick actions
+  // Free-form non-structured summary: preserve clean Markdown rendering + optional deliverables/quick actions
   if (sections.length === 0) {
     const lines = renderMarkdownBlock(options.summaryMarkdown, width, 0, mdTheme);
+    if (options.fallbackReplyText) {
+      const fallbackDeliverables = extractDeliverablesFromText(options.fallbackReplyText).filter(
+        (d) => !options.summaryMarkdown.includes(d.url),
+      );
+      if (fallbackDeliverables.length > 0) {
+        if (lines.length > 0) lines.push('');
+        lines.push(renderSectionHeader(t('tui.inboxFmt.secDeliverables'), palette.info));
+        for (const item of fallbackDeliverables) {
+          lines.push(...renderDeliverableItemLines(item, width));
+        }
+      }
+    }
     if (replyActions.length > 0) {
       if (lines.length > 0) lines.push('');
       lines.push(...renderContextualQuickActionsSection(replyActions, width));
@@ -595,13 +841,24 @@ export function renderInboxSummaryLines(options: {
       options.summaryMarkdown,
     );
     if (unmentionedArtifacts.length > 0) {
-      const artifactLinks = unmentionedArtifacts
-        .slice(0, 8)
-        .map((a) => `\`${a}\``)
-        .join(', ');
       if (lines.length > 0) lines.push('');
-      lines.push(renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted));
-      lines.push(...renderMarkdownBlock(artifactLinks, width, 2, mdTheme));
+      if (options.collapseSecondary) {
+        const collapsedSummary = `${palette.muted('▸')} ${palette.bold(palette.muted(t('tui.inboxFmt.collapsedArtifactsCount', { count: unmentionedArtifacts.length })))} ${palette.subtle(t('tui.inboxFmt.secondaryExpandHint'))}`;
+        lines.push(collapsedSummary);
+      } else {
+        const artifactLinks = unmentionedArtifacts
+          .slice(0, 8)
+          .map((a) => `\`${a}\``)
+          .join(', ');
+        lines.push(
+          renderSectionHeader(
+            t('tui.inboxFmt.secArtifacts'),
+            palette.muted,
+            options.showCollapseHint ? t('tui.inboxFmt.secondaryCollapseHint') : undefined,
+          ),
+        );
+        lines.push(...renderMarkdownBlock(artifactLinks, width, 2, mdTheme));
+      }
     }
     return lines;
   }
@@ -677,6 +934,53 @@ export function renderInboxSummaryLines(options: {
     ]);
   }
 
+  const explicitDeliverablesText = stripPlaceholderSectionLines(byKind.get('deliverables') ?? []);
+  if (explicitDeliverablesText) {
+    const parsedDeliverables = extractDeliverablesFromText(explicitDeliverablesText);
+    if (parsedDeliverables.length > 0) {
+      const delivBlock: string[] = [
+        renderSectionHeader(
+          t('tui.inboxFmt.secDeliverables'),
+          palette.info,
+          parsedDeliverables.length > 1
+            ? t('tui.inboxFmt.countItems', { count: parsedDeliverables.length })
+            : undefined,
+        ),
+      ];
+      for (const item of parsedDeliverables) {
+        delivBlock.push(...renderDeliverableItemLines(item, width));
+      }
+      blocks.push(delivBlock);
+    } else {
+      blocks.push([
+        renderSectionHeader(t('tui.inboxFmt.secDeliverables'), palette.info),
+        ...renderMarkdownBlock(explicitDeliverablesText, width, 2, mdTheme),
+      ]);
+    }
+  } else {
+    const legacyDeliverables = mergeDeliverables(
+      undefined,
+      options.fallbackReplyText
+        ? [options.fallbackReplyText, options.summaryMarkdown]
+        : [options.summaryMarkdown],
+    );
+    if (legacyDeliverables.length > 0) {
+      const delivBlock: string[] = [
+        renderSectionHeader(
+          t('tui.inboxFmt.secDeliverables'),
+          palette.info,
+          legacyDeliverables.length > 1
+            ? t('tui.inboxFmt.countItems', { count: legacyDeliverables.length })
+            : undefined,
+        ),
+      ];
+      for (const item of legacyDeliverables) {
+        delivBlock.push(...renderDeliverableItemLines(item, width));
+      }
+      blocks.push(delivBlock);
+    }
+  }
+
   if (dispositionCards.length > 0 || dispositionFallbackLines.length > 0) {
     const dispBlock: string[] = [
       renderSectionHeader(
@@ -703,14 +1007,7 @@ export function renderInboxSummaryLines(options: {
     blocks.push(renderContextualQuickActionsSection(replyActions, width));
   }
 
-  const usageText = allowUsage ? stripPlaceholderSectionLines(byKind.get('usage') ?? []) : '';
-  if (usageText) {
-    blocks.push([
-      renderSectionHeader(t('tui.inboxFmt.secUsage'), palette.ok),
-      ...renderMarkdownBlock(usageText, width, 2, mdTheme),
-    ]);
-  }
-
+  // Pyramid P1 order: Next / Pending Confirmation sits immediately after Quick Actions, before Usage
   const nextStepText = stripPlaceholderSectionLines(byKind.get('nextStep') ?? []);
   const normNextStep = normalizeForDuplicateCheck(nextStepText);
   const hideNextStepForDone = isExplicitlyDone && replyActions.length === 0;
@@ -723,46 +1020,111 @@ export function renderInboxSummaryLines(options: {
     !isDuplicateNextStep
   ) {
     const hasBlockMd = /(?:^|\n)\s*(?:[-*•]|\d+[.)]|```)/u.test(nextStepText);
-    const bodyLines = hasBlockMd
-      ? renderMarkdownBlock(nextStepText, width, 2, mdTheme)
-      : wrapPrefixedLines(
+    let bodyLines: string[];
+    if (hasBlockMd) {
+      bodyLines = renderMarkdownBlock(nextStepText, width, 2, mdTheme);
+    } else {
+      const splitMulti = splitInlineMultiStepText(nextStepText);
+      if (splitMulti) {
+        bodyLines = [];
+        if (splitMulti.lead) {
+          bodyLines.push(
+            ...wrapPrefixedLines(
+              '  ',
+              '  ',
+              styleInlineFormattedText(splitMulti.lead, palette.brightInk, { highlightChoices: true }),
+              width,
+            ),
+          );
+        }
+        for (const step of splitMulti.steps) {
+          bodyLines.push(
+            ...wrapPrefixedLines(
+              '    ',
+              '      ',
+              styleInlineFormattedText(step, palette.ink, { highlightChoices: true }),
+              width,
+            ),
+          );
+        }
+      } else {
+        bodyLines = wrapPrefixedLines(
           '  ',
           '  ',
           styleInlineFormattedText(nextStepText, palette.brightInk, { highlightChoices: true }),
           width,
         );
+      }
+    }
     blocks.push([renderSectionHeader(t('tui.inboxFmt.secNextStep'), palette.stuck), ...bodyLines]);
   }
 
+  const usageText = stripPlaceholderSectionLines(byKind.get('usage') ?? []);
+  if (usageText) {
+    blocks.push([
+      renderSectionHeader(t('tui.inboxFmt.secUsage'), palette.ok),
+      ...renderMarkdownBlock(usageText, width, 2, mdTheme),
+    ]);
+  }
+
+  // Secondary sections (Key Outputs & Artifacts): collapsible via Ctrl+E
   const outputText = stripPlaceholderSectionLines(remainingOutputLines);
   const normOutputs = normalizeForDuplicateCheck(outputText);
   const isDuplicateOutputs =
     Boolean(normOutputs) && Boolean(normConclusion) && normConclusion.includes(normOutputs);
-  if (outputText && !isDuplicateOutputs) {
-    blocks.push([
-      renderSectionHeader(t('tui.inboxFmt.secOutputs'), palette.info),
-      ...renderMarkdownBlock(outputText, width, 2, mdTheme),
-    ]);
-  }
+  const hasVisibleOutputs = Boolean(outputText && !isDuplicateOutputs);
 
-  const artifactsText = stripPlaceholderSectionLines(byKind.get('artifacts') ?? []);
-  if (artifactsText) {
+  const rawArtifactLines = byKind.get('artifacts') ?? [];
+  const artifactsText = sanitizeArtifactsSectionLines(rawArtifactLines);
+  const unmentionedArtifacts = artifactsText
+    ? []
+    : filterUnmentionedArtifacts(options.artifacts, options.summaryMarkdown);
+  const hasVisibleArtifacts = Boolean(artifactsText || unmentionedArtifacts.length > 0);
+
+  if (options.collapseSecondary && (hasVisibleOutputs || hasVisibleArtifacts)) {
+    const collapsedParts: string[] = [];
+    if (hasVisibleOutputs) {
+      const outCount = countBulletOrContentItems(remainingOutputLines, outputText);
+      collapsedParts.push(t('tui.inboxFmt.collapsedOutputsCount', { count: outCount }));
+    }
+    if (hasVisibleArtifacts) {
+      const artCount = countArtifactEntries(rawArtifactLines, unmentionedArtifacts);
+      collapsedParts.push(t('tui.inboxFmt.collapsedArtifactsCount', { count: artCount }));
+    }
     blocks.push([
-      renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted),
-      ...renderMarkdownBlock(artifactsText, width, 2, mdTheme),
+      `${palette.muted('▸')} ${palette.bold(palette.muted(collapsedParts.join(' · ')))} ${palette.subtle(t('tui.inboxFmt.secondaryExpandHint'))}`,
     ]);
   } else {
-    const unmentionedArtifacts = filterUnmentionedArtifacts(
-      options.artifacts,
-      options.summaryMarkdown,
-    );
-    if (unmentionedArtifacts.length > 0) {
+    const collapseHintMeta = options.showCollapseHint
+      ? t('tui.inboxFmt.secondaryCollapseHint')
+      : undefined;
+    if (hasVisibleOutputs) {
+      blocks.push([
+        renderSectionHeader(t('tui.inboxFmt.secOutputs'), palette.info, collapseHintMeta),
+        ...renderMarkdownBlock(outputText, width, 2, mdTheme),
+      ]);
+    }
+
+    if (artifactsText) {
+      blocks.push([
+        renderSectionHeader(
+          t('tui.inboxFmt.secArtifacts'),
+          palette.muted,
+          !hasVisibleOutputs ? collapseHintMeta : undefined,
+        ),
+        ...renderMarkdownBlock(artifactsText, width, 2, mdTheme),
+      ]);
+    } else if (unmentionedArtifacts.length > 0) {
       const artifactLinks = unmentionedArtifacts
         .slice(0, 8)
         .map((a) => `\`${a}\``)
         .join(', ');
       blocks.push([
-        renderSectionHeader(t('tui.inboxFmt.secArtifacts'), palette.muted),
+        renderSectionHeader(
+          t('tui.inboxFmt.secArtifacts'),
+          palette.muted,
+          !hasVisibleOutputs ? collapseHintMeta : undefined,
+        ),
         ...renderMarkdownBlock(artifactLinks, width, 2, mdTheme),
       ]);
     }

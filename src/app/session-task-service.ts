@@ -25,6 +25,10 @@ import {
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
 import {
+  sanitizeArtifacts,
+  splitTopLevelArtifactList,
+} from '../domain/handoff-content.js';
+import {
   buildSessionTaskTree,
   isPendingWorkerProposal,
   isTaskActivelyExecuting,
@@ -529,13 +533,8 @@ function extractSummaryFromOutput(text: string): string {
   return `${raw.slice(0, 497).trimEnd()}...`;
 }
 
-function isPlaceholderArtifact(value: string): boolean {
-  const lower = value.trim().toLowerCase();
-  return !lower || lower === 'none' || lower === 'n/a' || lower === '无' || lower === '-' || lower === '(none)';
-}
-
 function extractArtifactsFromOutput(text: string): string[] {
-  const artifacts = new Set<string>();
+  const raw: string[] = [];
   const section = /^##\s*(?:Artifacts|Files|产出|改动文件)\s*\n+([\s\S]*?)(?=\n##\s|$)/imu.exec(text);
   if (section?.[1]) {
     for (const line of section[1].split(/\r?\n/u)) {
@@ -543,21 +542,16 @@ function extractArtifactsFromOutput(text: string): string[] {
         .replace(/^\s*[-*•]\s*/u, '')
         .replace(/`/gu, '')
         .trim();
-      if (cleaned && cleaned.length < 180 && !isPlaceholderArtifact(cleaned)) {
-        artifacts.add(cleaned);
+      if (cleaned && cleaned.length < 240) {
+        raw.push(cleaned);
       }
     }
   }
   const inline = /^\s*ARTIFACTS\s*:\s*(.+)$/imu.exec(text);
   if (inline?.[1]) {
-    for (const part of inline[1].split(/[,，]/u)) {
-      const cleaned = part.replace(/`/gu, '').trim();
-      if (cleaned && cleaned.length < 180 && !isPlaceholderArtifact(cleaned)) {
-        artifacts.add(cleaned);
-      }
-    }
+    raw.push(...splitTopLevelArtifactList(inline[1]));
   }
-  return [...artifacts].slice(0, 20);
+  return sanitizeArtifacts(raw, { maxItems: 20, maxItemLength: 180 });
 }
 
 /**
@@ -2298,7 +2292,7 @@ export class SessionTaskService {
           seenDeps.add(depKey);
           const up = byKey.get(depKey);
           if (!up) continue;
-          const uniqueArtifacts = Array.from(new Set(up.artifacts.map((a) => a.trim()).filter(Boolean)));
+          const uniqueArtifacts = sanitizeArtifacts(up.artifacts);
           const conciseSummary = up.summary?.trim() ? clipHeadTail(up.summary.trim(), 280) : '';
           pushUnique(
             upstreamLines,
@@ -2354,8 +2348,9 @@ export class SessionTaskService {
         for (const depKey of task.dependsOn) {
           const up = byKey.get(depKey);
           if (!up) continue;
+          const cleanArtifacts = sanitizeArtifacts(up.artifacts);
           upstreamLines.push(
-            `- [${up.key}] ${up.title} (${up.status})${up.summary ? `: ${up.summary}` : ''}${up.artifacts.length > 0 ? ` | artifacts: ${up.artifacts.join(', ')}` : ''}`,
+            `- [${up.key}] ${up.title} (${up.status})${up.summary ? `: ${up.summary}` : ''}${cleanArtifacts.length > 0 ? ` | artifacts: ${cleanArtifacts.join(', ')}` : ''}`,
           );
         }
         if (upstreamLines.length > 0) {
@@ -3213,7 +3208,7 @@ export class SessionTaskService {
             ...(exhausted ? { retryBudgetExhausted: true } : {}),
             ...(fresh.summary ? { summary: fresh.summary } : {}),
             ...(outputExcerpt ? { outputExcerpt } : {}),
-            artifacts: fresh.artifacts,
+            artifacts: sanitizeArtifacts(fresh.artifacts),
             ...(preflightWarnings ? { preflightWarnings } : {}),
             ...(fresh.error ? { error: fresh.error } : {}),
             durationMs,
@@ -3682,7 +3677,7 @@ export class SessionTaskService {
       const summary = rawSummary?.trim()
         ? clipHeadTail(rawSummary.trim(), 240)
         : undefined;
-      const artifacts = execItem?.artifacts ?? taskRow?.artifacts ?? [];
+      const artifacts = sanitizeArtifacts(execItem?.artifacts ?? taskRow?.artifacts ?? []);
       const rawError = execItem?.error ?? taskRow?.error;
       const error = rawError?.trim() ? clipHeadTail(rawError.trim(), 240) : undefined;
       const attempts = execItem?.attempts ?? taskRow?.attempts;

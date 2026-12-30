@@ -201,7 +201,10 @@ export {
   type DecisionScenarioToggles,
   type DecisionSource,
   type DecisionStatsSummary,
+  HANDOFF_DELIVERABLE_KINDS,
+  type HandoffDeliverableKind,
   type HandoffDistillDecision,
+  type HandoffDistillDeliverable,
   type HandoffDistillDisposition,
   type HandoffDistillQuickAction,
   type KnowledgeQueryDecision,
@@ -211,6 +214,20 @@ export {
   type SessionTitleDecision,
   type TaskHealthDecision,
 } from './decision.js';
+export {
+  classifyDeliverableKind,
+  clipPreservingDeliverablesAndUsage,
+  extractDeliverablesFromText,
+  extractInboxActionableItems,
+  formatDeliverableBullet,
+  isNoiseArtifact,
+  mergeDeliverables,
+  normalizeDeliverableUrlKey,
+  sanitizeArtifacts,
+  splitTopLevelArtifactList,
+  type InboxActionableItem,
+  type InboxActionableItemKind,
+} from './handoff-content.js';
 export {
   assessAllDangerousActions,
   assessDangerousAction,
