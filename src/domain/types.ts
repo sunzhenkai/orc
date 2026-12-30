@@ -304,6 +304,7 @@ export {
   type GreyZoneDangerAssessor,
   type InferTurnDangerGrantInput,
   type InteractivePermissionPrompt,
+  type InteractivePermissionPromptMeta,
   type IpcPluginPermissionInput,
   type IpcPluginPermissionResult,
   type MainReadonlyGuard,

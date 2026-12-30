@@ -360,6 +360,14 @@ export type WorkSessionRunnerEvent =
       readonly workSessionId: string;
       readonly commands: readonly HarnessSlashCommand[];
     }
+  | {
+      readonly kind: 'permission_resolved';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly requestId: string;
+      readonly outcome: 'allow' | 'deny';
+      readonly reason?: string;
+    }
   | { readonly kind: 'finished'; readonly event: WorkSessionFinishedEvent };
 
 export interface SessionMcpBridgePayload {
@@ -865,6 +873,14 @@ export class WorkSessionRunner {
           matched.status = 'error';
         }
       }
+      this.emit({
+        kind: 'permission_resolved',
+        workSessionId: run.workSessionId,
+        sessionCode: run.view.sessionCode,
+        requestId: event.requestId,
+        outcome: event.decision.outcome === 'deny' ? 'deny' : 'allow',
+        ...(event.decision.reason ? { reason: event.decision.reason } : {}),
+      });
     } else if (event.type === 'tool.completed') {
       const tool = run.toolById.get(event.toolCallId);
       if (tool) {
@@ -1369,9 +1385,9 @@ export class WorkSessionRunner {
           currentOptions.onAskPermission?.(currentSession) ??
           this.defaultAskPermissionProvider?.(currentSession);
         const onAskPermission: InteractivePermissionPrompt | undefined = onAskBase
-          ? (req, kind) => {
+          ? (req, kind, meta) => {
               this.setWaitingApproval(currentSession.id, true);
-              const pending = onAskBase(req, kind);
+              const pending = onAskBase(req, kind, meta);
               void pending.finally(() => {
                 this.setWaitingApproval(currentSession.id, false);
               });
@@ -2082,10 +2098,10 @@ export class WorkSessionRunner {
           },
           ...(onAskBase
             ? {
-                onAskPermission: async (req, kind) => {
+                onAskPermission: async (req, kind, meta) => {
                   this.setWaitingApproval(session.id, true);
                   try {
-                    return await onAskBase(req, kind);
+                    return await onAskBase(req, kind, meta);
                   } finally {
                     this.setWaitingApproval(session.id, false);
                   }
@@ -2356,14 +2372,14 @@ export class WorkSessionRunner {
             },
             ...(onAskPermission
               ? {
-                  onAskPermission: async (req, kind) => {
+                  onAskPermission: async (req, kind, meta) => {
                     this.emit({
                       kind: 'tasks_updated',
                       workSessionId: session.id,
                       sessionCode: session.code,
                     });
                     try {
-                      return await onAskPermission(req, kind);
+                      return await onAskPermission(req, kind, meta);
                     } finally {
                       this.emit({
                         kind: 'tasks_updated',

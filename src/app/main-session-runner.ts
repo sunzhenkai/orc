@@ -648,9 +648,9 @@ export class MainSessionRunner {
     };
 
     const onAskPermission: InteractivePermissionPrompt | undefined = options.onAskPermission
-      ? (req, kind) => {
+      ? (req, kind, meta) => {
           this.setWaitingApproval(domainId, true);
-          const pending = options.onAskPermission!(req, kind);
+          const pending = options.onAskPermission!(req, kind, meta);
           void pending.finally(() => {
             this.setWaitingApproval(domainId, false);
           });

@@ -292,9 +292,9 @@ export class OrcIpcServer {
     const sessionId = scope?.sessionId ?? ctx.sessionId;
     const rawAsk = ctx.onAskPermission ?? this.options.onAskPermission?.(scope);
     const ask: InteractivePermissionPrompt | undefined = rawAsk
-      ? (permReq, inferredKind) => {
+      ? (permReq, inferredKind, meta) => {
           this.options.onPermissionWaiting?.(permReq, inferredKind, scope);
-          return rawAsk(permReq, inferredKind);
+          return rawAsk(permReq, inferredKind, meta);
         }
       : undefined;
     const dangerGuardEnabled = this.options.getDangerGuard ? this.options.getDangerGuard() : true;

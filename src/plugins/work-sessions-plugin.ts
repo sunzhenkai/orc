@@ -1282,7 +1282,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           tier: 'readonly',
           name: 'session_get_result',
           description:
-            'Retrieve a bounded structured result packet (handoff, checkpoint, tasks, optional transcript tail) for a WorkSession.',
+            'Retrieve a bounded structured result packet (handoff, checkpoint, tasks, optional transcript tail) for a WorkSession. For full untruncated output of a specific Layer 3 task, call task_get_output({ sessionRef, taskRef }).',
           parameters: {
             type: 'object',
             properties: {

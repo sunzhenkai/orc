@@ -239,6 +239,10 @@ export const TUI_EN = {
   'tui.approval.dangerBanner': '⚠ High risk: {category} · {reason} · match: `{matched}`',
   'tui.approval.dangerBannerFallback': '⚠ High risk: {category} (per-call confirmation required)',
   'tui.approval.footerScroll': 'PgUp/PgDn scroll preview',
+  'tui.approval.expiredTitle': 'Approval expired (denied, command not executed)',
+  'tui.approval.expiredNotice': 'Approval timed out and was denied — command was NOT executed ({target}).',
+  'tui.approval.cancelledNotice': 'Approval invalidated/cancelled — command was NOT executed ({target}).',
+  'tui.approval.lateApproveBlocked': 'This approval has already expired — command was NOT executed.',
 
   // MessageFeed
   'tui.feed.historyLatest': 'Showing latest {shown} of {total} messages{label}',
@@ -881,6 +885,10 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.approval.dangerBanner': '⚠ 高危操作：{category} · {reason} · 匹配：`{matched}`',
   'tui.approval.dangerBannerFallback': '⚠ 高危操作：{category}（须逐次确认）',
   'tui.approval.footerScroll': 'PgUp/PgDn 滚动预览',
+  'tui.approval.expiredTitle': '审批已超时拒批，命令未执行',
+  'tui.approval.expiredNotice': '审批已超时拒批，命令未执行（{target}）。',
+  'tui.approval.cancelledNotice': '审批已失效取消，命令未执行（{target}）。',
+  'tui.approval.lateApproveBlocked': '该审批已过期失效，命令未执行。',
 
   // MessageFeed
   'tui.feed.historyLatest': '显示最近 {shown}/{total} 条历史消息{label}',

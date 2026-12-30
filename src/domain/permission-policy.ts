@@ -772,9 +772,16 @@ export const MAX_PERMISSION_SUMMARY_CHARS = 160;
 export const MAX_PERMISSION_INPUT_KEYS = 16;
 export const MAX_PERMISSION_OPTION_KINDS = 8;
 
+export interface InteractivePermissionPromptMeta {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+  readonly expiresAtMs?: number;
+}
+
 export type InteractivePermissionPrompt = (
   request: PermissionRequest,
   inferredKind: string,
+  meta?: InteractivePermissionPromptMeta,
 ) => Promise<'allow_once' | 'allow_kind' | 'deny'>;
 
 export interface MainReadonlyGuard {

@@ -182,7 +182,7 @@ export function createSessionTasksPlugin(
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
         '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only/diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, multi-step implementation, and cross-module deep research should be delegated to Layer 3 Role Workers). Decompose delegated work into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write UI/UX implementation, `fixer` read-write feature/bug/test/delivery implementation, `helper` read-write mechanical CLI/Git/API/test/build/incremental-scan/MR create-or-update chores & script/command execution) via `task_set_tree` or `task_upsert`, and dispatch wave by wave using async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })`. When a follow-up task operates in the same worktree and benefits from prior context, set `reuseWorkerFromTaskKey` to reuse that earlier task’s warm worker session. Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
-        '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any" })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
+        '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any" })` · `task_get_output({ taskRef, offset?, maxChars?, tail? })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
         '- **Strict Role Model Binding (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured model. NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
         '- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async `task_dispatch` (defaults to `mode: "next_wave"`) followed by `task_wait({ runId, maxWaitMs: 120000 })` (repeating `task_wait` while tasks remain running) instead of blocking `task_run`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via `reuseWorkerFromTaskKey` where appropriate, and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
         ...(waitYieldHintLine ? [waitYieldHintLine] : []),
@@ -252,6 +252,67 @@ export function createSessionTasksPlugin(
 
       if (ctx.mode !== 'task_worker') {
         tools.push(
+          {
+            pluginId: 'session-tasks',
+            tier: 'readonly',
+            name: 'task_get_output',
+            description:
+              'Read the full (or paginated / tail-sliced) untruncated assistant output for a specific Layer 3 task worker, safely isolated even when stickyWorker reuses a worker session. Use this whenever task_wait / session_get_result summary or outputExcerpt is truncated.',
+            parameters: {
+              type: 'object',
+              properties: {
+                sessionRef: { type: 'string', description: 'Optional WorkSession code/id' },
+                taskRef: { type: 'string', description: 'Task key (e.g. T1) or task id' },
+                offset: {
+                  type: 'number',
+                  description:
+                    'Character offset to start reading from (default 0; ignored when tail=true)',
+                },
+                maxChars: {
+                  type: 'number',
+                  description: 'Maximum characters to return (default 12000, max 64000)',
+                },
+                tail: {
+                  type: 'boolean',
+                  description:
+                    'When true, return the trailing maxChars of the output (useful for reading the final conclusion)',
+                },
+              },
+              required: ['taskRef'],
+            },
+            execute(args) {
+              try {
+                const scope = resolveScope(ctx, workSessions, args);
+                if (scope.scopeType !== 'work_session') {
+                  return {
+                    content: 'task_get_output requires a WorkSession scope (pass sessionRef).',
+                    isError: true,
+                  };
+                }
+                const taskRef = String(args['taskRef'] ?? '').trim();
+                if (!taskRef) {
+                  return { content: 'Missing required argument "taskRef".', isError: true };
+                }
+                const offset =
+                  typeof args['offset'] === 'number' && Number.isFinite(args['offset'])
+                    ? args['offset']
+                    : undefined;
+                const maxChars =
+                  typeof args['maxChars'] === 'number' && Number.isFinite(args['maxChars'])
+                    ? args['maxChars']
+                    : undefined;
+                const tail = args['tail'] === true ? true : undefined;
+                const res = sessionTasks.getTaskOutput(scope.scopeId, taskRef, {
+                  ...(offset !== undefined ? { offset } : {}),
+                  ...(maxChars !== undefined ? { maxChars } : {}),
+                  ...(tail !== undefined ? { tail } : {}),
+                });
+                return { content: JSON.stringify(res, null, 2), isError: false };
+              } catch (err) {
+                return { content: err instanceof Error ? err.message : String(err), isError: true };
+              }
+            },
+          },
           {
             pluginId: 'session-tasks',
             tier: 'tracking',
@@ -1607,7 +1668,7 @@ export function createSessionTasksPlugin(
             tier: 'readonly',
             name: 'task_wait',
             description:
-              'Wait for background task worker(s) started by task_dispatch to finish or settle. Returns a progress snapshot on maxWaitMs timeout or caller disconnect without cancelling running background workers.',
+              'Wait for background task worker(s) started by task_dispatch to finish or settle. Returns a progress snapshot on maxWaitMs timeout or caller disconnect without cancelling running background workers; includes redacted pendingApproval details for waiting_approval tasks. Use task_get_output({ taskRef }) to inspect full untruncated worker output when summaries or excerpts are clipped.',
             parameters: {
               type: 'object',
               properties: {

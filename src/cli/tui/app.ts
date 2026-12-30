@@ -161,6 +161,10 @@ import {
   type DurationInterval,
 } from '../../domain/session-duration.js';
 import {
+  redactPermissionSummary,
+  type InteractivePermissionPromptMeta,
+} from '../../domain/permission-policy.js';
+import {
   DEFAULT_UI_PREFERENCES,
   EMPTY_TOKEN_USAGE_STATS,
   EMPTY_WORK_SESSION_TOKEN_USAGE_SUMMARY,
@@ -179,6 +183,7 @@ import {
   REASONING_EFFORTS,
   type PostCompletionActionKind,
   assessDangerousAction,
+  extractShellCommandFromRequest,
   buildDynamicEffortOptions,
   doesBindingMatchPreset,
   findMatchingAgentPreset,
@@ -1031,6 +1036,11 @@ interface PendingApprovalEntry {
   readonly request: PermissionRequest;
   readonly inferredKind: string;
   readonly resolve: (outcome: ApprovalOutcome) => void;
+  readonly expiresAtMs?: number;
+  expired: boolean;
+  settled: boolean;
+  expireTimer?: ReturnType<typeof setTimeout> | undefined;
+  cleanupAbort?: (() => void) | undefined;
 }
 
 export interface ApprovalSourceMeta {
@@ -1173,6 +1183,10 @@ export class OrcTuiController {
   private readonly approvalQueue: PendingApprovalEntry[] = [];
   private activeApprovalEntry: PendingApprovalEntry | undefined;
   private activeApprovalReleaseBlocked: (() => void) | undefined;
+  private readonly recentlyExpiredApprovals = new Map<
+    string,
+    { readonly reason: string; readonly target: string; readonly expiredAt: number }
+  >();
   private approvalSeq = 0;
   private mainRunnerUnsubscribe: (() => void) | undefined;
   private workSessionRunnerUnsubscribe: (() => void) | undefined;
@@ -1394,6 +1408,10 @@ export class OrcTuiController {
           }
           this.missionStrip.update(this.buildMissionStripState(undefined, { cachedOnly: true }));
           this.renderLiveTick();
+        } else if (ev.event.type === 'permission.resolved') {
+          if (ev.event.decision.outcome === 'deny') {
+            this.handleExternalPermissionResolved(ev.event.requestId, ev.event.decision.reason);
+          }
         } else if (ev.event.type === 'usage.updated') {
           const prev = this.runningTaskMetaById.get(key);
           if (prev) {
@@ -5295,12 +5313,9 @@ export class OrcTuiController {
     }
   }
 
-  private showCopyNotice(charCount: number, lineCount: number): void {
+  private showTransientStatusNotice(text: string, durationMs = 4500): void {
     this.clearCopyNoticeTimer();
-    this.copyNoticeText =
-      lineCount > 1
-        ? t('tui.app.copiedLines', { lines: lineCount, chars: charCount })
-        : t('tui.app.copiedChars', { chars: charCount });
+    this.copyNoticeText = text;
     this.statusLine.update(this.buildStatusLineState());
     this.tui.requestRender();
     this.copyNoticeTimer = setTimeout(() => {
@@ -5309,8 +5324,16 @@ export class OrcTuiController {
       this.copyNoticeText = undefined;
       this.statusLine.update(this.buildStatusLineState());
       this.tui.requestRender();
-    }, 2500);
+    }, durationMs);
     this.copyNoticeTimer.unref?.();
+  }
+
+  private showCopyNotice(charCount: number, lineCount: number): void {
+    const notice =
+      lineCount > 1
+        ? t('tui.app.copiedLines', { lines: lineCount, chars: charCount })
+        : t('tui.app.copiedChars', { chars: charCount });
+    this.showTransientStatusNotice(notice, 2500);
   }
 
   private copySelectedText(text: string): ClipboardCopyResult {
@@ -5361,13 +5384,131 @@ export class OrcTuiController {
     }
   }
 
+  private formatApprovalRedactedTarget(request: PermissionRequest): string {
+    const raw = extractShellCommandFromRequest(request) || request.title || request.toolName;
+    return redactPermissionSummary(raw, 80) || request.toolName;
+  }
+
+  private cleanupApprovalEntryTimers(entry: PendingApprovalEntry): void {
+    if (entry.expireTimer) {
+      clearTimeout(entry.expireTimer);
+      entry.expireTimer = undefined;
+    }
+    if (entry.cleanupAbort) {
+      const cleanup = entry.cleanupAbort;
+      entry.cleanupAbort = undefined;
+      cleanup();
+    }
+  }
+
+  private syncWaitingApprovalFlagsAfterRemoval(entry: PendingApprovalEntry): void {
+    if (
+      entry.workSessionId &&
+      this.activeApprovalEntry?.workSessionId !== entry.workSessionId &&
+      !this.approvalQueue.some((e) => e.workSessionId === entry.workSessionId)
+    ) {
+      this.app.workSessionRunner.setWaitingApproval(entry.workSessionId, false);
+    }
+    if (
+      entry.sessionId === this.mainSession.id &&
+      this.activeApprovalEntry?.sessionId !== this.mainSession.id &&
+      !this.approvalQueue.some((e) => e.sessionId === this.mainSession.id)
+    ) {
+      this.app.mainRunner.setWaitingApproval(this.domain.id, false);
+    }
+  }
+
+  private recordExpiredApproval(requestId: string, reason: string, target: string): void {
+    this.recentlyExpiredApprovals.set(requestId, {
+      reason,
+      target,
+      expiredAt: Date.now(),
+    });
+    if (this.recentlyExpiredApprovals.size > 64) {
+      const oldestKey = this.recentlyExpiredApprovals.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.recentlyExpiredApprovals.delete(oldestKey);
+      }
+    }
+  }
+
+  private expireOrInvalidateApproval(entry: PendingApprovalEntry, reason: string): void {
+    if (entry.settled || entry.expired) return;
+    this.cleanupApprovalEntryTimers(entry);
+    entry.expired = true;
+    entry.settled = true;
+
+    const target = this.formatApprovalRedactedTarget(entry.request);
+    this.recordExpiredApproval(entry.request.requestId, reason, target);
+
+    const wasActive = this.activeApprovalEntry === entry;
+    if (wasActive) {
+      this.activeApprovalEntry = undefined;
+      const release = this.activeApprovalReleaseBlocked;
+      this.activeApprovalReleaseBlocked = undefined;
+      release?.();
+    } else {
+      const idx = this.approvalQueue.indexOf(entry);
+      if (idx >= 0) {
+        this.approvalQueue.splice(idx, 1);
+      }
+    }
+
+    this.syncWaitingApprovalFlagsAfterRemoval(entry);
+    entry.resolve('deny');
+
+    if (wasActive && this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
+      this.closeOverlay();
+    }
+
+    if (!this.closed) {
+      const prefix = entry.sessionCode ? `[${entry.sessionCode}] ` : '';
+      const isTimeout =
+        reason === 'approval_wait_timeout' || /timeout|timed\s*out/iu.test(reason);
+      const noticeDetail = isTimeout
+        ? t('tui.approval.expiredNotice', { target: `${prefix}${target}` })
+        : t('tui.approval.cancelledNotice', { target: `${prefix}${target}` });
+      this.feed.addNotice('warn', t('tui.approval.expiredTitle'), noticeDetail);
+      this.showTransientStatusNotice(noticeDetail, 6000);
+      this.refreshUi({
+        dirtySessions: Boolean(entry.workSessionId),
+        dirtyInbox: false,
+        dirtyCompletions: false,
+      });
+      this.pumpApprovalQueue();
+    }
+  }
+
+  handleExternalPermissionResolved(requestId: string, reason?: string): void {
+    if (!requestId) return;
+    if (this.activeApprovalEntry?.request.requestId === requestId) {
+      this.expireOrInvalidateApproval(this.activeApprovalEntry, reason ?? 'permission_denied');
+      return;
+    }
+    const queued = this.approvalQueue.find((e) => e.request.requestId === requestId);
+    if (queued) {
+      this.expireOrInvalidateApproval(queued, reason ?? 'permission_denied');
+    }
+  }
+
   private pumpApprovalQueue(): void {
     if (this.closed || this.activeApprovalEntry || this.approvalQueue.length === 0) return;
     if (this.tui.hasOverlay()) {
       this.refreshUi();
       return;
     }
-    const entry = this.approvalQueue.shift()!;
+    let entry: PendingApprovalEntry | undefined;
+    while (this.approvalQueue.length > 0) {
+      const candidate = this.approvalQueue.shift()!;
+      if (candidate.settled || candidate.expired) continue;
+      if (candidate.expiresAtMs !== undefined && Date.now() >= candidate.expiresAtMs) {
+        this.expireOrInvalidateApproval(candidate, 'approval_wait_timeout');
+        continue;
+      }
+      entry = candidate;
+      break;
+    }
+    if (!entry) return;
     this.activeApprovalEntry = entry;
     const prefix = entry.sessionCode
       ? `[${entry.sessionCode}] `
@@ -5391,23 +5532,38 @@ export class OrcTuiController {
       entry.request,
       entry.inferredKind,
       (outcome) => {
-        if (this.activeApprovalEntry !== entry) return;
+        const isExpiredByClock =
+          entry.expiresAtMs !== undefined && Date.now() >= entry.expiresAtMs;
+        if (
+          entry.expired ||
+          entry.settled ||
+          isExpiredByClock ||
+          this.activeApprovalEntry !== entry
+        ) {
+          const attemptedApprove = outcome === 'allow_once' || outcome === 'allow_kind';
+          if (!entry.settled) {
+            this.expireOrInvalidateApproval(
+              entry,
+              isExpiredByClock ? 'approval_wait_timeout' : 'approval_invalidated',
+            );
+          } else if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
+            this.closeOverlay();
+          }
+          if (attemptedApprove && !this.closed) {
+            const target = this.formatApprovalRedactedTarget(entry.request);
+            const blockedMsg = t('tui.approval.lateApproveBlocked', { target });
+            this.feed.addNotice('warn', t('tui.approval.expiredTitle'), blockedMsg);
+            this.showTransientStatusNotice(blockedMsg, 6000);
+          }
+          return;
+        }
+        this.cleanupApprovalEntryTimers(entry);
+        entry.settled = true;
         this.activeApprovalEntry = undefined;
         const release = this.activeApprovalReleaseBlocked;
         this.activeApprovalReleaseBlocked = undefined;
         release?.();
-        if (
-          entry.workSessionId &&
-          !this.approvalQueue.some((e) => e.workSessionId === entry.workSessionId)
-        ) {
-          this.app.workSessionRunner.setWaitingApproval(entry.workSessionId, false);
-        }
-        if (
-          entry.sessionId === this.mainSession.id &&
-          !this.approvalQueue.some((e) => e.sessionId === this.mainSession.id)
-        ) {
-          this.app.mainRunner.setWaitingApproval(this.domain.id, false);
-        }
+        this.syncWaitingApprovalFlagsAfterRemoval(entry);
         entry.resolve(outcome);
         this.closeOverlay();
         this.refreshUi({
@@ -5448,6 +5604,14 @@ export class OrcTuiController {
     const release = this.activeApprovalReleaseBlocked;
     this.activeApprovalReleaseBlocked = undefined;
     release?.();
+    if (entry.settled || entry.expired) {
+      this.pumpApprovalQueue();
+      return;
+    }
+    if (entry.expiresAtMs !== undefined && Date.now() >= entry.expiresAtMs) {
+      this.expireOrInvalidateApproval(entry, 'approval_wait_timeout');
+      return;
+    }
     this.approvalQueue.unshift(entry);
     this.pumpApprovalQueue();
   }
@@ -5456,7 +5620,11 @@ export class OrcTuiController {
     for (let i = this.approvalQueue.length - 1; i >= 0; i -= 1) {
       if (this.approvalQueue[i]!.workSessionId === workSessionId) {
         const [removed] = this.approvalQueue.splice(i, 1);
-        removed?.resolve('deny');
+        if (removed && !removed.settled) {
+          this.cleanupApprovalEntryTimers(removed);
+          removed.settled = true;
+          removed.resolve('deny');
+        }
       }
     }
     this.app.workSessionRunner.setWaitingApproval(workSessionId, false);
@@ -5466,10 +5634,14 @@ export class OrcTuiController {
       const release = this.activeApprovalReleaseBlocked;
       this.activeApprovalReleaseBlocked = undefined;
       release?.();
+      this.cleanupApprovalEntryTimers(entry);
       if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
         this.closeOverlay();
       }
-      entry.resolve('deny');
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.resolve('deny');
+      }
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
     }
@@ -5479,7 +5651,11 @@ export class OrcTuiController {
     for (let i = this.approvalQueue.length - 1; i >= 0; i -= 1) {
       if (this.approvalQueue[i]!.sessionId === sessionId) {
         const [removed] = this.approvalQueue.splice(i, 1);
-        removed?.resolve('deny');
+        if (removed && !removed.settled) {
+          this.cleanupApprovalEntryTimers(removed);
+          removed.settled = true;
+          removed.resolve('deny');
+        }
       }
     }
     if (sessionId === this.mainSession.id) {
@@ -5491,10 +5667,14 @@ export class OrcTuiController {
       const release = this.activeApprovalReleaseBlocked;
       this.activeApprovalReleaseBlocked = undefined;
       release?.();
+      this.cleanupApprovalEntryTimers(entry);
       if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
         this.closeOverlay();
       }
-      entry.resolve('deny');
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.resolve('deny');
+      }
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
     }
@@ -5503,7 +5683,11 @@ export class OrcTuiController {
   private cancelAllPendingApprovals(): void {
     const queued = this.approvalQueue.splice(0);
     for (const entry of queued) {
-      entry.resolve('deny');
+      this.cleanupApprovalEntryTimers(entry);
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.resolve('deny');
+      }
     }
     if (this.activeApprovalEntry) {
       const entry = this.activeApprovalEntry;
@@ -5511,14 +5695,31 @@ export class OrcTuiController {
       const release = this.activeApprovalReleaseBlocked;
       this.activeApprovalReleaseBlocked = undefined;
       release?.();
-      entry.resolve('deny');
+      this.cleanupApprovalEntryTimers(entry);
+      if (!entry.settled) {
+        entry.settled = true;
+        entry.resolve('deny');
+      }
     }
   }
 
   private createPermissionPrompt(source?: ApprovalSourceMeta): InteractivePermissionPrompt {
-    return (request: PermissionRequest, inferredKind: string) =>
+    return (
+      request: PermissionRequest,
+      inferredKind: string,
+      meta?: InteractivePermissionPromptMeta,
+    ) =>
       new Promise((resolve) => {
-        if (this.closed) {
+        if (this.closed || meta?.signal?.aborted) {
+          resolve('deny');
+          return;
+        }
+        const expiresAtMs =
+          meta?.expiresAtMs ??
+          (meta?.timeoutMs !== undefined && Number.isFinite(meta.timeoutMs) && meta.timeoutMs > 0
+            ? Date.now() + meta.timeoutMs
+            : undefined);
+        if (expiresAtMs !== undefined && Date.now() >= expiresAtMs) {
           resolve('deny');
           return;
         }
@@ -5538,7 +5739,7 @@ export class OrcTuiController {
           this.app.mainRunner.setWaitingApproval(this.domain.id, true);
         }
         this.approvalSeq += 1;
-        this.approvalQueue.push({
+        const entry: PendingApprovalEntry = {
           id: `apr_${this.approvalSeq}`,
           ...(source?.workSessionId ? { workSessionId: source.workSessionId } : {}),
           ...(source?.sessionCode ? { sessionCode: source.sessionCode } : {}),
@@ -5548,7 +5749,40 @@ export class OrcTuiController {
           request,
           inferredKind,
           resolve,
-        });
+          ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+          expired: false,
+          settled: false,
+        };
+        if (meta?.signal) {
+          const onAbort = () => {
+            const abortReason =
+              meta.signal?.reason instanceof Error
+                ? meta.signal.reason.name === 'ApprovalWaitTimeoutError'
+                  ? 'approval_wait_timeout'
+                  : meta.signal.reason.message
+                : typeof meta.signal?.reason === 'string'
+                  ? meta.signal.reason
+                  : 'approval_wait_timeout';
+            this.expireOrInvalidateApproval(entry, abortReason);
+          };
+          meta.signal.addEventListener('abort', onAbort, { once: true });
+          entry.cleanupAbort = () => {
+            meta.signal?.removeEventListener('abort', onAbort);
+          };
+        }
+        if (expiresAtMs !== undefined) {
+          // When caller provides an authoritative AbortSignal (e.g. HarnixBridge timeout),
+          // add a small grace buffer so the caller's timeout error & abort signal fire first,
+          // while still guaranteeing cleanup if no abort arrives.
+          const delayMs = Math.max(1, expiresAtMs - Date.now() + (meta?.signal ? 50 : 0));
+          const timer = setTimeout(() => {
+            entry.expireTimer = undefined;
+            this.expireOrInvalidateApproval(entry, 'approval_wait_timeout');
+          }, delayMs);
+          timer.unref?.();
+          entry.expireTimer = timer;
+        }
+        this.approvalQueue.push(entry);
         this.pumpApprovalQueue();
         this.refreshUi({
           dirtySessions: Boolean(source?.workSessionId),
@@ -5864,6 +6098,12 @@ export class OrcTuiController {
       this.completionsDirty = true;
       this.syncWorkingIndicators();
       this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: true });
+      return;
+    }
+    if (ev.kind === 'permission_resolved') {
+      if (ev.outcome === 'deny') {
+        this.handleExternalPermissionResolved(ev.requestId, ev.reason);
+      }
       return;
     }
     if (ev.kind === 'tasks_updated') {
@@ -11542,6 +11782,7 @@ export class OrcTuiController {
         }
         case 'permission.resolved': {
           if (event.decision.outcome === 'deny') {
+            this.handleExternalPermissionResolved(event.requestId, event.decision.reason);
             const matched =
               feedItem.tools.find((t) => t.id === event.requestId) ??
               [...feedItem.tools].reverse().find((t) => t.status === 'running');

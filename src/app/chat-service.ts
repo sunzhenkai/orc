@@ -578,7 +578,7 @@ export class ChatService {
     }
 
     const wrappedOnAskPermission: InteractivePermissionPrompt | undefined = options.onAskPermission
-      ? (permReq, inferredKind) => {
+      ? (permReq, inferredKind, meta) => {
           this.lifecycleHooks?.notifyPermissionWaiting({
             requestId: permReq.requestId,
             toolName: permReq.toolName,
@@ -589,7 +589,7 @@ export class ChatService {
             ...(resolvedWorkSessionId ? { workSessionId: resolvedWorkSessionId } : {}),
             ...(resolvedSessionCode ? { sessionCode: resolvedSessionCode } : {}),
           });
-          return options.onAskPermission!(permReq, inferredKind);
+          return options.onAskPermission!(permReq, inferredKind, meta);
         }
       : undefined;
 

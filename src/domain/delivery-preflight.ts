@@ -9,6 +9,110 @@ export interface TruncationDetectionResult {
   readonly detail?: string;
 }
 
+export interface PrematureProgressDetectionOptions {
+  readonly roleId?: string;
+  readonly maxCheckChars?: number;
+}
+
+export interface PrematureProgressDetectionResult {
+  readonly isPremature: boolean;
+  readonly reason?: string;
+  readonly matchedCue?: string;
+}
+
+const DEFAULT_PREMATURE_PROGRESS_MAX_CHARS = 900;
+
+const SUBSTANTIVE_CONCLUSION_HEADER_RE =
+  /(?:^|\n)\s*(?:#{1,4}\s*(?:Summary|Conclusion|Findings|Review|Verdict|Root\s*Cause|Report|Artifacts?|总结|摘要|结论|审查结论|审查报告|问题清单|根因|放行结论|验证结果|产出)\b|\*\*(?:结论|总结|审查结论|放行结论|问题清单|Conclusion|Summary|Verdict|Findings)\*\*\s*[:：]?)/iu;
+
+const TERMINAL_VERDICT_CUE_RE =
+  /(?:无问题|没有问题|未发现(?:P[0-3]|阻断|严重|明显)?问题|无需修改|不需要修改|可以放行|建议放行|放行结论|审查通过|审核通过|校验通过|验证通过|测试全绿|全部通过|已完成(?:全部|所有)?(?:核查|审查|排查|调研|修改|验证)|结论如下|\blgtm\b|\bno\s+(?:blocking\s+)?issues?\s+found\b|\bapproved?\b|\bready\s+to\s+merge\b|\bverified\b|\bno\s+changes?\s+(?:needed|required)\b)/iu;
+
+const PREMATURE_PROGRESS_CUE_PATTERNS: readonly RegExp[] = [
+  // Chinese explicit forward-looking / in-progress announcements
+  /(?:接下来|下面|随后|下一步|现在开始|先|马上)(?:我)?(?:将|会|去|来|先|开始)?(?:核查|检查|排查|查看|审阅|审查|分析|验证|对比|阅读|定位|梳理|跑一下|运行|执行|确认)/u,
+  /(?:正在|正准备|准备|即将)(?:核查|检查|排查|查看|审阅|审查|分析|验证|阅读|读取|定位|执行|运行|梳理)/u,
+  /(?:让我|我先|我将先|先去|先来|我这就)(?:查看|检查|核查|阅读|审阅|审查|分析|定位|跑一下|运行|确认)/u,
+  /(?:核查|检查|审阅|审查|查看|分析|验证|排查)[^。！？!?\n]{0,48}(?:[:：]|…|\.{3})\s*$/u,
+  // English explicit forward-looking / in-progress announcements
+  /\b(?:let\s+me|i['’]?ll|i\s+will|i\s+am\s+going\s+to|i['’]?m\s+going\s+to|next,?\s+i(?:\s+will|['’]ll)?|now\s+(?:checking|inspecting|reviewing|reading|verifying|running|analyzing|examining))\s+(?:inspect|check|review|read|examine|verify|run|analyze|investigate|look\s+at|audit|trace|test|diff|open|search)\b/iu,
+  /\b(?:proceeding\s+to|starting\s+to|about\s+to)\s+(?:inspect|check|review|read|verify|run|analyze|audit|examine|investigate)\b/iu,
+  /\b(?:next\s+step\s+is\s+to|moving\s+on\s+to)\s+(?:inspect|check|review|read|verify|run|analyze|audit)\b/iu,
+];
+
+/**
+ * Deterministically detects when a worker ends its turn prematurely with only a forward-looking
+ * progress announcement (e.g. "接下来我将核查 git diff..." or "Let me inspect the diff next...")
+ * instead of delivering a final conclusion.
+ *
+ * Strictly avoids false positives on:
+ * - Normal short final conclusions (e.g. "已确认无问题", "无需修改", "LGTM")
+ * - Reports containing explicit conclusion/summary/findings headers or structured tables/code/lists
+ */
+export function detectPrematureProgressReply(
+  text: string,
+  options: PrematureProgressDetectionOptions = {},
+): PrematureProgressDetectionResult {
+  const trimmed = (text ?? '').replace(/\r\n/gu, '\n').trim();
+  if (!trimmed) return { isPremature: false };
+
+  const maxChars = options.maxCheckChars ?? DEFAULT_PREMATURE_PROGRESS_MAX_CHARS;
+  if (trimmed.length > maxChars) return { isPremature: false };
+
+  // Never flag replies that already contain an explicit conclusion/summary/findings heading
+  if (SUBSTANTIVE_CONCLUSION_HEADER_RE.test(trimmed)) {
+    return { isPremature: false };
+  }
+
+  // Never flag structured technical outputs (fenced code blocks, markdown tables, or substantial multi-item lists)
+  const hasCodeFence = /```/u.test(trimmed);
+  const hasTable = /(?:^|\n)\s*\|[^\n]+\|\s*\n\s*\|[\s:|-]+\|/u.test(trimmed);
+  const bulletCount = trimmed.match(/^\s*(?:[-*•]|\d+[.)、])\s+/gmu)?.length ?? 0;
+  if (hasCodeFence || hasTable || (bulletCount >= 3 && trimmed.length >= 260)) {
+    return { isPremature: false };
+  }
+
+  // Extract trailing non-empty segment to distinguish a pure progress trailer from a final verdict
+  const nonEmptyLines = trimmed
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const tailText = nonEmptyLines.slice(-2).join(' ');
+
+  let matchedCue: string | undefined;
+  for (const pattern of PREMATURE_PROGRESS_CUE_PATTERNS) {
+    const tailMatch = pattern.exec(tailText);
+    if (tailMatch?.[0]) {
+      matchedCue = tailMatch[0].trim();
+      break;
+    }
+    const fullMatch = pattern.exec(trimmed);
+    if (fullMatch?.[0] && trimmed.length <= 280) {
+      matchedCue = fullMatch[0].trim();
+      break;
+    }
+  }
+
+  if (!matchedCue) {
+    return { isPremature: false };
+  }
+
+  // If the reply already states a terminal verdict AND the final line is NOT a forward-looking trailer, do not flag
+  if (TERMINAL_VERDICT_CUE_RE.test(trimmed)) {
+    const lastLine = nonEmptyLines[nonEmptyLines.length - 1] ?? '';
+    const tailIsStillProgress = PREMATURE_PROGRESS_CUE_PATTERNS.some((p) => p.test(lastLine));
+    if (!tailIsStillProgress) {
+      return { isPremature: false };
+    }
+  }
+
+  return {
+    isPremature: true,
+    reason: 'premature_progress_reply',
+    matchedCue,
+  };
+}
+
 export interface DeliveryPreflightCheckInput {
   readonly cwd: string;
   readonly replyText: string;

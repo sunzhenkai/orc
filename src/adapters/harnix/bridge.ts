@@ -189,6 +189,7 @@ export interface AgentExecutionPort {
   closeSession(sessionId: string): Promise<void>;
   closeAll(): Promise<void>;
   getPoolStats?(acpAgentId?: string): AcpPoolStats;
+  getApprovalWaitTimeoutMs?(): number | undefined;
 }
 
 export interface AcpPoolStats {
@@ -220,14 +221,14 @@ export function buildPermissionHandler(options: PermissionPolicyOptions): Permis
   return createPermissionPolicyHandler(options);
 }
 
-class ApprovalWaitTimeoutError extends Error {
+export class ApprovalWaitTimeoutError extends Error {
   constructor(readonly timeoutMs: number) {
     super(`Approval wait timed out after ${timeoutMs}ms.`);
     this.name = 'ApprovalWaitTimeoutError';
   }
 }
 
-async function runInteractiveAskWithTimeout(
+export async function runInteractiveAskWithTimeout(
   ask: InteractivePermissionPrompt,
   permReq: PermissionRequest,
   inferredKind: string,
@@ -241,6 +242,8 @@ async function runInteractiveAskWithTimeout(
   if (!hasTimeout && !signal) {
     return ask(permReq, inferredKind);
   }
+  const askAbortController = new AbortController();
+  const expiresAtMs = hasTimeout ? Date.now() + timeoutMs : undefined;
   return new Promise<'allow_once' | 'allow_kind' | 'deny'>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -257,7 +260,9 @@ async function runInteractiveAskWithTimeout(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error('Operation cancelled while waiting for approval.'));
+      const cancelErr = new Error('Operation cancelled while waiting for approval.');
+      askAbortController.abort(cancelErr);
+      reject(cancelErr);
     };
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
@@ -267,13 +272,20 @@ async function runInteractiveAskWithTimeout(
         if (settled) return;
         settled = true;
         cleanup();
-        reject(new ApprovalWaitTimeoutError(timeoutMs));
+        const timeoutErr = new ApprovalWaitTimeoutError(timeoutMs);
+        askAbortController.abort(timeoutErr);
+        reject(timeoutErr);
       }, timeoutMs);
       timer.unref?.();
     }
 
     Promise.resolve()
-      .then(() => ask(permReq, inferredKind))
+      .then(() =>
+        ask(permReq, inferredKind, {
+          signal: askAbortController.signal,
+          ...(hasTimeout && expiresAtMs !== undefined ? { timeoutMs, expiresAtMs } : {}),
+        }),
+      )
       .then(
         (answer) => {
           if (settled) return;
@@ -426,6 +438,10 @@ export class HarnixBridge implements AgentExecutionPort {
     this.approvalWaitTimeoutMs = options?.approvalWaitTimeoutMs;
     this.createAcpHarnessFn =
       options?.createAcpHarness ?? ((params) => createHarness(params) as AcpHarness);
+  }
+
+  getApprovalWaitTimeoutMs(): number | undefined {
+    return this.approvalWaitTimeoutMs;
   }
 
   getAcpSemaphoreStats(

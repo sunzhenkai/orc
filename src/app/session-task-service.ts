@@ -17,9 +17,15 @@ import {
 } from '../domain/dag.js';
 import {
   clipHeadTail,
+  detectPrematureProgressReply,
   detectTruncatedOutput,
   runDeliveryPreflightCheck,
 } from '../domain/delivery-preflight.js';
+import {
+  buildRedactedPermissionRequestedPayload,
+  redactPermissionSummary,
+  type InteractivePermissionPromptMeta,
+} from '../domain/permission-policy.js';
 import {
   DEFAULT_EFFICIENCY_FLAGS,
   type EfficiencyFlags,
@@ -37,6 +43,7 @@ import {
   summarizeSessionTaskTree,
 } from '../domain/session-task-tree.js';
 import {
+  assessDangerousAction,
   canTransitionWorkSession,
   DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG,
   detectEmptyOrInterruptedTurn,
@@ -118,6 +125,12 @@ const STRICT_READONLY_PREFLIGHT_ROLES = new Set<SpecialistRoleId>([
   'explorer',
   'oracle',
   'reviewer',
+]);
+const PREMATURE_PROGRESS_GUARD_ROLES = new Set<SpecialistRoleId>([
+  'explorer',
+  'oracle',
+  'reviewer',
+  'designer',
 ]);
 
 function bindingFingerprint(b: AgentBinding): string {
@@ -317,6 +330,35 @@ export interface SplitDynamicSubTaskInput {
   readonly note?: string;
 }
 
+export interface TaskPendingApprovalInfo {
+  readonly requestId?: string;
+  readonly toolName?: string;
+  readonly commandSummary?: string;
+  readonly reason?: string;
+  readonly requestedAt: string;
+  readonly expiresAt?: string;
+  readonly remainingMs?: number;
+}
+
+export interface GetTaskOutputOptions {
+  readonly offset?: number;
+  readonly maxChars?: number;
+  readonly tail?: boolean;
+}
+
+export interface TaskOutputResult {
+  readonly sessionCode: string;
+  readonly taskKey: string;
+  readonly taskId: string;
+  readonly status: SessionTaskStatus;
+  readonly totalChars: number;
+  readonly offset: number;
+  readonly returnedChars: number;
+  readonly truncated: boolean;
+  readonly nextOffset?: number;
+  readonly output: string;
+}
+
 export interface TaskWaveTaskReport {
   readonly id: string;
   readonly key?: string;
@@ -336,6 +378,7 @@ export interface TaskWaveTaskReport {
   readonly outputExcerpt?: string;
   readonly artifacts: readonly string[];
   readonly preflightWarnings?: readonly string[];
+  readonly prematureProgressWarning?: string;
   readonly error?: string;
   readonly durationMs?: number;
   readonly tokenUsage?: TokenUsageStats;
@@ -349,6 +392,7 @@ export interface TaskWaveRemainingTaskSummary {
   readonly roleId?: SpecialistRoleId;
   readonly dependsOn: readonly string[];
   readonly blockedByFailure: boolean;
+  readonly pendingApproval?: TaskPendingApprovalInfo;
 }
 
 export interface TaskWaveProposalSummary {
@@ -577,6 +621,17 @@ export class SessionTaskService {
   private readonly activeWorkerSessionIds = new Set<string>();
   private readonly activeTaskByWorkerSession = new Map<string, string>();
   private readonly stickyWorkerTaskHistory = new Map<string, string[]>();
+  private readonly pendingApprovalsByTaskId = new Map<
+    string,
+    {
+      readonly requestId: string;
+      readonly toolName: string;
+      readonly commandSummary?: string;
+      readonly reason?: string;
+      readonly requestedAt: string;
+      readonly expiresAtMs?: number;
+    }
+  >();
   private readonly autoReuseStats = {
     checked: 0,
     skippedOverThreshold: 0,
@@ -666,6 +721,173 @@ export class SessionTaskService {
 
   getActiveTaskIdForWorkerSession(workerSessionId: string): string | undefined {
     return this.activeTaskByWorkerSession.get(workerSessionId);
+  }
+
+  getPendingApprovalForTask(taskId: string): TaskPendingApprovalInfo | undefined {
+    const entry = this.pendingApprovalsByTaskId.get(taskId);
+    if (!entry) return undefined;
+    const remainingMs =
+      entry.expiresAtMs !== undefined ? Math.max(0, entry.expiresAtMs - Date.now()) : undefined;
+    return {
+      requestId: entry.requestId,
+      toolName: entry.toolName,
+      ...(entry.commandSummary ? { commandSummary: entry.commandSummary } : {}),
+      ...(entry.reason ? { reason: entry.reason } : {}),
+      requestedAt: entry.requestedAt,
+      ...(entry.expiresAtMs !== undefined
+        ? { expiresAt: new Date(entry.expiresAtMs).toISOString() }
+        : {}),
+      ...(remainingMs !== undefined ? { remainingMs } : {}),
+    };
+  }
+
+  getTaskOutput(
+    sessionRef: string,
+    taskRef: string,
+    options: GetTaskOutputOptions = {},
+  ): TaskOutputResult {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const task = this.resolveScopedTask('work_session', session.id, taskRef);
+    if (!task) {
+      throw new Error(`Task '${taskRef}' not found in session '${session.code}'.`);
+    }
+    const fullOutput = this.resolveTaskFullAssistantOutput(session, task);
+    const totalChars = fullOutput.length;
+    const maxChars = Math.max(1, Math.min(200_000, Math.floor(options.maxChars ?? 12_000)));
+    let offset: number;
+    let output: string;
+    let truncated: boolean;
+    let nextOffset: number | undefined;
+    if (options.tail === true) {
+      offset = Math.max(0, totalChars - maxChars);
+      output = fullOutput.slice(offset);
+      truncated = offset > 0;
+      nextOffset = undefined;
+    } else {
+      offset = Math.max(0, Math.min(totalChars, Math.floor(options.offset ?? 0)));
+      output = fullOutput.slice(offset, offset + maxChars);
+      truncated = offset + output.length < totalChars;
+      nextOffset = truncated ? offset + output.length : undefined;
+    }
+    return {
+      sessionCode: session.code,
+      taskKey: task.key ?? task.id,
+      taskId: task.id,
+      status: task.status,
+      totalChars,
+      offset,
+      returnedChars: output.length,
+      truncated,
+      ...(nextOffset !== undefined ? { nextOffset } : {}),
+      output,
+    };
+  }
+
+  private resolveTaskFullAssistantOutput(session: WorkSession, task: SessionTask): string {
+    if (!task.workerSessionId) {
+      return task.summary ?? '';
+    }
+    const messages = this.store.listMessages(task.workerSessionId);
+    if (messages.length === 0) {
+      return task.summary ?? '';
+    }
+
+    const BRIEF_PREFIX = '# Task Execution Brief:';
+    const briefIndices: number[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i]!;
+      if (m.role === 'user' && m.content.trimStart().startsWith(BRIEF_PREFIX)) {
+        briefIndices.push(i);
+      }
+    }
+
+    if (briefIndices.length > 0) {
+      const keyPrefix = task.key
+        ? `${BRIEF_PREFIX} ${session.code} · ${task.key}`
+        : undefined;
+      const titlePrefix = `${BRIEF_PREFIX} ${session.code} — ${task.title}`;
+      let matchedBriefPos = -1;
+      for (let idx = briefIndices.length - 1; idx >= 0; idx -= 1) {
+        const msg = messages[briefIndices[idx]!]!;
+        const firstLine = msg.content.trimStart().split(/\r?\n/u, 1)[0]?.trim() ?? '';
+        const matchesKey =
+          keyPrefix !== undefined &&
+          (firstLine === keyPrefix ||
+            firstLine.startsWith(`${keyPrefix} `) ||
+            firstLine.startsWith(`${keyPrefix}—`));
+        const matchesTitle = !keyPrefix && firstLine.startsWith(titlePrefix);
+        if (matchesKey || matchesTitle) {
+          matchedBriefPos = idx;
+          break;
+        }
+      }
+      if (matchedBriefPos >= 0) {
+        const startIdx = briefIndices[matchedBriefPos]!;
+        const endIdx =
+          matchedBriefPos + 1 < briefIndices.length
+            ? briefIndices[matchedBriefPos + 1]!
+            : messages.length;
+        const sliced = messages
+          .slice(startIdx + 1, endIdx)
+          .filter((m) => m.role === 'assistant')
+          .map((m) => m.content.trim())
+          .filter(Boolean);
+        if (sliced.length > 0) {
+          return sliced.join('\n\n');
+        }
+      }
+    }
+
+    const siblings = this.store
+      .listSessionTasks('work_session', session.id)
+      .filter((t) => t.workerSessionId === task.workerSessionId);
+    if (siblings.length <= 1) {
+      const allAssistant = messages
+        .filter((m) => m.role === 'assistant')
+        .map((m) => m.content.trim())
+        .filter(Boolean);
+      if (allAssistant.length > 0) {
+        return allAssistant.join('\n\n');
+      }
+      return task.summary ?? '';
+    }
+
+    const parseTime = (iso?: string): number | undefined => {
+      if (!iso) return undefined;
+      const ts = Date.parse(iso);
+      return Number.isFinite(ts) ? ts : undefined;
+    };
+    const taskStart = parseTime(task.startedAt);
+    const taskEnd = parseTime(task.finishedAt);
+    let windowStart = taskStart !== undefined ? taskStart - 2_000 : -Infinity;
+    let windowEnd = taskEnd !== undefined ? taskEnd + 2_000 : Infinity;
+
+    for (const sib of siblings) {
+      if (sib.id === task.id) continue;
+      const sibStart = parseTime(sib.startedAt);
+      const sibEnd = parseTime(sib.finishedAt);
+      if (taskStart !== undefined && sibEnd !== undefined && sibEnd <= taskStart) {
+        windowStart = Math.max(windowStart, sibEnd);
+      }
+      if (taskStart !== undefined && sibStart !== undefined && sibStart > taskStart) {
+        windowEnd = Math.min(windowEnd, sibStart - 1);
+      }
+    }
+
+    const windowed = messages
+      .filter((m) => {
+        if (m.role !== 'assistant') return false;
+        const ts = parseTime(m.createdAt);
+        if (ts === undefined) return false;
+        return ts >= windowStart && ts <= windowEnd;
+      })
+      .map((m) => m.content.trim())
+      .filter(Boolean);
+    if (windowed.length > 0) {
+      return windowed.join('\n\n');
+    }
+
+    return task.summary ?? '';
   }
 
   setDefaultTaskMcpBridgeProvider(provider?: TaskMcpBridgeProvider): void {
@@ -2425,6 +2647,7 @@ export class SessionTaskService {
     readonly task: SessionTask;
     readonly warnings: readonly string[];
     readonly preflightWarnings?: readonly string[];
+    readonly prematureProgressWarning?: string;
     readonly rawOutput?: string;
     readonly effectiveRoleId?: SpecialistRoleId;
     readonly agentRef: string;
@@ -2587,6 +2810,14 @@ export class SessionTaskService {
               : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onEvent: async (ev) => {
+          if (ev.type === 'permission.resolved') {
+            this.pendingApprovalsByTaskId.delete(started.id);
+            const cur = this.store.getSessionTaskById(started.id);
+            if (cur && cur.status === 'waiting_approval') {
+              this.store.updateSessionTask(started.id, { status: 'in_progress' });
+              this.emitTasksChanged('work_session', session.id);
+            }
+          }
           this.emit({
             kind: 'task_event',
             workSessionId: session.id,
@@ -2598,12 +2829,43 @@ export class SessionTaskService {
         },
         ...(options.callbacks?.onAskPermission
           ? {
-              onAskPermission: async (req, kind) => {
+              onAskPermission: async (req, kind, meta?: InteractivePermissionPromptMeta) => {
+                const nowMs = Date.now();
+                const defaultTimeoutMs = this.bridge?.getApprovalWaitTimeoutMs?.();
+                const expiresAtMs =
+                  meta?.expiresAtMs ??
+                  (meta?.timeoutMs !== undefined &&
+                  Number.isFinite(meta.timeoutMs) &&
+                  meta.timeoutMs > 0
+                    ? nowMs + meta.timeoutMs
+                    : defaultTimeoutMs !== undefined &&
+                        Number.isFinite(defaultTimeoutMs) &&
+                        defaultTimeoutMs > 0
+                      ? nowMs + defaultTimeoutMs
+                      : undefined);
+                const payload = buildRedactedPermissionRequestedPayload(req);
+                const danger = assessDangerousAction(req);
+                const commandSummary =
+                  payload.commandSummary ||
+                  payload.title ||
+                  redactPermissionSummary(req.toolName, 120);
+                const reason = danger
+                  ? `[${danger.category}] ${danger.reasonKey}`
+                  : redactPermissionSummary(kind, 120);
+                this.pendingApprovalsByTaskId.set(started.id, {
+                  requestId: req.requestId,
+                  toolName: req.toolName,
+                  ...(commandSummary ? { commandSummary } : {}),
+                  ...(reason ? { reason } : {}),
+                  requestedAt: new Date(nowMs).toISOString(),
+                  ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+                });
                 this.store.updateSessionTask(started.id, { status: 'waiting_approval' });
                 this.emitTasksChanged('work_session', session.id);
                 try {
-                  return await options.callbacks!.onAskPermission!(req, kind);
+                  return await options.callbacks!.onAskPermission!(req, kind, meta);
                 } finally {
+                  this.pendingApprovalsByTaskId.delete(started.id);
                   const cur = this.store.getSessionTaskById(started.id);
                   if (cur && cur.status === 'waiting_approval') {
                     this.store.updateSessionTask(started.id, { status: 'in_progress' });
@@ -2708,6 +2970,66 @@ export class SessionTaskService {
         }
       }
 
+      // Premature progress-reply guard: if a review/analysis worker stops after only
+      // announcing what it is about to inspect (no conclusion/findings), run at most 1
+      // silent continuation asking for the final conclusion & findings.
+      let prematureProgressWarning: string | undefined;
+      const shouldGuardPrematureProgress =
+        !effectiveRoleId || PREMATURE_PROGRESS_GUARD_ROLES.has(effectiveRoleId);
+      if (shouldGuardPrematureProgress && !options.signal?.aborted) {
+        const initialPremature = detectPrematureProgressReply(finalOutput, {
+          ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+        });
+        if (initialPremature.isPremature) {
+          const progressContinuationPrompt = [
+            'Your previous response looks like an intermediate progress announcement rather than the final deliverable.',
+            'Complete your inspection/analysis now and provide the final conclusion, findings/issues list (with file/line evidence if applicable), and end with `## Summary` and `## Artifacts`.',
+          ].join('\n');
+          try {
+            const contResult = await this.chat.sendMessage({
+              ...workerOptions,
+              skipEmptyAssistantMessagePersist: true,
+              input: progressContinuationPrompt,
+            });
+            if (options.signal?.aborted) {
+              const cur = this.store.getSessionTaskById(started.id);
+              if (cur) {
+                this.store.updateSessionTask(started.id, {
+                  status: 'pending',
+                  attempts: priorAttempts,
+                  error: null,
+                  finishedAt: null,
+                });
+                this.emitTasksChanged('work_session', session.id);
+              }
+              throw new Error('Task execution aborted by caller');
+            }
+            if (contResult.warnings.length > 0) {
+              allWarnings.push(...contResult.warnings);
+            }
+            const contText = contResult.reply.content.trim();
+            if (contText.length > 0) {
+              finalOutput = contText;
+              finalStopReason = contResult.stopReason;
+            }
+          } catch (contErr) {
+            if (isAbortError(contErr, options.signal)) {
+              throw contErr;
+            }
+            // Non-fatal continuation failure; fall through to re-check and warn caller.
+          }
+
+          const afterPremature = detectPrematureProgressReply(finalOutput, {
+            ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+          });
+          if (afterPremature.isPremature) {
+            prematureProgressWarning =
+              `Worker output still appears to be an intermediate progress message after 1 automatic continuation (${afterPremature.reason ?? 'premature_progress_reply'}). Inspect via task_get_output or re-run the task before relying on this result.`;
+            allWarnings.push(prematureProgressWarning);
+          }
+        }
+      }
+
       let summary = extractSummaryFromOutput(finalOutput);
       const artifacts = extractArtifactsFromOutput(finalOutput);
       const checkFilesystem = !(
@@ -2720,7 +3042,9 @@ export class SessionTaskService {
         ...(finalStopReason ? { stopReason: finalStopReason } : {}),
         checkFilesystem,
       });
-      const preflightWarnings = preflight.warnings;
+      const preflightWarnings = prematureProgressWarning
+        ? [...preflight.warnings, prematureProgressWarning]
+        : preflight.warnings;
       if (preflightWarnings.length > 0) {
         const rawPreflightHint = `[preflight] ${preflightWarnings.join('; ')}`;
         const compactHint =
@@ -2756,6 +3080,7 @@ export class SessionTaskService {
         task: completed,
         warnings: allWarnings,
         ...(preflightWarnings.length > 0 ? { preflightWarnings } : {}),
+        ...(prematureProgressWarning ? { prematureProgressWarning } : {}),
         rawOutput: finalOutput,
         ...(effectiveRoleId ? { effectiveRoleId } : {}),
         agentRef: resolved.agentRef,
@@ -2821,6 +3146,7 @@ export class SessionTaskService {
       }
       throw err;
     } finally {
+      this.pendingApprovalsByTaskId.delete(started.id);
       this.activeWorkerSessionIds.delete(sid);
       if (this.activeTaskByWorkerSession.get(sid) === started.id) {
         this.activeTaskByWorkerSession.delete(sid);
@@ -3154,6 +3480,7 @@ export class SessionTaskService {
               : Date.now() - chunkStartedAt;
           let rawOutput: string | undefined;
           let preflightWarnings: readonly string[] | undefined;
+          let prematureProgressWarning: string | undefined;
           let effectiveRoleId: SpecialistRoleId | undefined = fresh.roleId;
           let agentRef: string | undefined;
           let bindingLabel: string | undefined;
@@ -3164,6 +3491,7 @@ export class SessionTaskService {
               res.value.preflightWarnings && res.value.preflightWarnings.length > 0
                 ? res.value.preflightWarnings
                 : undefined;
+            prematureProgressWarning = res.value.prematureProgressWarning;
             effectiveRoleId = res.value.effectiveRoleId ?? fresh.roleId;
             agentRef = res.value.agentRef;
             bindingLabel = res.value.bindingLabel;
@@ -3210,6 +3538,7 @@ export class SessionTaskService {
             ...(outputExcerpt ? { outputExcerpt } : {}),
             artifacts: sanitizeArtifacts(fresh.artifacts),
             ...(preflightWarnings ? { preflightWarnings } : {}),
+            ...(prematureProgressWarning ? { prematureProgressWarning } : {}),
             ...(fresh.error ? { error: fresh.error } : {}),
             durationMs,
             ...(taskTokenUsage.totalTokens > 0 ? { tokenUsage: taskTokenUsage } : {}),
@@ -3239,15 +3568,20 @@ export class SessionTaskService {
       .map((t) => t.key!);
     const remainingTasks: TaskWaveRemainingTaskSummary[] = latestKeyed
       .filter((t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled')
-      .map((t) => ({
-        id: t.id,
-        key: t.key!,
-        title: t.title,
-        status: t.status,
-        ...(t.roleId ? { roleId: t.roleId } : {}),
-        dependsOn: t.dependsOn,
-        blockedByFailure: t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
-      }));
+      .map((t) => {
+        const pendingApproval =
+          t.status === 'waiting_approval' ? this.getPendingApprovalForTask(t.id) : undefined;
+        return {
+          id: t.id,
+          key: t.key!,
+          title: t.title,
+          status: t.status,
+          ...(t.roleId ? { roleId: t.roleId } : {}),
+          dependsOn: t.dependsOn,
+          blockedByFailure: t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed),
+          ...(pendingApproval ? { pendingApproval } : {}),
+        };
+      });
     const pendingProposals: TaskWaveProposalSummary[] = latestAll
       .filter((t) => isPendingWorkerProposal(t))
       .map((p) => ({
@@ -3503,7 +3837,11 @@ export class SessionTaskService {
           const taskId = ctx.targetTaskIds[i]!;
           const task = byId.get(taskId);
           const key = task?.key ?? ctx.targetKeys[i] ?? taskId;
-          if (ctx.runningTaskIds.has(taskId) || task?.status === 'in_progress') {
+          if (
+            ctx.runningTaskIds.has(taskId) ||
+            task?.status === 'in_progress' ||
+            task?.status === 'waiting_approval'
+          ) {
             if (!seenRunning.has(key)) {
               seenRunning.add(key);
               runningKeys.push(key);
@@ -3536,7 +3874,11 @@ export class SessionTaskService {
 
         if (ctx.targetTaskIds.length === 0) {
           for (const task of latestKeyed) {
-            if (ctx.runningTaskIds.has(task.id) || task.status === 'in_progress') {
+            if (
+              ctx.runningTaskIds.has(task.id) ||
+              task.status === 'in_progress' ||
+              task.status === 'waiting_approval'
+            ) {
               const key = task.key!;
               if (!seenRunning.has(key)) {
                 seenRunning.add(key);
@@ -3553,17 +3895,22 @@ export class SessionTaskService {
               t.status !== 'skipped' &&
               t.status !== 'cancelled',
           )
-          .map((t) => ({
-            id: t.id,
-            key: t.key!,
-            title: t.title,
-            status: t.status,
-            ...(t.roleId ? { roleId: t.roleId } : {}),
-            dependsOn: t.dependsOn,
-            blockedByFailure:
-              t.status === 'pending' &&
-              isSessionTaskBlockedByFailure(t, latestKeyed),
-          }));
+          .map((t) => {
+            const pendingApproval =
+              t.status === 'waiting_approval' ? this.getPendingApprovalForTask(t.id) : undefined;
+            return {
+              id: t.id,
+              key: t.key!,
+              title: t.title,
+              status: t.status,
+              ...(t.roleId ? { roleId: t.roleId } : {}),
+              dependsOn: t.dependsOn,
+              blockedByFailure:
+                t.status === 'pending' &&
+                isSessionTaskBlockedByFailure(t, latestKeyed),
+              ...(pendingApproval ? { pendingApproval } : {}),
+            };
+          });
 
         const nextRunnableKeys = sessionPaused
           ? []
@@ -3716,6 +4063,13 @@ export class SessionTaskService {
     const pauseReason =
       result.waveResult?.pauseReason ??
       (sessionPaused ? this.getLatestPauseReason(session.id) : undefined);
+    const waitingApprovalTasks = result.remainingTasks
+      .filter((t) => t.status === 'waiting_approval')
+      .map((t) => ({
+        key: t.key,
+        title: t.title,
+        ...(t.pendingApproval ? { pendingApproval: t.pendingApproval } : {}),
+      }));
 
     return {
       runId: result.runId,
@@ -3726,6 +4080,7 @@ export class SessionTaskService {
       failedKeys: result.failedKeys,
       blockedKeys,
       completed: completedDelta,
+      ...(waitingApprovalTasks.length > 0 ? { waitingApprovalTasks } : {}),
       ...(result.nextRunnableKeys.length > 0 ? { nextRunnableKeys: result.nextRunnableKeys } : {}),
       ...(result.remainingTasks.length > 0 ? { remainingCount: result.remainingTasks.length } : {}),
       ...(sessionPaused ? { sessionPaused: true } : {}),

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  TaskPendingApprovalInfo,
   TaskWaveRemainingTaskSummary,
   TaskWaveResult,
 } from './session-task-service.js';
@@ -42,6 +43,11 @@ export interface CompactTaskWaitResult {
   readonly timedOut: boolean;
   readonly cancelledWait?: boolean;
   readonly runningKeys?: readonly string[];
+  readonly waitingApprovalTasks?: readonly {
+    readonly key: string;
+    readonly title: string;
+    readonly pendingApproval?: TaskPendingApprovalInfo;
+  }[];
   readonly failedKeys: readonly string[];
   readonly blockedKeys: readonly string[];
   readonly completed: readonly CompactTaskCompletedDeltaItem[];
