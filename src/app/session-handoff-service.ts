@@ -3883,6 +3883,8 @@ export class SessionHandoffService {
       readonly verificationSummary?: string;
       readonly reason?: string;
       readonly actor?: WorkSessionTransitionActor;
+      readonly expectedSnapshotFingerprint?: string;
+      readonly allowIncompleteClosure?: boolean;
     },
   ): WorkSession {
     const ws = this.workSessions.getWorkSession(sessionRef);
@@ -3902,7 +3904,17 @@ export class SessionHandoffService {
             verificationSummary: effectiveSummary,
             reason: options?.reason ?? 'Completed after reviewing session handoff',
             actor: options?.actor ?? 'user',
+            ...(options?.expectedSnapshotFingerprint
+              ? { expectedSnapshotFingerprint: options.expectedSnapshotFingerprint }
+              : {}),
+            ...(options?.allowIncompleteClosure !== undefined
+              ? { allowIncompleteClosure: options.allowIncompleteClosure }
+              : {}),
           });
+
+    const isUnverifiedEarlyClose = Boolean(
+      completed.verificationSummary?.includes('[unverified_incomplete_closure]'),
+    );
 
     this.checkpoints.saveCheckpoint(completed.id, {
       stage: completed.status,
@@ -3911,15 +3923,19 @@ export class SessionHandoffService {
         : {}),
       ...(latestCheckpoint?.criterion ? { criterion: latestCheckpoint.criterion } : {}),
       decisions: latestCheckpoint?.decisions ?? [],
-      blockers: [],
-      nextAction: 'Work session completed.',
-      contextSummary: effectiveSummary,
+      blockers: isUnverifiedEarlyClose ? [completed.verificationSummary!] : [],
+      nextAction: isUnverifiedEarlyClose
+        ? 'Work session closed early by user with unresolved items (unverified).'
+        : 'Work session completed.',
+      contextSummary: completed.verificationSummary ?? effectiveSummary,
     });
 
     this.dismissForSession(completed.id, {
-      kind: 'complete',
-      label: '验收完成',
-      ...(effectiveSummary ? { detail: effectiveSummary } : {}),
+      kind: isUnverifiedEarlyClose ? 'dismiss' : 'complete',
+      label: isUnverifiedEarlyClose ? '手动结束（未完成验收）' : '验收完成',
+      ...(completed.verificationSummary || effectiveSummary
+        ? { detail: completed.verificationSummary ?? effectiveSummary }
+        : {}),
     });
     return completed;
   }

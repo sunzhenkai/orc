@@ -31,13 +31,15 @@ const TERMINAL_VERDICT_CUE_RE =
 const PREMATURE_PROGRESS_CUE_PATTERNS: readonly RegExp[] = [
   // Chinese explicit forward-looking / in-progress announcements
   /(?:接下来|下面|随后|下一步|现在开始|先|马上)(?:我)?(?:将|会|去|来|先|开始)?(?:核查|检查|排查|查看|审阅|审查|分析|验证|对比|阅读|定位|梳理|跑一下|运行|执行|确认)/u,
-  /(?:正在|正准备|准备|即将)(?:核查|检查|排查|查看|审阅|审查|分析|验证|阅读|读取|定位|执行|运行|梳理)/u,
+  /(?:正在|正准备|准备|即将)(?:核查|检查|排查|查看|审阅|审查|分析|验证|阅读|读取|定位|执行|运行|梳理|等待)/u,
   /(?:让我|我先|我将先|先去|先来|我这就)(?:查看|检查|核查|阅读|审阅|审查|分析|定位|跑一下|运行|确认)/u,
+  /(?:等待(?:远程)?(?:审批|确认)|稍后(?:汇报|报告|返回|继续))[^。！？!?\n]{0,36}(?:[:：]|…|\.{3}|中)?\s*$/u,
   /(?:核查|检查|审阅|审查|查看|分析|验证|排查)[^。！？!?\n]{0,48}(?:[:：]|…|\.{3})\s*$/u,
   // English explicit forward-looking / in-progress announcements
   /\b(?:let\s+me|i['’]?ll|i\s+will|i\s+am\s+going\s+to|i['’]?m\s+going\s+to|next,?\s+i(?:\s+will|['’]ll)?|now\s+(?:checking|inspecting|reviewing|reading|verifying|running|analyzing|examining))\s+(?:inspect|check|review|read|examine|verify|run|analyze|investigate|look\s+at|audit|trace|test|diff|open|search)\b/iu,
   /\b(?:proceeding\s+to|starting\s+to|about\s+to)\s+(?:inspect|check|review|read|verify|run|analyze|audit|examine|investigate)\b/iu,
   /\b(?:next\s+step\s+is\s+to|moving\s+on\s+to)\s+(?:inspect|check|review|read|verify|run|analyze|audit)\b/iu,
+  /\b(?:currently\s+(?:running|verifying|waiting)|still\s+(?:running|waiting)|in\s+progress\b[^.!?\n]{0,40}\b(?:will\s+report|waiting\s+for))\b/iu,
 ];
 
 /**

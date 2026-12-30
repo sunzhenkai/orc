@@ -1678,6 +1678,7 @@ export class SqliteStore {
   private readonly vacuumMinFreelistBytes: number;
   private readonly vacuumMinFreelistRatio: number;
   private readonly stmtCache = new Map<string, StatementSync>();
+  private inImmediateTransaction = false;
 
   constructor(options: SqliteStoreOptions = {}) {
     this.runEventsRetentionDays =
@@ -2876,6 +2877,28 @@ export class SqliteStore {
       .prepare(`SELECT * FROM work_sessions ${whereSql} ${orderSql}`)
       .all(...params) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapWorkSession(r));
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    if (this.inImmediateTransaction) {
+      return fn();
+    }
+    this.inImmediateTransaction = true;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback errors if transaction was already closed
+      }
+      throw err;
+    } finally {
+      this.inImmediateTransaction = false;
+    }
   }
 
   updateWorkSession(

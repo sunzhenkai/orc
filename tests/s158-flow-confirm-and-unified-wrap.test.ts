@@ -1026,10 +1026,28 @@ describe('S-158: Confirmation Reduction & Unified Wrap-up', () => {
         expect(decision.reason, `must not grant: ${cmd}`).not.toContain('user_granted_turn_danger');
       }
 
-      // Safe named-remote push & safe companion switch/merge/grepom push still succeed
-      for (const safeCmd of [
+      // Phase 5 Q3: floating branch pushes and compound git push chains are strictly forbidden in managed work_session mode
+      for (const floatingOrCompoundCmd of [
         'git push -u origin feat/s-158',
         'git switch main && git merge feat/s-158 && git push origin main',
+      ]) {
+        const decision = await handler(
+          {
+            requestId: `q3-forbid-${floatingOrCompoundCmd}`,
+            toolName: 'bash',
+            toolKind: 'execute',
+            input: { command: floatingOrCompoundCmd },
+          },
+          sig,
+        );
+        expect(decision.outcome, `Q3 must reject floating/compound push: ${floatingOrCompoundCmd}`).toBe('deny');
+        expect(decision.reason).toContain('git_push_scope_violation');
+      }
+
+      // Safe pinned 40-char SHA push & safe non-force grepom push still succeed under TurnDangerGrant
+      const pinnedSha = 'a'.repeat(40);
+      for (const safeCmd of [
+        `git push -- origin ${pinnedSha}:refs/heads/feat/s-158`,
         'grepom push -g personal',
       ]) {
         const decision = await handler(

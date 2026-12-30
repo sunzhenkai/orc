@@ -19,7 +19,9 @@ import {
   extractTouchedPathsFromRunEvents,
   extractTouchedPathsFromTools,
   inspectGitDeliveryState,
+  verifyGitPushPostReadback,
   type GitDeliverySnapshot,
+  type GitPushScopeBinding,
 } from '../adapters/git/git-delivery-inspector.js';
 import type {
   AgentExecutionPort,
@@ -48,11 +50,17 @@ import {
   type SessionPlan,
   type SessionStyle,
   type SessionTask,
+  type StoredMessage,
   type TaskComplexity,
   type WorkSession,
   type WorkSessionPolicyPatch,
   type WorkSessionPreset,
 } from '../domain/types.js';
+import {
+  stripDangerGrantsFromSummary,
+  type MilestoneGitBaseline,
+  type MilestoneRecoveryVerification,
+} from '../domain/history-compactor.js';
 import type { OrcProcessControlPort } from '../plugins/types.js';
 import type { AgentService } from './agent-service.js';
 import {
@@ -177,6 +185,49 @@ function buildPermissionDenialRecoveryPrompt(
 }
 
 export const DEFAULT_SHORT_TASK_PREFLIGHT_TIMEOUT_MS = 1200;
+
+export interface MilestoneSwitchRecord {
+  readonly milestoneId: string;
+  readonly switchedAt: string;
+  readonly previousSessionId: string;
+  readonly previousAcpSessionId?: string;
+  readonly newAcpSessionId?: string;
+  readonly verified: boolean;
+}
+
+export interface MilestoneTransitionOptions {
+  readonly sessionRef: string;
+  readonly milestoneId: string;
+  readonly newGoal: string;
+  readonly newConstraints?: readonly string[];
+  readonly sinceCommit?: string;
+  readonly gitBaselineOverride?: MilestoneGitBaseline;
+  readonly overrideBinding?: AgentBinding;
+  readonly permissionMode?: PermissionMode;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly adapterSupportsSwitch?: boolean;
+  readonly buildMcpBridge?: (
+    session: WorkSession,
+  ) => SessionMcpBridgePayload | undefined | Promise<SessionMcpBridgePayload | undefined>;
+  readonly processControl?: OrcProcessControlPort;
+  readonly onAskPermission?: InteractivePermissionPrompt;
+  readonly signal?: AbortSignal;
+}
+
+export interface MilestoneTransitionResult {
+  readonly switched: boolean;
+  readonly status: 'switched' | 'recoverable_preserved' | 'checkpoint_only_unverified_switch' | 'preserved_original';
+  readonly autoSwitchVerified: boolean;
+  readonly milestoneId: string;
+  readonly verification: MilestoneRecoveryVerification;
+  readonly preservedSessionId: string;
+  readonly previousAcpSessionId?: string;
+  readonly newAcpSessionId?: string;
+  readonly runId?: string;
+  readonly reply?: StoredMessage;
+  readonly reason: string;
+  readonly error?: string;
+}
 
 export interface WorkSessionRunnerOptions {
   readonly healthInspectCooldownMs?: number;
@@ -557,6 +608,10 @@ export class WorkSessionRunner {
   private readonly issueLog: IssueLogService | undefined;
   private readonly roles: RoleService | undefined;
   private readonly turnDangerGrants: TurnDangerGrantStore;
+  private readonly milestoneSwitchStateBySession = new Map<
+    string,
+    Map<string, MilestoneSwitchRecord>
+  >();
   private readonly pendingAutoWrapSessionIds = new Set<string>();
   private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
@@ -1419,6 +1474,7 @@ export class WorkSessionRunner {
 
         // Register single-turn temporary remote_publish grants strictly when user explicitly confirmed push
         this.turnDangerGrants.clearWorkSessionGrants(currentSession.id);
+        let boundTurnGitPushScopes: GitPushScopeBinding[] = [];
         if (!isInternalYieldResume) {
           const confirmMeta = currentOptions.explicitConfirmationMeta;
           const confirmUserMessage = currentOptions.displayInput ?? currentOptions.input;
@@ -1433,7 +1489,44 @@ export class WorkSessionRunner {
             sessionStatus: statusBeforeTurn,
           });
           if (inferredGrants.length > 0) {
-            this.turnDangerGrants.grantForTurn(currentSession.id, inferredGrants);
+            const needsGitPushScope = inferredGrants.some((g) =>
+              g.allowedMatchers.includes('git_push'),
+            );
+            const verifiedGitPushScopes: GitPushScopeBinding[] = [];
+            if (needsGitPushScope) {
+              const effectiveRepoRoot =
+                currentSession.worktree?.status === 'active'
+                  ? currentSession.worktree.worktreePath
+                  : currentSession.cwd;
+              const sessionTaskArtifacts = this.store
+                .listSessionTasks('work_session', currentSession.id)
+                .flatMap((t) => t.artifacts);
+              const deliverySnap = await inspectGitDeliveryState({
+                touchedPaths: sessionTaskArtifacts,
+                cwd: currentSession.cwd,
+                ...(effectiveRepoRoot ? { extraRepoRoots: [effectiveRepoRoot] } : {}),
+              }).catch(() => undefined);
+              const eligibleRepos = (deliverySnap?.repos ?? []).filter(
+                (r) => r.worktreeMatchesCandidate && !r.hasConflicts && Boolean(r.deliveryScope),
+              );
+              const basis =
+                currentSession.verificationSummary?.trim() ||
+                confirmMeta?.selectedActionLabel?.trim();
+              for (const repo of eligibleRepos) {
+                if (!repo.deliveryScope) continue;
+                verifiedGitPushScopes.push({
+                  ...repo.deliveryScope,
+                  ...(basis ? { verificationBasis: basis } : {}),
+                });
+              }
+              boundTurnGitPushScopes = [...verifiedGitPushScopes];
+            }
+            const scopedGrants = inferredGrants.flatMap((g) =>
+              verifiedGitPushScopes.length > 0 && g.allowedMatchers.includes('git_push')
+                ? verifiedGitPushScopes.map((scope) => ({ ...g, gitPushScope: scope }))
+                : [g],
+            );
+            this.turnDangerGrants.grantForTurn(currentSession.id, scopedGrants);
           }
           if (confirmMeta?.autoWrapAfterComplete === false) {
             this.pendingAutoWrapSessionIds.delete(currentSession.id);
@@ -1656,13 +1749,33 @@ export class WorkSessionRunner {
             break;
           }
         } finally {
+          const activeGrantsBeforeClear = this.turnDangerGrants.getActiveGrants(currentSession.id);
+          const consumedPushScopes = boundTurnGitPushScopes.filter((scope) => {
+            const matching = activeGrantsBeforeClear.find(
+              (g) =>
+                g.gitPushScope?.repoRoot === scope.repoRoot &&
+                g.gitPushScope?.candidateSha === scope.candidateSha,
+            );
+            // Consumed if removed (usedCount reached maxUses) or usedCount > 0
+            return !matching || matching.usedCount > 0;
+          });
           this.sessionTasks.clearActiveRunnerTurn(currentSession.id, run.turnSeq);
           this.turnDangerGrants.clearWorkSessionGrants(currentSession.id);
+          if (consumedPushScopes.length > 0 && lastOutcome === 'completed') {
+            for (const scope of consumedPushScopes) {
+              const readback = await verifyGitPushPostReadback(scope).catch(() => undefined);
+              if (readback && !readback.ok) {
+                emptyBlockedReason = emptyBlockedReason ?? readback.reason;
+                emptyBlockedBlockers.push(readback.reason);
+                appendUniqueWarnings(run.view.stream.warnings, [readback.reason]);
+              }
+            }
+          }
         }
 
         if (emptyBlockedReason && this.store.getWorkSessionById(run.workSessionId)) {
           const curWs = this.store.getWorkSessionById(run.workSessionId)!;
-          if (curWs.status === 'active') {
+          if (curWs.status === 'active' || curWs.status === 'waiting') {
             currentSession = this.workSessions.transitionWorkSession(curWs.id, 'blocked', {
               reason: emptyBlockedReason,
               actor: 'system',
@@ -1679,8 +1792,14 @@ export class WorkSessionRunner {
         let nextFollowUpItem: QueuedFollowUp | undefined;
         let nextYieldResumeInput: string | undefined;
 
+        const hasTurnPermissionDenial = (lastDenied?.length ?? 0) > 0;
+        if (hasTurnPermissionDenial) {
+          this.sessionTasks.clearYieldWait(currentSession.id);
+        }
+
         const pendingYield =
           lastOutcome === 'completed' &&
+          !hasTurnPermissionDenial &&
           this.efficiencyFlags.waitYield &&
           !run.controller.signal.aborted &&
           !this.closed
@@ -1793,12 +1912,19 @@ export class WorkSessionRunner {
                 currentSession.id,
                 consumed.runId,
               );
+              if (snap.sessionPaused) {
+                break;
+              }
               const header = snap.snapshotMissing
                 ? `[Background dispatch recovery (snapshot unavailable): ${consumed.runId}]`
                 : `[Background dispatch settled: ${consumed.runId}]`;
-              const guidance = snap.snapshotMissing
-                ? 'Dispatch snapshot was unavailable; review the authoritative store/manager status above (and call task_list({ view: "summary" }) if needed) before continuing.'
-                : 'Continue orchestrating the WorkSession based on these settled results.';
+              const guidance = snap.staleInProgressKeys && snap.staleInProgressKeys.length > 0
+                ? 'No active worker was found for persisted in_progress task(s) (e.g. after process restart). Inspect task_list({ view: "summary" }) and task_get_output before deciding next steps; do NOT blindly re-dispatch.'
+                : snap.hasPermissionDenial
+                  ? 'A permission denial occurred in the background batch. Do NOT auto-replay rejected actions or continue unverified writes; inspect the denied task and report/escalate to the user.'
+                  : snap.snapshotMissing
+                    ? 'Dispatch snapshot was unavailable; review the authoritative store/manager status above (and call task_list({ view: "summary" }) if needed) before continuing.'
+                    : 'Continue orchestrating the WorkSession based on these settled results.';
               nextYieldResumeInput = [header, JSON.stringify(snap), '', guidance].join('\n');
             }
           }
@@ -2859,6 +2985,265 @@ export class WorkSessionRunner {
       }
     }
     return removed.map((r) => r.session);
+  }
+
+  getMilestoneSwitchRecord(
+    workSessionId: string,
+    milestoneId: string,
+  ): MilestoneSwitchRecord | undefined {
+    const key = milestoneId.trim().toLowerCase();
+    return this.milestoneSwitchStateBySession.get(workSessionId)?.get(key);
+  }
+
+  /**
+   * Phase 5 C2 (G7): Controlled main-orchestrator milestone checkpoint recovery and
+   * at-most-once ACP session switch.
+   *
+   * Guarantees:
+   * - Always clears any lingering `turnDangerGrants` (0 old danger grants inherited or written to summary).
+   * - Verifies checkpoint completeness, latest user requirements, live Git baseline,
+   *   zero active tasks / pending human approvals, and readable original history & artifacts.
+   * - Enforces at most 1 ACP session switch per `(workSessionId, milestoneId)`.
+   * - Preserves original SQLite transcript history intact and queryable.
+   * - On missing items, disconnect, error, or unsupported adapter: preserves original session
+   *   atomically in a recoverable state and NEVER auto-replays prior tool calls.
+   */
+  async transitionMilestoneWithCheckpoint(
+    options: MilestoneTransitionOptions,
+  ): Promise<MilestoneTransitionResult> {
+    const ws = this.workSessions.getWorkSession(options.sessionRef);
+    const milestoneId = options.milestoneId.trim();
+    const milestoneKey = milestoneId.toLowerCase();
+
+    // Always clear temporary danger grants before verifying/switching across a milestone boundary
+    this.turnDangerGrants.clearWorkSessionGrants(ws.id);
+
+    const transcriptSession = this.store.getSession(ws.transcriptSessionId);
+    const priorAcpSessionId = transcriptSession?.acpSessionId;
+
+    const verification = this.checkpoints.prepareMilestoneRecovery(ws.id, {
+      milestoneId,
+      newGoal: options.newGoal,
+      ...(options.newConstraints ? { newConstraints: options.newConstraints } : {}),
+      ...(options.sinceCommit ? { sinceCommit: options.sinceCommit } : {}),
+      ...(options.gitBaselineOverride ? { gitBaselineOverride: options.gitBaselineOverride } : {}),
+    });
+
+    if (this.activeRuns.has(ws.id)) {
+      return {
+        switched: false,
+        status: 'preserved_original',
+        autoSwitchVerified: false,
+        milestoneId,
+        verification,
+        preservedSessionId: ws.transcriptSessionId,
+        ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+        reason: 'active_runner_turn: cannot switch milestone while an orchestrator turn is running.',
+      };
+    }
+
+    if (milestoneKey && this.milestoneSwitchStateBySession.get(ws.id)?.has(milestoneKey)) {
+      return {
+        switched: false,
+        status: 'preserved_original',
+        autoSwitchVerified: false,
+        milestoneId,
+        verification,
+        preservedSessionId: ws.transcriptSessionId,
+        ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+        reason: `milestone_already_switched: milestone '${milestoneId}' already switched once (at-most-once policy).`,
+      };
+    }
+
+    if (!verification.ok) {
+      return {
+        switched: false,
+        status: 'recoverable_preserved',
+        autoSwitchVerified: false,
+        milestoneId,
+        verification,
+        preservedSessionId: ws.transcriptSessionId,
+        ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+        reason: `Milestone verification failed (${verification.missingItems.join(', ')}); original session preserved in recoverable state.`,
+      };
+    }
+
+    const switchCapability =
+      options.adapterSupportsSwitch === false
+        ? {
+            eligible: false,
+            isAcp: true,
+            reason: 'Adapter reported unsafe/unsupported ACP session switch.',
+          }
+        : this.chat.canAttemptSafeAcpSwitch(ws.transcriptSessionId, options.overrideBinding);
+
+    // Phase 5 C2 (P1-2): defer saving the new milestone checkpoint until either explicit
+    // checkpoint-only degradation OR confirmed ACP switch success (never overwrite on disconnect!).
+    // Also preserve prior criterion & core contextSummary without nested prefixes.
+    const persistMilestoneCheckpoint = (): void => {
+      const priorSummary = verification.checkpointContextSummary
+        ? verification.checkpointContextSummary
+            .split(/\r?\n/u)
+            .filter(
+              (line) =>
+                !line.startsWith('Milestone boundary:') &&
+                !line.startsWith('Git baseline:') &&
+                !line.startsWith('Artifacts verified:') &&
+                !line.startsWith('Original transcript preserved:'),
+            )
+            .join('\n')
+            .trim()
+        : '';
+      const cleanDecisions = verification.constraints.filter(
+        (c) => !/^Confirmed Intent:\s*/iu.test(c) && !/^Acceptance Criterion:\s*/iu.test(c),
+      );
+      const summaryLines = [
+        ...(priorSummary ? [priorSummary] : []),
+        `Milestone boundary: ${milestoneId}`,
+        verification.gitBaseline.headSha
+          ? `Git baseline: ${verification.gitBaseline.branch ?? 'HEAD'}@${verification.gitBaseline.headSha}`
+          : 'Workspace: non-git',
+        `Artifacts verified: ${verification.artifactRefs.length}`,
+        `Original transcript preserved: ${ws.transcriptSessionId} (${verification.originalHistoryMessageCount} messages)`,
+      ];
+      this.checkpoints.saveCheckpoint(ws.id, {
+        stage: ws.status,
+        confirmedIntent: verification.goal,
+        ...(verification.checkpointCriterion ? { criterion: verification.checkpointCriterion } : {}),
+        decisions: cleanDecisions,
+        blockers: verification.openItems,
+        nextAction: `Continue milestone '${milestoneId}': ${verification.goal}`,
+        contextSummary: stripDangerGrantsFromSummary(summaryLines.join('\n')),
+      });
+    };
+
+    if (!switchCapability.eligible) {
+      persistMilestoneCheckpoint();
+      return {
+        switched: false,
+        status: 'checkpoint_only_unverified_switch',
+        autoSwitchVerified: false,
+        milestoneId,
+        verification,
+        preservedSessionId: ws.transcriptSessionId,
+        ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+        reason:
+          switchCapability.reason ??
+          'Adapter cannot safely verify ACP session switch; preserved original session and explicit checkpoint.',
+      };
+    }
+
+    const mcp =
+      (await options.buildMcpBridge?.(ws)) ?? (await this.defaultMcpBridgeProvider?.(ws));
+    const turnDomain = this.store.getDomainById(ws.domainId);
+    const effectiveDomainPolicy = turnDomain
+      ? this.domains.resolveEffectivePolicy(turnDomain)
+      : undefined;
+
+    try {
+      const res = await this.chat.sendMessage({
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        agentMode: 'work_session',
+        input: verification.recoveryPrompt,
+        displayInput: `[Milestone ${milestoneId}] ${verification.goal}`,
+        startFreshAcpSession: true,
+        omitPriorHistoryForMilestoneSwitch: true,
+        turnDangerGrants: this.turnDangerGrants,
+        permissionMode: this.workSessions.resolvePermissionMode(ws.id, options.permissionMode),
+        ...(effectiveDomainPolicy
+          ? { dangerGuard: effectiveDomainPolicy.safety.dangerGuard }
+          : {}),
+        ...(mcp?.mcpServers ? { mcpServers: mcp.mcpServers } : {}),
+        ...(mcp?.extraEnvOverrides ? { extraEnvOverrides: mcp.extraEnvOverrides } : {}),
+        ...(options.processControl ? { processControl: options.processControl } : {}),
+        ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+        ...(options.onAskPermission ? { onAskPermission: options.onAskPermission } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+
+      // Ensure zero danger grants remain after the milestone bootstrap turn
+      this.turnDangerGrants.clearWorkSessionGrants(ws.id);
+
+      const newAcpSessionId = res.newAcpSessionId ?? res.session.acpSessionId;
+      const gotDistinctNewSession =
+        res.stopReason !== 'error' &&
+        Boolean(newAcpSessionId) &&
+        (!priorAcpSessionId || newAcpSessionId !== priorAcpSessionId);
+
+      if (!gotDistinctNewSession) {
+        // Restore prior ACP session id atomically and report unverified switch
+        if (priorAcpSessionId !== undefined && this.store.getSession(ws.transcriptSessionId)) {
+          this.store.updateSession(ws.transcriptSessionId, { acpSessionId: priorAcpSessionId });
+        }
+        persistMilestoneCheckpoint();
+        return {
+          switched: false,
+          status: 'checkpoint_only_unverified_switch',
+          autoSwitchVerified: false,
+          milestoneId,
+          verification,
+          preservedSessionId: ws.transcriptSessionId,
+          ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+          runId: res.runId,
+          reply: res.reply,
+          reason:
+            res.stopReason === 'error'
+              ? 'New ACP milestone turn returned stopReason=error; original ACP session preserved.'
+              : 'Adapter did not allocate a distinct new ACP session; preserved original session and reported unverified switch.',
+        };
+      }
+
+      if (res.userMessageId) {
+        this.chat.setMilestoneHistoryBoundary(ws.transcriptSessionId, res.userMessageId);
+      }
+      persistMilestoneCheckpoint();
+
+      const byMilestone =
+        this.milestoneSwitchStateBySession.get(ws.id) ?? new Map<string, MilestoneSwitchRecord>();
+      byMilestone.set(milestoneKey, {
+        milestoneId,
+        switchedAt: new Date().toISOString(),
+        previousSessionId: ws.transcriptSessionId,
+        ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+        ...(newAcpSessionId ? { newAcpSessionId } : {}),
+        verified: true,
+      });
+      this.milestoneSwitchStateBySession.set(ws.id, byMilestone);
+
+      return {
+        switched: true,
+        status: 'switched',
+        autoSwitchVerified: true,
+        milestoneId,
+        verification,
+        preservedSessionId: ws.transcriptSessionId,
+        ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+        ...(newAcpSessionId ? { newAcpSessionId } : {}),
+        runId: res.runId,
+        reply: res.reply,
+        reason: `Switched main orchestrator ACP session for milestone '${milestoneId}' (${priorAcpSessionId ?? 'none'} -> ${newAcpSessionId}); original history preserved.`,
+      };
+    } catch (err) {
+      this.turnDangerGrants.clearWorkSessionGrants(ws.id);
+      if (priorAcpSessionId !== undefined && this.store.getSession(ws.transcriptSessionId)) {
+        this.store.updateSession(ws.transcriptSessionId, { acpSessionId: priorAcpSessionId });
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return {
+        switched: false,
+        status: 'recoverable_preserved',
+        autoSwitchVerified: false,
+        milestoneId,
+        verification,
+        preservedSessionId: ws.transcriptSessionId,
+        ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+        reason: `ACP milestone switch failed (${errMsg}); preserved original ACP session in recoverable state without replaying tools.`,
+        error: errMsg,
+      };
+    }
   }
 
   async waitForSessions(

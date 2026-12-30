@@ -37,6 +37,14 @@ export interface WorkflowStep {
   readonly evidence?: string;
   readonly startedAt?: string;
   readonly finishedAt?: string;
+  /** Phase 5 Q2: deterministic task-scope + code-version fingerprint recorded when verification passed. */
+  readonly verifiedScopeFingerprint?: string;
+  /** Phase 5 Q2: Git HEAD SHA captured when verification passed (omitted in non-Git workspaces). */
+  readonly verifiedGitHeadSha?: string;
+  /** Phase 5 Q2: task keys covered by this verification pass. */
+  readonly verifiedTaskKeys?: readonly string[];
+  /** Phase 5 Q2: ISO timestamp of this verification pass. */
+  readonly verifiedAt?: string;
 }
 
 export const WORK_SESSION_PRESETS = ['ship', 'shape', 'fix', 'epic', 'research', 'quick'] as const;
@@ -222,6 +230,23 @@ export function normalizeStoredWorkflowSteps(raw: unknown): WorkflowStep[] | und
         : {}),
       ...(typeof rec['finishedAt'] === 'string' && rec['finishedAt'].trim()
         ? { finishedAt: rec['finishedAt'].trim() }
+        : {}),
+      ...(typeof rec['verifiedScopeFingerprint'] === 'string' &&
+      rec['verifiedScopeFingerprint'].trim()
+        ? { verifiedScopeFingerprint: rec['verifiedScopeFingerprint'].trim() }
+        : {}),
+      ...(typeof rec['verifiedGitHeadSha'] === 'string' && rec['verifiedGitHeadSha'].trim()
+        ? { verifiedGitHeadSha: rec['verifiedGitHeadSha'].trim() }
+        : {}),
+      ...(Array.isArray(rec['verifiedTaskKeys'])
+        ? {
+            verifiedTaskKeys: rec['verifiedTaskKeys'].filter(
+              (k): k is string => typeof k === 'string' && k.trim().length > 0,
+            ),
+          }
+        : {}),
+      ...(typeof rec['verifiedAt'] === 'string' && rec['verifiedAt'].trim()
+        ? { verifiedAt: rec['verifiedAt'].trim() }
         : {}),
     });
   }

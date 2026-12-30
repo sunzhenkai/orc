@@ -61,6 +61,10 @@ import {
   upgradeAcpAgentEntry,
   upgradeDiscoveredLocalAgent,
 } from '../acp/acp-compat.js';
+import {
+  verifyGitPushPreExecution,
+  verifyManagedGitPushCommandPreExecution,
+} from '../git/git-delivery-inspector.js';
 import { probeAcpAgentCommands, type ProbeAcpCommandsResult } from '../acp/acp-review.js';
 import type { SecretStore } from '../secrets/secret-store.js';
 import type { RuntimeErrorLogger } from '../../app/issue-log-service.js';
@@ -80,6 +84,8 @@ export interface ExecuteAgentRequest {
   readonly concurrencyLane?: 'default' | 'worker';
   readonly sessionId: string;
   readonly acpSessionId?: string;
+  /** Phase 5 C2: probe a fresh milestone-generation ACP pool slot while keeping prior slot live for atomic rollback. */
+  readonly startFreshAcpSession?: boolean;
   readonly agentMode?: 'main' | 'work_session' | 'task_worker';
   readonly cwd: string;
   readonly input: string;
@@ -254,7 +260,19 @@ export const DEFAULT_ACP_IDLE_TTL_MS = 5 * 60 * 1000;
 export const DEFAULT_ACP_WORKER_IDLE_TTL_MS = 60 * 1000;
 
 export function buildPermissionHandler(options: PermissionPolicyOptions): PermissionHandler {
-  return createPermissionPolicyHandler(options);
+  return createPermissionPolicyHandler({
+    ...options,
+    preExecuteGitPushCheck:
+      options.preExecuteGitPushCheck ??
+      ((scope, commandText, cwd) =>
+        verifyGitPushPreExecution(scope, {
+          commandText,
+          ...(cwd ? { cwd } : {}),
+        })),
+    preExecuteUnscopedGitPushCheck:
+      options.preExecuteUnscopedGitPushCheck ??
+      ((commandText, cwd) => verifyManagedGitPushCommandPreExecution(commandText, cwd)),
+  });
 }
 
 export class ApprovalWaitTimeoutError extends Error {
@@ -452,6 +470,7 @@ export class HarnixBridge implements AgentExecutionPort {
   private readonly acpSemaphores = new Map<string, { limit: number; sem: ConcurrencySemaphore }>();
   private readonly activeAcpSessionIds = new Set<string>();
   private readonly acpSessionMeta = new Map<string, AcpSessionLifecycleMeta>();
+  private readonly acpSessionGenerationByLogicalId = new Map<string, number>();
   private readonly acpCommandsCache = new Map<string, CachedAcpCommandsEntry>();
   private readonly defaultIdleTtlMs: number;
   private readonly workerIdleTtlMs: number;
@@ -568,10 +587,20 @@ export class HarnixBridge implements AgentExecutionPort {
     this.acpSessionMeta.set(sessionId, meta);
   }
 
+  private resolveAcpPoolSessionId(logicalSessionId: string, generation: number): string {
+    return generation > 0 ? `${logicalSessionId}#m${generation}` : logicalSessionId;
+  }
+
+  getActiveAcpPoolSessionId(logicalSessionId: string): string {
+    const gen = this.acpSessionGenerationByLogicalId.get(logicalSessionId) ?? 0;
+    return this.resolveAcpPoolSessionId(logicalSessionId, gen);
+  }
+
   private async ensureGlobalAcpCapacity(
     acpAgentId: string,
     incomingSessionId: string,
     maxConcurrentSessions: number,
+    protectedSessionId?: string,
   ): Promise<void> {
     await this.pruneEmptyAcpPoolEntries();
     const globalLimit = this.getGlobalAcpLimit(maxConcurrentSessions);
@@ -588,6 +617,10 @@ export class HarnixBridge implements AgentExecutionPort {
     const evictable = liveEntries
       .filter((item) => !this.activeAcpSessionIds.has(item.sessionId))
       .sort((a, b) => {
+        // Keep protectedSessionId (e.g. previous milestone generation during switch probe) last in eviction order
+        const aProt = a.sessionId === protectedSessionId ? 1 : 0;
+        const bProt = b.sessionId === protectedSessionId ? 1 : 0;
+        if (aProt !== bProt) return aProt - bProt;
         const ma = this.acpSessionMeta.get(a.sessionId);
         const mb = this.acpSessionMeta.get(b.sessionId);
         const ta = ma?.lastUsedAt ?? 0;
@@ -902,17 +935,24 @@ export class HarnixBridge implements AgentExecutionPort {
     return { poolEntry, entry };
   }
 
-  private async ensureAcpSessionSlot(poolEntry: PooledAcpEntry, sessionId: string): Promise<void> {
+  private async ensureAcpSessionSlot(
+    poolEntry: PooledAcpEntry,
+    sessionId: string,
+    protectedSessionId?: string,
+  ): Promise<void> {
     if (poolEntry.harness.hasSessionCapacity(sessionId)) return;
-    // Evict an idle (non-active) session connection on this harness before rejecting
-    for (const existingSessionId of poolEntry.harness.listSessionIds()) {
-      if (existingSessionId !== sessionId && !this.activeAcpSessionIds.has(existingSessionId)) {
-        this.clearSessionIdleTimer(existingSessionId);
-        this.acpSessionMeta.delete(existingSessionId);
-        await poolEntry.harness.closeSession(existingSessionId).catch(() => {});
-        this.evictedByCapacity += 1;
-        if (poolEntry.harness.hasSessionCapacity(sessionId)) return;
-      }
+    // Evict an idle (non-active) session connection on this harness before rejecting;
+    // prefer evicting non-protected sessions first so rollback candidates stay intact during milestone probes.
+    const candidates = poolEntry.harness
+      .listSessionIds()
+      .filter((sid) => sid !== sessionId && !this.activeAcpSessionIds.has(sid))
+      .sort((a, b) => (a === protectedSessionId ? 1 : 0) - (b === protectedSessionId ? 1 : 0));
+    for (const existingSessionId of candidates) {
+      this.clearSessionIdleTimer(existingSessionId);
+      this.acpSessionMeta.delete(existingSessionId);
+      await poolEntry.harness.closeSession(existingSessionId).catch(() => {});
+      this.evictedByCapacity += 1;
+      if (poolEntry.harness.hasSessionCapacity(sessionId)) return;
     }
   }
 
@@ -1066,11 +1106,19 @@ export class HarnixBridge implements AgentExecutionPort {
     );
     const lane = request.concurrencyLane === 'worker' ? 'worker' : 'default';
     return sem.run(async (permit) => {
-      this.clearSessionIdleTimer(request.sessionId);
+      const currentGen = this.acpSessionGenerationByLogicalId.get(request.sessionId) ?? 0;
+      const previousPoolSessionId = this.resolveAcpPoolSessionId(request.sessionId, currentGen);
+      const isFreshMilestoneProbe = request.startFreshAcpSession === true;
+      const candidateGen = isFreshMilestoneProbe ? currentGen + 1 : currentGen;
+      const poolSessionId = this.resolveAcpPoolSessionId(request.sessionId, candidateGen);
+      const protectedSessionId = isFreshMilestoneProbe ? previousPoolSessionId : undefined;
+
+      this.clearSessionIdleTimer(poolSessionId);
       await this.ensureGlobalAcpCapacity(
         acpAgentId,
-        request.sessionId,
+        poolSessionId,
         normalized.acp.maxConcurrentSessions,
+        protectedSessionId,
       );
       const { poolEntry, entry } = this.getOrCreateAcpHarness(
         normalized,
@@ -1082,9 +1130,12 @@ export class HarnixBridge implements AgentExecutionPort {
         request.concurrencyLane,
       );
       const { harness } = poolEntry;
+      const previousRemoteAcpSessionId = isFreshMilestoneProbe
+        ? harness.getRemoteSessionId(previousPoolSessionId)
+        : undefined;
 
-      await this.ensureAcpSessionSlot(poolEntry, request.sessionId);
-      if (!harness.hasSessionCapacity(request.sessionId)) {
+      await this.ensureAcpSessionSlot(poolEntry, poolSessionId, protectedSessionId);
+      if (!harness.hasSessionCapacity(poolSessionId)) {
         throw new Error(
           `ACP agent '${acpAgentId}' reached max concurrent sessions (${normalized.acp.maxConcurrentSessions}).`,
         );
@@ -1158,9 +1209,9 @@ export class HarnixBridge implements AgentExecutionPort {
       };
 
       poolEntry.inFlightCount += 1;
-      this.activeAcpSessionIds.add(request.sessionId);
-      this.acpSessionMeta.set(request.sessionId, {
-        sessionId: request.sessionId,
+      this.activeAcpSessionIds.add(poolSessionId);
+      this.acpSessionMeta.set(poolSessionId, {
+        sessionId: poolSessionId,
         acpAgentId,
         poolKey: poolEntry.poolKey,
         lane,
@@ -1168,11 +1219,12 @@ export class HarnixBridge implements AgentExecutionPort {
       });
       const acpTurnPayload = resolveHarnessTurnPromptPayload(request);
       let result: HarnessRunResult;
+      let runSucceeded = false;
       try {
         try {
           result = await harness.run(
             {
-              sessionId: request.sessionId,
+              sessionId: poolSessionId,
               cwd: request.cwd,
               input: acpTurnPayload.input,
               ...(acpTurnPayload.systemPrompt
@@ -1187,6 +1239,7 @@ export class HarnixBridge implements AgentExecutionPort {
               onPermission,
             },
           );
+          runSucceeded = true;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (request.binding.model && shouldRetryWithoutAcpModel(msg)) {
@@ -1199,7 +1252,7 @@ export class HarnixBridge implements AgentExecutionPort {
             try {
               result = await harness.run(
                 {
-                  sessionId: request.sessionId,
+                  sessionId: poolSessionId,
                   cwd: request.cwd,
                   input: acpTurnPayload.input,
                   ...(acpTurnPayload.systemPrompt
@@ -1214,6 +1267,7 @@ export class HarnixBridge implements AgentExecutionPort {
                   onPermission,
                 },
               );
+              runSucceeded = true;
             } catch (retryErr) {
               if (request.signal?.aborted) throw retryErr;
               const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
@@ -1242,22 +1296,45 @@ export class HarnixBridge implements AgentExecutionPort {
         }
       } finally {
         poolEntry.inFlightCount = Math.max(0, poolEntry.inFlightCount - 1);
-        this.activeAcpSessionIds.delete(request.sessionId);
-        if (harness.listSessionIds().includes(request.sessionId)) {
-          this.scheduleSessionIdleEviction(request.sessionId, acpAgentId, poolEntry.poolKey, lane);
+        this.activeAcpSessionIds.delete(poolSessionId);
+        if (isFreshMilestoneProbe && !runSucceeded) {
+          // Roll back failed fresh-generation probe while leaving previousPoolSessionId intact
+          this.clearSessionIdleTimer(poolSessionId);
+          this.acpSessionMeta.delete(poolSessionId);
+          await harness.closeSession(poolSessionId).catch(() => {});
+          void this.pruneEmptyAcpPoolEntries().catch(() => {});
+        } else if (harness.listSessionIds().includes(poolSessionId)) {
+          this.scheduleSessionIdleEviction(poolSessionId, acpAgentId, poolEntry.poolKey, lane);
         } else {
-          this.clearSessionIdleTimer(request.sessionId);
-          this.acpSessionMeta.delete(request.sessionId);
+          this.clearSessionIdleTimer(poolSessionId);
+          this.acpSessionMeta.delete(poolSessionId);
           void this.pruneEmptyAcpPoolEntries().catch(() => {});
         }
       }
 
-      const remoteAcpSessionId = harness.getRemoteSessionId(request.sessionId);
-      const sessionModels = harness.getSessionModels(request.sessionId) ?? harness.getCachedModels();
+      const remoteAcpSessionId = harness.getRemoteSessionId(poolSessionId);
+      const sessionModels = harness.getSessionModels(poolSessionId) ?? harness.getCachedModels();
       const acpModels =
         sessionModels && (sessionModels.availableModels.length > 0 || sessionModels.currentModelId)
           ? sessionModels
           : undefined;
+
+      if (isFreshMilestoneProbe) {
+        const distinctFreshRemote =
+          result.stopReason !== 'error' &&
+          Boolean(remoteAcpSessionId) &&
+          (!previousRemoteAcpSessionId || remoteAcpSessionId !== previousRemoteAcpSessionId);
+        if (distinctFreshRemote) {
+          this.acpSessionGenerationByLogicalId.set(request.sessionId, candidateGen);
+          if (previousPoolSessionId !== poolSessionId) {
+            void this.closeRawAcpPoolSession(previousPoolSessionId).catch(() => {});
+          }
+        } else {
+          // Did not obtain a verified distinct remote ACP session -> tear down probe slot and keep previous generation intact
+          await this.closeRawAcpPoolSession(poolSessionId).catch(() => {});
+        }
+      }
+
       return {
         result,
         ...(remoteAcpSessionId ? { remoteAcpSessionId } : {}),
@@ -1267,16 +1344,16 @@ export class HarnixBridge implements AgentExecutionPort {
     }, request.signal);
   }
 
-  async closeSession(sessionId: string): Promise<void> {
-    this.clearSessionIdleTimer(sessionId);
-    const hadMeta = this.acpSessionMeta.delete(sessionId);
+  private async closeRawAcpPoolSession(rawPoolSessionId: string): Promise<void> {
+    this.clearSessionIdleTimer(rawPoolSessionId);
+    const hadMeta = this.acpSessionMeta.delete(rawPoolSessionId);
     let closedAny = false;
     await Promise.all(
       [...this.acpPool.values()].map(async ({ harness }) => {
-        if (harness.listSessionIds().includes(sessionId)) {
+        if (harness.listSessionIds().includes(rawPoolSessionId)) {
           closedAny = true;
         }
-        await harness.closeSession(sessionId);
+        await harness.closeSession(rawPoolSessionId);
       }),
     );
     if (closedAny || hadMeta) {
@@ -1285,11 +1362,34 @@ export class HarnixBridge implements AgentExecutionPort {
     await this.pruneEmptyAcpPoolEntries();
   }
 
+  async closeSession(sessionId: string): Promise<void> {
+    const targetIds = new Set<string>([sessionId]);
+    const currentGen = this.acpSessionGenerationByLogicalId.get(sessionId);
+    if (currentGen !== undefined) {
+      targetIds.add(this.resolveAcpPoolSessionId(sessionId, currentGen));
+      this.acpSessionGenerationByLogicalId.delete(sessionId);
+    }
+    for (const key of this.acpSessionMeta.keys()) {
+      if (key === sessionId || key.startsWith(`${sessionId}#m`)) {
+        targetIds.add(key);
+      }
+    }
+    for (const { harness } of this.acpPool.values()) {
+      for (const sid of harness.listSessionIds()) {
+        if (sid === sessionId || sid.startsWith(`${sessionId}#m`)) {
+          targetIds.add(sid);
+        }
+      }
+    }
+    await Promise.all([...targetIds].map((id) => this.closeRawAcpPoolSession(id)));
+  }
+
   async closeAll(): Promise<void> {
     for (const sid of [...this.acpSessionMeta.keys()]) {
       this.clearSessionIdleTimer(sid);
     }
     this.acpSessionMeta.clear();
+    this.acpSessionGenerationByLogicalId.clear();
     this.activeAcpSessionIds.clear();
     const entries = [...this.acpPool.values()];
     this.acpPool.clear();

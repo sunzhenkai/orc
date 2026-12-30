@@ -41,6 +41,7 @@ import {
   type WorkSessionPolicyPatch,
   type WorkSessionPreset,
 } from '../domain/types.js';
+import { VerificationGateError } from '../app/work-session-service.js';
 import type { OrcApp } from '../app/orc-app.js';
 import { ReviewDisambiguationError, ReviewEmptyScopeError } from '../app/review-service.js';
 import { buildSageContextBrief, buildSageContextParts } from '../app/sage-context.js';
@@ -628,6 +629,13 @@ function buildWorkSessionPromptLegacy(app: OrcApp, ctx: AgentPluginContext): str
 
   const effectiveGate = ws ? resolveEffectivePhaseGate(ws, { hasApprovedPlan }) : 'none';
   const effectiveComplexity = ws ? resolveEffectiveComplexity(ws.policy) : 'simple';
+  const waitYieldEnabled = app.sessionTasks.getEfficiencyFlags().waitYield;
+  const slimWaitClause = waitYieldEnabled
+    ? '`task_wait({ runId, maxWaitMs: 120000 })` (end turn immediately once `{ "yieldAccepted": true }` is returned; never poll in a loop)'
+    : '`task_wait({ runId, maxWaitMs: 120000 })`';
+  const fullWaitClause = waitYieldEnabled
+    ? 'short batches complete in one wait; long single-batch runs may pass `yieldToRunner: true` or auto-yield on first no-change timeout — end the turn immediately ONLY when `{ "yieldAccepted": true }` is returned so the runner resumes automatically on settlement instead of polling in a loop'
+    : 're-calling `task_wait` if still running, instead of blocking on synchronous `task_run` which risks 180s MCP timeouts';
 
   const lines: string[] = slimPrompt
     ? [
@@ -635,7 +643,7 @@ function buildWorkSessionPromptLegacy(app: OrcApp, ctx: AgentPluginContext): str
           ? `## WorkSession ${ws.code} — ${ws.title} (${ws.policy.style} · ${effectiveComplexity} · ${ws.status})`
           : '## WorkSession Execution Mode',
         'You are the **Layer 2 WorkSession Orchestrator / Sage** overseeing Layer 3 **Role Task Workers**.',
-        '- **Orchestration-Only Discipline**: Layer 2 mechanically blocks direct file writes (`edit`/`write`/`delete`); shell obeys `dangerGuard` & `permissionMode`. Delegate edits, build/test, mutations, and deep research via `task_set_tree` + async `task_dispatch` + `task_wait({ runId, maxWaitMs: 120000 })` using `roleId`: `explorer`/`oracle`/`reviewer` are strictly read-only roles (whitelist shell only, no `python3`/`sqlite3`/scripts) vs read-write (`fixer` coding/debug/delivery, `designer` UI/UX, `helper` mechanical CLI/Git/API/test/scan/MR & scripts).',
+        `- **Orchestration-Only Discipline**: Layer 2 mechanically blocks direct file writes (\`edit\`/\`write\`/\`delete\`); shell obeys \`dangerGuard\` & \`permissionMode\`. Delegate edits, build/test, mutations, and deep research via \`task_set_tree\` + async \`task_dispatch\` + ${slimWaitClause} using \`roleId\`: \`explorer\`/\`oracle\`/\`reviewer\` are strictly read-only roles (whitelist shell only, no \`python3\`/\`sqlite3\`/scripts) vs read-write (\`fixer\` coding/debug/delivery, \`designer\` UI/UX, \`helper\` mechanical CLI/Git/API/test/scan/MR & scripts).`,
         ...(effectiveComplexity === 'simple'
           ? [
               '- **Direct Delivery for Simple Q&A**: Complete pure questions/lightweight read-only lookups directly in Layer 2 and deliver via `session_complete`—do NOT create Tasks or dispatch workers.',
@@ -667,7 +675,7 @@ function buildWorkSessionPromptLegacy(app: OrcApp, ctx: AgentPluginContext): str
             ]
           : []),
         '- **Strict Role Model & 2-Retry Auto-Pause Discipline**: Execute every role strictly with its user-configured model. NEVER probe or override tasks with unconfigured providers/models, NEVER mutate global orc role/provider/model settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model. Each failed task has at most **2 retries** (3 total attempts); if still failing, `orc` automatically pauses the WorkSession — stop immediately, report the exact failure reason (task, role, configured model, error) to the user, and wait for `$resume` after they resolve it.',
-        '- **Wave-by-Wave Async Dispatch & Dynamic Adaptation**: Prefer async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (re-calling `task_wait` if still running, instead of blocking on synchronous `task_run` which risks 180s MCP timeouts). After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (`task_insert`, `task_split`, `task_upsert`, `task_skip`, `task_replan`, `task_retry`, `task_adopt_proposal`, `task_message`) before dispatching the next wave.',
+        `- **Wave-by-Wave Async Dispatch & Dynamic Adaptation**: Prefer async \`task_dispatch({ mode: "next_wave" })\` + \`task_wait({ maxWaitMs: 120000 })\` (${fullWaitClause}). After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (\`task_insert\`, \`task_split\`, \`task_upsert\`, \`task_skip\`, \`task_replan\`, \`task_retry\`, \`task_adopt_proposal\`, \`task_message\`) before dispatching the next wave.`,
         '- **Light Reconnaissance Budget (No Double-Reading)**: In Layer 2, restrict direct reads to directory listings, grep/symbol anchors, or minimal targeted slices needed to split tasks — NEVER read full large source files in Layer 2 only to hand those same files to Layer 3 Workers to re-read. Prefer dispatching `@explorer` to produce compact `file:line` anchors, and set `reuseWorkerFromTaskKey` for follow-up tasks in the same worktree to reuse warm worker context.',
         '- For **medium / complex** sessions, also advance preset workflow steps (`session_advance_step`). For delivery wrap-up actions after user confirmation, route by complexity rather than executing mutating commands directly: prioritize `@helper` for mechanical delivery chores (commit, incremental secret scan, push, MR/PR creation/update, external tracker status/comment updates) and reserve `@fixer` for non-trivial conflict resolution, build/test fixes, or complex delivery scripting.',
         '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
@@ -870,6 +878,13 @@ function buildWorkSessionPromptParts(
 
   const effectiveGate = ws ? resolveEffectivePhaseGate(ws, { hasApprovedPlan }) : 'none';
   const effectiveComplexity = ws ? resolveEffectiveComplexity(ws.policy) : 'simple';
+  const waitYieldEnabled = app.sessionTasks.getEfficiencyFlags().waitYield;
+  const slimWaitClause = waitYieldEnabled
+    ? '`task_wait({ runId, maxWaitMs: 120000 })` (end turn immediately once `{ "yieldAccepted": true }` is returned; never poll in a loop)'
+    : '`task_wait({ runId, maxWaitMs: 120000 })`';
+  const fullWaitClause = waitYieldEnabled
+    ? 'short batches complete in one wait; long single-batch runs may pass `yieldToRunner: true` or auto-yield on first no-change timeout — end the turn immediately ONLY when `{ "yieldAccepted": true }` is returned so the runner resumes automatically on settlement instead of polling in a loop'
+    : 're-calling `task_wait` if still running, instead of blocking on synchronous `task_run` which risks 180s MCP timeouts';
 
   const staticLines: string[] = slimPrompt
     ? [
@@ -877,7 +892,7 @@ function buildWorkSessionPromptParts(
           ? `## WorkSession (${ws.policy.style} · ${effectiveComplexity})`
           : '## WorkSession Execution Mode',
         'You are the **Layer 2 WorkSession Orchestrator / Sage** overseeing Layer 3 **Role Task Workers**.',
-        '- **Orchestration-Only Discipline**: Layer 2 mechanically blocks direct file writes (`edit`/`write`/`delete`); shell obeys `dangerGuard` & `permissionMode`. Delegate edits, build/test, mutations, and deep research via `task_set_tree` + async `task_dispatch` + `task_wait({ runId, maxWaitMs: 120000 })` using `roleId`: `explorer`/`oracle`/`reviewer` are strictly read-only roles (whitelist shell only, no `python3`/`sqlite3`/scripts) vs read-write (`fixer` coding/debug/delivery, `designer` UI/UX, `helper` mechanical CLI/Git/API/test/scan/MR & scripts).',
+        `- **Orchestration-Only Discipline**: Layer 2 mechanically blocks direct file writes (\`edit\`/\`write\`/\`delete\`); shell obeys \`dangerGuard\` & \`permissionMode\`. Delegate edits, build/test, mutations, and deep research via \`task_set_tree\` + async \`task_dispatch\` + ${slimWaitClause} using \`roleId\`: \`explorer\`/\`oracle\`/\`reviewer\` are strictly read-only roles (whitelist shell only, no \`python3\`/\`sqlite3\`/scripts) vs read-write (\`fixer\` coding/debug/delivery, \`designer\` UI/UX, \`helper\` mechanical CLI/Git/API/test/scan/MR & scripts).`,
         ...(effectiveComplexity === 'simple'
           ? [
               '- **Direct Delivery for Simple Q&A**: Complete pure questions/lightweight read-only lookups directly in Layer 2 and deliver via `session_complete`—do NOT create Tasks or dispatch workers.',
@@ -906,7 +921,7 @@ function buildWorkSessionPromptParts(
             ]
           : []),
         '- **Strict Role Model & 2-Retry Auto-Pause Discipline**: Execute every role strictly with its user-configured model. NEVER probe or override tasks with unconfigured providers/models, NEVER mutate global orc role/provider/model settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model. Each failed task has at most **2 retries** (3 total attempts); if still failing, `orc` automatically pauses the WorkSession — stop immediately, report the exact failure reason (task, role, configured model, error) to the user, and wait for `$resume` after they resolve it.',
-        '- **Wave-by-Wave Async Dispatch & Dynamic Adaptation**: Prefer async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })` (re-calling `task_wait` if still running, instead of blocking on synchronous `task_run` which risks 180s MCP timeouts). After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (`task_insert`, `task_split`, `task_upsert`, `task_skip`, `task_replan`, `task_retry`, `task_adopt_proposal`, `task_message`) before dispatching the next wave.',
+        `- **Wave-by-Wave Async Dispatch & Dynamic Adaptation**: Prefer async \`task_dispatch({ mode: "next_wave" })\` + \`task_wait({ maxWaitMs: 120000 })\` (${fullWaitClause}). After every wave returns its summaries, output excerpts, artifacts, errors, and worker proposals, evaluate the result and dynamically adapt the remaining task list (\`task_insert\`, \`task_split\`, \`task_upsert\`, \`task_skip\`, \`task_replan\`, \`task_retry\`, \`task_adopt_proposal\`, \`task_message\`) before dispatching the next wave.`,
         '- **Light Reconnaissance Budget (No Double-Reading)**: In Layer 2, restrict direct reads to directory listings, grep/symbol anchors, or minimal targeted slices needed to split tasks — NEVER read full large source files in Layer 2 only to hand those same files to Layer 3 Workers to re-read. Prefer dispatching `@explorer` to produce compact `file:line` anchors, and set `reuseWorkerFromTaskKey` for follow-up tasks in the same worktree to reuse warm worker context.',
         '- For **medium / complex** sessions, also advance preset workflow steps (`session_advance_step`). For delivery wrap-up actions after user confirmation, route by complexity rather than executing mutating commands directly: prioritize `@helper` for mechanical delivery chores (commit, incremental secret scan, push, MR/PR creation/update, external tracker status/comment updates) and reserve `@fixer` for non-trivial conflict resolution, build/test fixes, or complex delivery scripting.',
         '- Save durable breakpoints via `session_save_checkpoint`, record structured delivery/learnings via `session_record_wrapup`, and complete via `session_complete` (or `session_transition` → `waiting` when user confirmation is required).',
@@ -1627,6 +1642,35 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 isError: false,
               };
             } catch (err) {
+              if (err instanceof VerificationGateError) {
+                const latestWs = app.workSessions.getWorkSessionOptional(
+                  ctx.workSessionId ?? String(args['sessionRef'] ?? ''),
+                );
+                const currentStep = latestWs?.workflowSteps?.find((s) =>
+                  typeof args['stepId'] === 'string' && args['stepId'].trim()
+                    ? s.id.toLowerCase() === args['stepId'].trim().toLowerCase()
+                    : s.status === 'in_progress' || s.status === 'waiting',
+                );
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: false,
+                      gated: true,
+                      reason: 'verification_gate_blocked',
+                      blockingKeys: err.blockingKeys,
+                      blockers: err.evaluation.blockers,
+                      nextAction: err.nextAction,
+                      currentStep: currentStep
+                        ? { id: currentStep.id, title: currentStep.title, status: currentStep.status }
+                        : null,
+                      message: err.message,
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }
           },
@@ -1805,11 +1849,17 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 const effectiveComplexity = resolveEffectiveComplexity(ws.policy);
                 if (effectiveComplexity === 'medium' || effectiveComplexity === 'complex') {
                   const incompleteSteps = listIncompleteRequiredWorkflowSteps(ws.workflowSteps);
-                  const onlyFinalVerifyRemaining =
+                  const sessionTasks = app.store
+                    .listSessionTasks('work_session', ws.id)
+                    .filter((t) => t.taskKind !== 'proposal');
+                  // Phase 5 Q2 (P1-3): NEVER allow a bare non-empty `verificationSummary` string to
+                  // bypass an incomplete required `verify` step when the session has Layer 3 tasks.
+                  const onlyZeroTaskFinalVerifyRemaining =
+                    sessionTasks.length === 0 &&
                     incompleteSteps.length === 1 &&
                     incompleteSteps[0]!.gate === 'verify_evidence' &&
                     Boolean(verificationSummary?.trim());
-                  if (incompleteSteps.length > 0 && !onlyFinalVerifyRemaining) {
+                  if (incompleteSteps.length > 0 && !onlyZeroTaskFinalVerifyRemaining) {
                     const held =
                       ws.status === 'active'
                         ? app.workSessions.transitionWorkSession(ws.id, 'waiting', {
@@ -1843,80 +1893,80 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                       isError: false,
                     };
                   }
-
-                  const unfinishedTasks = app.store
-                    .listSessionTasks('work_session', ws.id)
-                    .filter(
-                      (t) =>
-                        (Boolean(t.key) || t.taskKind === 'proposal') &&
-                        t.status !== 'done' &&
-                        t.status !== 'skipped' &&
-                        t.status !== 'cancelled',
-                    );
-                  if (unfinishedTasks.length > 0) {
-                    const held =
-                      ws.status === 'active'
-                        ? app.workSessions.transitionWorkSession(ws.id, 'waiting', {
-                            ...(verificationSummary ? { verificationSummary } : {}),
-                            reason: `Task gate: unfinished session task(s): ${unfinishedTasks.map((t) => t.key ?? t.id).join(', ')}`,
-                            actor: 'system',
-                          }).session
-                        : ws;
-                    notifyState();
-                    return {
-                      content: JSON.stringify(
-                        {
-                          ok: false,
-                          gated: true,
-                          reason: 'unfinished_session_tasks',
-                          status: held.status,
-                          sessionCode: held.code,
-                          unfinishedTasks: unfinishedTasks.map((t) => ({
-                            id: t.id,
-                            key: t.key ?? null,
-                            title: t.title,
-                            status: t.status,
-                            taskKind: t.taskKind ?? 'task',
-                          })),
-                          guidance:
-                            'Active keyed tasks or pending worker proposals remain unfinished. Execute them via `task_run`, resolve proposals via `task_adopt_proposal`, or skip unnecessary ones via `task_skip` before calling `session_complete` (or pass force=true with user confirmation).',
-                        },
-                        null,
-                        2,
-                      ),
-                      isError: false,
-                    };
-                  }
                 }
               }
 
-              app.workSessions.markRemainingWorkflowStepsDone(ws.id, verificationSummary);
-              const completed = app.workSessions.completeWorkSession(ws.id, {
-                ...(verificationSummary ? { verificationSummary } : {}),
-                ...(reason ? { reason } : {}),
-                actor: ctx.mode === 'main' ? 'user' : 'agent',
-              });
-              app.handoffs.dismissForSession(completed.id, {
-                kind: 'complete',
-                label: '验收完成',
-                ...(completed.verificationSummary ? { detail: completed.verificationSummary } : {}),
-              });
-              notifyState();
-              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
-                return {
-                  content: JSON.stringify({
-                    ok: true,
-                    id: completed.id,
-                    code: completed.code,
-                    status: completed.status,
-                    changed: ['status'],
-                    validation: { valid: true, gated: false },
-                    nextStep: `WorkSession ${completed.code} completed.`,
-                  }),
-                  isError: false,
-                };
+              // Phase 5 Q2: Unified verification gate runs for ALL complexities and NEVER lets
+              // agent force=true silently bypass unfinished/failed/blocked/waiting_approval/stale tasks.
+              const actor = ctx.mode === 'main' ? 'user' : 'agent';
+              const allowIncompleteUserClosure = force && actor === 'user';
+              try {
+                app.workSessions.markRemainingWorkflowStepsDone(ws.id, verificationSummary, {
+                  actor,
+                  allowIncompleteClosure: allowIncompleteUserClosure,
+                });
+                const completed = app.workSessions.completeWorkSession(ws.id, {
+                  ...(verificationSummary ? { verificationSummary } : {}),
+                  ...(reason ? { reason } : {}),
+                  actor,
+                  allowIncompleteClosure: allowIncompleteUserClosure,
+                });
+                const isUnverifiedEarlyClose = Boolean(
+                  completed.verificationSummary?.includes('[unverified_incomplete_closure]'),
+                );
+                app.handoffs.dismissForSession(completed.id, {
+                  kind: isUnverifiedEarlyClose ? 'dismiss' : 'complete',
+                  label: isUnverifiedEarlyClose ? '手动结束（未完成验收）' : '验收完成',
+                  ...(completed.verificationSummary ? { detail: completed.verificationSummary } : {}),
+                });
+                notifyState();
+                if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                  return {
+                    content: JSON.stringify({
+                      ok: true,
+                      id: completed.id,
+                      code: completed.code,
+                      status: completed.status,
+                      changed: ['status'],
+                      validation: { valid: true, gated: false },
+                      nextStep: `WorkSession ${completed.code} completed.`,
+                    }),
+                    isError: false,
+                  };
+                }
+                return { content: JSON.stringify({ ok: true, ...completed }, null, 2), isError: false };
+              } catch (gateErr) {
+                if (gateErr instanceof VerificationGateError) {
+                  const held =
+                    ws.status === 'active'
+                      ? app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+                          ...(verificationSummary ? { verificationSummary } : {}),
+                          reason: gateErr.message.slice(0, 300),
+                          actor: 'system',
+                        }).session
+                      : app.workSessions.getWorkSession(ws.id);
+                  notifyState();
+                  return {
+                    content: JSON.stringify(
+                      {
+                        ok: false,
+                        gated: true,
+                        reason: 'verification_gate_blocked',
+                        status: held.status,
+                        sessionCode: held.code,
+                        blockingKeys: gateErr.blockingKeys,
+                        blockers: gateErr.evaluation.blockers,
+                        nextAction: gateErr.nextAction,
+                        guidance: gateErr.message,
+                      },
+                      null,
+                      2,
+                    ),
+                    isError: false,
+                  };
+                }
+                throw gateErr;
               }
-              return { content: JSON.stringify({ ok: true, ...completed }, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }

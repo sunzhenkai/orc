@@ -49,6 +49,7 @@ export interface CaptureTaskHandoffInput {
   readonly task: SessionTask;
   readonly rawOutput?: string;
   readonly preflightWarnings?: readonly string[];
+  readonly blockingFindings?: readonly string[];
   readonly capturedAt?: string;
 }
 
@@ -330,6 +331,11 @@ export function captureTaskHandoffEvidence(
   for (const w of input.preflightWarnings ?? []) {
     if (w.trim()) {
       unresolvedSet.add(`preflight: ${clipHeadTail(w.trim(), 160)}`);
+    }
+  }
+  for (const finding of input.blockingFindings ?? []) {
+    if (finding.trim()) {
+      unresolvedSet.add(`review finding: ${clipHeadTail(finding.trim(), 180)}`);
     }
   }
 

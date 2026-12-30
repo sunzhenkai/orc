@@ -257,7 +257,7 @@ describe('S-195 — Sidebar task Enter/double-click attaches worker session & ru
           type: 'tool.started',
           toolCallId: 'tc_2',
           toolName: 'run_command',
-          title: 'rm -rf /tmp/x',
+          title: 'cat /tmp/restricted.txt',
         });
         await req.onEvent?.({
           ...makeEventBase(seq++),
@@ -265,7 +265,7 @@ describe('S-195 — Sidebar task Enter/double-click attaches worker session & ru
           request: {
             requestId: 'tc_2',
             toolName: 'run_command',
-            title: 'rm -rf /tmp/x',
+            title: 'cat /tmp/restricted.txt',
           },
         });
         await req.onEvent?.({
@@ -332,6 +332,7 @@ describe('S-195 — Sidebar task Enter/double-click attaches worker session & ru
       key: 'T1',
       title: 'Task Alpha Live',
       objective: 'Task Alpha Live',
+      roleId: 'explorer',
     });
     const t2 = app.sessionTasks.addExecutableTask(ws.code, {
       key: 'T2',

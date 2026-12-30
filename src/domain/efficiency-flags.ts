@@ -273,6 +273,41 @@ export function resolveSmartContextReuseEnabled(options?: {
   return parseEnvBoolean(env['ORC_EXP_SMART_CONTEXT_REUSE']) ?? true;
 }
 
+export interface CrossBatchContextPolicy {
+  readonly smartContextReuseEnabled: boolean;
+  readonly crossBatchThresholdEnabled: boolean;
+  readonly crossBatchThresholdTokens: number;
+}
+
+/**
+ * Phase 5 C1 helper resolving the effective cross-batch context reuse policy without mutating
+ * legacy `EfficiencyFlags` defaults. `ORC_EXP_CONTEXT_AUTO_REUSE_THRESHOLD` stays OFF by default
+ * and acts as the opt-in threshold gate (default 200,000 trusted `contextTokens`); when enabled
+ * alongside smart C1 selection, same-batch direct-dependency/file-overlap tasks with ample
+ * remaining window continue warmly while cross-batch tasks at or above threshold rotate to
+ * `compact_handoff` (with dependencies) or `fresh` (unrelated).
+ */
+export function resolveCrossBatchContextPolicy(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly efficiencyFlags?: EfficiencyFlags;
+  readonly smartContextReuseOverride?: boolean;
+}): CrossBatchContextPolicy {
+  const flags =
+    options?.efficiencyFlags ??
+    resolveEfficiencyFlags(options?.env ? { env: options.env } : undefined);
+  const smartContextReuseEnabled = resolveSmartContextReuseEnabled({
+    ...(options?.env ? { env: options.env } : {}),
+    ...(options?.smartContextReuseOverride !== undefined
+      ? { override: options.smartContextReuseOverride }
+      : {}),
+  });
+  return Object.freeze({
+    smartContextReuseEnabled,
+    crossBatchThresholdEnabled: flags.contextAutoReuseThreshold,
+    crossBatchThresholdTokens: flags.contextAutoReuseThresholdTokens,
+  });
+}
+
 /**
  * Phase 3 C2 rollback/disable switch for session/task/time-window local usage analytics,
  * verifiable model-priced cost estimation, and once-per-session budget threshold warnings.

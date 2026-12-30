@@ -341,6 +341,30 @@ describe('Slice 3: 3-layer plugin modes, full WorkSession lifecycle & cross-rest
       expect(runRes.failedKeys).toEqual([]);
       expect(runRes.sessionStatus).toBe('waiting');
 
+      // Mark the nested non-executable checklist child task under T2 done to satisfy Q2 verification gate
+      const listed = JSON.parse(
+        (
+          await byName.get('task_list')!.execute(
+            { sessionRef: createdSessionCode, view: 'full' },
+            ctx,
+          )
+        ).content,
+      ) as { tasks: Array<{ id: string; title: string; status: string }> };
+      const pendingChecklist = listed.tasks.find(
+        (t) => t.title === 'Phase 2: Resume engine verification' && t.status === 'pending',
+      );
+      expect(pendingChecklist).toBeDefined();
+      const childDoneRes = await byName.get('task_upsert')!.execute(
+        {
+          sessionRef: createdSessionCode,
+          id: pendingChecklist!.id,
+          title: pendingChecklist!.title,
+          status: 'done',
+        },
+        ctx,
+      );
+      expect(childDoneRes.isError).toBe(false);
+
       // Complete the WorkSession cleanly
       const doneRes = await byName.get('session_complete')!.execute(
         {

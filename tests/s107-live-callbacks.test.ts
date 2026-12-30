@@ -200,7 +200,12 @@ describe('S-107 Wave 1B: live task_run and role delegation callback bus', () => 
         type: 'permission.resolved', requestId: 'p', runId: 'r', timestamp: new Date().toISOString(),
         decision: { outcome: 'deny', reason: 'readonly' },
       });
-      return { text: turns === 2 && success ? 'Done' : '' };
+      return {
+        text:
+          turns === 2 && success
+            ? '## Summary\nRead-only inspection completed using allowed tools.'
+            : '',
+      };
     });
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {

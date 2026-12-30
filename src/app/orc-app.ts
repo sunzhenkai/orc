@@ -379,6 +379,36 @@ export class OrcApp {
     );
     this.checkpoints = new CheckpointService(this.store, this.workSessions, this.sessionTasks);
     this.sessionTasks.setCheckpoints(this.checkpoints);
+    this.workSessions.attachVerificationEvidenceProvider({
+      getTaskOutcomeHint: (taskId) => {
+        const decision = this.sessionTasks.getTaskOutcomeDecision(taskId);
+        if (decision) {
+          return {
+            ...(decision.reviewVerdict ? { reviewVerdict: decision.reviewVerdict } : {}),
+            ...(decision.blockingFindings ? { blockingFindings: decision.blockingFindings } : {}),
+            ...(decision.errorCategory ? { errorCategory: decision.errorCategory } : {}),
+          };
+        }
+        // Phase 5 Q2 x C1 (P1-2): after restart when in-memory outcomes are gone, slice
+        // per-task assistant output strictly by task brief/window rather than reading a shared
+        // worker session's last assistant reply.
+        const task = this.store.getSessionTaskById(taskId);
+        if (
+          task &&
+          task.scopeType === 'work_session' &&
+          (task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review')
+        ) {
+          const ws = this.store.getWorkSessionById(task.scopeId);
+          if (ws) {
+            const rawOutput = this.sessionTasks.getTaskAssistantOutputForVerification(ws, task);
+            if (rawOutput) {
+              return { rawOutput };
+            }
+          }
+        }
+        return undefined;
+      },
+    });
     this.handoffs = new SessionHandoffService(
       this.store,
       this.domains,

@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import type { HarnessEvent } from 'harnix';
 import type {
   AgentExecutionPort,
@@ -9,6 +11,15 @@ import {
   computeWorkSessionTotalDurationMs,
   type WorkSessionDurationSummary,
 } from '../domain/session-duration.js';
+import {
+  evaluateSessionVerificationGate,
+  isVerificationWorkflowStep,
+  sliceScopedTaskAssistantOutput,
+  VerificationGateError,
+  type VerificationGateEvaluation,
+  type VerificationGateTaskOutcomeHint,
+  type VerificationGateTargetKind,
+} from '../domain/verification-gate.js';
 import {
   buildInitialWorkflowSteps,
   canTransitionWorkSession,
@@ -108,10 +119,24 @@ export type WorkSessionServiceEvent = {
   readonly source: 'auto' | 'manual';
 };
 
+export { VerificationGateError, type VerificationGateEvaluation };
+
+export interface VerificationEvidenceProvider {
+  readonly getTaskOutcomeHint?: (taskId: string) => VerificationGateTaskOutcomeHint | undefined;
+  readonly resolveGitHeadSha?: (cwd: string) => string | undefined;
+}
+
 export interface TransitionWorkSessionOptions {
   readonly reason?: string;
   readonly actor?: WorkSessionTransitionActor;
   readonly verificationSummary?: string;
+  /** Phase 5 Q2: TOCTOU guard — rejects completion if task/code state changed since pre-check. */
+  readonly expectedSnapshotFingerprint?: string;
+  /**
+   * Phase 5 Q2: explicit user termination of incomplete work (requires `actor: 'user'`).
+   * Preserves honest `[unverified_incomplete_closure]` record rather than claiming verified pass.
+   */
+  readonly allowIncompleteClosure?: boolean;
 }
 
 export interface UpdateWorkSessionPolicyOptions {
@@ -123,6 +148,8 @@ export interface CompleteWorkSessionOptions {
   readonly verificationSummary?: string;
   readonly reason?: string;
   readonly actor?: WorkSessionTransitionActor;
+  readonly expectedSnapshotFingerprint?: string;
+  readonly allowIncompleteClosure?: boolean;
 }
 
 export interface GenerateSessionPlanOptions {
@@ -143,6 +170,7 @@ export class WorkSessionService {
   private readonly listeners = new Set<(event: WorkSessionServiceEvent) => void>();
   private readonly titleControllers = new Map<string, AbortController>();
   private readonly titlePromises = new Map<string, Promise<void>>();
+  private verificationEvidenceProvider: VerificationEvidenceProvider | undefined;
   private closed = false;
 
   constructor(
@@ -152,6 +180,130 @@ export class WorkSessionService {
     _bridge?: AgentExecutionPort,
     private readonly decisions?: DecisionService,
   ) {}
+
+  attachVerificationEvidenceProvider(provider: VerificationEvidenceProvider): void {
+    this.verificationEvidenceProvider = provider;
+  }
+
+  private resolveWorkspaceGitHeadSha(ws: WorkSession): string | undefined {
+    const effectiveCwd =
+      ws.worktree?.status === 'active' ? ws.worktree.worktreePath : ws.cwd;
+    if (!effectiveCwd?.trim()) return undefined;
+    if (this.verificationEvidenceProvider?.resolveGitHeadSha) {
+      return this.verificationEvidenceProvider.resolveGitHeadSha(effectiveCwd);
+    }
+    try {
+      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: effectiveCwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1500,
+      }).trim();
+      if (!/^[0-9a-f]{7,64}$/iu.test(headSha)) return undefined;
+      // Phase 5 Q2 (P2-3): include working-tree dirty status + diff digest when uncommitted changes exist
+      // so edits made after verification at the SAME HEAD commit trigger `stale_verification_evidence`.
+      try {
+        const statusOut = execFileSync('git', ['status', '--porcelain=v1'], {
+          cwd: effectiveCwd,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 1500,
+        }).trim();
+        if (statusOut.length > 0) {
+          let diffOut = '';
+          try {
+            diffOut = execFileSync('git', ['diff', 'HEAD'], {
+              cwd: effectiveCwd,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+              timeout: 1500,
+              maxBuffer: 512 * 1024,
+            });
+          } catch {
+            // fallback to status-only digest if diff is huge or HEAD unborn
+          }
+          const dirtyHash = crypto
+            .createHash('sha256')
+            .update(statusOut)
+            .update('\0')
+            .update(diffOut)
+            .digest('hex')
+            .slice(0, 12);
+          return `${headSha}:dirty:${dirtyHash}`;
+        }
+      } catch {
+        // ignore status probe error and fall back to HEAD SHA
+      }
+      return headSha;
+    } catch {
+      return undefined;
+    }
+  }
+
+  evaluateVerificationGate(
+    sessionRef: string,
+    options: {
+      readonly targetKind: VerificationGateTargetKind;
+      readonly targetStep?: WorkflowStep;
+      readonly targetStatus?: WorkflowStepStatus;
+      readonly summary?: string;
+      readonly evidence?: string;
+      readonly expectedSnapshotFingerprint?: string;
+    },
+  ): VerificationGateEvaluation {
+    const ws = this.getWorkSession(sessionRef);
+    const tasks = this.store.listSessionTasks('work_session', ws.id);
+    const seenWorkerSessionIds = new Set<string>();
+    const activeWorkerRuns = [];
+    const taskOutcomes = new Map<string, VerificationGateTaskOutcomeHint>();
+
+    for (const task of tasks) {
+      if (task.workerSessionId && !seenWorkerSessionIds.has(task.workerSessionId)) {
+        seenWorkerSessionIds.add(task.workerSessionId);
+        const recentRuns = this.store.listRunsBySession(task.workerSessionId, 5);
+        for (const run of recentRuns) {
+          if (run.status === 'running') {
+            activeWorkerRuns.push(run);
+          }
+        }
+      }
+      const providerHint = this.verificationEvidenceProvider?.getTaskOutcomeHint?.(task.id);
+      if (providerHint) {
+        taskOutcomes.set(task.id, providerHint);
+      } else if (
+        (task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review') &&
+        task.workerSessionId
+      ) {
+        const msgs = this.store.listMessages(task.workerSessionId);
+        const scopedOutput = sliceScopedTaskAssistantOutput({
+          sessionCode: ws.code,
+          task,
+          allSessionTasks: tasks,
+          messages: msgs,
+        }).trim();
+        if (scopedOutput) {
+          taskOutcomes.set(task.id, { rawOutput: scopedOutput });
+        }
+      }
+    }
+
+    const gitHeadSha = this.resolveWorkspaceGitHeadSha(ws);
+    return evaluateSessionVerificationGate({
+      session: ws,
+      targetKind: options.targetKind,
+      ...(options.targetStep ? { targetStep: options.targetStep } : {}),
+      ...(options.targetStatus ? { targetStatus: options.targetStatus } : {}),
+      tasks,
+      activeWorkerRuns,
+      taskOutcomes,
+      ...(options.summary !== undefined ? { summary: options.summary } : {}),
+      ...(options.evidence !== undefined ? { evidence: options.evidence } : {}),
+      ...(gitHeadSha ? { gitHeadSha } : {}),
+      ...(options.expectedSnapshotFingerprint
+        ? { expectedSnapshotFingerprint: options.expectedSnapshotFingerprint }
+        : {}),
+    });
+  }
 
   subscribe(listener: (event: WorkSessionServiceEvent) => void): () => void {
     this.listeners.add(listener);
@@ -451,54 +603,83 @@ export class WorkSessionService {
     toStatus: WorkSessionStatus,
     options: TransitionWorkSessionOptions = {},
   ): { readonly session: WorkSession; readonly transitions: readonly WorkSessionTransitionRecord[] } {
-    const ws = this.getWorkSession(sessionRef);
-    const verificationSummary = options.verificationSummary?.trim();
-    const actor = options.actor ?? 'system';
-    const effectiveSummary = verificationSummary || ws.verificationSummary;
-    const ctx = this.buildTransitionContext(ws.id, {
-      ...(effectiveSummary ? { verificationSummary: effectiveSummary } : {}),
-      actor,
-    });
+    return this.store.runInTransaction(() => {
+      const ws = this.getWorkSession(sessionRef);
+      const rawVerificationSummary = options.verificationSummary?.trim();
+      const actor = options.actor ?? 'system';
+      let verificationSummary = rawVerificationSummary;
+      let effectiveReason = options.reason;
 
-    const evalRes = evaluateWorkSessionTransition(ws, toStatus, ctx);
-    if (!evalRes.allowed) {
-      throw new Error(
-        `Cannot transition work session '${ws.code}' from '${ws.status}' to '${toStatus}': ${evalRes.reason}`,
-      );
-    }
+      if (toStatus === 'done') {
+        const gate = this.evaluateVerificationGate(ws.id, {
+          targetKind: 'session_complete',
+          ...(rawVerificationSummary ? { summary: rawVerificationSummary } : {}),
+          ...(options.expectedSnapshotFingerprint
+            ? { expectedSnapshotFingerprint: options.expectedSnapshotFingerprint }
+            : {}),
+        });
+        if (!gate.allowed) {
+          const explicitUserEarlyClosure =
+            options.allowIncompleteClosure === true && actor === 'user';
+          if (!explicitUserEarlyClosure) {
+            throw new VerificationGateError(gate);
+          }
+          const closureNote = `[unverified_incomplete_closure] Closed explicitly by user with unresolved blocker(s): ${gate.blockingKeys.join(', ')}.`;
+          verificationSummary = verificationSummary
+            ? `${verificationSummary}\n${closureNote}`
+            : closureNote;
+          effectiveReason = effectiveReason
+            ? `${effectiveReason} (${closureNote})`
+            : closureNote;
+        }
+      }
 
-    if (ws.status === toStatus) {
-      const updated =
-        verificationSummary && verificationSummary !== ws.verificationSummary
-          ? this.store.updateWorkSession(ws.id, { verificationSummary })
-          : ws;
+      const effectiveSummary = verificationSummary || ws.verificationSummary;
+      const ctx = this.buildTransitionContext(ws.id, {
+        ...(effectiveSummary ? { verificationSummary: effectiveSummary } : {}),
+        actor,
+      });
+
+      const evalRes = evaluateWorkSessionTransition(ws, toStatus, ctx);
+      if (!evalRes.allowed) {
+        throw new Error(
+          `Cannot transition work session '${ws.code}' from '${ws.status}' to '${toStatus}': ${evalRes.reason}`,
+        );
+      }
+
+      if (ws.status === toStatus) {
+        const updated =
+          verificationSummary && verificationSummary !== ws.verificationSummary
+            ? this.store.updateWorkSession(ws.id, { verificationSummary })
+            : ws;
+        if (toStatus === 'done' || toStatus === 'cancelled') {
+          this.store.supersedeDraftSessionPlans(ws.id);
+        }
+        return { session: updated, transitions: [] };
+      }
+
+      const shouldClearStaleVerification =
+        ws.status === 'done' && toStatus === 'active' && !verificationSummary;
+      const updated = this.store.updateWorkSession(ws.id, {
+        status: toStatus,
+        ...(verificationSummary
+          ? { verificationSummary }
+          : shouldClearStaleVerification
+            ? { verificationSummary: null }
+            : {}),
+      });
       if (toStatus === 'done' || toStatus === 'cancelled') {
         this.store.supersedeDraftSessionPlans(ws.id);
       }
-      return { session: updated, transitions: [] };
-    }
-
-    const shouldClearStaleVerification =
-      ws.status === 'done' && toStatus === 'active' && !verificationSummary;
-    const updated = this.store.updateWorkSession(ws.id, {
-      status: toStatus,
-      ...(verificationSummary
-        ? { verificationSummary }
-        : shouldClearStaleVerification
-          ? { verificationSummary: null }
-          : {}),
+      const rec = this.store.recordWorkSessionTransition({
+        workSessionId: ws.id,
+        fromStatus: ws.status,
+        toStatus,
+        ...(effectiveReason ? { reason: effectiveReason } : {}),
+        actor,
+      });
+      return { session: updated, transitions: [rec] };
     });
-    if (toStatus === 'done' || toStatus === 'cancelled') {
-      this.store.supersedeDraftSessionPlans(ws.id);
-    }
-    const rec = this.store.recordWorkSessionTransition({
-      workSessionId: ws.id,
-      fromStatus: ws.status,
-      toStatus,
-      ...(options.reason ? { reason: options.reason } : {}),
-      actor,
-    });
-    return { session: updated, transitions: [rec] };
   }
 
   updateWorkSessionPolicy(
@@ -544,84 +725,120 @@ export class WorkSessionService {
       readonly summary?: string;
       readonly evidence?: string;
       readonly actor?: WorkSessionTransitionActor;
+      readonly expectedSnapshotFingerprint?: string;
     } = {},
   ): {
     readonly session: WorkSession;
     readonly updatedStep: WorkflowStep;
     readonly nextStep?: WorkflowStep;
   } {
-    const ws = this.getWorkSession(sessionRef);
-    const currentSteps = ws.workflowSteps ?? buildInitialWorkflowSteps(ws.policy);
-    if (!currentSteps || currentSteps.length === 0) {
-      throw new Error(
-        `Work session '${ws.code}' has no workflow steps configured (simple/unstructured session).`,
-      );
-    }
-
-    const now = new Date().toISOString();
-    const targetStep = input.stepId?.trim()
-      ? currentSteps.find((s) => s.id.toLowerCase() === input.stepId!.trim().toLowerCase())
-      : getActiveWorkflowStep(currentSteps);
-    if (!targetStep) {
-      const ids = currentSteps.map((s) => s.id).join(', ');
-      throw new Error(
-        input.stepId
-          ? `Workflow step '${input.stepId}' not found in session '${ws.code}'. Available steps: ${ids}.`
-          : `All workflow steps in session '${ws.code}' are already completed.`,
-      );
-    }
-
-    const targetStatus: WorkflowStepStatus = input.status ?? 'done';
-    const nextSteps: WorkflowStep[] = currentSteps.map((s) => {
-      if (s.id !== targetStep.id) return s;
-      const isTerminal = targetStatus === 'done' || targetStatus === 'skipped';
-      return {
-        ...s,
-        status: targetStatus,
-        ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
-        ...(input.evidence?.trim() ? { evidence: input.evidence.trim() } : {}),
-        startedAt: s.startedAt ?? now,
-        ...(isTerminal ? { finishedAt: now } : {}),
-      };
-    });
-
-    let activatedNext: WorkflowStep | undefined;
-    if (targetStatus === 'done' || targetStatus === 'skipped') {
-      const targetIdx = nextSteps.findIndex((s) => s.id === targetStep.id);
-      const hasOtherActive = nextSteps.some(
-        (s) => s.status === 'in_progress' || s.status === 'waiting',
-      );
-      if (!hasOtherActive) {
-        const nextIdx = nextSteps.findIndex(
-          (s, idx) => idx > targetIdx && s.status === 'pending',
+    return this.store.runInTransaction(() => {
+      const ws = this.getWorkSession(sessionRef);
+      const currentSteps = ws.workflowSteps ?? buildInitialWorkflowSteps(ws.policy);
+      if (!currentSteps || currentSteps.length === 0) {
+        throw new Error(
+          `Work session '${ws.code}' has no workflow steps configured (simple/unstructured session).`,
         );
-        const fallbackIdx =
-          nextIdx >= 0 ? nextIdx : nextSteps.findIndex((s) => s.status === 'pending');
-        if (fallbackIdx >= 0) {
-          activatedNext = {
-            ...nextSteps[fallbackIdx]!,
-            status: 'in_progress',
-            startedAt: nextSteps[fallbackIdx]!.startedAt ?? now,
-          };
-          nextSteps[fallbackIdx] = activatedNext;
+      }
+
+      const now = new Date().toISOString();
+      const targetStep = input.stepId?.trim()
+        ? currentSteps.find((s) => s.id.toLowerCase() === input.stepId!.trim().toLowerCase())
+        : getActiveWorkflowStep(currentSteps);
+      if (!targetStep) {
+        const ids = currentSteps.map((s) => s.id).join(', ');
+        throw new Error(
+          input.stepId
+            ? `Workflow step '${input.stepId}' not found in session '${ws.code}'. Available steps: ${ids}.`
+            : `All workflow steps in session '${ws.code}' are already completed.`,
+        );
+      }
+
+      const targetStatus: WorkflowStepStatus = input.status ?? 'done';
+      let verifyReceipt: VerificationGateEvaluation['receipt'] | undefined;
+      if (
+        isVerificationWorkflowStep(targetStep) &&
+        (targetStatus === 'done' || targetStatus === 'skipped')
+      ) {
+        const gate = this.evaluateVerificationGate(ws.id, {
+          targetKind: 'verify_step',
+          targetStep,
+          targetStatus,
+          ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+          ...(input.expectedSnapshotFingerprint
+            ? { expectedSnapshotFingerprint: input.expectedSnapshotFingerprint }
+            : {}),
+        });
+        if (!gate.allowed) {
+          throw new VerificationGateError(gate);
+        }
+        if (targetStatus === 'done' && !gate.isReadOnlyZeroTaskPass) {
+          verifyReceipt = gate.receipt;
         }
       }
-    }
 
-    const updated = this.store.updateWorkSession(ws.id, { workflowSteps: nextSteps });
-    const updatedStep = updated.workflowSteps!.find((s) => s.id === targetStep.id)!;
-    this.store.recordWorkSessionTransition({
-      workSessionId: ws.id,
-      fromStatus: ws.status,
-      toStatus: updated.status,
-      reason: `Workflow step '${targetStep.id}' -> ${targetStatus}${input.summary?.trim() ? `: ${input.summary.trim().slice(0, 120)}` : ''}`,
-      actor: input.actor ?? 'agent',
+      const nextSteps: WorkflowStep[] = currentSteps.map((s) => {
+        if (s.id !== targetStep.id) return s;
+        const isTerminal = targetStatus === 'done' || targetStatus === 'skipped';
+        return {
+          ...s,
+          status: targetStatus,
+          ...(input.summary?.trim() ? { summary: input.summary.trim() } : {}),
+          ...(input.evidence?.trim() ? { evidence: input.evidence.trim() } : {}),
+          startedAt: s.startedAt ?? now,
+          ...(isTerminal ? { finishedAt: now } : {}),
+          ...(verifyReceipt
+            ? {
+                verifiedScopeFingerprint: verifyReceipt.fingerprint,
+                ...(verifyReceipt.gitHeadSha
+                  ? { verifiedGitHeadSha: verifyReceipt.gitHeadSha }
+                  : {}),
+                verifiedTaskKeys: [...verifyReceipt.taskKeys],
+                verifiedAt: verifyReceipt.verifiedAt,
+              }
+            : {}),
+        };
+      });
+
+      let activatedNext: WorkflowStep | undefined;
+      if (targetStatus === 'done' || targetStatus === 'skipped') {
+        const targetIdx = nextSteps.findIndex((s) => s.id === targetStep.id);
+        const hasOtherActive = nextSteps.some(
+          (s) => s.status === 'in_progress' || s.status === 'waiting',
+        );
+        if (!hasOtherActive) {
+          const nextIdx = nextSteps.findIndex(
+            (s, idx) => idx > targetIdx && s.status === 'pending',
+          );
+          const fallbackIdx =
+            nextIdx >= 0 ? nextIdx : nextSteps.findIndex((s) => s.status === 'pending');
+          if (fallbackIdx >= 0) {
+            activatedNext = {
+              ...nextSteps[fallbackIdx]!,
+              status: 'in_progress',
+              startedAt: nextSteps[fallbackIdx]!.startedAt ?? now,
+            };
+            nextSteps[fallbackIdx] = activatedNext;
+          }
+        }
+      }
+
+      const updated = this.store.updateWorkSession(ws.id, { workflowSteps: nextSteps });
+      const updatedStep = updated.workflowSteps!.find((s) => s.id === targetStep.id)!;
+      this.store.recordWorkSessionTransition({
+        workSessionId: ws.id,
+        fromStatus: ws.status,
+        toStatus: updated.status,
+        reason: `Workflow step '${targetStep.id}' -> ${targetStatus}${input.summary?.trim() ? `: ${input.summary.trim().slice(0, 120)}` : ''}`,
+        actor: input.actor ?? 'agent',
+      });
+      return {
+        session: updated,
+        updatedStep,
+        ...(activatedNext ? { nextStep: activatedNext } : {}),
+      };
     });
-    return {
-      session: updated,
-      updatedStep,
-      ...(activatedNext ? { nextStep: activatedNext } : {}),
-    };
   }
 
   syncWorkflowStepsOnPlanSaved(workSessionId: string, planVersion: number): WorkSession | undefined {
@@ -713,22 +930,68 @@ export class WorkSessionService {
   markRemainingWorkflowStepsDone(
     workSessionId: string,
     summary?: string,
+    options?: {
+      readonly actor?: WorkSessionTransitionActor;
+      readonly allowIncompleteClosure?: boolean;
+      readonly expectedSnapshotFingerprint?: string;
+    },
   ): WorkSession | undefined {
-    const ws = this.store.getWorkSessionById(workSessionId);
-    if (!ws?.workflowSteps || ws.workflowSteps.length === 0) return ws;
-    const now = new Date().toISOString();
-    const nextSteps = ws.workflowSteps.map((s) =>
-      s.status === 'done' || s.status === 'skipped'
-        ? s
-        : {
-            ...s,
-            status: 'done' as const,
-            startedAt: s.startedAt ?? now,
-            finishedAt: now,
-            ...(summary?.trim() && !s.evidence ? { evidence: summary.trim().slice(0, 300) } : {}),
-          },
-    );
-    return this.store.updateWorkSession(ws.id, { workflowSteps: nextSteps });
+    return this.store.runInTransaction(() => {
+      const ws = this.store.getWorkSessionById(workSessionId);
+      if (!ws?.workflowSteps || ws.workflowSteps.length === 0) return ws;
+      const remainingSteps = ws.workflowSteps.filter(
+        (s) => s.status !== 'done' && s.status !== 'skipped',
+      );
+      if (remainingSteps.length === 0) return ws;
+
+      const hasRemainingVerifyStep = remainingSteps.some((s) => isVerificationWorkflowStep(s));
+      let verifyReceipt: VerificationGateEvaluation['receipt'] | undefined;
+      if (hasRemainingVerifyStep) {
+        const gate = this.evaluateVerificationGate(ws.id, {
+          targetKind: 'mark_remaining_steps',
+          ...(summary !== undefined ? { summary } : {}),
+          ...(options?.expectedSnapshotFingerprint
+            ? { expectedSnapshotFingerprint: options.expectedSnapshotFingerprint }
+            : {}),
+        });
+        const explicitUserEarlyClosure =
+          options?.allowIncompleteClosure === true && options?.actor === 'user';
+        if (!gate.allowed) {
+          if (explicitUserEarlyClosure) {
+            // Phase 5 Q2 (P2-1): user early incomplete closure MUST NOT fabricate unexecuted steps as `done`.
+            return ws;
+          }
+          throw new VerificationGateError(gate);
+        }
+        if (!gate.isReadOnlyZeroTaskPass) {
+          verifyReceipt = gate.receipt;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const nextSteps = ws.workflowSteps.map((s) =>
+        s.status === 'done' || s.status === 'skipped'
+          ? s
+          : {
+              ...s,
+              status: 'done' as const,
+              startedAt: s.startedAt ?? now,
+              finishedAt: now,
+              ...(summary?.trim() && !s.evidence ? { evidence: summary.trim().slice(0, 300) } : {}),
+              ...(verifyReceipt && isVerificationWorkflowStep(s)
+                ? {
+                    verifiedScopeFingerprint: verifyReceipt.fingerprint,
+                    ...(verifyReceipt.gitHeadSha
+                      ? { verifiedGitHeadSha: verifyReceipt.gitHeadSha }
+                      : {}),
+                    verifiedTaskKeys: [...verifyReceipt.taskKeys],
+                    verifiedAt: verifyReceipt.verifiedAt,
+                  }
+                : {}),
+            },
+      );
+      return this.store.updateWorkSession(ws.id, { workflowSteps: nextSteps });
+    });
   }
 
   completeWorkSession(sessionRef: string, options: CompleteWorkSessionOptions = {}): WorkSession {
@@ -736,6 +999,12 @@ export class WorkSessionService {
       ...(options.verificationSummary ? { verificationSummary: options.verificationSummary } : {}),
       reason: options.reason ?? 'Work session verified and completed',
       actor: options.actor ?? 'system',
+      ...(options.expectedSnapshotFingerprint
+        ? { expectedSnapshotFingerprint: options.expectedSnapshotFingerprint }
+        : {}),
+      ...(options.allowIncompleteClosure !== undefined
+        ? { allowIncompleteClosure: options.allowIncompleteClosure }
+        : {}),
     }).session;
   }
 

@@ -644,6 +644,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             cwd: currentCwd(),
           })),
           approvalStore: app.permissionApprovals,
+          turnDangerGrants: app.turnDangerGrants,
           issueLog: app.issueLog,
         });
       }

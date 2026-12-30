@@ -619,7 +619,7 @@ describe('Slice 24: Unified WorkSession & SessionTask Status Icons (Green Animat
         const ws = app.workSessions.createWorkSession({
           title: 'Foreground DAG session',
           goal: 'Run DAG task',
-          preset: 'ship',
+          preset: 'quick',
         });
         app.sessionTasks.addExecutableTask(ws.code, {
           key: 'T1',

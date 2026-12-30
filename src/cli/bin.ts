@@ -435,6 +435,7 @@ async function withCliIpcServer<T>(
       cwd: fallbackDomain.defaultCwd ?? process.cwd(),
     })),
     approvalStore: app.permissionApprovals,
+    turnDangerGrants: app.turnDangerGrants,
     issueLog: app.issueLog,
   });
 

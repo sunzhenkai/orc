@@ -13,6 +13,10 @@ import {
   redactSensitiveText,
   type RuntimeErrorLogger,
 } from '../../app/issue-log-service.js';
+import {
+  verifyGitPushPreExecution,
+  verifyManagedGitPushCommandPreExecution,
+} from '../git/git-delivery-inspector.js';
 import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
 import { parseExternalMcpToolName } from '../../domain/external-mcp.js';
 import { isReadOnlyOrcSlashCommand } from '../../domain/orc-command.js';
@@ -21,6 +25,7 @@ import {
   evaluateIpcPluginPermission,
   SessionApprovalStore,
   type DangerousActionAssessment,
+  type TurnDangerGrantStore,
 } from '../../domain/types.js';
 import type { AgentPluginRegistry } from '../../plugins/registry.js';
 import type { AgentPluginContext, RegisteredPluginTool } from '../../plugins/types.js';
@@ -63,6 +68,7 @@ export interface OrcIpcServerOptions {
   readonly getDangerGuard?: () => boolean;
   readonly assessGreyZoneDanger?: IpcGreyZoneDangerAssessor;
   readonly approvalStore?: SessionApprovalStore;
+  readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly issueLog?: RuntimeErrorLogger;
 }
 
@@ -343,6 +349,17 @@ export class OrcIpcServer {
           ...(workSessionId ? { workSessionId } : {}),
           ...(sessionId ? { sessionId } : {}),
         },
+        ...(ctx.cwd ? { cwd: ctx.cwd } : {}),
+        ...(this.options.turnDangerGrants
+          ? { turnDangerGrants: this.options.turnDangerGrants }
+          : {}),
+        preExecuteGitPushCheck: (pushScope, commandText, cwd) =>
+          verifyGitPushPreExecution(pushScope, {
+            commandText,
+            ...(cwd ? { cwd } : {}),
+          }),
+        preExecuteUnscopedGitPushCheck: (commandText, cwd) =>
+          verifyManagedGitPushCommandPreExecution(commandText, cwd),
         ...(ask ? { onAsk: ask } : {}),
       },
       signal,

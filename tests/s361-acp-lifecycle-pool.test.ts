@@ -393,9 +393,14 @@ describe('S361 — ACP lifecycle pool governance (global cap, LRU eviction, idle
     expect(closedSessions).toContain(t3Fresh.workerSessionId);
 
     // Completing WorkSession via WorkSessionRunner closes transcriptSessionId & workerSessionIds
+    // T3 intentionally failed above; align with Q2 verification gate via explicit user incomplete closure.
     shouldFail = false;
     closedSessions.length = 0;
-    app.workSessions.transitionWorkSession(ws.id, 'done', { reason: 'done', actor: 'agent' });
+    app.workSessions.transitionWorkSession(ws.id, 'done', {
+      reason: 'done',
+      actor: 'user',
+      allowIncompleteClosure: true,
+    });
     const ws2 = app.workSessions.createWorkSession({
       domainSlug: 'default',
       title: 'Runner terminal close test',

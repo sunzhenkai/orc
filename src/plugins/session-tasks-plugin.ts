@@ -472,7 +472,10 @@ export function createSessionTasksPlugin(
         '- **Preset Workflow & Task Orchestration**: Follow the preset workflow steps strictly (`session_advance_step` as required) and decompose work into Layer 3 tasks (`task_set_tree` + async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })`) as needed; do not skip required workflow steps to deliver via `session_complete`.';
       const efficiencyFlags = sessionTasks.getEfficiencyFlags();
       const waitYieldHintLine = efficiencyFlags.waitYield
-        ? '- **Event-Driven Wait Yield (Opt-In)**: For `waitFor="all"` on a single active batch with an explicit `runId`, you may pass `task_wait({ runId, yieldToRunner: true })`. When `{ "yieldAccepted": true }` is returned, end your turn immediately without extra polling; the runner will automatically resume you once the batch settles.'
+        ? '- **Event-Driven Wait Yield**: For short tasks, call `task_wait({ runId, maxWaitMs: 120000 })` normally. For long single-batch `waitFor="all"` runs with an explicit `runId`, you may pass `yieldToRunner: true` immediately, or let the first no-change timeout auto-yield. ONLY when `{ "yieldAccepted": true }` is returned, end your turn immediately without polling; the runner will automatically resume once the batch settles.'
+        : undefined;
+      const waitCompactHintLine = efficiencyFlags.waitCompactResult
+        ? '- **Compact Wait Payloads**: No-change `task_wait` timeouts return compact status (`runId`, running/failed/blocked/approval/nextAction) while preserving approvals, errors, and proposals; pass `detail: "full"` or call `task_get_output({ taskRef })` whenever full details are needed.'
         : undefined;
       const scopedReadHintLine = efficiencyFlags.contextScopedReadHint
         ? '- **Scoped Range Reading (Opt-In)**: For known paths, locate symbols first and read bounded slices (suggested initial read <= 8 KiB or 160 lines), expanding as needed for full-file verification, independent review, unknown scope, or changed files.'
@@ -481,7 +484,10 @@ export function createSessionTasksPlugin(
         ? '- **Async Retry**: For potentially long retries, prefer `task_retry({ taskRef, async: true, requestId })` followed by `task_wait({ runId, maxWaitMs: 120000 })` so transport timeouts cannot cancel running workers.'
         : undefined;
       const compactToolsHintLine = sessionTasks.isCompactToolsEnabled()
-        ? '- **On-Demand Compact Queries**: Prefer `task_list({ view: "summary" })` to inspect task statuses and blockers, using `task_list({ taskRef })` only when full descriptions/artifacts/errors are needed; pass `compact: true` on task/session write tools to avoid echoing verbose payloads.'
+        ? '- **Compact Write-Backs & On-Demand Queries**: Prefer `compact: true` on `task_insert`, `task_replan`, `task_adopt_proposal`, `task_upsert`, `task_skip`, and `task_set_tree`. Skip redundant `task_list` calls when `task_dispatch` / `task_wait` already returned complete conclusions; when details are missing, query `task_list({ taskRef })` or `task_list({ view: "summary" })` first and use `task_get_output({ taskRef })` for complete worker evidence.'
+        : undefined;
+      const standardCheckHintLine = sessionTasks.isStandardCheckEnabled()
+        ? '- **Controlled Standard Checks**: For mechanical read-only checks (`tsc_noemit`, `vitest_run`, `git_readonly_inspect`, `node_check_syntax`), prefer explicit `standard_check: <templateId> [args]` objectives so `StandardCheckExecutor` runs them directly without spawning an LLM worker (never auto-executes push/deploy/write commands; rejected/failed checks stop without model fallback).'
         : undefined;
       if (sessionTasks.isPromptSlimEnabled()) {
         return [
@@ -490,22 +496,29 @@ export function createSessionTasksPlugin(
             ? ['- **Direct Answer for Simple Q&A**: Answer pure read-only lookups directly without creating tasks/workers.']
             : []),
           '- **Orchestration-only rule & Async Waves**: Prefer `task_dispatch` + `task_wait({ runId, maxWaitMs: 120000 })` over blocking `task_run`; inspect `summary`/`outputExcerpt`/`artifacts`/`error`/`attempts`/`remainingRetries`/`pendingProposals` and adapt remaining tasks via `task_replan`, `task_insert`, `task_split`, `task_upsert`, `task_skip`/`task_remove`, `task_retry`, `task_message`, `task_adopt_proposal`, or `task_get_output`.',
-          '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks })` · `task_dispatch({ mode?, taskKeys?, concurrency? })` · `task_wait({ runId?, maxWaitMs? })` · `task_insert({ title, afterTaskKeys?, roleId? })`.',
+          '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks })` · `task_dispatch({ mode?, taskKeys?, concurrency? })` · `task_wait({ runId?, maxWaitMs?, yieldToRunner?, detail? })` · `task_insert({ title, afterTaskKeys?, roleId? })`.',
           ...(asyncRetryHintLine ? [asyncRetryHintLine] : []),
           ...(compactToolsHintLine ? [compactToolsHintLine] : []),
+          ...(standardCheckHintLine ? [standardCheckHintLine] : []),
+          ...(waitCompactHintLine ? [waitCompactHintLine] : []),
           ...(waitYieldHintLine ? [waitYieldHintLine] : []),
           ...(scopedReadHintLine ? [scopedReadHintLine] : []),
         ].join('\n');
       }
+      const fullWaitLoopNote = efficiencyFlags.waitYield
+        ? '(short batches finish within one wait; long batches yield to WorkSessionRunner when `{ "yieldAccepted": true }` is returned instead of polling in a loop)'
+        : '(repeating `task_wait` while tasks remain running)';
       return [
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
         '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only/diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, multi-step implementation, and cross-module deep research should be delegated to Layer 3 Role Workers). Decompose delegated work into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write UI/UX implementation, `fixer` read-write feature/bug/test/delivery implementation, `helper` read-write mechanical CLI/Git/API/test/build/incremental-scan/MR create-or-update chores & script/command execution) via `task_set_tree` or `task_upsert`, and dispatch wave by wave using async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })`. When a follow-up task operates in the same worktree and benefits from prior context, set `reuseWorkerFromTaskKey` to reuse that earlier task’s warm worker session. Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
-        '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any" })` · `task_get_output({ taskRef, offset?, maxChars?, tail? })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
+        '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any", yieldToRunner?: boolean, detail?: "compact"|"full" })` · `task_get_output({ taskRef, offset?, maxChars?, tail? })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
         '- **Strict Role Model Binding (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured model. NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
-        '- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async `task_dispatch` (defaults to `mode: "next_wave"`) followed by `task_wait({ runId, maxWaitMs: 120000 })` (repeating `task_wait` while tasks remain running) instead of blocking `task_run`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via `reuseWorkerFromTaskKey` where appropriate, and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
+        `- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async \`task_dispatch\` (defaults to \`mode: "next_wave"\`) followed by \`task_wait({ runId, maxWaitMs: 120000 })\` ${fullWaitLoopNote} instead of blocking \`task_run\`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via \`reuseWorkerFromTaskKey\` where appropriate, and inspect structured reports (\`summary\`, \`outputExcerpt\`, \`artifacts\`, \`error\`, \`attempts\`, \`remainingRetries\`, \`failedKeys\`, \`blockedKeys\`, \`sessionPaused\`, \`pauseReason\`, \`pendingProposals\`, \`remainingTasks\`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, \`orc\` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (\`$resume\`).`,
         ...(asyncRetryHintLine ? [asyncRetryHintLine] : []),
         ...(compactToolsHintLine ? [compactToolsHintLine] : []),
+        ...(standardCheckHintLine ? [standardCheckHintLine] : []),
+        ...(waitCompactHintLine ? [waitCompactHintLine] : []),
         ...(waitYieldHintLine ? [waitYieldHintLine] : []),
         ...(scopedReadHintLine ? [scopedReadHintLine] : []),
         '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies/`reuseWorkerFromTaskKey`, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`, within the 2-retry limit) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
@@ -2442,7 +2455,13 @@ export function createSessionTasksPlugin(
                 yieldToRunner: {
                   type: 'boolean',
                   description:
-                    'Optional opt-in flag (active only when waitYield experiment flag is ON, explicit runId, waitFor="all", single active batch): hand waiting off to WorkSessionRunner outside the model turn and return immediately with yieldAccepted: true',
+                    'Optional flag (active when waitYield is ON for current WorkSession, explicit runId, waitFor="all", single active batch): set true to hand waiting off to WorkSessionRunner immediately (returns yieldAccepted: true), or set false to explicitly disable auto-yield on first no-change timeout.',
+                },
+                detail: {
+                  type: 'string',
+                  enum: ['compact', 'full'],
+                  description:
+                    'Optional response detail when waitCompactResult is ON: defaults to "compact" for managed WorkSession orchestrator; pass "full" to explicitly retrieve the full legacy payload.',
                 },
               },
             },
@@ -2468,47 +2487,225 @@ export function createSessionTasksPlugin(
                     : undefined;
                 const waitFor: 'all' | 'any' | undefined =
                   rawWaitFor === 'any' ? 'any' : rawWaitFor === 'all' ? 'all' : undefined;
-                const yieldToRunner = args['yieldToRunner'] === true;
+                const rawDetail =
+                  typeof args['detail'] === 'string'
+                    ? args['detail'].trim().toLowerCase()
+                    : undefined;
+                const detail: 'compact' | 'full' | undefined =
+                  rawDetail === 'full' ? 'full' : rawDetail === 'compact' ? 'compact' : undefined;
+                const explicitYield = args['yieldToRunner'] === true;
+                const explicitDisableYield = args['yieldToRunner'] === false;
                 const flags = sessionTasks.getEfficiencyFlags();
+                const isManagedOrchestrator = ctx.mode === 'work_session';
                 const callerWorkSessionId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+                const useCompact =
+                  detail === 'compact' ||
+                  (detail !== 'full' && flags.waitCompactResult && isManagedOrchestrator);
 
-                if (yieldToRunner && flags.waitYield) {
+                const fetchLiveImmediateSnapshot = async (targetRunId: string) => {
+                  const rawSnap = await sessionTasks.waitForDispatch(scope.scopeId, {
+                    runId: targetRunId,
+                    maxWaitMs: 50,
+                    signal: AbortSignal.abort(),
+                  });
+                  if (!rawSnap.cancelledWait) return rawSnap;
+                  const { cancelledWait: _ignored, ...rest } = rawSnap;
+                  return rest;
+                };
+
+                if (explicitYield && flags.waitYield) {
                   if (!callerWorkSessionId || scope.scopeId !== callerWorkSessionId) {
                     return {
                       content: `Cross-session yieldToRunner is not allowed (target '${scope.scopeId}' does not match caller WorkSession '${callerWorkSessionId ?? 'none'}').`,
                       isError: true,
                     };
                   }
-                  const regRes = sessionTasks.registerYieldWait(scope.scopeId, {
-                    ...(runId ? { runId } : {}),
-                    ...(waitFor ? { waitFor } : {}),
-                  });
-                  if (regRes.accepted) {
-                    notify(scope.scopeType, scope.scopeId);
-                    return {
-                      content: JSON.stringify({
-                        yieldAccepted: true,
-                        runId: regRes.entry.runId,
-                        status: 'running',
-                        runningKeys: regRes.runningKeys,
-                        hint: 'Yield accepted by runner. End this turn now; runner will automatically resume once this batch settles.',
-                      }),
-                      isError: false,
-                    };
+                  if (isManagedOrchestrator && runId && (waitFor ?? 'all') === 'all') {
+                    const preYieldSnap = await fetchLiveImmediateSnapshot(runId);
+                    const preYieldCompact = sessionTasks.formatCompactWaitResult(
+                      scope.scopeId,
+                      preYieldSnap,
+                      { markDeltaReported: false },
+                    );
+                    const hasActionableStateBeforeYield =
+                      preYieldSnap.status !== 'running' ||
+                      (preYieldCompact.waitingApprovalTasks?.length ?? 0) > 0 ||
+                      preYieldCompact.completed.length > 0 ||
+                      Boolean(preYieldCompact.hasPermissionDenial) ||
+                      Boolean(preYieldCompact.sessionPaused);
+
+                    if (hasActionableStateBeforeYield) {
+                      notify(scope.scopeType, scope.scopeId);
+                      if (useCompact) {
+                        const liveCompact = sessionTasks.formatCompactWaitResult(
+                          scope.scopeId,
+                          preYieldSnap,
+                          { markDeltaReported: true },
+                        );
+                        return {
+                          content: JSON.stringify(liveCompact),
+                          isError: false,
+                        };
+                      }
+                      return {
+                        content: JSON.stringify(preYieldSnap, null, 2),
+                        isError: false,
+                      };
+                    }
+
+                    const regRes = sessionTasks.registerYieldWait(scope.scopeId, {
+                      runId,
+                      waitFor: 'all',
+                    });
+                    if (regRes.accepted) {
+                      notify(scope.scopeType, scope.scopeId);
+                      return {
+                        content: JSON.stringify({
+                          yieldAccepted: true,
+                          runId: regRes.entry.runId,
+                          status: 'running',
+                          runningKeys: regRes.runningKeys,
+                          ...(preYieldCompact.failedKeys.length > 0
+                            ? { failedKeys: preYieldCompact.failedKeys }
+                            : {}),
+                          ...(preYieldCompact.blockedKeys.length > 0
+                            ? { blockedKeys: preYieldCompact.blockedKeys }
+                            : {}),
+                          ...(preYieldCompact.pendingProposals &&
+                          preYieldCompact.pendingProposals.length > 0
+                            ? { pendingProposals: preYieldCompact.pendingProposals }
+                            : {}),
+                          nextAction: 'end_turn_wait_for_runner_resume',
+                          hint: 'Yield accepted by runner. End this turn now; runner will automatically resume once this batch settles.',
+                        }),
+                        isError: false,
+                      };
+                    }
+                    if (
+                      regRes.reason === 'already_completed' ||
+                      regRes.reason === 'waiting_approval' ||
+                      regRes.reason === 'session_not_active'
+                    ) {
+                      const refreshedSnap = await fetchLiveImmediateSnapshot(runId);
+                      notify(scope.scopeType, scope.scopeId);
+                      if (useCompact) {
+                        return {
+                          content: JSON.stringify(
+                            sessionTasks.formatCompactWaitResult(scope.scopeId, refreshedSnap, {
+                              markDeltaReported: true,
+                            }),
+                          ),
+                          isError: false,
+                        };
+                      }
+                      return {
+                        content: JSON.stringify(refreshedSnap, null, 2),
+                        isError: false,
+                      };
+                    }
                   }
                 }
 
-                const res = await sessionTasks.waitForDispatch(scope.scopeId, {
+                let res = await sessionTasks.waitForDispatch(scope.scopeId, {
                   ...(runId ? { runId } : {}),
                   ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
                   ...(waitFor ? { waitFor } : {}),
                   ...(execCtx?.signal ? { signal: execCtx.signal } : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
-                if (flags.waitCompactResult) {
-                  const compact = sessionTasks.formatCompactWaitResult(scope.scopeId, res);
+
+                const compactPreview =
+                  useCompact ||
+                  (flags.waitYield &&
+                    !explicitDisableYield &&
+                    isManagedOrchestrator &&
+                    res.timedOut &&
+                    res.status === 'running')
+                    ? sessionTasks.formatCompactWaitResult(scope.scopeId, res, {
+                        markDeltaReported: useCompact,
+                      })
+                    : undefined;
+
+                // Phase 5 W1: Auto-attempt runner yield on first no-change timeout for eligible single-batch
+                // managed orchestrator waits when ORC_EXP_WAIT_YIELD is ON and not explicitly disabled.
+                const canAutoYieldOnTimeout =
+                  flags.waitYield &&
+                  !explicitDisableYield &&
+                  isManagedOrchestrator &&
+                  Boolean(callerWorkSessionId && scope.scopeId === callerWorkSessionId) &&
+                  Boolean(runId) &&
+                  (waitFor ?? 'all') === 'all' &&
+                  res.timedOut &&
+                  res.status === 'running' &&
+                  !res.cancelledWait &&
+                  (compactPreview?.completed.length ?? 0) === 0 &&
+                  (compactPreview?.waitingApprovalTasks?.length ?? 0) === 0 &&
+                  !compactPreview?.hasPermissionDenial &&
+                  !compactPreview?.sessionPaused;
+
+                if (canAutoYieldOnTimeout && runId) {
+                  let autoReg: ReturnType<typeof sessionTasks.registerYieldWait> | undefined;
+                  try {
+                    autoReg = sessionTasks.registerYieldWait(scope.scopeId, {
+                      runId,
+                      waitFor: 'all',
+                    });
+                  } catch {
+                    autoReg = undefined;
+                  }
+                  if (autoReg?.accepted) {
+                    notify(scope.scopeType, scope.scopeId);
+                    return {
+                      content: JSON.stringify({
+                        yieldAccepted: true,
+                        autoYieldedOnTimeout: true,
+                        runId: autoReg.entry.runId,
+                        status: 'running',
+                        timedOut: true,
+                        runningKeys: autoReg.runningKeys,
+                        failedKeys: compactPreview?.failedKeys ?? [],
+                        blockedKeys: compactPreview?.blockedKeys ?? [],
+                        completed: [],
+                        ...(compactPreview?.pendingProposals &&
+                        compactPreview.pendingProposals.length > 0
+                          ? { pendingProposals: compactPreview.pendingProposals }
+                          : {}),
+                        nextAction: 'end_turn_wait_for_runner_resume',
+                        hint: 'No-change timeout auto-yielded to runner. End this turn now; runner will automatically resume once this batch settles.',
+                      }),
+                      isError: false,
+                    };
+                  }
+                  if (
+                    autoReg &&
+                    !autoReg.accepted &&
+                    (autoReg.reason === 'already_completed' ||
+                      autoReg.reason === 'waiting_approval' ||
+                      autoReg.reason === 'session_not_active')
+                  ) {
+                    // Settled or transitioned to approval/paused right as timeout fired: return live state immediately
+                    res = await fetchLiveImmediateSnapshot(runId);
+                    notify(scope.scopeType, scope.scopeId);
+                    if (useCompact) {
+                      const settledCompact = sessionTasks.formatCompactWaitResult(
+                        scope.scopeId,
+                        res,
+                      );
+                      return {
+                        content: JSON.stringify(settledCompact),
+                        isError: false,
+                      };
+                    }
+                    return {
+                      content: JSON.stringify(res, null, 2),
+                      isError: false,
+                    };
+                  }
+                }
+
+                if (useCompact && compactPreview) {
                   return {
-                    content: JSON.stringify(compact),
+                    content: JSON.stringify(compactPreview),
                     isError: false,
                   };
                 }

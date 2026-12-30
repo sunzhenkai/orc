@@ -691,8 +691,12 @@ describe('Slice 23: Non-Blocking Background WorkSessions, Live Inspection & Conc
       }
 
       // Completing, archiving & pruning closed WorkSessions closes their underlying ACP bridge sessions
+      // (s1 intentionally leaves task '1' in_progress to verify IPC scope isolation; align with Q2 explicit user closure)
       for (const h of [h1, h2, h3]) {
-        app.workSessions.completeWorkSession(h.session.id);
+        app.workSessions.completeWorkSession(h.session.id, {
+          actor: 'user',
+          allowIncompleteClosure: true,
+        });
         app.workSessionRunner.archiveSession(h.session.id);
       }
       app.workSessionRunner.pruneClosedSessions({ domainSlug: 'default' });

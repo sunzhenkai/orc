@@ -706,7 +706,7 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
     expect(seenPromptsOn[1]).toContain('vitest run tests/math.test.ts -t "adds numbers"');
   });
 
-  it('does not false-positive on negated git/deploy prohibitions, prose topic nouns, or read-only roles, and rolls back side-effect retry block when ORC_EXP_PARTIAL_RERUN=0', async () => {
+  it('does not false-positive on negated git/deploy prohibitions, prose topic nouns, or read-only roles, and keeps Q1 side-effect retry block active even when ORC_EXP_PARTIAL_RERUN=0', async () => {
     // 1. Unit assertions for detectExternalSideEffect prose vs executable command separation
     expect(
       detectExternalSideEffect({
@@ -816,7 +816,9 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
     expect(app.store.getSessionTaskByKey('work_session', ws.id, 'RO_AUDIT')?.status).toBe('done');
     expect(app.store.getSessionTaskByKey('work_session', ws.id, 'RO_AUDIT')?.attempts).toBe(2);
 
-    // 3. Setting ORC_EXP_PARTIAL_RERUN=0 cleanly disables SessionTaskService's B5 side-effect auto-replay block
+    // 3. Phase 5 Q1: External side-effect anti-replay is an unconditional safety gate
+    //    (decoupled from ORC_EXP_PARTIAL_RERUN=0); auto-replay stays blocked unless
+    //    allowSideEffectReplay: true is explicitly granted.
     let offCalls = 0;
     const appOff = createOrcApp({
       dbPath: ':memory:',
@@ -827,15 +829,15 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
         if (offCalls === 1) {
           throw new Error('HTTP POST https://api.example.com/deploy failed with 502');
         }
-        return { text: '## Summary\nRetried under ORC_EXP_PARTIAL_RERUN=0.' };
+        return { text: '## Summary\nRetried under explicit allowSideEffectReplay.' };
       }),
     });
     openApps.push(appOff);
     seedProviders(appOff);
 
     const wsOff = appOff.workSessions.createWorkSession({
-      title: 'B5 rollback side-effect block',
-      goal: 'Verify ORC_EXP_PARTIAL_RERUN=0 disables B5 side-effect retry block',
+      title: 'Q1 unconditional side-effect block under ORC_EXP_PARTIAL_RERUN=0',
+      goal: 'Verify ORC_EXP_PARTIAL_RERUN=0 does NOT disable Q1 side-effect retry block',
       cwd: dir,
       permissionMode: 'auto',
     });
@@ -848,10 +850,18 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
     await expect(
       appOff.sessionTasks.runTask(wsOff.id, 'DEPLOY_OFF', { enforceRetryLimit: true }),
     ).rejects.toThrow(/502/);
-    const retriedOff = await appOff.sessionTasks.retryTask(wsOff.id, 'DEPLOY_OFF', {
+    await expect(
+      appOff.sessionTasks.retryTask(wsOff.id, 'DEPLOY_OFF', {
+        enforceRetryLimit: true,
+      }),
+    ).rejects.toThrow(PartialRerunSideEffectBlockedError);
+    expect(offCalls).toBe(1);
+
+    const retriedExplicit = await appOff.sessionTasks.retryTask(wsOff.id, 'DEPLOY_OFF', {
       enforceRetryLimit: true,
+      allowSideEffectReplay: true,
     });
-    expect(retriedOff.task.status).toBe('done');
+    expect(retriedExplicit.task.status).toBe('done');
     expect(offCalls).toBe(2);
   });
 });

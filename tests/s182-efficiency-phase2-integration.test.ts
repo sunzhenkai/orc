@@ -546,11 +546,13 @@ describe('S-182 Stage 5: 24-pair (6 categories x 4 inputs) deterministic benchma
             goal: `Review large file ${i}`,
             cwd: dir,
           });
+          // Phase 5 W2 intentionally exempts `reviewer` from scoped read restrictions to guarantee
+          // full independent audit; exercise scoped-read hints on `explorer` large-file inspection.
           app.sessionTasks.upsertTask('work_session', ws.id, {
             key: 'REV1',
             title: `Review ${i}`,
             objective: `Review src/large_${i}.ts`,
-            roleId: 'reviewer',
+            roleId: 'explorer',
           });
           await app.sessionTasks.runTask(ws.id, 'REV1');
 

@@ -45,10 +45,15 @@ export interface TaskWaitOptions {
 
 export interface CompactTaskCompletedDeltaItem {
   readonly key: string;
-  readonly status: 'done' | 'failed';
+  readonly status: 'done' | 'failed' | 'blocked';
   readonly summary?: string;
+  readonly outputRef?: string;
   readonly artifacts?: readonly string[];
   readonly error?: string;
+  readonly errorCategory?: string;
+  readonly hasExternalSideEffect?: boolean;
+  readonly reviewVerdict?: 'PASS' | 'FAIL' | 'WARN';
+  readonly blockingFindings?: readonly string[];
   readonly attempts?: number;
   readonly remainingRetries?: number;
 }
@@ -57,10 +62,13 @@ export interface CompactTaskWaitResult {
   readonly runId: string;
   readonly status: 'running' | 'completed' | 'unknown';
   readonly timedOut: boolean;
+  readonly yieldAccepted?: boolean;
+  readonly autoYieldedOnTimeout?: boolean;
   readonly cancelledWait?: boolean;
   readonly snapshotMissing?: boolean;
   readonly authoritativeFallback?: boolean;
   readonly runningKeys?: readonly string[];
+  readonly staleInProgressKeys?: readonly string[];
   readonly waitingApprovalTasks?: readonly {
     readonly key: string;
     readonly title: string;
@@ -69,19 +77,39 @@ export interface CompactTaskWaitResult {
   readonly failedKeys: readonly string[];
   readonly blockedKeys: readonly string[];
   readonly completed: readonly CompactTaskCompletedDeltaItem[];
+  readonly settledRefs?: readonly {
+    readonly key: string;
+    readonly status: 'done' | 'failed' | 'blocked';
+    readonly outputRef: string;
+  }[];
+  readonly hasPermissionDenial?: boolean;
   readonly nextRunnableKeys?: readonly string[];
   readonly remainingCount?: number;
   readonly sessionPaused?: boolean;
   readonly pauseReason?: string;
-  readonly pendingProposals?: readonly { readonly id: string; readonly title: string }[];
+  readonly pendingProposals?: readonly {
+    readonly id: string;
+    readonly key?: string;
+    readonly title: string;
+  }[];
+  readonly nextAction?: string;
   readonly hint?: string;
 }
 
 export interface YieldWaitAcceptedResult {
   readonly yieldAccepted: true;
+  readonly autoYieldedOnTimeout?: boolean;
   readonly runId: string;
   readonly status: 'running';
   readonly runningKeys: readonly string[];
+  readonly failedKeys?: readonly string[];
+  readonly blockedKeys?: readonly string[];
+  readonly pendingProposals?: readonly {
+    readonly id: string;
+    readonly key?: string;
+    readonly title: string;
+  }[];
+  readonly nextAction?: string;
   readonly hint: string;
 }
 
@@ -112,7 +140,8 @@ export type RegisterYieldWaitResult =
         | 'already_completed'
         | 'yield_already_registered'
         | 'yield_already_consumed'
-        | 'session_not_active';
+        | 'session_not_active'
+        | 'waiting_approval';
     };
 
 export interface TaskWaitResult {
@@ -124,6 +153,7 @@ export interface TaskWaitResult {
   readonly completedKeys: readonly string[];
   readonly runningKeys: readonly string[];
   readonly failedKeys: readonly string[];
+  readonly blockedKeys?: readonly string[];
   readonly waveResult?: TaskWaveRunResult;
   readonly remainingTasks: readonly TaskWaveRemainingTaskSummary[];
   readonly nextRunnableKeys: readonly string[];
@@ -133,7 +163,7 @@ export interface TaskWaitResult {
 export type TaskSettledCallback = (
   taskId: string,
   taskKey: string,
-  outcome: 'done' | 'failed',
+  outcome: 'done' | 'failed' | 'blocked',
 ) => void;
 
 export interface DynamicDispatchControls {
@@ -173,6 +203,7 @@ export interface ManagedDispatchSnapshotContext {
   readonly targetKeys: readonly string[];
   readonly settledCompletedKeys: readonly string[];
   readonly settledFailedKeys: readonly string[];
+  readonly settledBlockedKeys?: readonly string[];
   readonly runningTaskIds: ReadonlySet<string>;
 }
 
@@ -180,6 +211,7 @@ export interface DispatchWaitSnapshot {
   readonly completedKeys: readonly string[];
   readonly runningKeys: readonly string[];
   readonly failedKeys: readonly string[];
+  readonly blockedKeys?: readonly string[];
   readonly remainingTasks: readonly TaskWaveRemainingTaskSummary[];
   readonly nextRunnableKeys: readonly string[];
 }
@@ -211,6 +243,7 @@ interface ManagedDispatch {
   error?: string;
   readonly settledCompletedKeys: Set<string>;
   readonly settledFailedKeys: Set<string>;
+  readonly settledBlockedKeys: Set<string>;
   readonly startedAt: number;
   finishedAt?: number;
   readonly donePromise: Promise<void>;
@@ -317,6 +350,7 @@ export class TaskDispatchManager {
       status: 'running',
       settledCompletedKeys: new Set<string>(),
       settledFailedKeys: new Set<string>(),
+      settledBlockedKeys: new Set<string>(),
       startedAt: Date.now(),
       donePromise,
       resolveDone,
@@ -366,6 +400,8 @@ export class TaskDispatchManager {
       entry.approvalYieldedTaskIds.delete(taskId);
       if (outcome === 'done') {
         entry.settledCompletedKeys.add(taskKey);
+      } else if (outcome === 'blocked') {
+        entry.settledBlockedKeys.add(taskKey);
       } else {
         entry.settledFailedKeys.add(taskKey);
       }
@@ -381,6 +417,8 @@ export class TaskDispatchManager {
             const key = report.key ?? report.id;
             if (report.status === 'done') {
               entry.settledCompletedKeys.add(key);
+            } else if (report.status === 'blocked') {
+              entry.settledBlockedKeys.add(key);
             } else if (report.status === 'failed') {
               entry.settledFailedKeys.add(key);
             }
@@ -433,6 +471,7 @@ export class TaskDispatchManager {
         targetKeys: [],
         settledCompletedKeys: [],
         settledFailedKeys: [],
+        settledBlockedKeys: [],
         runningTaskIds: this.getRunningTaskIdSet(input.workSessionId),
       });
       return {
@@ -443,6 +482,9 @@ export class TaskDispatchManager {
         completedKeys: snapshot.completedKeys,
         runningKeys: snapshot.runningKeys,
         failedKeys: snapshot.failedKeys,
+        ...(snapshot.blockedKeys && snapshot.blockedKeys.length > 0
+          ? { blockedKeys: snapshot.blockedKeys }
+          : {}),
         remainingTasks: snapshot.remainingTasks,
         nextRunnableKeys: snapshot.nextRunnableKeys,
       };
@@ -465,6 +507,7 @@ export class TaskDispatchManager {
         targetKeys: entry.targetKeys,
         settledCompletedKeys: Array.from(entry.settledCompletedKeys),
         settledFailedKeys: Array.from(entry.settledFailedKeys),
+        settledBlockedKeys: Array.from(entry.settledBlockedKeys),
         runningTaskIds: this.getRunningTaskIdSet(entry.workSessionId),
       });
       const isRunning = entry.status === 'running';
@@ -477,6 +520,9 @@ export class TaskDispatchManager {
         completedKeys: snapshot.completedKeys,
         runningKeys: snapshot.runningKeys,
         failedKeys: snapshot.failedKeys,
+        ...(snapshot.blockedKeys && snapshot.blockedKeys.length > 0
+          ? { blockedKeys: snapshot.blockedKeys }
+          : {}),
         ...(entry.waveResult ? { waveResult: entry.waveResult } : {}),
         remainingTasks: snapshot.remainingTasks,
         nextRunnableKeys: snapshot.nextRunnableKeys,

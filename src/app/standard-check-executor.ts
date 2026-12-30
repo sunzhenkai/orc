@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -72,6 +72,7 @@ export interface VerificationInputFingerprint {
   readonly inputFileCount: number;
   readonly lockfileHash: string;
   readonly configHash: string;
+  readonly gitStateHash: string;
   readonly toolVersion: string;
   readonly envFingerprint: string;
   readonly argsDigest: string;
@@ -704,6 +705,18 @@ export function parseStandardCheckFromTask(
       const args = Array.isArray(parsed['args'])
         ? parsed['args'].map((x) => String(x))
         : undefined;
+      if (args && args.some((a) => SHELL_METACHAR_RE.test(a) || CONTROL_CHAR_RE.test(a))) {
+        return {
+          kind: 'rejected',
+          reason: 'Shell metacharacters or control characters are forbidden in standard-check JSON args.',
+        };
+      }
+      if (args && FORBIDDEN_COMMIT_PUSH_DEPLOY_RE.test(args.join(' '))) {
+        return {
+          kind: 'rejected',
+          reason: 'Write/commit/push/deploy tokens are forbidden in standard-check JSON block.',
+        };
+      }
       const inputFiles = Array.isArray(parsed['inputFiles'])
         ? parsed['inputFiles'].map((x) => String(x))
         : undefined;
@@ -967,10 +980,128 @@ function resolveToolVersion(
   return `node:${process.version}|${toolVer}`;
 }
 
+function computeWorkspaceGitStateHash(realRoot: string): string {
+  const dotGitPath = path.join(realRoot, '.git');
+  let gitDir: string | undefined;
+  try {
+    const stat = fs.statSync(dotGitPath);
+    if (stat.isDirectory()) {
+      gitDir = dotGitPath;
+    } else if (stat.isFile()) {
+      const content = fs.readFileSync(dotGitPath, 'utf8').trim();
+      const m = /^gitdir:\s*(.+)$/imu.exec(content);
+      if (m?.[1]) {
+        gitDir = path.resolve(realRoot, m[1].trim());
+      }
+    }
+  } catch {
+    return 'no-git';
+  }
+  if (!gitDir) return 'no-git';
+
+  const hasher = crypto.createHash('sha256');
+  try {
+    const headRaw = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    hasher.update(`HEAD:${headRaw}\0`, 'utf8');
+    if (headRaw.startsWith('ref:')) {
+      const refName = headRaw.slice('ref:'.length).trim();
+      let commonDir = gitDir;
+      try {
+        const commonRel = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim();
+        if (commonRel) commonDir = path.resolve(gitDir, commonRel);
+      } catch {
+        // single worktree
+      }
+      let resolvedRef = '';
+      for (const base of [gitDir, commonDir]) {
+        try {
+          resolvedRef = fs.readFileSync(path.join(base, refName), 'utf8').trim();
+          if (resolvedRef) break;
+        } catch {
+          // check packed-refs
+        }
+      }
+      if (!resolvedRef) {
+        try {
+          const packed = fs.readFileSync(path.join(commonDir, 'packed-refs'), 'utf8');
+          for (const line of packed.split(/\r?\n/u)) {
+            if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+            const parts = line.trim().split(/\s+/u);
+            if (parts[1] === refName && parts[0]) {
+              resolvedRef = parts[0];
+              break;
+            }
+          }
+        } catch {
+          // no packed-refs
+        }
+      }
+      hasher.update(`REF:${resolvedRef}\0`, 'utf8');
+    }
+  } catch {
+    hasher.update('HEAD:missing\0', 'utf8');
+  }
+
+  try {
+    const idxStat = fs.statSync(path.join(gitDir, 'index'));
+    hasher.update(`INDEX:${idxStat.size}:${Math.trunc(idxStat.mtimeMs)}:${idxStat.ino}\0`, 'utf8');
+  } catch {
+    hasher.update('INDEX:missing\0', 'utf8');
+  }
+  return hasher.digest('hex').slice(0, 16);
+}
+
+function detectUncoveredGitDirtyFiles(
+  realRoot: string,
+  coveredFiles: readonly string[],
+): { readonly ok: true; readonly uncoveredDirtyFiles: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  const coveredSet = new Set<string>();
+  for (const rel of coveredFiles) {
+    const check = resolveContainedPath(realRoot, rel);
+    if (check.ok) {
+      coveredSet.add(check.relativePath);
+    }
+  }
+  let raw: string;
+  try {
+    raw = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall'], {
+      cwd: realRoot,
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return {
+      ok: false,
+      reason:
+        'Workspace exceeds bounded source scan and git status is unavailable; cannot prove explicit inputFiles cover all dirty workspace changes.',
+    };
+  }
+  const tokens = raw.split('\0');
+  const uncovered: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const statusXY = entry.slice(0, 2);
+    const primaryPath = entry.slice(3).replace(/\\/gu, '/').replace(/\/+$/u, '');
+    if (primaryPath && !coveredSet.has(primaryPath)) {
+      uncovered.push(primaryPath);
+    }
+    if (statusXY.includes('R') || statusXY.includes('C')) {
+      const origPath = tokens[i + 1]?.replace(/\\/gu, '/').replace(/\/+$/u, '');
+      if (origPath && !coveredSet.has(origPath)) {
+        uncovered.push(origPath);
+      }
+      i += 1;
+    }
+  }
+  return { ok: true, uncoveredDirtyFiles: uncovered };
+}
+
 /**
  * Computes a B4 verification fingerprint covering:
  * worktree realpath, live input file contents (including uncommitted changes),
- * lockfile, tool version, config files, sanitized env fingerprint, and full args.
+ * lockfile, tool version, config files, live Git HEAD/index state, sanitized env fingerprint, and full args.
  */
 export function computeVerificationFingerprint(options: {
   readonly workspaceRoot: string;
@@ -992,6 +1123,7 @@ export function computeVerificationFingerprint(options: {
 
   const lockRes = hashFileList(realRoot, presentLockfiles);
   const cfgRes = hashFileList(realRoot, presentConfigs);
+  const gitStateHash = computeWorkspaceGitStateHash(realRoot);
   const toolVersion = resolveToolVersion(realRoot, options.templateId, options.toolVersionOverride);
 
   // Determine input files for complete proof
@@ -1012,7 +1144,31 @@ export function computeVerificationFingerprint(options: {
       proofComplete = false;
       missingProofReason = 'Empty explicit inputFiles cannot prove incremental completeness.';
     } else {
-      inputFilePaths = [...options.explicitInputFiles, ...options.plan.referencedFiles];
+      const explicitAndReferenced = [
+        ...options.explicitInputFiles,
+        ...options.plan.referencedFiles,
+      ];
+      // Merge bounded workspace source files so uncovered working-tree edits invalidate the fingerprint;
+      // if the workspace exceeds the bounded scan, fall back to git dirty-file detection (fail-closed).
+      const discovered = collectBoundedWorkspaceSourceFiles(realRoot);
+      if (discovered.complete) {
+        inputFilePaths = Array.from(new Set([...explicitAndReferenced, ...discovered.files]));
+      } else {
+        inputFilePaths = Array.from(new Set(explicitAndReferenced));
+        const dirtyCheck = detectUncoveredGitDirtyFiles(realRoot, [
+          ...explicitAndReferenced,
+          ...presentLockfiles,
+          ...presentConfigs,
+        ]);
+        if (!dirtyCheck.ok) {
+          proofComplete = false;
+          missingProofReason = dirtyCheck.reason;
+        } else if (dirtyCheck.uncoveredDirtyFiles.length > 0) {
+          proofComplete = false;
+          const sample = dirtyCheck.uncoveredDirtyFiles.slice(0, 5).join(', ');
+          missingProofReason = `Workspace contains uncovered dirty file(s) outside explicit inputFiles: ${sample}`;
+        }
+      }
     }
   } else if (options.templateId === 'node_check_syntax' && options.plan.referencedFiles.length > 0) {
     // Syntax check depends strictly on the single checked file
@@ -1062,6 +1218,7 @@ export function computeVerificationFingerprint(options: {
         inputHash,
         lockfileHash: lockRes.hash,
         configHash: cfgRes.hash,
+        gitStateHash,
         toolVersion,
         envFingerprint: options.envFingerprint,
         argsDigest,
@@ -1079,6 +1236,7 @@ export function computeVerificationFingerprint(options: {
     inputFileCount: inputFilePaths.length,
     lockfileHash: lockRes.hash,
     configHash: cfgRes.hash,
+    gitStateHash,
     toolVersion,
     envFingerprint: options.envFingerprint,
     argsDigest,

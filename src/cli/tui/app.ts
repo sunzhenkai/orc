@@ -1473,6 +1473,7 @@ export class OrcTuiController {
       } else if (
         ev.kind === 'task_finished' ||
         ev.kind === 'task_failed' ||
+        ev.kind === 'task_blocked' ||
         ev.kind === 'task_cancelled'
       ) {
         const isEarlyAbortSignal = ev.kind === 'task_cancelled' && ev.settled === false;
@@ -1509,6 +1510,13 @@ export class OrcTuiController {
                 'err',
                 `✗ [${ev.task.key ?? ev.task.id}] ${ev.task.title} failed`,
                 ev.error,
+                { dedupKey: `task-terminal:${ev.task.id}` },
+              );
+            } else if (ev.kind === 'task_blocked') {
+              this.feed.addNotice(
+                'warn',
+                `⏸ [${ev.task.key ?? ev.task.id}] ${ev.task.title} blocked`,
+                ev.reason,
                 { dedupKey: `task-terminal:${ev.task.id}` },
               );
             } else if (ev.kind === 'task_cancelled') {
@@ -8323,18 +8331,26 @@ export class OrcTuiController {
         this.activeWorkSession = completed;
       }
       const inCompletedSession = !options?.keepFocus && this.activeWorkSession?.id === completed.id;
-      const baseBody = completed.verificationSummary?.trim() || '已选择处置：验收完成';
-      const postHint = this.app.postCompletion.getConfig().showDoneQuickActions
-        ? formatDonePostCompletionHint(completed.code)
-        : undefined;
+      const isUnverifiedEarlyClose = Boolean(
+        completed.verificationSummary?.includes('[unverified_incomplete_closure]'),
+      );
+      const baseBody =
+        completed.verificationSummary?.trim() ||
+        (isUnverifiedEarlyClose ? '已选择处置：手动结束（未完成验收）' : '已选择处置：验收完成');
+      const postHint =
+        !isUnverifiedEarlyClose && this.app.postCompletion.getConfig().showDoneQuickActions
+          ? formatDonePostCompletionHint(completed.code)
+          : undefined;
       const mainBody = postHint ? [baseBody, postHint].join('\n') : baseBody;
       const sessionBody = inCompletedSession
         ? [baseBody, ...(postHint ? [postHint] : []), 'Press Ctrl+X to return to Main Session.'].join('\n')
         : mainBody;
       this.recordSessionDispositionNotice(
         completed,
-        'ok',
-        `Completed work session ${completed.code}: ${completed.title}`,
+        isUnverifiedEarlyClose ? 'warn' : 'ok',
+        isUnverifiedEarlyClose
+          ? `Closed incomplete work session ${completed.code} (unverified): ${completed.title}`
+          : `Completed work session ${completed.code}: ${completed.title}`,
         mainBody,
         { sessionWindowBody: sessionBody },
       );
@@ -8893,6 +8909,7 @@ export class OrcTuiController {
             cwd: this.currentCwd(),
           })),
           approvalStore: this.app.permissionApprovals,
+          turnDangerGrants: this.app.turnDangerGrants,
           issueLog: this.app.issueLog,
         });
       }

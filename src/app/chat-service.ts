@@ -248,6 +248,10 @@ export interface SendMessageOptions {
   readonly signal?: AbortSignal;
   readonly onEvent?: (event: HarnessEvent) => void | Promise<void>;
   readonly onAskPermission?: InteractivePermissionPrompt;
+  /** Phase 5 C2: start a fresh remote ACP session for a verified milestone switch while preserving original SQLite history and rolling back `acpSessionId` on failure. */
+  readonly startFreshAcpSession?: boolean;
+  /** Phase 5 C2: omit prior turns from wire history when starting a fresh milestone session (SQLite messages remain intact). */
+  readonly omitPriorHistoryForMilestoneSwitch?: boolean;
 }
 
 export interface DeniedPermissionRecord {
@@ -287,6 +291,7 @@ export type { SessionUsageSummary };
 export interface SendMessageResult {
   readonly session: Session;
   readonly reply: StoredMessage;
+  readonly userMessageId?: string;
   readonly runId: string;
   readonly agentRef: string;
   readonly model?: string;
@@ -296,6 +301,8 @@ export interface SendMessageResult {
   readonly deniedPermissions?: readonly DeniedPermissionRecord[];
   readonly toolCallCount?: number;
   readonly stopReason?: string;
+  readonly previousAcpSessionId?: string;
+  readonly newAcpSessionId?: string;
 }
 
 export interface StoredMessagesToHistoryOptions {
@@ -449,6 +456,7 @@ export class ChatService {
   private readonly lastAppliedOutputModeBySession = new Map<string, OutputMode>();
   private readonly lastAppliedPhaseGateBySession = new Map<string, WorkSessionPhaseGate>();
   private readonly lastAppliedShapeFirstTurnBySession = new Map<string, boolean>();
+  private readonly milestoneHistoryBoundaryBySession = new Map<string, string>();
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
   private readonly preflightTimeoutMs: number;
 
@@ -697,6 +705,86 @@ export class ChatService {
     };
   }
 
+  setMilestoneHistoryBoundary(sessionId: string, userMessageId: string): void {
+    this.milestoneHistoryBoundaryBySession.set(sessionId, userMessageId);
+  }
+
+  private slicePriorMessagesFromMilestone(
+    sessionId: string,
+    priorMessages: readonly StoredMessage[],
+  ): readonly StoredMessage[] {
+    if (priorMessages.length === 0) return priorMessages;
+    const explicitBoundaryId = this.milestoneHistoryBoundaryBySession.get(sessionId);
+    if (explicitBoundaryId) {
+      const idx = priorMessages.findIndex((m) => m.id === explicitBoundaryId);
+      if (idx >= 0) {
+        return priorMessages.slice(idx);
+      }
+    }
+    // Restart-safe fallback: find latest committed milestone recovery user message
+    // (must be followed by a non-error assistant reply, never a failed/interrupted partial note).
+    for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
+      const msg = priorMessages[i]!;
+      if (msg.role !== 'user') continue;
+      const trimmed = msg.content.trim();
+      if (
+        !trimmed.startsWith('[Milestone ') &&
+        !trimmed.startsWith('# Milestone Recovery Packet:')
+      ) {
+        continue;
+      }
+      const next = priorMessages[i + 1];
+      if (
+        next &&
+        next.role === 'assistant' &&
+        next.content.trim().length > 0 &&
+        !next.content.trim().startsWith('[中断前进度')
+      ) {
+        return priorMessages.slice(i);
+      }
+    }
+    return priorMessages;
+  }
+
+  canAttemptSafeAcpSwitch(
+    sessionId: string,
+    overrideBinding?: AgentBinding,
+  ): { readonly eligible: boolean; readonly isAcp: boolean; readonly reason?: string } {
+    const session = this.store.getSession(sessionId);
+    if (!session) {
+      return { eligible: false, isAcp: false, reason: `Session '${sessionId}' not found.` };
+    }
+    const domain = this.store.getDomainById(session.domainId);
+    if (!domain) {
+      return { eligible: false, isAcp: false, reason: `Domain '${session.domainId}' not found.` };
+    }
+    const workSession = session.workSessionId
+      ? this.store.getWorkSessionById(session.workSessionId)
+      : undefined;
+    const isQuickWorkSession = workSession?.policy.preset === 'quick';
+    const defaultRoleBinding =
+      session.kind !== 'task_worker' && !overrideBinding && !session.binding
+        ? this.roles?.getRoleBinding(isQuickWorkSession ? 'helper' : 'orchestrator')
+        : undefined;
+    const resolved = this.agents.resolveBinding({
+      domain,
+      ...(session.binding
+        ? { sessionBinding: session.binding }
+        : defaultRoleBinding
+          ? { sessionBinding: defaultRoleBinding }
+          : {}),
+      ...(overrideBinding ? { overrideBinding } : {}),
+    });
+    if (resolved.binding.harnessKind !== 'acp') {
+      return {
+        eligible: false,
+        isAcp: false,
+        reason: `Active binding uses harnessKind='${resolved.binding.harnessKind}' (non-ACP); keeping checkpoint & explicit recovery path only.`,
+      };
+    }
+    return { eligible: true, isAcp: true };
+  }
+
   private resolveDefaultContextInjection(): boolean {
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return raw?.injectWorkspaceContext ?? DEFAULT_UI_PREFERENCES.injectWorkspaceContext;
@@ -774,9 +862,14 @@ export class ChatService {
 
     const priorMessages = this.store.listMessages(session.id);
     const historyCompactEnabled = this.isHistoryCompactEnabled();
-    const rawHistory = storedMessagesToHistory(priorMessages, {
-      includeToolMessages: historyCompactEnabled,
-    });
+    const wirePriorMessages = options.omitPriorHistoryForMilestoneSwitch
+      ? []
+      : this.slicePriorMessagesFromMilestone(session.id, priorMessages);
+    const rawHistory = options.omitPriorHistoryForMilestoneSwitch
+      ? []
+      : storedMessagesToHistory(wirePriorMessages, {
+          includeToolMessages: historyCompactEnabled,
+        });
     const history = compactHistoryMessages(rawHistory, {
       enabled: historyCompactEnabled,
     });
@@ -897,12 +990,14 @@ export class ChatService {
       await parallelBasePrewarmPromise;
     }
 
+    let persistedUserMessageId: string | undefined;
     if (!options.skipUserMessagePersist) {
-      this.store.appendMessage({
+      const appended = this.store.appendMessage({
         sessionId: session.id,
         role: 'user',
         content: persistedUserText,
       });
+      persistedUserMessageId = appended.id;
     }
 
     const effectivePermissionMode: PermissionMode =
@@ -1105,6 +1200,7 @@ export class ChatService {
       systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;
 
     const isContinuingAcpSession =
+      !options.startFreshAcpSession &&
       resolved.binding.harnessKind === 'acp' &&
       (priorMessages.length > 0 || Boolean(session.acpSessionId));
     const previousAcpOutputMode = this.lastAppliedOutputModeBySession.get(session.id);
@@ -1181,8 +1277,11 @@ export class ChatService {
       effectiveModelInput = `${acpPhaseGateDirective}\n\n${effectiveModelInput}`;
     }
 
-    const effectiveAcpSessionId = cwdDiffersFromSession ? undefined : session.acpSessionId;
+    const priorAcpSessionId = session.acpSessionId;
+    const effectiveAcpSessionId =
+      options.startFreshAcpSession || cwdDiffersFromSession ? undefined : session.acpSessionId;
     let liveAcpSessionId: string | undefined = effectiveAcpSessionId;
+    let pendingFreshAcpSessionId: string | undefined;
     let streamedText = '';
     let streamedThinking = '';
     let latestStreamUsage: HarnessUsage | undefined;
@@ -1256,6 +1355,7 @@ export class ChatService {
         ...(options.taskKey ? { concurrencyLane: 'worker' as const } : {}),
         sessionId: session.id,
         ...(effectiveAcpSessionId ? { acpSessionId: effectiveAcpSessionId } : {}),
+        ...(options.startFreshAcpSession ? { startFreshAcpSession: true } : {}),
         agentMode: effectiveAgentMode,
         cwd: effectiveCwd,
         input: effectiveModelInput,
@@ -1360,7 +1460,15 @@ export class ChatService {
           : {}),
         onEvent: async (event) => {
           if (event.type === 'agent.session_bound' && event.remoteSessionId) {
-            if (event.remoteSessionId !== liveAcpSessionId && this.store.getSession(session.id)) {
+            if (options.startFreshAcpSession) {
+              // Defer persisting fresh ACP session ID until the milestone turn succeeds cleanly,
+              // so disconnect/error preserves the prior ACP session atomically.
+              pendingFreshAcpSessionId = event.remoteSessionId;
+              liveAcpSessionId = event.remoteSessionId;
+            } else if (
+              event.remoteSessionId !== liveAcpSessionId &&
+              this.store.getSession(session.id)
+            ) {
               liveAcpSessionId = event.remoteSessionId;
               this.store.updateSession(session.id, { acpSessionId: event.remoteSessionId });
             }
@@ -1660,7 +1768,16 @@ export class ChatService {
         }
       }
 
-      if (response.remoteAcpSessionId && response.remoteAcpSessionId !== liveAcpSessionId) {
+      const resolvedFreshAcpId = response.remoteAcpSessionId ?? pendingFreshAcpSessionId;
+      if (options.startFreshAcpSession) {
+        if (response.result.stopReason !== 'error' && resolvedFreshAcpId) {
+          liveAcpSessionId = resolvedFreshAcpId;
+          this.store.updateSession(session.id, { acpSessionId: resolvedFreshAcpId });
+          this.lastAppliedOutputModeBySession.delete(session.id);
+          this.lastAppliedPhaseGateBySession.delete(session.id);
+          this.lastAppliedShapeFirstTurnBySession.delete(session.id);
+        }
+      } else if (response.remoteAcpSessionId && response.remoteAcpSessionId !== liveAcpSessionId) {
         liveAcpSessionId = response.remoteAcpSessionId;
         this.store.updateSession(session.id, { acpSessionId: response.remoteAcpSessionId });
       }
@@ -1740,6 +1857,7 @@ export class ChatService {
       return {
         session: this.getSession(session.id),
         reply,
+        ...(persistedUserMessageId ? { userMessageId: persistedUserMessageId } : {}),
         runId: run.id,
         agentRef: resolved.agentRef,
         ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -1749,12 +1867,19 @@ export class ChatService {
         ...(deniedPermissions.length > 0 ? { deniedPermissions } : {}),
         toolCallCount: toolStartedCount,
         stopReason: response.result.stopReason,
+        ...(priorAcpSessionId ? { previousAcpSessionId: priorAcpSessionId } : {}),
+        ...(options.startFreshAcpSession &&
+        response.result.stopReason !== 'error' &&
+        resolvedFreshAcpId
+          ? { newAcpSessionId: resolvedFreshAcpId }
+          : {}),
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const isAborted = Boolean(options.signal?.aborted);
       if (this.store.getSession(session.id)) {
         const errAcpSessionId =
+          !options.startFreshAcpSession &&
           err &&
           typeof err === 'object' &&
           'details' in err &&

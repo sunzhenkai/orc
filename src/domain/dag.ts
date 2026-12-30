@@ -351,7 +351,7 @@ export function isSessionTaskBlockedByFailure(
     visited.add(depKey);
     const dep = byKey.get(depKey);
     if (!dep) return true;
-    if (dep.status === 'failed') return true;
+    if (dep.status === 'failed' || dep.status === 'blocked') return true;
     for (const upstream of dep.dependsOn) {
       stack.push(upstream);
     }
