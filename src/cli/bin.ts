@@ -111,6 +111,10 @@ import {
   type WorkSession,
   type WorkSessionPolicyPatch,
 } from '../domain/types.js';
+import {
+  formatUsageReport,
+  parseUsageCommandArgs,
+} from '../domain/usage-command.js';
 import type { AgentMode, AgentPluginContext } from '../plugins/types.js';
 import { createStreamRenderer, fmt, printJson, renderTable } from './render.js';
 import { createTerminalPermissionPrompt, startChatRepl, type ReplOptions } from './repl.js';
@@ -5050,6 +5054,72 @@ export function buildCli(appFactory: () => OrcApp = () => createOrcApp()): Comma
         }
       });
     });
+
+  // ---- Usage & quota inspection ----
+  program
+    .command('usage [target]')
+    .description(t('cli.cmd.usage'))
+    .option('--all', 'Include unsupported and disabled targets (or all-time for local)')
+    .option('--used', 'Show only ACP agents and providers currently in use')
+    .option('--days <days>', 'Number of days for local token usage or opencode stats')
+    .option('--refresh', 'Bypass cache and fetch live quota/usage')
+    .option('--json', t('cli.opt.json'))
+    .action(
+      async (
+        target: string | undefined,
+        opts: {
+          readonly all?: boolean;
+          readonly used?: boolean;
+          readonly days?: string;
+          readonly refresh?: boolean;
+          readonly json?: boolean;
+        },
+      ) => {
+        const flagParts: string[] = [];
+        if (opts.all) flagParts.push('--all');
+        if (opts.used) flagParts.push('--used');
+        if (opts.refresh) flagParts.push('--refresh');
+        if (opts.days !== undefined) {
+          flagParts.push('--days', String(opts.days));
+        }
+        const parsedFlags = parseUsageCommandArgs(flagParts.join(' '));
+        const trimmedTarget = target?.trim();
+        const lowerTarget = trimmedTarget?.toLowerCase();
+        let scope = parsedFlags.scope;
+        let includeAll = parsedFlags.includeAll;
+        let targetId: string | undefined;
+        if (trimmedTarget) {
+          if (lowerTarget === 'all') {
+            scope = 'all';
+            includeAll = true;
+          } else if (lowerTarget === 'agents' || lowerTarget === 'agent' || lowerTarget === 'acp') {
+            scope = 'agents';
+          } else if (lowerTarget === 'providers' || lowerTarget === 'provider') {
+            scope = 'providers';
+          } else if (lowerTarget === 'local') {
+            scope = 'local';
+          } else {
+            scope = 'target';
+            targetId = trimmedTarget;
+          }
+        }
+        await withApp(async (app) => {
+          const report = await app.usage.queryUsage({
+            scope,
+            ...(targetId !== undefined ? { targetId } : {}),
+            includeAll,
+            onlyUsed: parsedFlags.onlyUsed,
+            forceRefresh: parsedFlags.forceRefresh,
+            ...(parsedFlags.days !== undefined ? { days: parsedFlags.days } : {}),
+          });
+          if (opts.json) {
+            printJson(report);
+            return;
+          }
+          process.stdout.write(`${formatUsageReport(report)}\n`);
+        });
+      },
+    );
 
   // ---- Internal MCP bridge & live process ctl fallback ----
   program

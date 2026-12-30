@@ -549,6 +549,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Agent & Runtime
   { name: 'agent', group: 'Agent', argumentHint: '[<preset>|native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)' },
   { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent (Ctrl+L)' },
+  { name: 'usage', group: 'Agent', argumentHint: '[all|agents|providers|local|<id>] [--all] [--used] [--refresh]', description: 'Inspect provider & ACP agent quota/usage and local token stats' },
   { name: 'council', group: 'Agent', argumentHint: '<question>', description: 'Ask all Council seats in parallel and synthesize one consensus verdict (@council)' },
   { name: 'review', group: 'Task', argumentHint: '[uncommitted|branch|commit <sha>|range <a..b>|inspect|probe|prefs] [--engine builtin|acp] [--agent <spec>] [--save]', description: 'Run read-only code review (builtin way2cr or ACP native review)' },
   { name: 'wrap', group: 'Task', argumentHint: '[check|memory|skill|orc|better|mb|all|config|quick <on|off>|repo <owner/repo|none>|hook ...] [<sessionCode>] [:: <note>]', description: 'Run unified 3-in-1 closeout (knowledge + skill + orc GitHub issue), sub-tracks, or configure wrap settings' },
@@ -778,6 +779,7 @@ export interface DynamicCompletionSources {
   readonly inboxSelectedHandoff?: PendingQuickDispositionSource;
   readonly taskKeys: readonly string[];
   readonly providerIds: readonly string[];
+  readonly acpAgentIds?: readonly string[];
 }
 
 const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
@@ -791,6 +793,7 @@ const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
   'think',
   'model',
   'agent',
+  'usage',
   'prompt',
   'help',
 ]);
@@ -2173,6 +2176,46 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
             label: `role:${r}`,
             description: `Bind task to ${BUILT_IN_ROLE_SPECS[r].name} (${BUILT_IN_ROLE_SPECS[r].titleZh}) role`,
           })),
+        ],
+        { searchDescription: true },
+      );
+    }
+    if (cmdName === 'usage') {
+      const seenIds = new Set<string>();
+      const acpItems: AutocompleteItem[] = [];
+      for (const id of sources.acpAgentIds ?? []) {
+        const key = id.toLowerCase();
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+        acpItems.push({
+          value: id,
+          label: id,
+          description: `Query usage for ACP agent '${id}'`,
+        });
+      }
+      const providerItems: AutocompleteItem[] = [];
+      for (const id of sources.providerIds) {
+        const key = id.toLowerCase();
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+        providerItems.push({
+          value: id,
+          label: id,
+          description: `Query usage for provider '${id}'`,
+        });
+      }
+      return filterItems(
+        [
+          { value: 'all', label: 'all', description: 'Show all ACP agents & providers including unsupported and disabled' },
+          { value: 'agents', label: 'agents', description: 'Show quota/usage for ACP agents only' },
+          { value: 'providers', label: 'providers', description: 'Show quota/usage for configured providers only' },
+          { value: 'local', label: 'local', description: 'Show local SQLite token usage breakdown (default 7d)' },
+          { value: '--all', label: '--all', description: 'Include unsupported and disabled targets (or all-time for local)' },
+          { value: '--used', label: '--used', description: 'Only targets currently in use (default, roles, presets, decision)' },
+          { value: '--refresh', label: '--refresh', description: 'Bypass 60s cache and fetch live quota/usage' },
+          { value: '--days ', label: '--days <N>', description: 'Number of days for local token usage or opencode stats' },
+          ...acpItems,
+          ...providerItems,
         ],
         { searchDescription: true },
       );

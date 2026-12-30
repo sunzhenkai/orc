@@ -109,6 +109,10 @@ import {
   type TokenUsageStats,
   type WorkSessionTokenUsageSummary,
 } from '../../domain/token-usage.js';
+import type {
+  LocalTokenUsageReport,
+  LocalTokenUsageRow,
+} from '../../domain/usage-command.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
 
 function nowIso(): string {
@@ -3707,6 +3711,119 @@ export class SqliteStore {
       }
     }
     return result;
+  }
+
+  getGlobalTokenUsageBreakdown(options?: {
+    readonly sinceIso?: string;
+    readonly domainId?: string;
+    readonly days?: number;
+  }): LocalTokenUsageReport {
+    const effectiveSinceIso =
+      options?.sinceIso ??
+      (options?.days !== undefined && Number.isFinite(options.days) && options.days > 0
+        ? new Date(Date.now() - options.days * 86_400_000).toISOString()
+        : undefined);
+
+    const conditions: string[] = ['r.usage_json IS NOT NULL'];
+    const params: Array<string> = [];
+
+    if (options?.domainId) {
+      conditions.push('s.domain_id = ?');
+      params.push(options.domainId);
+    }
+    if (effectiveSinceIso) {
+      conditions.push('r.started_at >= ?');
+      params.push(effectiveSinceIso);
+    }
+
+    const sql = options?.domainId
+      ? `SELECT r.harness_kind, r.agent_ref, r.model, r.usage_json, r.started_at
+         FROM runs r
+         JOIN sessions s ON s.id = r.session_id
+         WHERE ${conditions.join(' AND ')}`
+      : `SELECT r.harness_kind, r.agent_ref, r.model, r.usage_json, r.started_at
+         FROM runs r
+         WHERE ${conditions.join(' AND ')}`;
+
+    const rawRows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+
+    interface GroupBucket {
+      readonly harnessKind: HarnessKind;
+      readonly agentRef: string;
+      readonly model?: string;
+      readonly usages: TokenUsageStats[];
+      lastUsedAt?: string;
+    }
+
+    const groups = new Map<string, GroupBucket>();
+    const allUsages: TokenUsageStats[] = [];
+
+    for (const row of rawRows) {
+      const usage = parseStoredUsage(row['usage_json']);
+      if (!usage) continue;
+      const normalized = normalizeUsageRecord(usage);
+      if (normalized.runCount === 0) continue;
+
+      const rawHarness = asString(row['harness_kind']);
+      const harnessKind: HarnessKind =
+        rawHarness === 'native' || rawHarness === 'pi' || rawHarness === 'acp'
+          ? rawHarness
+          : 'native';
+      const agentRef = asString(row['agent_ref']) || `${harnessKind}:unknown`;
+      const model = asOptString(row['model']);
+      const startedAt = asOptString(row['started_at']);
+
+      allUsages.push(normalized);
+
+      const groupKey = `${harnessKind}\0${agentRef}\0${model ?? ''}`;
+      let bucket = groups.get(groupKey);
+      if (!bucket) {
+        bucket = {
+          harnessKind,
+          agentRef,
+          ...(model ? { model } : {}),
+          usages: [],
+          ...(startedAt ? { lastUsedAt: startedAt } : {}),
+        };
+        groups.set(groupKey, bucket);
+      }
+      bucket.usages.push(normalized);
+      if (startedAt && (!bucket.lastUsedAt || startedAt > bucket.lastUsedAt)) {
+        bucket.lastUsedAt = startedAt;
+      }
+    }
+
+    const rows: LocalTokenUsageRow[] = [];
+    for (const bucket of groups.values()) {
+      rows.push({
+        harnessKind: bucket.harnessKind,
+        agentRef: bucket.agentRef,
+        ...(bucket.model ? { model: bucket.model } : {}),
+        stats: aggregateTokenUsage(bucket.usages),
+        ...(bucket.lastUsedAt ? { lastUsedAt: bucket.lastUsedAt } : {}),
+      });
+    }
+
+    rows.sort((a, b) => {
+      if (b.stats.totalTokens !== a.stats.totalTokens) {
+        return b.stats.totalTokens - a.stats.totalTokens;
+      }
+      if (b.stats.runCount !== a.stats.runCount) {
+        return b.stats.runCount - a.stats.runCount;
+      }
+      return a.agentRef.localeCompare(b.agentRef);
+    });
+
+    const total = allUsages.length > 0 ? aggregateTokenUsage(allUsages) : EMPTY_TOKEN_USAGE_STATS;
+
+    return {
+      ...(effectiveSinceIso ? { sinceIso: effectiveSinceIso } : {}),
+      ...(options?.days !== undefined ? { days: options.days } : {}),
+      ...(options?.domainId ? { domainId: options.domainId } : {}),
+      total,
+      rows,
+      generatedAt: nowIso(),
+    };
   }
 
   getSessionTaskTokenUsage(taskId: string): TokenUsageStats {
