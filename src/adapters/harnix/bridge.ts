@@ -39,6 +39,7 @@ import type {
   MainReadonlyGuard,
   PermissionMode,
   PermissionPolicyOptions,
+  PluginToolPermissionMeta,
   PluginToolTier,
   ProviderConfig,
   ReasoningEffort,
@@ -89,6 +90,7 @@ export interface ExecuteAgentRequest {
   readonly tools?: readonly HarnessTool[];
   readonly extraTools?: readonly HarnessTool[];
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
+  readonly toolMetaResolver?: (toolName: string) => PluginToolPermissionMeta | undefined;
   readonly isReadOnlyPluginInvocation?: (
     toolName: string,
     inputArgs?: Record<string, unknown>,
@@ -950,6 +952,7 @@ export class HarnixBridge implements AgentExecutionPort {
             ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
             : {}),
           ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
+          ...(request.toolMetaResolver ? { toolMetaResolver: request.toolMetaResolver } : {}),
           ...(request.isReadOnlyPluginInvocation
             ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
             : {}),
@@ -1067,6 +1070,7 @@ export class HarnixBridge implements AgentExecutionPort {
             ? { assessGreyZoneDanger: request.assessGreyZoneDanger }
             : {}),
           ...(request.toolTierResolver ? { toolTierResolver: request.toolTierResolver } : {}),
+          ...(request.toolMetaResolver ? { toolMetaResolver: request.toolMetaResolver } : {}),
           ...(request.isReadOnlyPluginInvocation
             ? { isReadOnlyPluginInvocation: request.isReadOnlyPluginInvocation }
             : {}),

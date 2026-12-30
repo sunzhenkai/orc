@@ -10,17 +10,28 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   buildPostCompletionPrompt,
   DEFAULT_POST_COMPLETION_CONFIG,
+  evaluateCloseoutStatusReport,
+  formatCloseoutStatusMarkdown,
   formatPostCompletionActionsCommand,
   formatPostCompletionActionsId,
   formatPostCompletionActionsLabelZh,
   normalizePostCompletionActions,
   normalizePostCompletionConfig,
+  type CloseoutDedupeStatus,
+  type CloseoutScopedWritePreview,
+  type CloseoutStatusReport,
   type PostCompletionActionKind,
   type PostCompletionConfig,
   type PostCompletionConfigPatch,
   type PostCompletionDiagnosticSummary,
   type PostCompletionHookConfig,
 } from '../domain/post-completion.js';
+import {
+  buildRedactedWritePreview,
+  type CapabilityWriteIntent,
+  type WriteAuthorizationInput,
+} from '../domain/capability-writes.js';
+import type { TrackerIssueView, TrackerLinkRecord } from '../domain/capability-tracker.js';
 import {
   redactPermissionSummary,
   type AgentBinding,
@@ -30,6 +41,10 @@ import {
   type WorkSession,
 } from '../domain/types.js';
 import type { OrcProcessControlPort } from '../plugins/types.js';
+import type {
+  CapabilityService,
+  TrackerCreateServiceResult,
+} from './capability-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueCategory, IssueLogService, IssueSeverity } from './issue-log-service.js';
 import type { KnowledgeService } from './knowledge-service.js';
@@ -46,6 +61,65 @@ const POST_COMPLETION_CONFIG_KEY = 'post_completion_config';
 export interface PostCompletionServiceOptions {
   readonly githubIssueClient?: GithubIssueClient;
   readonly issueLog?: IssueLogService;
+  readonly capabilities?: CapabilityService;
+}
+
+export interface PreviewCloseoutKnowledgeWriteInput {
+  readonly domainSlug: string;
+  readonly cwd: string;
+  readonly sourceId?: string;
+  readonly space?: string;
+  readonly title: string;
+  readonly content: string;
+  readonly searchQuery?: string;
+}
+
+export interface ProposeExternalFollowUpInput {
+  readonly sessionRef: string;
+  readonly domainSlug?: string;
+  readonly project?: string;
+  readonly title: string;
+  readonly evidenceRef: string;
+}
+
+export interface ExternalFollowUpProposal {
+  readonly ok: boolean;
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly domainSlug: string;
+  readonly project?: string;
+  readonly destination: string;
+  readonly redactedTitle: string;
+  readonly evidenceRef: string;
+  readonly requiredPermission: string;
+  readonly dedupeStatus: CloseoutDedupeStatus;
+  readonly existingMatches: readonly TrackerIssueView[];
+  readonly existingLinks: readonly TrackerLinkRecord[];
+  readonly detail?: string;
+}
+
+export interface CreateApprovedExternalFollowUpInput {
+  readonly sessionRef: string;
+  readonly domainSlug?: string;
+  readonly project?: string;
+  readonly title: string;
+  readonly evidenceRef: string;
+  readonly operationId?: string;
+  readonly attemptId?: string;
+  readonly machineId?: string;
+  readonly authorization: WriteAuthorizationInput;
+}
+
+export interface BuildCloseoutStatusReportInput {
+  readonly sessionRef: string;
+  readonly domainSlug?: string;
+  readonly verificationPassed: boolean;
+  readonly verificationSummary?: string;
+  readonly verificationCheckedAt?: string;
+  readonly extraRequiredPreviews?: readonly CloseoutScopedWritePreview[];
+  readonly extraOptionalPreviews?: readonly CloseoutScopedWritePreview[];
+  readonly dedupeSearchFailed?: boolean;
+  readonly dedupeSearchError?: string;
 }
 
 export interface DispatchPostCompletionOptions {
@@ -128,6 +202,7 @@ function clipOneLine(raw: string, maxLen: number): string {
 export class PostCompletionService {
   private readonly githubIssueClient: GithubIssueClient;
   private readonly issueLog?: IssueLogService;
+  private readonly capabilities?: CapabilityService;
 
   constructor(
     private readonly store: SqliteStore,
@@ -141,6 +216,9 @@ export class PostCompletionService {
     this.githubIssueClient = options?.githubIssueClient ?? new GithubIssueClient();
     if (options?.issueLog) {
       this.issueLog = options.issueLog;
+    }
+    if (options?.capabilities) {
+      this.capabilities = options.capabilities;
     }
   }
 
@@ -742,6 +820,266 @@ export class PostCompletionService {
       body: validation.body,
       labels,
     };
+  }
+
+  private mapIntentToCloseoutPreview(intent: CapabilityWriteIntent): CloseoutScopedWritePreview {
+    return {
+      intentId: intent.intentId,
+      kind: intent.requiredForCloseout ? 'required_record' : 'optional_knowledge',
+      destination: intent.destination,
+      redactedDelta: intent.redactedPreview,
+      requiredPermission: intent.requiredPermission,
+      dedupeStatus: 'checked',
+      status: intent.status,
+      ...(intent.receipt ? { receipt: intent.receipt } : {}),
+      ...(intent.jobRef ? { jobRef: intent.jobRef } : {}),
+      ...(intent.lastError ? { error: intent.lastError } : {}),
+    };
+  }
+
+  /**
+   * Builds a scoped closeout preview for an optional knowledge publication candidate,
+   * running a mandatory destination deduplication search first.
+   * Per ADR 0024: a failed dedupe search leaves review pending (`dedupeStatus: 'search_failed'`).
+   */
+  async previewScopedCloseoutKnowledgeWrite(
+    input: PreviewCloseoutKnowledgeWriteInput,
+  ): Promise<CloseoutScopedWritePreview> {
+    const query = (input.searchQuery?.trim() || input.title.trim()).slice(0, 120);
+    let destination = input.sourceId?.trim() || 'default-kb';
+    if (input.space?.trim()) {
+      destination = `${destination}/${input.space.trim()}`;
+    }
+
+    let dedupeStatus: CloseoutDedupeStatus = 'checked';
+    let dedupeDetail: string | undefined;
+
+    try {
+      const resolved = this.knowledge.resolveSource(input.sourceId, input.domainSlug);
+      destination = input.space?.trim()
+        ? `${resolved.id}/${input.space.trim()}`
+        : resolved.id;
+      const searchRes = await this.knowledge.search({
+        sourceId: resolved.id,
+        domainSlug: input.domainSlug,
+        cwd: input.cwd,
+        query: {
+          query,
+          ...(input.space?.trim() ? { space: input.space.trim() } : {}),
+          limit: 5,
+        },
+      });
+      if (searchRes.hits.length > 0) {
+        dedupeStatus = 'duplicate_found';
+        dedupeDetail = `Found ${searchRes.hits.length} existing candidate(s): ${searchRes.hits
+          .slice(0, 3)
+          .map((h) => h.docId || h.path)
+          .join(', ')}`;
+      }
+    } catch (err) {
+      dedupeStatus = 'search_failed';
+      dedupeDetail = err instanceof Error ? err.message : String(err);
+    }
+
+    return {
+      kind: 'optional_knowledge',
+      destination,
+      redactedDelta: buildRedactedWritePreview(`${input.title}: ${input.content}`),
+      requiredPermission: `kb:${destination}:write`,
+      dedupeStatus,
+      ...(dedupeDetail ? { dedupeDetail } : {}),
+      status: 'not_prepared',
+    };
+  }
+
+  /**
+   * Builds the ADR 0024 Stage 3 closeout status report separating verification,
+   * required record delivery (missing receipt keeps closeout pending), and optional
+   * knowledge publication (failures remain visible without undoing verification).
+   */
+  buildCloseoutStatusReport(
+    input: BuildCloseoutStatusReportInput,
+  ): CloseoutStatusReport & { readonly markdown: string } {
+    const ws = this.workSessions.resolveWorkSessionOrThrow(input.sessionRef, {
+      ...(input.domainSlug ? { domainSlug: input.domainSlug } : {}),
+      archived: 'all',
+    });
+    const domain = this.store.getDomainById(ws.domainId) ?? this.domains.getActive();
+    const intents = this.capabilities
+      ? this.capabilities.listWriteIntents({ workSessionId: ws.id })
+      : [];
+
+    const requiredRecords: CloseoutScopedWritePreview[] = [
+      ...intents
+        .filter((i) => i.requiredForCloseout)
+        .map((i) => this.mapIntentToCloseoutPreview(i)),
+      ...(input.extraRequiredPreviews ?? []),
+    ];
+    const optionalKnowledge: CloseoutScopedWritePreview[] = [
+      ...intents
+        .filter((i) => !i.requiredForCloseout)
+        .map((i) => this.mapIntentToCloseoutPreview(i)),
+      ...(input.extraOptionalPreviews ?? []),
+    ];
+
+    const report = evaluateCloseoutStatusReport({
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+      domainSlug: domain.slug,
+      verification: {
+        passed: input.verificationPassed,
+        ...(input.verificationSummary ? { summary: input.verificationSummary } : {}),
+        ...(input.verificationCheckedAt ? { checkedAt: input.verificationCheckedAt } : {}),
+      },
+      requiredRecords,
+      optionalKnowledge,
+      ...(input.dedupeSearchFailed ? { dedupeSearchFailed: true } : {}),
+      ...(input.dedupeSearchError ? { dedupeSearchError: input.dedupeSearchError } : {}),
+    });
+
+    return {
+      ...report,
+      markdown: formatCloseoutStatusMarkdown(report),
+    };
+  }
+
+  /**
+   * Proposes an external follow-up in the domain's bound `tracker/v1` destination:
+   * resolves unambiguous project (never infers from title text), deduplicates against
+   * existing tracker issues and local session links, and returns a redacted preview
+   * awaiting separate explicit approval.
+   */
+  async proposeExternalFollowUp(
+    input: ProposeExternalFollowUpInput,
+  ): Promise<ExternalFollowUpProposal> {
+    const ws = this.workSessions.resolveWorkSessionOrThrow(input.sessionRef, {
+      ...(input.domainSlug ? { domainSlug: input.domainSlug } : {}),
+      archived: 'all',
+    });
+    const domain = this.store.getDomainById(ws.domainId) ?? this.domains.getActive();
+    const redactedTitle = buildRedactedWritePreview(input.title, 200);
+
+    if (!this.capabilities) {
+      return {
+        ok: false,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        domainSlug: domain.slug,
+        destination: `${domain.slug}:tracker`,
+        redactedTitle,
+        evidenceRef: input.evidenceRef,
+        requiredPermission: 'capability:tracker.create',
+        dedupeStatus: 'search_failed',
+        existingMatches: [],
+        existingLinks: [],
+        detail: 'CapabilityService is not wired into PostCompletionService.',
+      };
+    }
+
+    const resolved = this.capabilities.resolveTrackerBinding({
+      domain: domain.slug,
+      ...(input.project ? { project: input.project } : {}),
+      operation: 'tracker.create',
+      role: 'operator',
+    });
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        domainSlug: domain.slug,
+        destination: `${domain.slug}:tracker`,
+        redactedTitle,
+        evidenceRef: input.evidenceRef,
+        requiredPermission: 'capability:tracker.create',
+        dedupeStatus: 'search_failed',
+        existingMatches: [],
+        existingLinks: [],
+        detail: resolved.detail,
+      };
+    }
+
+    const project = resolved.resolvedProject!;
+    const existingLinks = this.capabilities.listTrackerLinks({ workSessionId: ws.id });
+    const dupCheck = await this.capabilities.trackerFindDuplicates({
+      domain: domain.slug,
+      project,
+      title: redactedTitle,
+      role: 'operator',
+    });
+    if (!dupCheck.ok) {
+      return {
+        ok: false,
+        workSessionId: ws.id,
+        sessionCode: ws.code,
+        domainSlug: domain.slug,
+        project,
+        destination: `${resolved.bindingKey}/${project}`,
+        redactedTitle,
+        evidenceRef: input.evidenceRef,
+        requiredPermission: `capability:${resolved.providerId}:tracker.create`,
+        dedupeStatus: 'search_failed',
+        existingMatches: [],
+        existingLinks,
+        detail: dupCheck.detail,
+      };
+    }
+
+    const hasDup = dupCheck.matches.length > 0;
+    return {
+      ok: true,
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+      domainSlug: domain.slug,
+      project,
+      destination: `${resolved.bindingKey}/${project}`,
+      redactedTitle,
+      evidenceRef: input.evidenceRef,
+      requiredPermission: `capability:${resolved.providerId}:tracker.create`,
+      dedupeStatus: hasDup ? 'duplicate_found' : 'checked',
+      existingMatches: dupCheck.matches,
+      existingLinks,
+      ...(hasDup
+        ? {
+            detail: `Found ${dupCheck.matches.length} potential duplicate(s): ${dupCheck.matches.map((m) => m.ref).join(', ')}`,
+          }
+        : {}),
+    };
+  }
+
+  /**
+   * Creates an external follow-up ONLY with separate explicit human approval, links the
+   * resulting opaque scoped ref to the WorkSession, and keeps local session completion
+   * strictly independent of external issue state.
+   */
+  async createApprovedExternalFollowUp(
+    input: CreateApprovedExternalFollowUpInput,
+  ): Promise<TrackerCreateServiceResult> {
+    const ws = this.workSessions.resolveWorkSessionOrThrow(input.sessionRef, {
+      ...(input.domainSlug ? { domainSlug: input.domainSlug } : {}),
+      archived: 'all',
+    });
+    const domain = this.store.getDomainById(ws.domainId) ?? this.domains.getActive();
+    if (!this.capabilities) {
+      return {
+        ok: false,
+        reason: 'unsupported',
+        detail: 'CapabilityService is not wired into PostCompletionService.',
+      };
+    }
+    return this.capabilities.trackerCreate({
+      domain: domain.slug,
+      ...(input.project ? { project: input.project } : {}),
+      title: input.title,
+      evidenceRef: input.evidenceRef,
+      ...(input.operationId ? { operationId: input.operationId } : {}),
+      authorization: input.authorization,
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+      ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+      ...(input.machineId ? { machineId: input.machineId } : {}),
+      role: 'operator',
+    });
   }
 
   getSanitizedConfigSnapshot(): Record<string, unknown> {

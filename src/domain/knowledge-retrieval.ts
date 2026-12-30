@@ -83,9 +83,29 @@ export interface KnowledgeRetrievalHit {
   readonly updatedAt?: string;
 }
 
+export const KNOWLEDGE_SOURCE_OBSERVATION_STATUSES = [
+  'disabled',
+  'skipped',
+  'queried',
+  'unavailable',
+  'empty',
+] as const;
+export type KnowledgeSourceObservationStatus =
+  (typeof KNOWLEDGE_SOURCE_OBSERVATION_STATUSES)[number];
+
+export interface KnowledgeSourceObservation {
+  readonly sourceId: string;
+  readonly status: KnowledgeSourceObservationStatus;
+  readonly spaces?: readonly string[];
+  readonly hitCount?: number;
+  readonly detail?: string;
+}
+
 export interface WorkSessionKnowledgeRetrievalSnapshot {
   readonly version: 1;
   readonly retrievedAt: string;
+  readonly domainSlug?: string;
+  readonly bindingVersion?: string;
   readonly queries: readonly string[];
   readonly querySource: KnowledgeRetrievalQuerySource;
   readonly skipReason?: string;
@@ -94,6 +114,7 @@ export interface WorkSessionKnowledgeRetrievalSnapshot {
   readonly kbHits: readonly KnowledgeRetrievalHit[];
   readonly warnings: readonly string[];
   readonly sourcesQueried: readonly string[];
+  readonly sourceObservations?: readonly KnowledgeSourceObservation[];
 }
 
 export interface HeuristicRetrievalQueryInput {
@@ -246,6 +267,36 @@ function sanitizeStringArray(raw: unknown, maxItems = 32): readonly string[] {
   return out;
 }
 
+function isObservationStatus(value: unknown): value is KnowledgeSourceObservationStatus {
+  return (
+    typeof value === 'string' &&
+    (KNOWLEDGE_SOURCE_OBSERVATION_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+function normalizeStoredSourceObservation(raw: unknown): KnowledgeSourceObservation | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const sourceId = typeof obj['sourceId'] === 'string' ? obj['sourceId'].trim() : '';
+  if (!sourceId || !isObservationStatus(obj['status'])) return undefined;
+  const spaces = sanitizeStringArray(obj['spaces'], 16);
+  const hitCount =
+    typeof obj['hitCount'] === 'number' && Number.isFinite(obj['hitCount'])
+      ? Math.max(0, Math.floor(obj['hitCount']))
+      : undefined;
+  const detail =
+    typeof obj['detail'] === 'string' && obj['detail'].trim()
+      ? obj['detail'].trim()
+      : undefined;
+  return {
+    sourceId,
+    status: obj['status'],
+    ...(spaces.length > 0 ? { spaces } : {}),
+    ...(hitCount !== undefined ? { hitCount } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
+
 export function normalizeStoredKnowledgeRetrievalSnapshot(
   raw: unknown,
 ): WorkSessionKnowledgeRetrievalSnapshot | undefined {
@@ -255,6 +306,14 @@ export function normalizeStoredKnowledgeRetrievalSnapshot(
   const retrievedAt = typeof obj['retrievedAt'] === 'string' ? obj['retrievedAt'].trim() : '';
   if (!retrievedAt || !isQuerySource(obj['querySource'])) return undefined;
 
+  const domainSlug =
+    typeof obj['domainSlug'] === 'string' && obj['domainSlug'].trim()
+      ? obj['domainSlug'].trim().toLowerCase()
+      : undefined;
+  const bindingVersion =
+    typeof obj['bindingVersion'] === 'string' && obj['bindingVersion'].trim()
+      ? obj['bindingVersion'].trim()
+      : undefined;
   const durationMs =
     typeof obj['durationMs'] === 'number' && Number.isFinite(obj['durationMs'])
       ? Math.max(0, Math.round(obj['durationMs']))
@@ -274,10 +333,17 @@ export function normalizeStoredKnowledgeRetrievalSnapshot(
         .map((item) => normalizeStoredHit(item))
         .filter((h): h is KnowledgeRetrievalHit => Boolean(h))
     : [];
+  const sourceObservations = Array.isArray(obj['sourceObservations'])
+    ? obj['sourceObservations']
+        .map((item) => normalizeStoredSourceObservation(item))
+        .filter((o): o is KnowledgeSourceObservation => Boolean(o))
+    : undefined;
 
   return {
     version: 1,
     retrievedAt,
+    ...(domainSlug ? { domainSlug } : {}),
+    ...(bindingVersion ? { bindingVersion } : {}),
     queries: sanitizeStringArray(obj['queries'], 8),
     querySource: obj['querySource'],
     ...(skipReason ? { skipReason } : {}),
@@ -286,6 +352,7 @@ export function normalizeStoredKnowledgeRetrievalSnapshot(
     kbHits,
     warnings: sanitizeStringArray(obj['warnings'], 16),
     sourcesQueried: sanitizeStringArray(obj['sourcesQueried'], 24),
+    ...(sourceObservations && sourceObservations.length > 0 ? { sourceObservations } : {}),
   };
 }
 

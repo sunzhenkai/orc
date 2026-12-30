@@ -1,4 +1,5 @@
 import { isValidGithubRepoSlug } from '../adapters/github/github-issue-client.js';
+import type { WriteIntentStatus } from './capability-writes.js';
 import type { KnowledgeSourceConfig } from './knowledge.js';
 import { formatKnowledgeKeySource, resolveEffectiveKnowledgeSpace } from './knowledge.js';
 
@@ -806,4 +807,203 @@ export function buildPostCompletionPrompt(input: BuildPostCompletionPromptInput)
     '- If nothing actionable remains across all tracks, report concisely and call `session_complete`.',
     ...round2Notes,
   ].join('\n');
+}
+
+// ---- ADR 0024 Stage 3: Scoped Closeout Previews & Separate Verification / Record / Knowledge Status ----
+
+export type CloseoutDedupeStatus =
+  | 'checked'
+  | 'duplicate_found'
+  | 'search_failed'
+  | 'not_applicable';
+
+export interface CloseoutScopedWritePreview {
+  readonly intentId?: string;
+  readonly kind: 'required_record' | 'optional_knowledge';
+  readonly destination: string;
+  readonly redactedDelta: string;
+  readonly requiredPermission: string;
+  readonly dedupeStatus: CloseoutDedupeStatus;
+  readonly dedupeDetail?: string;
+  readonly status: WriteIntentStatus | 'not_prepared';
+  readonly receipt?: string;
+  readonly jobRef?: string;
+  readonly error?: string;
+}
+
+export interface CloseoutVerificationSummary {
+  readonly passed: boolean;
+  readonly summary?: string;
+  readonly checkedAt?: string;
+}
+
+export interface CloseoutRequiredRecordSummary {
+  readonly requiredCount: number;
+  readonly deliveredCount: number;
+  readonly pendingCount: number;
+  readonly unresolvedCount: number;
+  readonly allReceiptsVerified: boolean;
+  readonly items: readonly CloseoutScopedWritePreview[];
+}
+
+export interface CloseoutOptionalKnowledgeSummary {
+  readonly totalCount: number;
+  readonly publishedCount: number;
+  readonly failedCount: number;
+  readonly pendingCount: number;
+  readonly items: readonly CloseoutScopedWritePreview[];
+}
+
+export interface CloseoutStatusReport {
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly domainSlug: string;
+  readonly verification: CloseoutVerificationSummary;
+  readonly requiredRecords: CloseoutRequiredRecordSummary;
+  readonly optionalKnowledge: CloseoutOptionalKnowledgeSummary;
+  readonly closeoutState: 'ready' | 'pending';
+  readonly pendingReasons: readonly string[];
+}
+
+/**
+ * Evaluates ADR 0024 Stage 3 closeout readiness keeping verification, required record
+ * delivery, and optional knowledge publication strictly separate:
+ * - A required record without a verified receipt keeps closeout `pending`.
+ * - A failed deduplication search leaves review `pending`.
+ * - Optional knowledge publishing failures remain visible and do NOT undo verification
+ *   or block closeout readiness when verification and all required records succeeded.
+ */
+export function evaluateCloseoutStatusReport(input: {
+  readonly workSessionId: string;
+  readonly sessionCode: string;
+  readonly domainSlug: string;
+  readonly verification: CloseoutVerificationSummary;
+  readonly requiredRecords: readonly CloseoutScopedWritePreview[];
+  readonly optionalKnowledge: readonly CloseoutScopedWritePreview[];
+  readonly dedupeSearchFailed?: boolean;
+  readonly dedupeSearchError?: string;
+}): CloseoutStatusReport {
+  const pendingReasons: string[] = [];
+
+  if (!input.verification.passed) {
+    pendingReasons.push(
+      input.verification.summary?.trim() || 'Verification has not passed yet.',
+    );
+  }
+
+  let deliveredCount = 0;
+  let pendingCount = 0;
+  let unresolvedCount = 0;
+  for (const item of input.requiredRecords) {
+    const hasVerifiedReceipt = item.status === 'applied' && Boolean(item.receipt?.trim());
+    if (hasVerifiedReceipt) {
+      deliveredCount += 1;
+    } else if (
+      item.status === 'unresolved' ||
+      item.status === 'conflict' ||
+      item.status === 'rejected' ||
+      item.status === 'cancelled'
+    ) {
+      unresolvedCount += 1;
+    } else {
+      pendingCount += 1;
+    }
+    if (item.dedupeStatus === 'search_failed') {
+      pendingReasons.push(
+        `Deduplication search failed for '${item.destination}': ${item.dedupeDetail ?? 'review remains pending'}`,
+      );
+    }
+  }
+
+  const allReceiptsVerified =
+    input.requiredRecords.length === deliveredCount &&
+    pendingCount === 0 &&
+    unresolvedCount === 0;
+
+  if (!allReceiptsVerified) {
+    pendingReasons.push(
+      `Required record delivery incomplete: ${deliveredCount}/${input.requiredRecords.length} receipt(s) verified (pending=${pendingCount}, unresolved=${unresolvedCount}).`,
+    );
+  }
+
+  let publishedCount = 0;
+  let failedCount = 0;
+  let optionalPendingCount = 0;
+  for (const item of input.optionalKnowledge) {
+    if (item.status === 'applied') {
+      publishedCount += 1;
+    } else if (
+      item.status === 'rejected' ||
+      item.status === 'unresolved' ||
+      item.status === 'conflict' ||
+      item.status === 'cancelled'
+    ) {
+      failedCount += 1;
+    } else {
+      optionalPendingCount += 1;
+    }
+    if (item.dedupeStatus === 'search_failed') {
+      pendingReasons.push(
+        `Knowledge deduplication search failed for '${item.destination}': ${item.dedupeDetail ?? 'review remains pending'}`,
+      );
+    }
+  }
+
+  if (input.dedupeSearchFailed) {
+    pendingReasons.push(
+      input.dedupeSearchError?.trim() || 'Destination deduplication search failed; review remains pending.',
+    );
+  }
+
+  return {
+    workSessionId: input.workSessionId,
+    sessionCode: input.sessionCode,
+    domainSlug: input.domainSlug,
+    verification: input.verification,
+    requiredRecords: {
+      requiredCount: input.requiredRecords.length,
+      deliveredCount,
+      pendingCount,
+      unresolvedCount,
+      allReceiptsVerified,
+      items: input.requiredRecords,
+    },
+    optionalKnowledge: {
+      totalCount: input.optionalKnowledge.length,
+      publishedCount,
+      failedCount,
+      pendingCount: optionalPendingCount,
+      items: input.optionalKnowledge,
+    },
+    closeoutState: pendingReasons.length === 0 ? 'ready' : 'pending',
+    pendingReasons,
+  };
+}
+
+export function formatCloseoutStatusMarkdown(report: CloseoutStatusReport): string {
+  const lines: string[] = [
+    `### Closeout Status (${report.sessionCode} · domain=${report.domainSlug} · state=${report.closeoutState})`,
+    `- **Verification**: ${report.verification.passed ? 'passed' : 'pending'}${report.verification.summary ? ` — ${report.verification.summary}` : ''}`,
+    `- **Required Record Delivery**: ${report.requiredRecords.deliveredCount}/${report.requiredRecords.requiredCount} verified (pending=${report.requiredRecords.pendingCount}, unresolved=${report.requiredRecords.unresolvedCount})`,
+  ];
+  for (const item of report.requiredRecords.items) {
+    lines.push(
+      `  - [${item.status}] destination=\`${item.destination}\` permission=\`${item.requiredPermission}\` delta="${item.redactedDelta}"${item.receipt ? ` receipt=\`${item.receipt}\`` : ''}${item.error ? ` error="${item.error}"` : ''}`,
+    );
+  }
+  lines.push(
+    `- **Optional Knowledge Publication**: ${report.optionalKnowledge.publishedCount}/${report.optionalKnowledge.totalCount} published (failed=${report.optionalKnowledge.failedCount}, pending=${report.optionalKnowledge.pendingCount})`,
+  );
+  for (const item of report.optionalKnowledge.items) {
+    lines.push(
+      `  - [${item.status}] destination=\`${item.destination}\` permission=\`${item.requiredPermission}\` delta="${item.redactedDelta}"${item.receipt ? ` receipt=\`${item.receipt}\`` : ''}${item.error ? ` error="${item.error}"` : ''}`,
+    );
+  }
+  if (report.pendingReasons.length > 0) {
+    lines.push('- **Pending Reasons**:');
+    for (const reason of report.pendingReasons) {
+      lines.push(`  - ${reason}`);
+    }
+  }
+  return lines.join('\n');
 }

@@ -43,7 +43,8 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
 
       const summaryLines = sources.map((s) => {
         const space = resolveEffectiveKnowledgeSpace(s, ctx.domainSlug);
-        const access = s.readonly ? 'readonly' : 'writable';
+        const adapterMissing = !app.knowledge.hasAdapter(s.kind);
+        const access = adapterMissing ? 'adapter-missing' : s.readonly ? 'readonly' : 'writable';
         return `- \`${s.id}\` (${s.kind} · ${access} · visibility=${s.visibility}${space ? ` · space=${space}` : ''})`;
       });
 
@@ -61,6 +62,13 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
       if (enabledSources.length === 0) {
         return [];
       }
+
+      const actorRole =
+        ctx.mode === 'task_worker'
+          ? 'worker'
+          : ctx.mode === 'work_session'
+            ? 'orchestrator'
+            : 'operator';
 
       const listSourcesTool: RegisteredPluginTool = {
         pluginId: 'knowledge',
@@ -91,16 +99,17 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
             });
             const items = await Promise.all(
               sources.map(async (s) => {
-                const adapter = app.knowledge.getAdapter(s.kind);
+                const adapter = app.knowledge.getAdapterOptional(s.kind);
                 let spaces: unknown;
                 let spacesError: string | undefined;
-                if (includeSpaces && s.enabled && adapter.listSpaces) {
+                if (includeSpaces && s.enabled && adapter?.listSpaces) {
                   try {
                     const res = await app.knowledge.listSpaces({
                       sourceId: s.id,
                       domainSlug: ctx.domainSlug,
                       writableOnly,
                       cwd: ctx.cwd,
+                      role: actorRole,
                     });
                     spaces = res.spaces;
                   } catch (err) {
@@ -111,6 +120,13 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
                   id: s.id,
                   name: s.name,
                   kind: s.kind,
+                  adapterRegistered: Boolean(adapter),
+                  status: !s.enabled ? 'disabled' : adapter ? 'ready' : 'adapter_missing',
+                  ...(!adapter
+                    ? {
+                        diagnostic: `No adapter registered for kind '${s.kind}' (configuration preserved losslessly).`,
+                      }
+                    : {}),
                   isDefault: cfg.defaultSourceId === s.id,
                   enabled: s.enabled,
                   readonly: Boolean(s.readonly),
@@ -118,7 +134,7 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
                   effectiveSpace: resolveEffectiveKnowledgeSpace(s, ctx.domainSlug) ?? null,
                   domains: s.domains ?? null,
                   keySource: formatKnowledgeKeySource(s),
-                  capabilities: adapter.capabilities,
+                  capabilities: adapter?.capabilities ?? null,
                   ...(spaces !== undefined ? { spaces } : {}),
                   ...(spacesError ? { spacesError } : {}),
                 };
@@ -180,6 +196,7 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
               ...(sourceId ? { sourceId } : {}),
               domainSlug: ctx.domainSlug,
               cwd: ctx.cwd,
+              role: actorRole,
               query: {
                 query: queryText,
                 ...(mode ? { mode } : {}),
@@ -236,6 +253,7 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
               ...(sourceId ? { sourceId } : {}),
               domainSlug: ctx.domainSlug,
               cwd: ctx.cwd,
+              role: actorRole,
               ref: {
                 ...(docId ? { docId } : {}),
                 ...(docPath ? { path: docPath } : {}),
@@ -322,6 +340,7 @@ export function createKnowledgePlugin(app: OrcApp): AgentPlugin {
               sourceId: resolved.id,
               domainSlug: ctx.domainSlug,
               cwd: ctx.cwd,
+              role: actorRole,
               input: {
                 mode,
                 ...(typeof args['space'] === 'string' && args['space'].trim()

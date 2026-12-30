@@ -578,7 +578,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['work_session', 'task_worker'] },
 
   // Workspace & System
-  { name: 'setting', group: 'System', argumentHint: '[show|main|role|preset|provider|decision|kb|permission|delivery|output|lang|context|worktree|review|wrap]', description: 'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, permissions, delivery, output, language & context' },
+  { name: 'setting', group: 'System', argumentHint: '[show|main|role|preset|provider|decision|kb|mcp|hook|skill|permission|delivery|output|lang|context|worktree|review|wrap]', description: 'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, MCP, hooks, skills, permissions, delivery, output, language & context' },
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Chat directly in Main session, init workspace (.tmp/.worktrees), or inspect/manage orc config' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', argumentHint: '[evolve [--offline] [--out <file>] [focus] | history | show [1|id]]', description: 'Run static health diagnostics or context-based self-evolution exploration saved to file' },
@@ -593,6 +593,9 @@ export const BUILT_IN_COMMAND_ALIASES: readonly string[] = [
   'quit',
   'settings',
   ...SETTING_CONVERGED_COMMANDS,
+  'mcp',
+  'hook',
+  'skill',
   'roles',
   'presets',
   'perm',
@@ -1258,6 +1261,41 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
               { value: `${typedSub} quick off`, label: `${typedSub} quick off`, description: 'Hide unified wrap shortcut from Done quick actions' },
               { value: `${typedSub} repo `, label: `${typedSub} repo <owner/repo|none>`, description: 'Configure GitHub repository for orc improvement issues' },
               { value: `${typedSub} hook `, label: `${typedSub} hook <unified|wrap|memory|better|skill|orc>`, description: 'Configure local post-completion hooks' },
+            ],
+            { query: tail, searchDescription: true },
+          );
+        }
+
+        if (typedSub === 'mcp') {
+          return filterItems(
+            [
+              { value: `${typedSub} list`, label: `${typedSub} list`, description: 'List configured external MCP servers & profiles' },
+              { value: `${typedSub} probe `, label: `${typedSub} probe <id>`, description: 'Connect and probe an external MCP server' },
+              { value: `${typedSub} tools`, label: `${typedSub} tools [id]`, description: 'Inspect discovered & allowlisted external MCP tools' },
+              { value: `${typedSub} profile`, label: `${typedSub} profile`, description: 'List curated external MCP tool profiles' },
+            ],
+            { query: tail, searchDescription: true },
+          );
+        }
+
+        if (typedSub === 'hook') {
+          return filterItems(
+            [
+              { value: `${typedSub} list`, label: `${typedSub} list`, description: 'List configured lifecycle hooks (Webhook & Exec)' },
+              { value: `${typedSub} enable `, label: `${typedSub} enable <id>`, description: 'Enable a lifecycle hook' },
+              { value: `${typedSub} disable `, label: `${typedSub} disable <id>`, description: 'Disable a lifecycle hook' },
+              { value: `${typedSub} test `, label: `${typedSub} test <id>`, description: 'Send a synthetic redacted test event to a hook' },
+            ],
+            { query: tail, searchDescription: true },
+          );
+        }
+
+        if (typedSub === 'skill') {
+          return filterItems(
+            [
+              { value: `${typedSub} policy list`, label: `${typedSub} policy list`, description: 'List global skill activation policies' },
+              { value: `${typedSub} policy set `, label: `${typedSub} policy set <skill>`, description: 'Configure eager/on-demand loadMode & MCP profile binding' },
+              { value: `${typedSub} policy remove `, label: `${typedSub} policy remove <skill>`, description: 'Remove a global skill activation policy' },
             ],
             { query: tail, searchDescription: true },
           );

@@ -1,7 +1,15 @@
 import { isExternalSecretRef } from './credential-helper.js';
 
-export const KNOWLEDGE_PROVIDER_KINDS = ['llmwiki', 'local-markdown'] as const;
-export type KnowledgeProviderKind = (typeof KNOWLEDGE_PROVIDER_KINDS)[number];
+export const KNOWLEDGE_PROVIDER_KINDS = [
+  'llmwiki',
+  'local-markdown',
+  'http-kb',
+  'mcp-kb',
+] as const;
+export type BuiltinKnowledgeProviderKind = (typeof KNOWLEDGE_PROVIDER_KINDS)[number];
+export type KnowledgeProviderKind = BuiltinKnowledgeProviderKind | (string & {});
+
+export const KNOWLEDGE_PROVIDER_KIND_PATTERN = /^[a-z][a-z0-9_-]{0,47}$/u;
 
 export const KNOWLEDGE_VISIBILITIES = ['private', 'shared', 'public'] as const;
 export type KnowledgeVisibility = (typeof KNOWLEDGE_VISIBILITIES)[number];
@@ -47,6 +55,8 @@ export interface KnowledgeSourceConfig {
   readonly rootDir?: string;
   /** Preferred write mode when caller does not specify one explicitly. */
   readonly defaultWriteMode?: KnowledgeWriteMode;
+  /** Optional adapter-specific declarative configuration bag (e.g. http-kb endpoints, mcp-kb serverId/tools). */
+  readonly config?: Readonly<Record<string, unknown>>;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -69,6 +79,7 @@ export interface CreateKnowledgeSourceInput {
   readonly caCertEnv?: string;
   readonly rootDir?: string;
   readonly defaultWriteMode?: KnowledgeWriteMode;
+  readonly config?: Readonly<Record<string, unknown>>;
 }
 
 export interface UpdateKnowledgeSourceInput {
@@ -87,6 +98,7 @@ export interface UpdateKnowledgeSourceInput {
   readonly caCertEnv?: string | null;
   readonly rootDir?: string;
   readonly defaultWriteMode?: KnowledgeWriteMode | null;
+  readonly config?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface KnowledgeRegistryConfig {
@@ -210,6 +222,19 @@ export interface KnowledgeWriteResult {
   readonly detail?: string;
 }
 
+export type KnowledgeJobState = 'pending' | 'running' | 'completed' | 'failed' | 'unknown';
+
+export interface KnowledgeJobStatusResult {
+  readonly ok: boolean;
+  readonly sourceId: string;
+  readonly jobId: string;
+  readonly state: KnowledgeJobState;
+  readonly docId?: string;
+  readonly path?: string;
+  readonly version?: number;
+  readonly detail?: string;
+}
+
 export interface KnowledgeAdapterRuntimeContext {
   readonly cwd: string;
   readonly resolveSecret: (source: KnowledgeSourceConfig) => string | Promise<string>;
@@ -247,13 +272,24 @@ export interface KnowledgeAdapter {
     input: KnowledgeWriteInput,
     ctx: KnowledgeAdapterRuntimeContext,
   ): Promise<KnowledgeWriteResult>;
+  getJobStatus?(
+    source: KnowledgeSourceConfig,
+    jobId: string,
+    ctx: KnowledgeAdapterRuntimeContext,
+  ): Promise<KnowledgeJobStatusResult>;
 }
 
-export function isKnowledgeProviderKind(value: unknown): value is KnowledgeProviderKind {
+export function isBuiltinKnowledgeProviderKind(
+  value: unknown,
+): value is BuiltinKnowledgeProviderKind {
   return (
     typeof value === 'string' &&
     (KNOWLEDGE_PROVIDER_KINDS as readonly string[]).includes(value)
   );
+}
+
+export function isKnowledgeProviderKind(value: unknown): value is KnowledgeProviderKind {
+  return typeof value === 'string' && KNOWLEDGE_PROVIDER_KIND_PATTERN.test(value.trim());
 }
 
 export function parseKnowledgeProviderKindStrict(raw: string): KnowledgeProviderKind {
@@ -261,9 +297,15 @@ export function parseKnowledgeProviderKindStrict(raw: string): KnowledgeProvider
   if (cleaned === 'markdown' || cleaned === 'local' || cleaned === 'local-md') {
     return 'local-markdown';
   }
-  if (!isKnowledgeProviderKind(cleaned)) {
+  if (cleaned === 'http') {
+    return 'http-kb';
+  }
+  if (cleaned === 'mcp') {
+    return 'mcp-kb';
+  }
+  if (!KNOWLEDGE_PROVIDER_KIND_PATTERN.test(cleaned)) {
     throw new Error(
-      `Invalid knowledge provider kind '${raw}'. Expected one of: ${KNOWLEDGE_PROVIDER_KINDS.join(', ')}.`,
+      `Invalid knowledge provider kind '${raw}'. Expected a lowercase identifier (e.g. ${KNOWLEDGE_PROVIDER_KINDS.join(', ')}).`,
     );
   }
   return cleaned;
@@ -381,7 +423,10 @@ export interface KnowledgeWritePreflightResult {
   readonly warnings: readonly string[];
 }
 
-const SECRET_DETECTION_PATTERNS: readonly { readonly label: string; readonly regex: RegExp }[] = [
+export const SECRET_DETECTION_PATTERNS: readonly {
+  readonly label: string;
+  readonly regex: RegExp;
+}[] = [
   {
     label: 'PEM private key block',
     regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/u,

@@ -4,6 +4,13 @@ import path from 'node:path';
 import type { HarnessKind } from 'harnix';
 import { ROLE_MENTION_NAMES } from '../domain/role-mentions.js';
 import {
+  DEFAULT_SKILL_POLICIES_CONFIG,
+  resolveActiveMcpProfilesForSkills,
+  resolveEagerSkillPolicies,
+  type SkillPoliciesConfig,
+  type SkillPolicyAgentMode,
+} from '../domain/skill-policy.js';
+import {
   discoverContextFiles,
   discoverPromptTemplates,
   discoverSkills,
@@ -12,6 +19,7 @@ import {
   inspectWorkspace,
   inspectWorkspaceInit,
   listWorkspaceFiles,
+  loadEagerSkillsPrompt,
   resolveAtFileReferences,
   resolveSkillReferences,
   type DiscoveredContextFile,
@@ -61,10 +69,38 @@ export interface RuntimeWorkspaceContext {
   readonly readonlyAllowedRoots: readonly string[];
   readonly contextFiles: readonly DiscoveredContextFile[];
   readonly skills: readonly DiscoveredSkill[];
+  readonly eagerSkills: readonly DiscoveredSkill[];
+  readonly activeMcpProfiles: readonly string[];
+  readonly warnings: readonly string[];
+}
+
+export interface WorkspaceServiceOptions {
+  readonly homeDir?: string;
+  readonly getSkillPolicies?: () => SkillPoliciesConfig;
 }
 
 export class WorkspaceService {
-  constructor(private readonly options?: { readonly homeDir?: string }) {}
+  constructor(private readonly options?: WorkspaceServiceOptions) {}
+
+  getSkillPoliciesConfig(): SkillPoliciesConfig {
+    return this.options?.getSkillPolicies?.() ?? DEFAULT_SKILL_POLICIES_CONFIG;
+  }
+
+  resolveActivatedSkillMcpProfiles(
+    activatedSkillNames: readonly string[],
+    scope?: {
+      readonly domainSlug?: string;
+      readonly agentMode?: SkillPolicyAgentMode;
+      readonly eagerSkillNames?: readonly string[];
+    },
+  ): readonly string[] {
+    return resolveActiveMcpProfilesForSkills(this.getSkillPoliciesConfig(), {
+      ...(scope?.domainSlug ? { domainSlug: scope.domainSlug } : {}),
+      ...(scope?.agentMode ? { mode: scope.agentMode } : {}),
+      ...(scope?.eagerSkillNames ? { eagerSkillNames: scope.eagerSkillNames } : {}),
+      activatedSkillNames,
+    });
+  }
 
   async inspect(cwd: string): Promise<WorkspaceSnapshot> {
     return inspectWorkspace(cwd, this.options);
@@ -152,6 +188,8 @@ export class WorkspaceService {
     options: {
       readonly harnessKind: HarnessKind;
       readonly acpAgentId?: string;
+      readonly domainSlug?: string;
+      readonly agentMode?: SkillPolicyAgentMode;
       readonly injectWorkspaceContext?: boolean;
       readonly skills?: readonly DiscoveredSkill[];
     },
@@ -171,7 +209,17 @@ export class WorkspaceService {
         : discoverSkills(cwd, this.options).then((r) => r.skills),
     ]);
 
+    const skillPoliciesConfig = this.getSkillPoliciesConfig();
+    const matchedEagerPolicies = resolveEagerSkillPolicies(skillPoliciesConfig, {
+      ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+      ...(options.agentMode ? { mode: options.agentMode } : {}),
+    });
+    const eagerRequestedNames = matchedEagerPolicies.map((p) => p.skillName);
+
     const promptSections: string[] = [];
+    let eagerSkills: readonly DiscoveredSkill[] = [];
+    let warnings: readonly string[] = [];
+
     if (inject) {
       if (!isAcp) {
         const ctxPrompt = await this.formatContextFilesSection(contextFiles);
@@ -184,7 +232,27 @@ export class WorkspaceService {
         : skills;
       const skillsPrompt = formatAvailableSkillsPrompt(promptSkills, { forAcp: isAcp });
       if (skillsPrompt) promptSections.push(skillsPrompt);
+
+      if (eagerRequestedNames.length > 0) {
+        const eagerResult = await loadEagerSkillsPrompt(skills, eagerRequestedNames);
+        eagerSkills = eagerResult.references.map((r) => r.skill);
+        warnings = eagerResult.warnings;
+        if (eagerResult.prompt) {
+          promptSections.push(eagerResult.prompt);
+        }
+      }
+    } else if (eagerRequestedNames.length > 0) {
+      const discoveredByName = new Map(skills.map((s) => [s.name, s]));
+      eagerSkills = eagerRequestedNames
+        .map((name) => discoveredByName.get(name))
+        .filter((s): s is DiscoveredSkill => Boolean(s));
     }
+
+    const activeMcpProfiles = resolveActiveMcpProfilesForSkills(skillPoliciesConfig, {
+      ...(options.domainSlug ? { domainSlug: options.domainSlug } : {}),
+      ...(options.agentMode ? { mode: options.agentMode } : {}),
+      eagerSkillNames: eagerSkills.map((s) => s.name),
+    });
 
     const readonlyAllowedRoots = isAcp
       ? []
@@ -195,6 +263,9 @@ export class WorkspaceService {
       readonlyAllowedRoots,
       contextFiles,
       skills,
+      eagerSkills,
+      activeMcpProfiles,
+      warnings,
     };
   }
 

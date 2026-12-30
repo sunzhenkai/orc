@@ -4,6 +4,7 @@ import { AcpModelDiskCache } from '../adapters/acp/local-acp-models.js';
 import { ModelsDevCatalog } from '../adapters/catalog/models-dev-catalog.js';
 import { GithubIssueClient } from '../adapters/github/github-issue-client.js';
 import { HarnixBridge, type AgentExecutionPort } from '../adapters/harnix/bridge.js';
+import { McpClientManager } from '../adapters/mcp/mcp-client-manager.js';
 import { FileSecretStore, type SecretStore } from '../adapters/secrets/secret-store.js';
 import { SenvProviderLoader } from '../adapters/senv/senv-provider-loader.js';
 import { LEASE_STALE_TTL_MS, SqliteStore } from '../adapters/storage/sqlite-store.js';
@@ -40,6 +41,30 @@ import {
   type CredentialHelperTestResult,
   type UiPreferences,
 } from '../domain/types.js';
+import {
+  collectBoundRawMcpToolsForDomain,
+} from '../domain/capability-bindings.js';
+import {
+  EXTERNAL_MCP_SERVERS_SETTING_KEY,
+  normalizeExternalMcpConfig,
+  validateExternalMcpProfileInput,
+  validateExternalMcpServerInput,
+  type ExternalMcpConfig,
+  type ExternalMcpProfileConfig,
+  type ExternalMcpProfileInput,
+  type ExternalMcpServerConfig,
+  type ExternalMcpServerInput,
+} from '../domain/external-mcp.js';
+import {
+  normalizeSkillPoliciesConfig,
+  SKILL_POLICIES_SETTING_KEY,
+  validateSkillActivationPolicyInput,
+  type SkillActivationPolicy,
+  type SkillActivationPolicyInput,
+  type SkillPoliciesConfig,
+} from '../domain/skill-policy.js';
+import { createCapabilityPlugin } from '../plugins/capability-plugin.js';
+import { createExternalMcpPlugin } from '../plugins/external-mcp-plugin.js';
 import { createKnowledgePlugin } from '../plugins/knowledge-plugin.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
 import { AgentPluginRegistry } from '../plugins/registry.js';
@@ -47,6 +72,7 @@ import { createSessionTasksPlugin } from '../plugins/session-tasks-plugin.js';
 import { createWorkSessionsPlugin } from '../plugins/work-sessions-plugin.js';
 import { ActiveTurnHookRegistry } from './active-turn-hooks.js';
 import { AgentService } from './agent-service.js';
+import { CapabilityService } from './capability-service.js';
 import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
 import { DecisionService } from './decision-service.js';
@@ -56,6 +82,7 @@ import { DomainService } from './domain-service.js';
 import { IssueLogService } from './issue-log-service.js';
 import { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import { KnowledgeService } from './knowledge-service.js';
+import { LifecycleHookService } from './lifecycle-hook-service.js';
 import { MainSessionRunner } from './main-session-runner.js';
 import { NotificationService } from './notification-service.js';
 import { PostCompletionService } from './post-completion-service.js';
@@ -97,6 +124,7 @@ export class OrcApp {
   readonly staleLeaseTtlMs: number;
   readonly store: SqliteStore;
   readonly secrets: SecretStore;
+  readonly mcpClients: McpClientManager;
   readonly bridge: AgentExecutionPort;
   readonly permissionApprovals: SessionApprovalStore;
   readonly turnDangerGrants: TurnDangerGrantStore;
@@ -122,6 +150,8 @@ export class OrcApp {
   readonly workspace: WorkspaceService;
   readonly worktrees: WorktreeService;
   readonly knowledge: KnowledgeService;
+  readonly capabilities: CapabilityService;
+  readonly lifecycleHooks: LifecycleHookService;
   readonly knowledgeRetrieval: KnowledgeRetrievalService;
   readonly postCompletion: PostCompletionService;
   readonly issueLog: IssueLogService;
@@ -155,17 +185,47 @@ export class OrcApp {
     this.githubIssueClient = options.githubIssueClient ?? new GithubIssueClient();
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
-    this.knowledge = new KnowledgeService(this.store, this.secrets);
+    this.mcpClients = new McpClientManager({
+      getConfig: () => this.getExternalMcpConfig(),
+      secrets: this.secrets,
+    });
+    const resolvedOrcHome =
+      options.orcHome ?? (options.homeDir ? path.join(options.homeDir, '.orc') : undefined);
+    const capabilityLedgerDbPath =
+      options.dbPath === ':memory:'
+        ? ':memory:'
+        : options.orcHome
+          ? path.join(options.orcHome, 'capability-ledger.db')
+          : options.dbPath
+            ? path.join(path.dirname(options.dbPath), 'capability-ledger.db')
+            : resolvedOrcHome
+              ? path.join(resolvedOrcHome, 'capability-ledger.db')
+              : undefined;
+    this.capabilities = new CapabilityService(this.store, {
+      ...(capabilityLedgerDbPath ? { ledgerDbPath: capabilityLedgerDbPath } : {}),
+      ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
+      workerId: this.instanceToken,
+      mcpClients: this.mcpClients,
+      getExternalMcpConfig: () => this.getExternalMcpConfig(),
+    });
+    this.knowledge = new KnowledgeService(this.store, this.secrets, {
+      mcpToolCaller: this.mcpClients.asKnowledgeToolCaller(),
+      getKnowledgeBinding: (domainSlug) =>
+        this.capabilities.getKnowledgeBinding(domainSlug)?.binding,
+      resolveKnowledgeBinding: (input) => this.capabilities.resolveKnowledgeBinding(input),
+    });
+    this.lifecycleHooks = new LifecycleHookService(this.store, this.secrets);
+    this.capabilities.setKnowledgeService(this.knowledge);
+    this.capabilities.setLifecycleHooks(this.lifecycleHooks);
     this.agents = new AgentService(this.store, this.secrets, this.bridge, senvLoader, catalog, {
       acpModelCache,
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     });
-    this.workspace = new WorkspaceService(
-      options.homeDir ? { homeDir: options.homeDir } : undefined,
-    );
+    this.workspace = new WorkspaceService({
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      getSkillPolicies: () => this.getSkillPoliciesConfig(),
+    });
     this.roles = new RoleService(this.store, this.agents);
-    const resolvedOrcHome =
-      options.orcHome ?? (options.homeDir ? path.join(options.homeDir, '.orc') : undefined);
     this.decisions = new DecisionService(
       this.store,
       this.domains,
@@ -179,6 +239,10 @@ export class OrcApp {
       this.store,
       this.knowledge,
       this.decisions,
+      {
+        getKnowledgeBindingSummary: (domainSlug) =>
+          this.capabilities.getKnowledgeBinding(domainSlug),
+      },
     );
     this.issueLog = new IssueLogService(
       this.store,
@@ -215,6 +279,9 @@ export class OrcApp {
       this.permissionApprovals,
       this.turnDangerGrants,
     );
+    this.chat.setMcpClients(this.mcpClients);
+    this.chat.setLifecycleHooks(this.lifecycleHooks);
+    this.chat.setCapabilities(this.capabilities);
     this.workSessions = new WorkSessionService(
       this.store,
       this.domains,
@@ -334,6 +401,7 @@ export class OrcApp {
       {
         githubIssueClient: this.githubIssueClient,
         issueLog: this.issueLog,
+        capabilities: this.capabilities,
       },
     );
     this.handoffs.setShowDonePostCompletionActionsProvider(
@@ -349,37 +417,94 @@ export class OrcApp {
 
     this.plugins.register(createOrcControlPlugin(this));
     this.plugins.register(createKnowledgePlugin(this));
+    this.plugins.register(createCapabilityPlugin(this));
+    this.plugins.register(createExternalMcpPlugin(this));
     this.plugins.register(createSessionTasksPlugin(this.sessionTasks, this.workSessions));
     this.plugins.register(createWorkSessionsPlugin(this));
+    this.handoffLifecycleUnsubscribe = this.handoffs.subscribe((ev) => {
+      if (this.closed || ev.kind !== 'created') return;
+      const domain = this.store.getDomainById(ev.handoff.domainId);
+      this.lifecycleHooks.emit({
+        event: 'handoff.created',
+        occurredAt: ev.handoff.createdAt,
+        ...(domain?.slug ? { domainSlug: domain.slug } : {}),
+        workSessionId: ev.handoff.workSessionId,
+        sessionCode: ev.handoff.sessionCode,
+        handoffId: ev.handoff.id,
+        outcome: ev.handoff.outcome,
+        headline: ev.handoff.headline,
+        summary: ev.handoff.summaryMarkdown,
+      });
+    });
+
     this.workSessionRunnerUnsubscribe = this.workSessionRunner.subscribe((ev) => {
+      if (ev.kind === 'waiting') {
+        const domain = this.store.getDomainById(ev.session.domainId);
+        this.lifecycleHooks.emit({
+          event: 'session.waiting',
+          occurredAt: new Date().toISOString(),
+          ...(domain?.slug ? { domainSlug: domain.slug } : {}),
+          workSessionId: ev.session.id,
+          sessionCode: ev.session.code,
+          status: ev.session.status,
+          headline: ev.session.title,
+          ...(ev.reason ? { summary: ev.reason } : {}),
+        });
+        return;
+      }
       if (ev.kind === 'cancelled') {
         this.sessionTasks.cancelActiveDispatches(ev.workSessionId);
-      } else if (
-        ev.kind === 'finished' &&
-        (ev.event.session.status === 'cancelled' || ev.event.session.status === 'paused')
-      ) {
-        this.sessionTasks.cancelActiveDispatches(ev.event.session.id);
-      } else if (
-        ev.kind === 'finished' &&
-        ev.event.outcome === 'completed' &&
-        ev.event.session.status === 'done' &&
-        this.workSessionRunner.consumePendingAutoWrap(ev.event.session.id)
-      ) {
-        const completedWs = ev.event.session;
-        queueMicrotask(() => {
-          if (this.closed) return;
-          try {
-            this.postCompletion.dispatch({
-              sessionRef: completedWs.id,
-              actions: ['unified'],
-              ...(completedWs.originSessionId
-                ? { originSessionId: completedWs.originSessionId }
-                : {}),
-            });
-          } catch {
-            // Auto unified wrap-up after confirmed delivery is best-effort
-          }
+        this.capabilities.cancelSessionWriteIntents(ev.workSessionId, 'WorkSession cancelled');
+        const ws = this.store.getWorkSessionById(ev.workSessionId);
+        const domain = ws ? this.store.getDomainById(ws.domainId) : undefined;
+        this.lifecycleHooks.emit({
+          event: 'session.finished',
+          occurredAt: new Date().toISOString(),
+          ...(domain?.slug ? { domainSlug: domain.slug } : {}),
+          workSessionId: ev.workSessionId,
+          sessionCode: ev.sessionCode,
+          status: 'cancelled',
+          outcome: 'cancelled',
+          ...(ws?.title ? { headline: ws.title } : {}),
         });
+      } else if (ev.kind === 'finished') {
+        const domain = this.store.getDomainById(ev.event.session.domainId);
+        this.lifecycleHooks.emit({
+          event: 'session.finished',
+          occurredAt: new Date().toISOString(),
+          ...(domain?.slug ? { domainSlug: domain.slug } : {}),
+          workSessionId: ev.event.session.id,
+          sessionCode: ev.event.session.code,
+          status: ev.event.session.status,
+          outcome: ev.event.outcome,
+          headline: ev.event.session.title,
+          ...(ev.event.summary ? { summary: ev.event.summary } : {}),
+          ...(ev.event.error ? { error: ev.event.error } : {}),
+          metadata: { durationMs: ev.event.durationMs },
+        });
+        if (ev.event.session.status === 'cancelled' || ev.event.session.status === 'paused') {
+          this.sessionTasks.cancelActiveDispatches(ev.event.session.id);
+        } else if (
+          ev.event.outcome === 'completed' &&
+          ev.event.session.status === 'done' &&
+          this.workSessionRunner.consumePendingAutoWrap(ev.event.session.id)
+        ) {
+          const completedWs = ev.event.session;
+          queueMicrotask(() => {
+            if (this.closed) return;
+            try {
+              this.postCompletion.dispatch({
+                sessionRef: completedWs.id,
+                actions: ['unified'],
+                ...(completedWs.originSessionId
+                  ? { originSessionId: completedWs.originSessionId }
+                  : {}),
+              });
+            } catch {
+              // Auto unified wrap-up after confirmed delivery is best-effort
+            }
+          });
+        }
       }
     });
     this.syncActiveLocale(options.language);
@@ -665,8 +790,130 @@ export class OrcApp {
     }
   }
 
+  getExternalMcpConfig(): ExternalMcpConfig {
+    const raw = this.store.getSetting<unknown>(EXTERNAL_MCP_SERVERS_SETTING_KEY);
+    return normalizeExternalMcpConfig(raw);
+  }
+
+  getExcludedExternalMcpTools(domainSlug: string): ReadonlySet<string> {
+    return collectBoundRawMcpToolsForDomain(
+      this.capabilities.getBindingsConfig(),
+      this.getExternalMcpConfig(),
+      domainSlug,
+    );
+  }
+
+  private saveExternalMcpConfig(config: ExternalMcpConfig): void {
+    this.store.setSetting(EXTERNAL_MCP_SERVERS_SETTING_KEY, config);
+  }
+
+  listExternalMcpServers(): readonly ExternalMcpServerConfig[] {
+    return this.getExternalMcpConfig().servers;
+  }
+
+  async upsertExternalMcpServer(input: ExternalMcpServerInput): Promise<ExternalMcpServerConfig> {
+    const validated = validateExternalMcpServerInput(input);
+    const current = this.getExternalMcpConfig();
+    const existing = current.servers.find((s) => s.id === validated.id);
+    const saved: ExternalMcpServerConfig = {
+      ...validated,
+      ...(existing?.createdAt ? { createdAt: existing.createdAt } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    const nextServers = [
+      ...current.servers.filter((s) => s.id !== saved.id),
+      saved,
+    ].sort((a, b) => a.id.localeCompare(b.id));
+    this.saveExternalMcpConfig({
+      servers: nextServers,
+      profiles: current.profiles,
+    });
+    await this.mcpClients.invalidateServer(saved.id);
+    return saved;
+  }
+
+  async removeExternalMcpServer(serverIdRaw: string): Promise<boolean> {
+    const id = serverIdRaw.trim().toLowerCase();
+    if (!id) return false;
+    const current = this.getExternalMcpConfig();
+    const nextServers = current.servers.filter((s) => s.id !== id);
+    if (nextServers.length === current.servers.length) {
+      return false;
+    }
+    this.saveExternalMcpConfig({
+      servers: nextServers,
+      profiles: current.profiles,
+    });
+    await this.mcpClients.invalidateServer(id);
+    return true;
+  }
+
+  listExternalMcpProfiles(): readonly ExternalMcpProfileConfig[] {
+    return this.getExternalMcpConfig().profiles;
+  }
+
+  upsertExternalMcpProfile(input: ExternalMcpProfileInput): ExternalMcpProfileConfig {
+    const validated = validateExternalMcpProfileInput(input);
+    const current = this.getExternalMcpConfig();
+    const nextProfiles = [
+      ...current.profiles.filter((p) => p.id !== validated.id),
+      validated,
+    ].sort((a, b) => a.id.localeCompare(b.id));
+    this.saveExternalMcpConfig({
+      servers: current.servers,
+      profiles: nextProfiles,
+    });
+    return validated;
+  }
+
+  removeExternalMcpProfile(profileIdRaw: string): boolean {
+    const id = profileIdRaw.trim().toLowerCase();
+    if (!id) return false;
+    const current = this.getExternalMcpConfig();
+    const nextProfiles = current.profiles.filter((p) => p.id !== id);
+    if (nextProfiles.length === current.profiles.length) {
+      return false;
+    }
+    this.saveExternalMcpConfig({
+      servers: current.servers,
+      profiles: nextProfiles,
+    });
+    return true;
+  }
+
+  getSkillPoliciesConfig(): SkillPoliciesConfig {
+    const raw = this.store.getSetting<unknown>(SKILL_POLICIES_SETTING_KEY);
+    return normalizeSkillPoliciesConfig(raw);
+  }
+
+  listSkillPolicies(): readonly SkillActivationPolicy[] {
+    return this.getSkillPoliciesConfig().policies;
+  }
+
+  upsertSkillPolicy(input: SkillActivationPolicyInput): SkillActivationPolicy {
+    const validated = validateSkillActivationPolicyInput(input);
+    const current = this.getSkillPoliciesConfig().policies;
+    const next = [
+      ...current.filter((p) => p.skillName !== validated.skillName),
+      validated,
+    ].sort((a, b) => a.skillName.localeCompare(b.skillName));
+    this.store.setSetting(SKILL_POLICIES_SETTING_KEY, { policies: next });
+    return validated;
+  }
+
+  removeSkillPolicy(skillNameRaw: string): boolean {
+    const target = skillNameRaw.trim();
+    if (!target) return false;
+    const current = this.getSkillPoliciesConfig().policies;
+    const next = current.filter((p) => p.skillName !== target);
+    if (next.length === current.length) return false;
+    this.store.setSetting(SKILL_POLICIES_SETTING_KEY, { policies: next });
+    return true;
+  }
+
   private closed = false;
   private workSessionRunnerUnsubscribe: (() => void) | undefined;
+  private handoffLifecycleUnsubscribe: (() => void) | undefined;
 
   isClosed(): boolean {
     return this.closed;
@@ -676,6 +923,8 @@ export class OrcApp {
     this.closed = true;
     this.workSessionRunnerUnsubscribe?.();
     this.workSessionRunnerUnsubscribe = undefined;
+    this.handoffLifecycleUnsubscribe?.();
+    this.handoffLifecycleUnsubscribe = undefined;
     this.userMessageSummarizer.close();
     this.workSessions.close();
     this.notifications.close();
@@ -686,6 +935,9 @@ export class OrcApp {
     await this.delegations.cancelAll();
     await this.decisions.close();
     await this.bridge.closeAll();
+    await this.mcpClients.closeAll();
+    await this.lifecycleHooks.close();
+    await this.capabilities.close();
     this.store.close();
   }
 }

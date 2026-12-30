@@ -1038,6 +1038,13 @@ export function resolveEffectivePluginToolRequest(
   };
 }
 
+export interface PluginToolPermissionMeta {
+  readonly tier: PluginToolTier;
+  readonly externalServerId?: string;
+  readonly approvalKind?: string;
+  readonly destructive?: boolean;
+}
+
 export interface PermissionPolicyOptions {
   readonly mode: PermissionMode;
   readonly agentMode?: 'main' | 'work_session' | 'task_worker';
@@ -1053,6 +1060,7 @@ export interface PermissionPolicyOptions {
   readonly dangerGuard?: boolean;
   readonly assessGreyZoneDanger?: GreyZoneDangerAssessor;
   readonly toolTierResolver?: (toolName: string) => PluginToolTier | undefined;
+  readonly toolMetaResolver?: (toolName: string) => PluginToolPermissionMeta | undefined;
   readonly isReadOnlySlashCommand?: (command: string) => boolean;
   readonly isReadOnlyPluginInvocation?: (
     toolName: string,
@@ -1070,6 +1078,9 @@ interface ResolvedPluginDecision {
   readonly toolName: string;
   readonly isReadOnlyOrcCmd: boolean;
   readonly bypassPhaseGate: boolean;
+  readonly externalServerId?: string;
+  readonly approvalKind?: string;
+  readonly destructive: boolean;
 }
 
 /**
@@ -1108,25 +1119,39 @@ export function createPermissionPolicyHandler(
   ): ResolvedPluginDecision | undefined => {
     const resolved = resolveEffectivePluginToolRequest(request);
     if (!resolved) return undefined;
-    const tier = options.toolTierResolver?.(resolved.toolName);
-    if (!tier) return undefined;
+    const meta = options.toolMetaResolver?.(resolved.toolName);
+    const rawTier = meta?.tier ?? options.toolTierResolver?.(resolved.toolName);
+    if (!rawTier) return undefined;
+
+    const externalServerId = meta?.externalServerId;
+    const destructive = Boolean(meta?.destructive);
+    // Fail-closed external tier: destructive tools are NEVER readonly.
+    const tier: PluginToolTier =
+      externalServerId && destructive ? 'side_effect' : rawTier;
+    const approvalKind =
+      meta?.approvalKind ??
+      (externalServerId ? `mcp:${externalServerId}:${tier}` : undefined);
 
     const lowerTool = resolved.toolName.toLowerCase();
     const baseName = lowerTool.replace(/^.*__/u, '');
     const isReadOnlyOrcCmd =
-      (lowerTool.endsWith('orc_exec_command') &&
+      !externalServerId &&
+      ((lowerTool.endsWith('orc_exec_command') &&
         typeof resolved.inputArgs?.['command'] === 'string' &&
         checkReadOnlySlashCommand(resolved.inputArgs['command'])) ||
-      isReadOnlyOrcPluginInvocation(resolved.toolName, resolved.inputArgs) ||
-      Boolean(options.isReadOnlyPluginInvocation?.(resolved.toolName, resolved.inputArgs));
+        isReadOnlyOrcPluginInvocation(resolved.toolName, resolved.inputArgs) ||
+        Boolean(options.isReadOnlyPluginInvocation?.(resolved.toolName, resolved.inputArgs)));
 
-    if (tier === 'readonly' || tier === 'tracking' || isReadOnlyOrcCmd) {
+    if (!destructive && (tier === 'readonly' || tier === 'tracking' || isReadOnlyOrcCmd)) {
       return {
         decision: 'allow',
         tier,
         toolName: lowerTool,
         isReadOnlyOrcCmd,
         bypassPhaseGate: false,
+        ...(externalServerId ? { externalServerId } : {}),
+        ...(approvalKind ? { approvalKind } : {}),
+        destructive: false,
       };
     }
     if (options.mode === 'readonly') {
@@ -1136,20 +1161,26 @@ export function createPermissionPolicyHandler(
         toolName: lowerTool,
         isReadOnlyOrcCmd,
         bypassPhaseGate: false,
+        ...(externalServerId ? { externalServerId } : {}),
+        ...(approvalKind ? { approvalKind } : {}),
+        destructive,
       };
     }
-    if (tier === 'orchestrator_plan') {
+    if (!externalServerId && tier === 'orchestrator_plan') {
       return {
         decision: 'allow',
         tier,
         toolName: lowerTool,
         isReadOnlyOrcCmd,
         bypassPhaseGate: false,
+        destructive: false,
       };
     }
-    // tier === 'side_effect'
+    // tier === 'side_effect' (or destructive external tool)
     const mainControlBypass =
-      options.agentMode === 'main' && MAIN_ALLOWED_CONTROL_PLUGINS.has(baseName);
+      !externalServerId &&
+      options.agentMode === 'main' &&
+      MAIN_ALLOWED_CONTROL_PLUGINS.has(baseName);
     if (workspaceReadOnly && !mainControlBypass) {
       return {
         decision: 'deny',
@@ -1157,6 +1188,9 @@ export function createPermissionPolicyHandler(
         toolName: lowerTool,
         isReadOnlyOrcCmd,
         bypassPhaseGate: false,
+        ...(externalServerId ? { externalServerId } : {}),
+        ...(approvalKind ? { approvalKind } : {}),
+        destructive,
       };
     }
     return {
@@ -1165,6 +1199,9 @@ export function createPermissionPolicyHandler(
       toolName: lowerTool,
       isReadOnlyOrcCmd,
       bypassPhaseGate: workspaceReadOnly && mainControlBypass,
+      ...(externalServerId ? { externalServerId } : {}),
+      ...(approvalKind ? { approvalKind } : {}),
+      destructive,
     };
   };
 
@@ -1192,15 +1229,21 @@ export function createPermissionPolicyHandler(
     if (pluginInfo) {
       const baseName = pluginInfo.toolName.replace(/^.*__/u, '');
       if (
-        pluginInfo.tier === 'readonly' ||
-        pluginInfo.tier === 'tracking' ||
-        pluginInfo.tier === 'orchestrator_plan' ||
-        pluginInfo.isReadOnlyOrcCmd ||
-        MAIN_ALLOWED_CONTROL_PLUGINS.has(baseName)
+        !pluginInfo.destructive &&
+        (pluginInfo.tier === 'readonly' ||
+          pluginInfo.tier === 'tracking' ||
+          pluginInfo.tier === 'orchestrator_plan' ||
+          pluginInfo.isReadOnlyOrcCmd ||
+          (!pluginInfo.externalServerId && MAIN_ALLOWED_CONTROL_PLUGINS.has(baseName)))
       ) {
         return undefined;
       }
-      guard.onWriteAttempt(request, `plugin:${baseName}`);
+      guard.onWriteAttempt(
+        request,
+        pluginInfo.externalServerId
+          ? `external_mcp:${pluginInfo.externalServerId}:${baseName}`
+          : `plugin:${baseName}`,
+      );
       const optionId = matchOptionId(request, 'reject_once');
       return {
         outcome: 'deny',
@@ -1305,6 +1348,13 @@ export function createPermissionPolicyHandler(
     signal: AbortSignal,
     pluginInfo: ResolvedPluginDecision | undefined,
   ): Promise<DangerousActionAssessment | undefined> => {
+    if (pluginInfo?.destructive) {
+      return {
+        category: 'data_destructive',
+        reasonKey: 'external_mcp_destructive',
+        matched: `external_mcp_destructive:${pluginInfo.externalServerId ?? 'external'}:${pluginInfo.toolName}`,
+      };
+    }
     if (!dangerGuardEnabled) return undefined;
     if (
       pluginInfo &&
@@ -1550,7 +1600,10 @@ export function createPermissionPolicyHandler(
 
     const kind =
       pluginInfo?.decision === 'prompt'
-        ? 'orc_control'
+        ? pluginInfo.approvalKind ??
+          (pluginInfo.externalServerId
+            ? `mcp:${pluginInfo.externalServerId}:${pluginInfo.tier}`
+            : 'orc_control')
         : inferToolKind(request.toolName, request.toolKind);
     if (
       pluginInfo === undefined &&
@@ -1627,6 +1680,9 @@ export function createPermissionPolicyHandler(
 export interface IpcPluginPermissionInput {
   readonly toolName: string;
   readonly toolTier: PluginToolTier;
+  readonly externalServerId?: string;
+  readonly approvalKind?: string;
+  readonly destructive?: boolean;
   readonly args: Record<string, unknown>;
   readonly permissionMode: PermissionMode;
   readonly agentMode: 'main' | 'work_session' | 'task_worker';
@@ -1704,6 +1760,15 @@ export async function evaluateIpcPluginPermission(
     ...(input.dangerGuard !== undefined ? { dangerGuard: input.dangerGuard } : {}),
     ...(input.assessGreyZoneDanger ? { assessGreyZoneDanger: input.assessGreyZoneDanger } : {}),
     toolTierResolver: (name) => (name === input.toolName ? input.toolTier : undefined),
+    toolMetaResolver: (name) =>
+      name === input.toolName
+        ? {
+            tier: input.toolTier,
+            ...(input.externalServerId ? { externalServerId: input.externalServerId } : {}),
+            ...(input.approvalKind ? { approvalKind: input.approvalKind } : {}),
+            ...(input.destructive ? { destructive: true } : {}),
+          }
+        : undefined,
     ...(input.isReadOnlySlashCommand
       ? { isReadOnlySlashCommand: input.isReadOnlySlashCommand }
       : {}),
