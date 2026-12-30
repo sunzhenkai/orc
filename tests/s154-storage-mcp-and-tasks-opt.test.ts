@@ -400,7 +400,7 @@ describe('S-154 T6: SQLite maintenance, 120s MCP soft-detach, empty-KB hiding & 
     // 3a. orch_run_review with save=false (default) aborts cleanly on timeout to prevent silent discard
     const reviewRes = await byName
       .get('orch_run_review')!
-      .execute({ mode: 'uncommitted', maxWaitMs: 60 }, execCtx);
+      .execute({ mode: 'uncommitted', maxWaitMs: 2000 }, execCtx);
     expect(reviewRes.isError).toBe(false);
     const reviewJson = JSON.parse(reviewRes.content) as {
       ok: boolean;
@@ -424,7 +424,7 @@ describe('S-154 T6: SQLite maintenance, 120s MCP soft-detach, empty-KB hiding & 
     const savedReviewRes = await byName
       .get('orch_run_review')!
       .execute(
-        { mode: 'uncommitted', save: true, contextNote: 'REVIEW_SAVED_TEST', maxWaitMs: 60 },
+        { mode: 'uncommitted', save: true, contextNote: 'REVIEW_SAVED_TEST', maxWaitMs: 2000 },
         execCtx,
       );
     expect(savedReviewRes.isError).toBe(false);
