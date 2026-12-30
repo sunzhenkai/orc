@@ -1240,9 +1240,18 @@ export class WorkSessionRunner {
       }
 
       // Turn 1 preflight knowledge & prior experience retrieval (once per session, non-blocking on KB failures)
+      const sessionDomainSlug = this.store
+        .getDomainById(currentSession.domainId)
+        ?.slug?.trim()
+        .toLowerCase();
+      const existingSnap = currentSession.knowledgeRetrieval;
+      const existingSnapDomainSlug = existingSnap?.domainSlug?.trim().toLowerCase();
+      const hasTrustedExistingSnapshot = Boolean(
+        existingSnap && (!existingSnapDomainSlug || existingSnapDomainSlug === sessionDomainSlug),
+      );
       if (
         this.knowledgeRetrieval &&
-        !currentSession.knowledgeRetrieval &&
+        !hasTrustedExistingSnapshot &&
         !run.controller.signal.aborted
       ) {
         const hasPriorAssistantReply = this.store
@@ -1252,6 +1261,7 @@ export class WorkSessionRunner {
           const domainSlug =
             this.store.getDomainById(currentSession.domainId)?.slug ??
             this.domains.getActive().slug;
+          const normalizedTargetDomainSlug = (sessionDomainSlug ?? domainSlug?.trim().toLowerCase());
           const snapshot = await this.knowledgeRetrieval
             .retrieveForWorkSession(currentSession, {
               ...(domainSlug ? { domainSlug } : {}),
@@ -1262,8 +1272,10 @@ export class WorkSessionRunner {
             .catch(() => undefined);
           const refreshedAfterRetrieval = this.store.getWorkSessionById(currentSession.id);
           if (refreshedAfterRetrieval) currentSession = refreshedAfterRetrieval;
+          const snapshotDomainSlug = snapshot?.domainSlug?.trim().toLowerCase();
           if (
             snapshot &&
+            (!snapshotDomainSlug || snapshotDomainSlug === normalizedTargetDomainSlug) &&
             (snapshot.wrapupHits.length > 0 ||
               snapshot.kbHits.length > 0 ||
               snapshot.warnings.length > 0)
@@ -1616,30 +1628,37 @@ export class WorkSessionRunner {
               });
             }
 
-            // Atomically consume registration so duplicate/late events can NEVER trigger >1 resume
-            const consumed = this.sessionTasks.consumeYieldWait(currentSession.id, run.turnSeq);
+            // Atomically consume registration per (sessionId, runId, turnSeq) so duplicate/late events can NEVER trigger >1 resume
+            const consumed = this.sessionTasks.consumeYieldWait(
+              currentSession.id,
+              run.turnSeq,
+              pendingYield.runId,
+            );
             if (wakeReason === 'aborted' || run.controller.signal.aborted || this.closed) {
               lastOutcome = 'cancelled';
               break;
             }
             if (!consumed) {
-              // Already consumed/cleared concurrently; do not double-resume
+              // Already consumed/cleared concurrently (e.g. auto-pause or external pause); do not double-resume
               if (run.followUpQueue.length === 0) break;
             } else if (run.followUpQueue.length > 0) {
-              // User follow-up takes priority and merges settled/current dispatch summary
+              // User follow-up takes priority and merges settled/authoritative dispatch status
               const userItem = run.followUpQueue.shift()!;
-              const snap = await this.sessionTasks.getCompactDispatchSnapshot(
+              const snap = await this.sessionTasks.getAuthoritativeYieldResumeSnapshot(
                 currentSession.id,
                 consumed.runId,
               );
-              const mergedInput = snap
-                ? [
-                    userItem.input,
-                    '',
-                    `[Background dispatch ${snap.status === 'completed' ? 'settled' : 'status'}: ${consumed.runId}]`,
-                    JSON.stringify(snap),
-                  ].join('\n')
-                : userItem.input;
+              const statusTag = snap.snapshotMissing
+                ? 'recovery (snapshot unavailable)'
+                : snap.status === 'completed'
+                  ? 'settled'
+                  : 'status';
+              const mergedInput = [
+                userItem.input,
+                '',
+                `[Background dispatch ${statusTag}: ${consumed.runId}]`,
+                JSON.stringify(snap),
+              ].join('\n');
               nextFollowUpItem = {
                 input: mergedInput,
                 displayInput: userItem.displayInput ?? userItem.input,
@@ -1659,16 +1678,17 @@ export class WorkSessionRunner {
               ) {
                 break;
               }
-              const snap = await this.sessionTasks.getCompactDispatchSnapshot(
+              const snap = await this.sessionTasks.getAuthoritativeYieldResumeSnapshot(
                 currentSession.id,
                 consumed.runId,
               );
-              nextYieldResumeInput = [
-                `[Background dispatch settled: ${consumed.runId}]`,
-                snap ? JSON.stringify(snap) : JSON.stringify({ runId: consumed.runId, status: 'completed' }),
-                '',
-                'Continue orchestrating the WorkSession based on these settled results.',
-              ].join('\n');
+              const header = snap.snapshotMissing
+                ? `[Background dispatch recovery (snapshot unavailable): ${consumed.runId}]`
+                : `[Background dispatch settled: ${consumed.runId}]`;
+              const guidance = snap.snapshotMissing
+                ? 'Dispatch snapshot was unavailable; review the authoritative store/manager status above (and call task_list({ view: "summary" }) if needed) before continuing.'
+                : 'Continue orchestrating the WorkSession based on these settled results.';
+              nextYieldResumeInput = [header, JSON.stringify(snap), '', guidance].join('\n');
             }
           }
         }
@@ -2531,6 +2551,8 @@ export class WorkSessionRunner {
       this.emit({ kind: 'cancelled', workSessionId: ws.id, sessionCode: ws.code });
     }
     void this.bridge.closeSession(ws.transcriptSessionId).catch(() => {});
+    this.handoffs.invalidateSessionHandoffVersion(ws.id);
+    this.sessionTasks.cancelActiveDispatches(ws.id);
     this.sessionTasks.clearYieldWait(ws.id);
     this.delegations.cancelDelegationsForWorkSession(ws.id);
 
@@ -2586,6 +2608,8 @@ export class WorkSessionRunner {
         void this.bridge.closeSession(task.workerSessionId).catch(() => {});
       }
     }
+    this.handoffs.invalidateSessionHandoffVersion(ws.id);
+    this.sessionTasks.cancelActiveDispatches(ws.id);
     this.sessionTasks.clearYieldWait(ws.id);
     this.delegations.cancelDelegationsForWorkSession(ws.id);
     this.turnDangerGrants.clearWorkSessionGrants(ws.id);

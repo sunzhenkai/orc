@@ -1404,8 +1404,15 @@ export class OrcTuiController {
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       }
     });
-    this.handoffUnsubscribe = this.app.handoffs.subscribe(() => {
+    this.handoffUnsubscribe = this.app.handoffs.subscribe((ev) => {
       if (!this.closed) {
+        if (ev.kind === 'enriched') {
+          // Silent in-place refresh of async summary enrichment: never trigger auto-summary,
+          // duplicate finish notifications, or approval actions.
+          this.inboxDirty = true;
+          this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: false });
+          return;
+        }
         this.inboxDirty = true;
         this.completionsDirty = true;
         this.refreshUi({ dirtySessions: false, dirtyInbox: true, dirtyCompletions: true });

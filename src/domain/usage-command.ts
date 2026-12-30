@@ -74,20 +74,171 @@ export interface UsageTargetReport {
   readonly latencyMs?: number;
 }
 
+export const PRICING_TABLE_VERSION = 'orc-pricing-2026-12-v1';
+
+export interface ModelPricingRate {
+  readonly modelPattern: string;
+  /** USD per 1M uncached input tokens. */
+  readonly inputPer1M: number;
+  /** USD per 1M cached input read tokens. */
+  readonly cacheReadPer1M: number;
+  /** USD per 1M cache write tokens. */
+  readonly cacheWritePer1M: number;
+  /** USD per 1M output tokens. */
+  readonly outputPer1M: number;
+  /** When true (default), outputTokens already includes reasoning tokens and is NOT double-billed. */
+  readonly reasoningIncludedInOutput?: boolean;
+}
+
+export const DEFAULT_MODEL_PRICING_RATES: readonly ModelPricingRate[] = Object.freeze([
+  { modelPattern: 'gpt-5-mini', inputPer1M: 0.25, cacheReadPer1M: 0.025, cacheWritePer1M: 0.25, outputPer1M: 2.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'gpt-5', inputPer1M: 1.25, cacheReadPer1M: 0.125, cacheWritePer1M: 1.25, outputPer1M: 10.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'gpt-4o-mini', inputPer1M: 0.15, cacheReadPer1M: 0.075, cacheWritePer1M: 0.15, outputPer1M: 0.6, reasoningIncludedInOutput: true },
+  { modelPattern: 'gpt-4o', inputPer1M: 2.5, cacheReadPer1M: 1.25, cacheWritePer1M: 2.5, outputPer1M: 10.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'o3-mini', inputPer1M: 1.1, cacheReadPer1M: 0.55, cacheWritePer1M: 1.1, outputPer1M: 4.4, reasoningIncludedInOutput: true },
+  { modelPattern: 'claude-opus-4', inputPer1M: 15.0, cacheReadPer1M: 1.5, cacheWritePer1M: 18.75, outputPer1M: 75.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'claude-sonnet-4', inputPer1M: 3.0, cacheReadPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'claude-3-7-sonnet', inputPer1M: 3.0, cacheReadPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'claude-3-5-sonnet', inputPer1M: 3.0, cacheReadPer1M: 0.3, cacheWritePer1M: 3.75, outputPer1M: 15.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'claude-3-5-haiku', inputPer1M: 0.8, cacheReadPer1M: 0.08, cacheWritePer1M: 1.0, outputPer1M: 4.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'gemini-2.5-pro', inputPer1M: 1.25, cacheReadPer1M: 0.3125, cacheWritePer1M: 1.25, outputPer1M: 10.0, reasoningIncludedInOutput: true },
+  { modelPattern: 'gemini-2.5-flash', inputPer1M: 0.15, cacheReadPer1M: 0.0375, cacheWritePer1M: 0.15, outputPer1M: 0.6, reasoningIncludedInOutput: true },
+  { modelPattern: 'deepseek-reasoner', inputPer1M: 0.55, cacheReadPer1M: 0.14, cacheWritePer1M: 0.55, outputPer1M: 2.19, reasoningIncludedInOutput: true },
+  { modelPattern: 'deepseek-chat', inputPer1M: 0.27, cacheReadPer1M: 0.07, cacheWritePer1M: 0.27, outputPer1M: 1.1, reasoningIncludedInOutput: true },
+]);
+
+export function lookupModelPricingRate(
+  model: string | undefined,
+  rates: readonly ModelPricingRate[] = DEFAULT_MODEL_PRICING_RATES,
+): ModelPricingRate | undefined {
+  if (!model?.trim()) return undefined;
+  const raw = model.trim().toLowerCase();
+  // Strip optional provider prefix like "openai/gpt-5" or "anthropic/claude-sonnet-4-20250514"
+  const normalized = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+  let bestMatch: ModelPricingRate | undefined;
+  for (const rate of rates) {
+    const pat = rate.modelPattern.toLowerCase();
+    if (
+      normalized === pat ||
+      normalized.startsWith(`${pat}-`) ||
+      normalized.startsWith(`${pat}@`) ||
+      normalized.startsWith(`${pat}:`)
+    ) {
+      if (!bestMatch || pat.length > bestMatch.modelPattern.length) {
+        bestMatch = rate;
+      }
+    }
+  }
+  return bestMatch;
+}
+
+/**
+ * Computes verifiable USD cost for a normalized `TokenUsageStats` bucket using an explicit pricing rate.
+ * Returns `null` when model pricing is missing (NEVER returns 0 for unpriced models).
+ */
+export function computeVerifiableModelCostUsd(
+  model: string | undefined,
+  stats: TokenUsageStats,
+  rates: readonly ModelPricingRate[] = DEFAULT_MODEL_PRICING_RATES,
+): { readonly status: 'verified' | 'unpriced'; readonly costUsd: number | null; readonly rate?: ModelPricingRate } {
+  const rate = lookupModelPricingRate(model, rates);
+  if (!rate) {
+    return { status: 'unpriced', costUsd: null };
+  }
+  const uncachedCost = (stats.uncachedInputTokens / 1_000_000) * rate.inputPer1M;
+  const cacheReadCost = (stats.cacheReadTokens / 1_000_000) * rate.cacheReadPer1M;
+  const cacheWriteCost = (stats.cacheWriteTokens / 1_000_000) * rate.cacheWritePer1M;
+  const outputCost = (stats.outputTokens / 1_000_000) * rate.outputPer1M;
+  const reasoningExtra =
+    rate.reasoningIncludedInOutput === false
+      ? (stats.thoughtTokens / 1_000_000) * rate.outputPer1M
+      : 0;
+  const total = uncachedCost + cacheReadCost + cacheWriteCost + outputCost + reasoningExtra;
+  return {
+    status: 'verified',
+    costUsd: Math.round(total * 1_000_000) / 1_000_000,
+    rate,
+  };
+}
+
+export type CostVerificationStatus = 'verified' | 'partial' | 'unpriced' | 'empty';
+
+export interface LocalUsageRunBreakdown {
+  readonly totalRuns: number;
+  readonly completedRuns: number;
+  readonly failedRuns: number;
+  readonly cancelledRuns: number;
+  readonly runningRuns: number;
+  readonly retryRuns: number;
+  readonly waitCalls: number;
+  readonly missingUsageRuns: number;
+}
+
+export interface LocalUsageCostSummary {
+  readonly pricingVersion: string;
+  readonly currency: 'USD';
+  readonly status: CostVerificationStatus;
+  /** Verifiable USD cost across priced rows only; `null` when no rows are priced (NEVER $0 for unpriced!). */
+  readonly verifiableCostUsd: number | null;
+  readonly pricedRowCount: number;
+  readonly unpricedRowCount: number;
+  readonly unpricedModels: readonly string[];
+}
+
+export interface LocalUsageTopDriver {
+  readonly kind: 'task' | 'agent_model';
+  readonly label: string;
+  readonly taskKey?: string;
+  readonly sessionTaskId?: string;
+  readonly agentRef: string;
+  readonly model?: string;
+  readonly totalTokens: number;
+  readonly runCount: number;
+  readonly failedRuns: number;
+  readonly retryRuns: number;
+  readonly costStatus: 'verified' | 'unpriced';
+  readonly verifiableCostUsd: number | null;
+}
+
+export interface SessionBudgetWarning {
+  readonly workSessionId: string;
+  readonly sessionCode?: string;
+  readonly thresholdUsd: number;
+  readonly verifiableCostUsd: number;
+  readonly pricingVersion: string;
+  readonly costStatus: 'verified' | 'partial';
+  readonly triggeredAt: string;
+  readonly topDrivers: readonly LocalUsageTopDriver[];
+  readonly message: string;
+}
+
 export interface LocalTokenUsageRow {
   readonly harnessKind: HarnessKind;
   readonly agentRef: string;
   readonly model?: string;
   readonly stats: TokenUsageStats;
   readonly lastUsedAt?: string;
+  readonly costStatus?: 'verified' | 'unpriced';
+  readonly verifiableCostUsd?: number | null;
 }
 
 export interface LocalTokenUsageReport {
   readonly sinceIso?: string;
+  readonly untilIso?: string;
+  readonly windowLabel?: string;
   readonly days?: number;
   readonly domainId?: string;
+  readonly workSessionId?: string;
+  readonly sessionCode?: string;
+  readonly sessionTaskId?: string;
+  readonly taskKey?: string;
   readonly total: TokenUsageStats;
   readonly rows: readonly LocalTokenUsageRow[];
+  readonly runBreakdown?: LocalUsageRunBreakdown;
+  readonly costSummary?: LocalUsageCostSummary;
+  readonly topDrivers?: readonly LocalUsageTopDriver[];
+  readonly budgetWarning?: SessionBudgetWarning;
+  readonly budgetWarningAlreadyFired?: boolean;
   readonly generatedAt: string;
 }
 
@@ -204,6 +355,12 @@ export interface ParsedUsageCommand {
   readonly onlyUsed: boolean;
   readonly forceRefresh: boolean;
   readonly days?: number;
+  readonly sessionRef?: string;
+  readonly taskRef?: string;
+  readonly since?: string;
+  readonly until?: string;
+  readonly window?: string;
+  readonly budgetUsd?: number;
 }
 
 export interface UsageReport {
@@ -269,6 +426,52 @@ function parsePositiveInt(raw: string, flagName: string): number {
   return n;
 }
 
+function parsePositiveFloat(raw: string, flagName: string): number {
+  const cleaned = raw.trim().replace(/^\$/u, '');
+  const n = Number(cleaned);
+  if (!cleaned || !Number.isFinite(n) || n <= 0) {
+    throw new Error(`Invalid value '${raw}' for ${flagName}: expected a positive number.`);
+  }
+  return n;
+}
+
+const RELATIVE_WINDOW_RE = /^(\d+)\s*(m|min|h|hr|d|w)$/iu;
+
+/**
+ * Resolves a relative duration (`30m`, `6h`, `7d`, `2w`) or ISO-8601 timestamp into an ISO string.
+ */
+export function resolveUsageTimeBound(
+  raw: string,
+  flagName: string,
+  nowMs: number = Date.now(),
+): string {
+  const trimmed = raw.trim();
+  const rel = RELATIVE_WINDOW_RE.exec(trimmed);
+  if (rel?.[1] && rel[2]) {
+    const qty = Number.parseInt(rel[1], 10);
+    if (!Number.isFinite(qty) || qty < 1) {
+      throw new Error(`Invalid value '${raw}' for ${flagName}: expected positive duration.`);
+    }
+    const unit = rel[2].toLowerCase();
+    const mult =
+      unit === 'm' || unit === 'min'
+        ? 60_000
+        : unit === 'h' || unit === 'hr'
+          ? 3_600_000
+          : unit === 'd'
+            ? 86_400_000
+            : 7 * 86_400_000;
+    return new Date(nowMs - qty * mult).toISOString();
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) {
+    throw new Error(
+      `Invalid value '${raw}' for ${flagName}: expected ISO-8601 timestamp or relative window (e.g. 1h, 24h, 7d).`,
+    );
+  }
+  return new Date(ms).toISOString();
+}
+
 /**
  * Parses `$usage ...` / `orc usage ...` argument strings.
  *
@@ -277,11 +480,15 @@ function parsePositiveInt(raw: string, flagName: string): number {
  * - `all` | `--all` | `-a` -> include unsupported & disabled targets (or all-time when combined with `local`)
  * - `agents` | `acp` -> only ACP agents
  * - `providers` | `provider` -> only providers
- * - `local` -> local SQLite token usage breakdown (supports `--days <N>` or `--all`)
+ * - `local` -> local SQLite token usage breakdown (supports `--days`, `--session`, `--task`, `--since`, `--until`, `--window`, `--budget`, `--all`)
  * - `<targetId>` -> exact or fuzzy query for a single target
  * - `--used` | `--active` -> filter to targets currently in use
  * - `--refresh` | `--no-cache` -> bypass in-memory TTL cache
  * - `--days <N>` -> day window for local token usage / opencode local stats
+ * - `--session <ref>` / `-s <ref>` -> filter local usage by WorkSession code or ID
+ * - `--task <ref>` / `-t <ref>` -> filter local usage by task key or ID
+ * - `--since <iso|duration>` / `--until <iso>` / `--window <duration>` -> time window filter
+ * - `--budget <usd>` -> optional session budget threshold (USD) for once-only warning
  */
 export function parseUsageCommandArgs(rawRest: string): ParsedUsageCommand {
   const tokens = tokenizeArgs(rawRest.trim());
@@ -292,6 +499,12 @@ export function parseUsageCommandArgs(rawRest: string): ParsedUsageCommand {
   let onlyUsed = false;
   let forceRefresh = false;
   let days: number | undefined;
+  let sessionRef: string | undefined;
+  let taskRef: string | undefined;
+  let since: string | undefined;
+  let until: string | undefined;
+  let windowStr: string | undefined;
+  let budgetUsd: number | undefined;
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
@@ -323,9 +536,100 @@ export function parseUsageCommandArgs(rawRest: string): ParsedUsageCommand {
       days = parsePositiveInt(val, '--days');
       continue;
     }
+    if (lower === '--session' || lower === '-s') {
+      const next = tokens[i + 1];
+      if (!next?.trim()) {
+        throw new Error('Option --session requires a session code or ID.');
+      }
+      sessionRef = next.trim();
+      i += 1;
+      continue;
+    }
+    if (lower.startsWith('--session=')) {
+      const val = tok.slice('--session='.length).trim();
+      if (!val) throw new Error('Option --session requires a session code or ID.');
+      sessionRef = val;
+      continue;
+    }
+    if (lower === '--task' || lower === '-t') {
+      const next = tokens[i + 1];
+      if (!next?.trim()) {
+        throw new Error('Option --task requires a task key or ID.');
+      }
+      taskRef = next.trim();
+      i += 1;
+      continue;
+    }
+    if (lower.startsWith('--task=')) {
+      const val = tok.slice('--task='.length).trim();
+      if (!val) throw new Error('Option --task requires a task key or ID.');
+      taskRef = val;
+      continue;
+    }
+    if (lower === '--since' || lower === '--from') {
+      const next = tokens[i + 1];
+      if (!next?.trim()) {
+        throw new Error(`Option ${tok} requires an ISO timestamp or duration (e.g. 24h, 7d).`);
+      }
+      since = next.trim();
+      i += 1;
+      continue;
+    }
+    if (lower.startsWith('--since=') || lower.startsWith('--from=')) {
+      const val = tok.slice(tok.indexOf('=') + 1).trim();
+      if (!val) throw new Error('Option --since requires a value.');
+      since = val;
+      continue;
+    }
+    if (lower === '--until' || lower === '--to') {
+      const next = tokens[i + 1];
+      if (!next?.trim()) {
+        throw new Error(`Option ${tok} requires an ISO timestamp.`);
+      }
+      until = next.trim();
+      i += 1;
+      continue;
+    }
+    if (lower.startsWith('--until=') || lower.startsWith('--to=')) {
+      const val = tok.slice(tok.indexOf('=') + 1).trim();
+      if (!val) throw new Error('Option --until requires a value.');
+      until = val;
+      continue;
+    }
+    if (lower === '--window' || lower === '-w') {
+      const next = tokens[i + 1];
+      if (!next?.trim()) {
+        throw new Error('Option --window requires a duration (e.g. 1h, 24h, 7d).');
+      }
+      resolveUsageTimeBound(next.trim(), '--window');
+      windowStr = next.trim();
+      i += 1;
+      continue;
+    }
+    if (lower.startsWith('--window=')) {
+      const val = tok.slice('--window='.length).trim();
+      if (!val) throw new Error('Option --window requires a duration.');
+      resolveUsageTimeBound(val, '--window');
+      windowStr = val;
+      continue;
+    }
+    if (lower === '--budget') {
+      const next = tokens[i + 1];
+      if (!next) {
+        throw new Error('Option --budget requires a positive USD number.');
+      }
+      budgetUsd = parsePositiveFloat(next, '--budget');
+      i += 1;
+      continue;
+    }
+    if (lower.startsWith('--budget=')) {
+      const val = tok.slice('--budget='.length);
+      budgetUsd = parsePositiveFloat(val, '--budget');
+      continue;
+    }
     if (tok.startsWith('-')) {
       throw new Error(
-        `Unknown option '${tok}'. Usage: usage [all|agents|providers|local|<id>] [--all] [--used] [--refresh] [--days <N>]`,
+        `Unknown option '${tok}'. Usage: usage [all|agents|providers|local|<id>] [--all] [--used] [--refresh] [--days <N>] [--session <ref>] [--task <ref>] [--since <iso|dur>] [--until <iso>] [--window <dur>] [--budget <usd>]`,
       );
     }
 
@@ -359,11 +663,20 @@ export function parseUsageCommandArgs(rawRest: string): ParsedUsageCommand {
     }
 
     throw new Error(
-      `Unexpected argument '${tok}'. Usage: usage [all|agents|providers|local|<id>] [--all] [--used] [--refresh] [--days <N>]`,
+      `Unexpected argument '${tok}'. Usage: usage [all|agents|providers|local|<id>] [--all] [--used] [--refresh] [--days <N>] [--session <ref>] [--task <ref>] [--since <iso|dur>] [--until <iso>] [--window <dur>] [--budget <usd>]`,
     );
   }
 
-  const finalScope: UsageCommandScope = scope ?? (includeAll ? 'all' : 'default');
+  const hasLocalAnalyticsFilter = Boolean(
+    sessionRef !== undefined ||
+      taskRef !== undefined ||
+      since !== undefined ||
+      until !== undefined ||
+      windowStr !== undefined ||
+      budgetUsd !== undefined,
+  );
+  const finalScope: UsageCommandScope =
+    scope ?? (hasLocalAnalyticsFilter ? 'local' : includeAll ? 'all' : 'default');
 
   return {
     scope: finalScope,
@@ -372,6 +685,12 @@ export function parseUsageCommandArgs(rawRest: string): ParsedUsageCommand {
     onlyUsed,
     forceRefresh,
     ...(days !== undefined ? { days } : {}),
+    ...(sessionRef !== undefined ? { sessionRef } : {}),
+    ...(taskRef !== undefined ? { taskRef } : {}),
+    ...(since !== undefined ? { since } : {}),
+    ...(until !== undefined ? { until } : {}),
+    ...(windowStr !== undefined ? { window: windowStr } : {}),
+    ...(budgetUsd !== undefined ? { budgetUsd } : {}),
   };
 }
 
@@ -607,31 +926,126 @@ function formatTargetBlock(
   return lines;
 }
 
+function formatVerifiableUsd(amount: number): string {
+  if (amount > 0 && amount < 0.01) {
+    return `$${amount.toFixed(4)}`;
+  }
+  return formatCurrencyAmount(amount, 'USD');
+}
+
 function formatLocalUsageSection(localUsage: LocalTokenUsageReport): string[] {
   const lines: string[] = [];
-  const periodLabel =
-    localUsage.days !== undefined
+  const periodLabel = localUsage.windowLabel
+    ? localUsage.windowLabel
+    : localUsage.days !== undefined
       ? `last ${localUsage.days}d`
-      : localUsage.sinceIso
-        ? `since ${localUsage.sinceIso.slice(0, 10)}`
-        : 'all time';
-  lines.push(`Local Token Usage (${periodLabel}):`);
+      : localUsage.sinceIso && localUsage.untilIso
+        ? `${localUsage.sinceIso.slice(0, 19)}..${localUsage.untilIso.slice(0, 19)}`
+        : localUsage.sinceIso
+          ? `since ${localUsage.sinceIso.slice(0, 10)}`
+          : 'all time';
 
-  if (localUsage.total.runCount === 0 && localUsage.rows.length === 0) {
+  const filterTags: string[] = [periodLabel];
+  if (localUsage.sessionCode ?? localUsage.workSessionId) {
+    filterTags.push(`session=${localUsage.sessionCode ?? localUsage.workSessionId}`);
+  }
+  if (localUsage.taskKey ?? localUsage.sessionTaskId) {
+    filterTags.push(`task=${localUsage.taskKey ?? localUsage.sessionTaskId}`);
+  }
+  lines.push(`Local Token Usage (${filterTags.join(' · ')}):`);
+
+  const hasAnyRuns =
+    localUsage.total.runCount > 0 ||
+    localUsage.rows.length > 0 ||
+    (localUsage.runBreakdown?.totalRuns ?? 0) > 0;
+  if (!hasAnyRuns) {
     lines.push('  No local token usage recorded in this period.');
     return lines;
   }
 
-  lines.push(
-    `  Total: ${formatTokenUsageDetailed(localUsage.total)} across ${localUsage.total.runCount} run${localUsage.total.runCount === 1 ? '' : 's'}`,
-  );
+  if (localUsage.total.runCount > 0) {
+    lines.push(
+      `  Total: ${formatTokenUsageDetailed(localUsage.total)} across ${localUsage.total.runCount} run${localUsage.total.runCount === 1 ? '' : 's'}`,
+    );
+  } else if (localUsage.runBreakdown && localUsage.runBreakdown.totalRuns > 0) {
+    lines.push(
+      `  Total: usage unknown across ${localUsage.runBreakdown.totalRuns} run${localUsage.runBreakdown.totalRuns === 1 ? '' : 's'}`,
+    );
+  }
+
+  if (localUsage.runBreakdown) {
+    const rb = localUsage.runBreakdown;
+    lines.push(
+      `  Runs: total=${rb.totalRuns} · failed=${rb.failedRuns} · retries=${rb.retryRuns} · waits=${rb.waitCalls} · missing_usage=${rb.missingUsageRuns}`,
+    );
+  }
+
+  if (localUsage.costSummary) {
+    const cs = localUsage.costSummary;
+    if (cs.status === 'verified' && cs.verifiableCostUsd !== null) {
+      lines.push(
+        `  Cost (${cs.pricingVersion}): ${formatVerifiableUsd(cs.verifiableCostUsd)} (verified)`,
+      );
+    } else if (cs.status === 'partial' && cs.verifiableCostUsd !== null) {
+      const partialReasons: string[] = [];
+      if (cs.unpricedRowCount > 0) {
+        const missingList = cs.unpricedModels.length > 0 ? `: ${cs.unpricedModels.join(', ')}` : '';
+        partialReasons.push(`${cs.unpricedRowCount} unpriced${missingList}`);
+      }
+      const missingRuns = localUsage.runBreakdown?.missingUsageRuns ?? 0;
+      if (missingRuns > 0) {
+        partialReasons.push(`${missingRuns} missing usage`);
+      }
+      const reasonSuffix = partialReasons.length > 0 ? `; ${partialReasons.join(', ')}` : '';
+      lines.push(
+        `  Cost (${cs.pricingVersion}): ${formatVerifiableUsd(cs.verifiableCostUsd)} verifiable (partial${reasonSuffix})`,
+      );
+    } else if (cs.status === 'unpriced') {
+      const missingList = cs.unpricedModels.length > 0 ? ` (${cs.unpricedModels.join(', ')})` : '';
+      const missingRuns = localUsage.runBreakdown?.missingUsageRuns ?? 0;
+      const reason =
+        cs.unpricedRowCount === 0 && missingRuns > 0
+          ? `usage missing for ${missingRuns} run${missingRuns === 1 ? '' : 's'}`
+          : `pricing unavailable${missingList}`;
+      lines.push(`  Cost (${cs.pricingVersion}): unknown / unpriced — ${reason}`);
+    } else {
+      lines.push(`  Cost (${cs.pricingVersion}): unknown / no billable usage`);
+    }
+  }
 
   for (const row of localUsage.rows) {
     const modelPart = row.model ? ` @ ${row.model}` : '';
     const compact = formatTokenUsageCompact(row.stats, { includeTotal: true }) || '0 tok';
+    const costPart =
+      row.costStatus === 'verified' && row.verifiableCostUsd !== null && row.verifiableCostUsd !== undefined
+        ? ` · ${formatVerifiableUsd(row.verifiableCostUsd)}`
+        : row.costStatus === 'unpriced'
+          ? ' · unpriced'
+          : '';
     lines.push(
-      `  - ${row.agentRef}${modelPart}  ${compact}  (${row.stats.runCount} run${row.stats.runCount === 1 ? '' : 's'})`,
+      `  - ${row.agentRef}${modelPart}  ${compact}${costPart}  (${row.stats.runCount} run${row.stats.runCount === 1 ? '' : 's'})`,
     );
+  }
+
+  if (localUsage.topDrivers && localUsage.topDrivers.length > 0) {
+    lines.push('  Top Cost Drivers:');
+    for (const d of localUsage.topDrivers.slice(0, 3)) {
+      const costStr =
+        d.costStatus === 'verified' && d.verifiableCostUsd !== null
+          ? formatVerifiableUsd(d.verifiableCostUsd)
+          : 'unpriced';
+      const extraFlags: string[] = [];
+      if (d.failedRuns > 0) extraFlags.push(`failed=${d.failedRuns}`);
+      if (d.retryRuns > 0) extraFlags.push(`retries=${d.retryRuns}`);
+      const flagsSuffix = extraFlags.length > 0 ? ` [${extraFlags.join(', ')}]` : '';
+      lines.push(
+        `  * ${d.label}  ${formatCountCompact(d.totalTokens)} tok · ${costStr} (${d.runCount} run${d.runCount === 1 ? '' : 's'})${flagsSuffix}`,
+      );
+    }
+  }
+
+  if (localUsage.budgetWarning) {
+    lines.push(`  ⚠ Budget Warning: ${localUsage.budgetWarning.message}`);
   }
   return lines;
 }

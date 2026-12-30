@@ -8,6 +8,7 @@ import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   DEFAULT_EFFICIENCY_FLAGS,
+  resolveImmediateHandoffEnabled,
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
 import {
@@ -155,13 +156,24 @@ export function trimReplyForHandoffDistill(
 
 export interface SessionHandoffServiceOptions {
   readonly distillTimeoutMs?: number;
+  readonly immediateHandoffGraceMs?: number;
   readonly decisions?: DecisionService;
   readonly efficiencyFlags?: EfficiencyFlags;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly immediateHandoffEnabled?: boolean;
 }
 
 export type SessionHandoffEvent =
   | { readonly kind: 'created'; readonly handoff: SessionHandoffView }
-  | { readonly kind: 'updated'; readonly domainId: string; readonly ids: readonly string[] };
+  | { readonly kind: 'updated'; readonly domainId: string; readonly ids: readonly string[] }
+  | {
+      readonly kind: 'enriched';
+      readonly domainId: string;
+      readonly workSessionId: string;
+      readonly handoffId: string;
+      readonly handoffVersion: number;
+      readonly handoff: SessionHandoffView;
+    };
 
 export interface RecordBackgroundFinishInput {
   readonly workSessionId: string;
@@ -2594,8 +2606,24 @@ export class SessionHandoffService {
   private readonly listeners = new Set<(event: SessionHandoffEvent) => void>();
   private readonly distillTimeoutMs: number;
   private readonly hasExplicitDistillTimeout: boolean;
+  private readonly immediateHandoffGraceMs: number;
   private readonly decisions: DecisionService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
+  private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
+  private readonly immediateHandoffEnabledOverride: boolean | undefined;
+  private readonly handoffVersionBySession = new Map<string, number>();
+  private readonly pendingEnrichmentsBySession = new Map<
+    string,
+    {
+      readonly handoffId: string;
+      readonly version: number;
+      readonly controller: AbortController;
+      readonly promise: Promise<void>;
+    }
+  >();
+  private closed = false;
+  private discardedLateSummaries = 0;
+  private isSessionRunningProvider: ((workSessionId: string) => boolean) | undefined;
   private showDonePostCompletionActionsProvider: (() => boolean) | undefined;
   private readonly distillDedupCache = new Map<
     string,
@@ -2613,8 +2641,70 @@ export class SessionHandoffService {
   ) {
     this.hasExplicitDistillTimeout = options.distillTimeoutMs !== undefined;
     this.distillTimeoutMs = options.distillTimeoutMs ?? DEFAULT_DISTILL_TIMEOUT_MS;
+    this.immediateHandoffGraceMs =
+      options.immediateHandoffGraceMs !== undefined
+        ? Math.max(0, Math.trunc(options.immediateHandoffGraceMs))
+        : 50;
     this.decisions = options.decisions;
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
+    this.envOverride = options.env;
+    this.immediateHandoffEnabledOverride = options.immediateHandoffEnabled;
+  }
+
+  isImmediateHandoffEnabled(): boolean {
+    return resolveImmediateHandoffEnabled({
+      ...(this.envOverride ? { env: this.envOverride } : {}),
+      ...(this.immediateHandoffEnabledOverride !== undefined
+        ? { override: this.immediateHandoffEnabledOverride }
+        : {}),
+    });
+  }
+
+  setIsSessionRunningProvider(provider: ((workSessionId: string) => boolean) | undefined): void {
+    this.isSessionRunningProvider = provider;
+  }
+
+  getHandoffVersion(workSessionId: string): number {
+    return this.handoffVersionBySession.get(workSessionId) ?? 0;
+  }
+
+  getDiscardedLateSummaryCount(): number {
+    return this.discardedLateSummaries;
+  }
+
+  invalidateSessionHandoffVersion(workSessionId: string): number {
+    const next = (this.handoffVersionBySession.get(workSessionId) ?? 0) + 1;
+    this.handoffVersionBySession.set(workSessionId, next);
+    const pending = this.pendingEnrichmentsBySession.get(workSessionId);
+    if (pending && pending.version < next) {
+      if (!pending.controller.signal.aborted) {
+        pending.controller.abort(new Error('Handoff version invalidated'));
+      }
+      this.pendingEnrichmentsBySession.delete(workSessionId);
+    }
+    return next;
+  }
+
+  async waitForPendingEnrichments(workSessionId?: string): Promise<void> {
+    if (workSessionId) {
+      const pending = this.pendingEnrichmentsBySession.get(workSessionId);
+      if (pending) {
+        await pending.promise.catch(() => {});
+      }
+      return;
+    }
+    const all = [...this.pendingEnrichmentsBySession.values()].map((p) => p.promise);
+    await Promise.allSettled(all);
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const pending of this.pendingEnrichmentsBySession.values()) {
+      if (!pending.controller.signal.aborted) {
+        pending.controller.abort(new Error('SessionHandoffService closed'));
+      }
+    }
+    this.pendingEnrichmentsBySession.clear();
   }
 
   setShowDonePostCompletionActionsProvider(provider: (() => boolean) | undefined): void {
@@ -2989,6 +3079,7 @@ export class SessionHandoffService {
     checkpoint: SessionCheckpoint | undefined,
     heuristic: StructuredSummaryResult,
     priorAssistantContext?: string,
+    enrichmentSignal?: AbortSignal,
   ): Promise<StructuredSummaryResult | null> {
     const confirmCtx = this.inspectSessionConfirmationContext(session);
     const rawReply = input.replyText?.trim() || input.directSummary?.trim();
@@ -3125,6 +3216,7 @@ export class SessionHandoffService {
           ...(this.hasExplicitDistillTimeout
             ? { timeoutMsOverride: this.distillTimeoutMs }
             : {}),
+          ...(enrichmentSignal ? { signal: enrichmentSignal } : {}),
         },
       );
       parsed = decisionOutcome.result;
@@ -3157,8 +3249,14 @@ export class SessionHandoffService {
         return null;
       }
 
+      if (enrichmentSignal?.aborted) {
+        return null;
+      }
+
       const ephemeralSessionId = `handoff_sum_${session.id}_${Date.now()}`;
       const controller = new AbortController();
+      const onExternalAbort = (): void => controller.abort(enrichmentSignal?.reason);
+      enrichmentSignal?.addEventListener('abort', onExternalAbort, { once: true });
       const timer = setTimeout(() => controller.abort(), Math.max(200, this.distillTimeoutMs));
       timer.unref?.();
 
@@ -3183,6 +3281,7 @@ export class SessionHandoffService {
         return null;
       } finally {
         clearTimeout(timer);
+        enrichmentSignal?.removeEventListener('abort', onExternalAbort);
         if (resolved.binding.harnessKind === 'acp') {
           await this.bridge.closeSession(ephemeralSessionId).catch(() => {});
         }
@@ -3298,8 +3397,9 @@ export class SessionHandoffService {
   async recordFromBackgroundFinish(
     input: RecordBackgroundFinishInput,
   ): Promise<SessionHandoffView | undefined> {
+    if (this.closed) return undefined;
     const session = this.store.getWorkSessionById(input.workSessionId);
-    if (!session) return undefined;
+    if (!session || session.archivedAt) return undefined;
 
     const outcome = classifyHandoffOutcome(session, input.turnOutcome);
     const tasks = this.store.listSessionTasks('work_session', session.id);
@@ -3310,9 +3410,12 @@ export class SessionHandoffService {
     const priorAssistantContext =
       outcome === 'done' ? this.getPriorAssistantContextForDone(session, rawText) : undefined;
     const confirmCtx = this.inspectSessionConfirmationContext(session);
-    let chosen = heuristic;
-    if (
-      shouldUseLlmDistillation(outcome, rawText, tasks, Boolean(priorAssistantContext), {
+    const needsLlmDistill = shouldUseLlmDistillation(
+      outcome,
+      rawText,
+      tasks,
+      Boolean(priorAssistantContext),
+      {
         sessionStatus: session.status,
         ...(input.error ? { errorText: input.error } : {}),
         handoffSimpleWaitRule: this.efficiencyFlags.handoffSimpleWaitRule,
@@ -3323,9 +3426,39 @@ export class SessionHandoffService {
         planGatePending: session.policy.phaseGate === 'plan_approval' && !confirmCtx.hasApprovedPlan,
         hasPendingGitDelivery: Boolean(input.gitDelivery?.hasPendingDelivery),
         explicitNextStep: heuristic.followUpHint,
-      })
-    ) {
+      },
+    );
+
+    const handoffVersion = this.invalidateSessionHandoffVersion(session.id);
+
+    if (!needsLlmDistill) {
+      const freshSession = this.store.getWorkSessionById(session.id);
+      if (!freshSession || freshSession.archivedAt) return undefined;
+      const created = this.store.createSessionHandoff({
+        domainId: freshSession.domainId,
+        workSessionId: freshSession.id,
+        ...(input.originSessionId ?? freshSession.originSessionId
+          ? { originSessionId: input.originSessionId ?? freshSession.originSessionId }
+          : {}),
+        workSessionStatus: freshSession.status,
+        outcome,
+        headline: heuristic.headline,
+        summaryMarkdown: heuristic.summaryMarkdown,
+        artifacts: heuristic.artifacts,
+        followUpHint: heuristic.followUpHint,
+        quickActions: heuristic.quickActions,
+        summarySource: heuristic.summarySource,
+        deliveryState: input.deliveryState ?? 'pending',
+        durationMs: input.durationMs,
+      });
+      this.emit({ kind: 'created', handoff: created });
+      return created;
+    }
+
+    // Legacy blocking mode when rollback switch ORC_EXP_IMMEDIATE_HANDOFF=0 is set.
+    if (!this.isImmediateHandoffEnabled()) {
       input.onDistillingStart?.();
+      let chosen = heuristic;
       const distilled = await this.tryDistillWithLlm(
         session,
         outcome,
@@ -3336,11 +3469,75 @@ export class SessionHandoffService {
         priorAssistantContext,
       );
       if (distilled) chosen = distilled;
+
+      const freshSession = this.store.getWorkSessionById(session.id);
+      if (!freshSession || freshSession.archivedAt) return undefined;
+
+      const created = this.store.createSessionHandoff({
+        domainId: freshSession.domainId,
+        workSessionId: freshSession.id,
+        ...(input.originSessionId ?? freshSession.originSessionId
+          ? { originSessionId: input.originSessionId ?? freshSession.originSessionId }
+          : {}),
+        workSessionStatus: freshSession.status,
+        outcome,
+        headline: chosen.headline,
+        summaryMarkdown: chosen.summaryMarkdown,
+        artifacts: chosen.artifacts,
+        followUpHint: chosen.followUpHint,
+        quickActions: chosen.quickActions,
+        summarySource: chosen.summarySource,
+        deliveryState: input.deliveryState ?? 'pending',
+        durationMs: input.durationMs,
+      });
+      this.emit({ kind: 'created', handoff: created });
+      return created;
+    }
+
+    // Phase 3 A4: Immediate deterministic delivery with version-gated asynchronous LLM enrichment.
+    input.onDistillingStart?.();
+    const enrichmentController = new AbortController();
+    const distillPromise = this.tryDistillWithLlm(
+      session,
+      outcome,
+      input,
+      tasks,
+      checkpoint,
+      heuristic,
+      priorAssistantContext,
+      enrichmentController.signal,
+    ).catch(() => null);
+
+    let fastDistilled: StructuredSummaryResult | null | undefined;
+    if (this.immediateHandoffGraceMs > 0) {
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const raced = await Promise.race([
+        distillPromise.then((res) => ({ kind: 'done' as const, res })),
+        new Promise<{ readonly kind: 'grace_expired' }>((resolve) => {
+          graceTimer = setTimeout(
+            () => resolve({ kind: 'grace_expired' }),
+            this.immediateHandoffGraceMs,
+          );
+          graceTimer.unref?.();
+        }),
+      ]);
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      if (raced.kind === 'done') {
+        fastDistilled = raced.res;
+      }
     }
 
     const freshSession = this.store.getWorkSessionById(session.id);
-    if (!freshSession || freshSession.archivedAt) return undefined;
+    if (!freshSession || freshSession.archivedAt) {
+      enrichmentController.abort(new Error('Session closed or archived'));
+      return undefined;
+    }
 
+    const initialChosen = fastDistilled ?? heuristic;
+    // Preserve authoritative plan-approval quickActions consistently across fast-grace (<50ms) and async (>50ms) paths.
+    const initialQuickActions = heuristic.quickActions.some((a) => a.kind === 'approve_plan')
+      ? heuristic.quickActions
+      : initialChosen.quickActions;
     const created = this.store.createSessionHandoff({
       domainId: freshSession.domainId,
       workSessionId: freshSession.id,
@@ -3349,17 +3546,90 @@ export class SessionHandoffService {
         : {}),
       workSessionStatus: freshSession.status,
       outcome,
-      headline: chosen.headline,
-      summaryMarkdown: chosen.summaryMarkdown,
-      artifacts: chosen.artifacts,
-      followUpHint: chosen.followUpHint,
-      quickActions: chosen.quickActions,
-      summarySource: chosen.summarySource,
+      headline: initialChosen.headline,
+      summaryMarkdown: initialChosen.summaryMarkdown,
+      artifacts: initialChosen.artifacts,
+      followUpHint: initialChosen.followUpHint,
+      quickActions: initialQuickActions,
+      summarySource: initialChosen.summarySource,
       deliveryState: input.deliveryState ?? 'pending',
       durationMs: input.durationMs,
     });
 
     this.emit({ kind: 'created', handoff: created });
+
+    // If distillation already finished within the fast grace window, no background enrichment is needed.
+    if (fastDistilled !== undefined) {
+      return created;
+    }
+
+    const expectedStatus = freshSession.status;
+    const enrichmentPromise = distillPromise
+      .then((distilled) => {
+        if (!distilled) return;
+        const isStaleVersion =
+          this.closed ||
+          enrichmentController.signal.aborted ||
+          this.handoffVersionBySession.get(freshSession.id) !== handoffVersion ||
+          Boolean(this.isSessionRunningProvider?.(freshSession.id));
+        if (isStaleVersion) {
+          this.discardedLateSummaries += 1;
+          return;
+        }
+        const liveSession = this.store.getWorkSessionById(freshSession.id);
+        const sessionChangedOrClosed =
+          !liveSession ||
+          Boolean(liveSession.archivedAt) ||
+          (liveSession.status !== expectedStatus &&
+            (liveSession.status === 'active' ||
+              liveSession.status === 'done' ||
+              liveSession.status === 'cancelled'));
+        if (sessionChangedOrClosed) {
+          this.discardedLateSummaries += 1;
+          return;
+        }
+        const liveHandoff = this.store.getSessionHandoffById(created.id);
+        if (!liveHandoff || liveHandoff.deliveryState !== 'pending') {
+          this.discardedLateSummaries += 1;
+          return;
+        }
+        // Only enrich summary text fields; never mutate authoritative status, outcome, or approval actions.
+        const updated = this.store.updateSessionHandoffSummaryEnrichment(created.id, {
+          headline: distilled.headline,
+          summaryMarkdown: distilled.summaryMarkdown,
+          followUpHint: distilled.followUpHint,
+          summarySource: 'llm',
+        });
+        if (!updated) {
+          this.discardedLateSummaries += 1;
+          return;
+        }
+        this.emit({
+          kind: 'enriched',
+          domainId: updated.domainId,
+          workSessionId: updated.workSessionId,
+          handoffId: updated.id,
+          handoffVersion,
+          handoff: updated,
+        });
+      })
+      .catch(() => {
+        // Keep deterministic handoff intact and actionable on summary failure
+      })
+      .finally(() => {
+        const cur = this.pendingEnrichmentsBySession.get(freshSession.id);
+        if (cur && cur.version === handoffVersion && cur.handoffId === created.id) {
+          this.pendingEnrichmentsBySession.delete(freshSession.id);
+        }
+      });
+
+    this.pendingEnrichmentsBySession.set(freshSession.id, {
+      handoffId: created.id,
+      version: handoffVersion,
+      controller: enrichmentController,
+      promise: enrichmentPromise,
+    });
+
     return created;
   }
 
@@ -3475,6 +3745,10 @@ export class SessionHandoffService {
       disposition: effectiveDisposition,
     });
     if (updated > 0) {
+      for (const id of ids) {
+        const h = this.store.getSessionHandoffById(id);
+        if (h) this.invalidateSessionHandoffVersion(h.workSessionId);
+      }
       const domain = this.domains.resolve(domainSlug);
       this.emit({ kind: 'updated', domainId: domain.id, ids });
     }
@@ -3510,6 +3784,10 @@ export class SessionHandoffService {
       disposition: effectiveDisposition,
     });
     if (updated > 0) {
+      for (const id of ids) {
+        const h = this.store.getSessionHandoffById(id);
+        if (h) this.invalidateSessionHandoffVersion(h.workSessionId);
+      }
       const domain = this.domains.resolve(domainSlug);
       this.emit({ kind: 'updated', domainId: domain.id, ids });
     }
@@ -3520,6 +3798,7 @@ export class SessionHandoffService {
     workSessionId: string,
     disposition?: SessionHandoffDispositionInput,
   ): number {
+    this.invalidateSessionHandoffVersion(workSessionId);
     const ws = this.store.getWorkSessionById(workSessionId);
     const updated = this.store.dismissPendingHandoffsForWorkSession(workSessionId, disposition);
     if (updated > 0 && ws) {

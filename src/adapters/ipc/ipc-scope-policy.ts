@@ -4,10 +4,12 @@ import { getRunnableSessionTasks, isSessionTaskBlockedByFailure } from '../../do
 import {
   inferDefaultSpecialistRole,
   isReadOnlyRole,
+  parseRoleAssignReference,
   resolveEffectiveRolePermission,
 } from '../../domain/roles.js';
 import {
   isWorkSessionWorkspaceWriteGated,
+  normalizeSpecialistRoleId,
   type PermissionMode,
   type SessionTask,
   type WorkSession,
@@ -207,9 +209,10 @@ export function selectTaskRunTargets(
 }
 
 /**
- * Resolves the tasks targeted by a `task_run` invocation and returns `true` ONLY when
- * there is at least one target task and EVERY target task is strictly read-only
- * (`explorer`/`oracle`/`reviewer`/`council` or explicit `readonly` binding).
+ * Resolves the tasks targeted by a `task_run`, `task_dispatch`, or `task_retry` invocation
+ * and returns `true` ONLY when there is at least one target task and EVERY target task is
+ * strictly read-only (`explorer`/`oracle`/`reviewer`/`council` or explicit `readonly` binding),
+ * accounting for `roleId` / `spec` / `objective` overrides on `task_retry`.
  */
 export function isReadOnlyTaskRunForStore(
   store: SqliteStore,
@@ -218,7 +221,10 @@ export function isReadOnlyTaskRunForStore(
   args?: Record<string, unknown>,
 ): boolean {
   const lower = toolName.trim().toLowerCase();
-  if (!lower.endsWith('task_run') && !lower.endsWith('task_dispatch')) return false;
+  const isTaskRetry = lower.endsWith('task_retry');
+  if (!lower.endsWith('task_run') && !lower.endsWith('task_dispatch') && !isTaskRetry) {
+    return false;
+  }
 
   const sessionRef =
     typeof args?.['sessionRef'] === 'string' && args['sessionRef'].trim()
@@ -230,6 +236,59 @@ export function isReadOnlyTaskRunForStore(
       ? store.getWorkSessionById(workSessionId)
       : undefined;
   if (!resolvedWs) return false;
+
+  if (isTaskRetry) {
+    const taskRef =
+      typeof args?.['taskRef'] === 'string' && args['taskRef'].trim()
+        ? args['taskRef'].trim()
+        : undefined;
+    if (!taskRef) return false;
+
+    const nonProposals = store
+      .listSessionTasks('work_session', resolvedWs.id)
+      .filter((t) => t.taskKind !== 'proposal');
+    const lowerRef = taskRef.toLowerCase();
+    const target = nonProposals.find(
+      (t) =>
+        t.id === taskRef ||
+        t.key?.toLowerCase() === lowerRef ||
+        t.id === `${resolvedWs.id}:${taskRef}`,
+    );
+    if (!target) return false;
+
+    let overrideRoleId: ReturnType<typeof normalizeSpecialistRoleId>;
+    if (args?.['roleId'] !== undefined) {
+      const parsedRole = normalizeSpecialistRoleId(args['roleId']);
+      if (!parsedRole) return false;
+      overrideRoleId = parsedRole;
+    }
+    if (typeof args?.['spec'] === 'string' && args['spec'].trim()) {
+      const parsedSpecRole = parseRoleAssignReference(args['spec'].trim());
+      if (!parsedSpecRole) return false;
+      overrideRoleId = parsedSpecRole;
+    }
+
+    const effectiveBinding = overrideRoleId ? undefined : target.binding;
+    const effectiveObjective =
+      typeof args?.['objective'] === 'string' && args['objective'].trim()
+        ? args['objective'].trim()
+        : target.objective;
+    const effectiveRoleId =
+      overrideRoleId ??
+      target.roleId ??
+      (!effectiveBinding
+        ? inferDefaultSpecialistRole({
+            title: target.title,
+            objective: effectiveObjective,
+            ...(target.taskKind ? { taskKind: target.taskKind } : {}),
+            ...(target.stepId ? { stepId: target.stepId } : {}),
+          })
+        : undefined);
+    if (effectiveRoleId) {
+      return isReadOnlyRole(effectiveRoleId);
+    }
+    return effectiveBinding?.permissionMode === 'readonly';
+  }
 
   const allExecutable = store
     .listSessionTasks('work_session', resolvedWs.id)

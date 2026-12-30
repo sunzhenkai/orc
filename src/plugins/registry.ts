@@ -1,4 +1,8 @@
 import { extractInternalOrcMcpToolName } from '../domain/internal-mcp.js';
+import {
+  createSymbolReadPlugin,
+  type SymbolReadPluginOptions,
+} from './symbol-read-plugin.js';
 import type {
   AgentMode,
   AgentPlugin,
@@ -6,6 +10,8 @@ import type {
   PluginToolTier,
   RegisteredPluginTool,
 } from './types.js';
+
+export { createSymbolReadPlugin, type SymbolReadPluginOptions };
 
 export interface ResolvedPluginBundle {
   readonly plugins: readonly AgentPlugin[];
@@ -87,6 +93,13 @@ export function resolveToolTierFromMap(
   if (exact) return exact;
   const normalized = normalizePluginToolName(rawToolName);
   return tierMap.get(normalized);
+}
+
+export function registerBuiltInReadOnlySymbolTools(
+  registry: AgentPluginRegistry,
+  options?: SymbolReadPluginOptions,
+): void {
+  registry.register(createSymbolReadPlugin(options));
 }
 
 export function resolveToolMetaFromMap(

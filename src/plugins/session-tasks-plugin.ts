@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { isSessionTaskBlockedByFailure } from '../domain/dag.js';
 import { isPendingWorkerProposal } from '../domain/session-task-tree.js';
 import {
@@ -7,6 +8,7 @@ import {
   normalizeSpecialistRoleId,
   parseRoleAssignReference,
   resolveEffectiveComplexity,
+  type SessionTask,
   type SessionTaskScopeType,
   type SessionTaskTreeInput,
   type SpecialistRoleId,
@@ -15,6 +17,7 @@ import {
   formatSessionTaskTreeLines,
   MAX_TASK_ATTEMPTS,
   MAX_TASK_RETRIES,
+  TaskRetryConflictError,
   TaskRetryExhaustedError,
   type ExecutableSessionTaskInput,
   type SessionTaskService,
@@ -25,6 +28,89 @@ import type { WorkSessionService } from '../app/work-session-service.js';
 import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './types.js';
 
 export const DEFAULT_TASK_RUN_MAX_WAIT_MS = 120_000;
+const TASK_LIST_SUMMARY_DEFAULT_LIMIT = 50;
+const TASK_LIST_MAX_LIMIT = 200;
+const TASK_LIST_SUMMARY_ERROR_MAX_CHARS = 160;
+
+function computeTaskListVersion(tasks: readonly SessionTask[]): string {
+  const hash = crypto.createHash('sha256');
+  for (const t of tasks) {
+    hash.update(
+      `${t.id}\0${t.key ?? ''}\0${t.parentId ?? ''}\0${t.position}\0${t.status}\0${t.attempts}\0${t.taskKind ?? ''}\0${t.roleId ?? ''}\0${t.dependsOn.join(',')}\0${t.updatedAt}\0${t.error ?? ''}\n`,
+    );
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+function encodeTaskListCursor(listVersion: string, offset: number): string {
+  return Buffer.from(JSON.stringify({ v: listVersion, o: offset }), 'utf8').toString('base64url');
+}
+
+function decodeTaskListCursor(
+  raw: string,
+): { readonly valid: true; readonly version: string; readonly offset: number } | { readonly valid: false } {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    if (
+      typeof parsed['v'] === 'string' &&
+      parsed['v'].length > 0 &&
+      typeof parsed['o'] === 'number' &&
+      Number.isInteger(parsed['o']) &&
+      parsed['o'] >= 0
+    ) {
+      return { valid: true, version: parsed['v'], offset: parsed['o'] };
+    }
+    return { valid: false };
+  } catch {
+    return { valid: false };
+  }
+}
+
+function clampTaskListLimit(raw: unknown, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1) {
+    return fallback;
+  }
+  return Math.min(TASK_LIST_MAX_LIMIT, Math.max(1, Math.trunc(raw)));
+}
+
+function formatSummaryTaskItem(
+  t: SessionTask,
+  nonProposalKeyed: readonly SessionTask[],
+): Record<string, unknown> {
+  const blockedByFailure =
+    t.status === 'pending' &&
+    Boolean(t.key) &&
+    t.taskKind !== 'proposal' &&
+    isSessionTaskBlockedByFailure(t, nonProposalKeyed);
+  let errorFields: Record<string, unknown> = {};
+  if (t.error) {
+    if (t.error.length > TASK_LIST_SUMMARY_ERROR_MAX_CHARS) {
+      errorFields = {
+        error: `${t.error.slice(0, TASK_LIST_SUMMARY_ERROR_MAX_CHARS - 3).trimEnd()}...`,
+        hasFullError: true,
+        detailHint: `Call task_list({ taskRef: "${t.key ?? t.id}" }) for full error.`,
+      };
+    } else {
+      errorFields = { error: t.error };
+    }
+  }
+  return {
+    id: t.id,
+    ...(t.key ? { key: t.key } : {}),
+    title: t.title,
+    status: t.status,
+    ...(t.parentId ? { parentId: t.parentId } : {}),
+    ...(t.roleId ? { roleId: t.roleId } : {}),
+    ...(t.dependsOn.length > 0 ? { dependsOn: t.dependsOn } : {}),
+    attempts: t.attempts,
+    ...(t.taskKind ? { taskKind: t.taskKind } : {}),
+    ...(blockedByFailure ? { blockedByFailure: true } : {}),
+    ...errorFields,
+  };
+}
 
 function resolveScope(
   ctx: AgentPluginContext,
@@ -150,10 +236,13 @@ export function createSessionTasksPlugin(
         const scopedReadLine = sessionTasks.getEfficiencyFlags().contextScopedReadHint
           ? '- **Scoped Range Reading (Opt-In)**: On known paths, locate target symbols/lines first and read bounded ranges (suggested initial read <= 8 KiB or 160 lines); expand freely for full-file verification, independent review, unknown scope, or changed files.'
           : undefined;
+        const taskListLine = sessionTasks.isCompactToolsEnabled()
+          ? '- Use `task_list({ view: "summary" })` to inspect sibling context (drill down with `task_list({ taskRef })` only when full details are needed). Do NOT rewrite the session DAG or expand scope silently.'
+          : '- Use `task_list` to inspect sibling context. Do NOT rewrite the session DAG or expand scope silently.';
         return [
           '## Layer 3 Task Worker Protocol',
           '- You are an isolated **Task Worker** executing one scoped task under a Layer 2 WorkSession Sage.',
-          '- Use `task_list` to inspect sibling context. Do NOT rewrite the session DAG or expand scope silently.',
+          taskListLine,
           '- If you uncover out-of-scope defects, missing prerequisites, or extra work needed, call `task_propose` so the parent WorkSession Sage can review and decide whether to adopt it into the DAG.',
           ...(scopedReadLine ? [scopedReadLine] : []),
         ].join('\n');
@@ -178,6 +267,12 @@ export function createSessionTasksPlugin(
       const scopedReadHintLine = efficiencyFlags.contextScopedReadHint
         ? '- **Scoped Range Reading (Opt-In)**: For known paths, locate symbols first and read bounded slices (suggested initial read <= 8 KiB or 160 lines), expanding as needed for full-file verification, independent review, unknown scope, or changed files.'
         : undefined;
+      const asyncRetryHintLine = sessionTasks.isAsyncRetryEnabled()
+        ? '- **Async Retry**: For potentially long retries, prefer `task_retry({ taskRef, async: true, requestId })` followed by `task_wait({ runId, maxWaitMs: 120000 })` so transport timeouts cannot cancel running workers.'
+        : undefined;
+      const compactToolsHintLine = sessionTasks.isCompactToolsEnabled()
+        ? '- **On-Demand Compact Queries**: Prefer `task_list({ view: "summary" })` to inspect task statuses and blockers, using `task_list({ taskRef })` only when full descriptions/artifacts/errors are needed; pass `compact: true` on task/session write tools to avoid echoing verbose payloads.'
+        : undefined;
       return [
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
@@ -185,6 +280,8 @@ export function createSessionTasksPlugin(
         '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any" })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
         '- **Strict Role Model Binding (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured model. NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
         '- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async `task_dispatch` (defaults to `mode: "next_wave"`) followed by `task_wait({ runId, maxWaitMs: 120000 })` (repeating `task_wait` while tasks remain running) instead of blocking `task_run`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via `reuseWorkerFromTaskKey` where appropriate, and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
+        ...(asyncRetryHintLine ? [asyncRetryHintLine] : []),
+        ...(compactToolsHintLine ? [compactToolsHintLine] : []),
         ...(waitYieldHintLine ? [waitYieldHintLine] : []),
         ...(scopedReadHintLine ? [scopedReadHintLine] : []),
         '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies/`reuseWorkerFromTaskKey`, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`, within the 2-retry limit) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
@@ -205,17 +302,176 @@ export function createSessionTasksPlugin(
           tier: 'readonly',
           name: 'task_list',
           description:
-            'List the hierarchical task tree and worker status for the current (or specified) WorkSession.',
+            'List the hierarchical task tree and worker status for the current (or specified) WorkSession. Prefer view="summary" for compact status/blocker projection and taskRef for single-task full detail drilldown; defaults to view="full" for backward compatibility.',
           parameters: {
             type: 'object',
             properties: {
               sessionRef: { type: 'string', description: 'Optional WorkSession code/id' },
+              view: {
+                type: 'string',
+                enum: ['summary', 'full'],
+                description:
+                  'Projection view: "summary" returns compact task headers + pagination/version; "full" (default) returns legacy full objects, token stats, and formatted tree.',
+              },
+              taskRef: {
+                type: 'string',
+                description:
+                  'Optional single task id or key to retrieve full details (objective, acceptance, full error, summary, artifacts, blocker/proposal state) on demand.',
+              },
+              cursor: {
+                type: 'string',
+                description:
+                  'Optional pagination cursor from a previous task_list call (bound to listVersion; mutations flag staleCursor).',
+              },
+              limit: {
+                type: 'number',
+                description: 'Optional page size for paginated listing (1–200; default 50 in summary view).',
+              },
             },
           },
           execute(args) {
             try {
               const scope = resolveScope(ctx, workSessions, args);
               const tree = sessionTasks.getTree(scope.scopeType, scope.scopeId);
+              const compactEnabled = sessionTasks.isCompactToolsEnabled();
+              const rawTaskRef =
+                typeof args['taskRef'] === 'string' && args['taskRef'].trim()
+                  ? args['taskRef'].trim()
+                  : undefined;
+              const rawView =
+                typeof args['view'] === 'string' ? args['view'].trim().toLowerCase() : undefined;
+              if (rawView !== undefined && rawView !== 'summary' && rawView !== 'full') {
+                return {
+                  content: `Invalid view '${String(args['view'])}'. Expected "summary" or "full".`,
+                  isError: true,
+                };
+              }
+              const view: 'summary' | 'full' = rawView === 'summary' ? 'summary' : 'full';
+              const rawCursor =
+                typeof args['cursor'] === 'string' && args['cursor'].trim()
+                  ? args['cursor'].trim()
+                  : undefined;
+              const hasExplicitLimit =
+                typeof args['limit'] === 'number' && Number.isFinite(args['limit']);
+
+              if (compactEnabled && rawTaskRef) {
+                const lowerRef = rawTaskRef.toLowerCase();
+                const found = tree.flat.find(
+                  (t) =>
+                    t.id === rawTaskRef ||
+                    t.key?.toLowerCase() === lowerRef ||
+                    t.id === `${scope.scopeId}:${rawTaskRef}`,
+                );
+                if (!found) {
+                  return {
+                    content: `Task '${rawTaskRef}' not found in scope '${scope.scopeId}'.`,
+                    isError: true,
+                  };
+                }
+                const listVersion = computeTaskListVersion(tree.flat);
+                const pendingProposalsCount = tree.flat.filter((t) =>
+                  isPendingWorkerProposal(t),
+                ).length;
+                const nonProposalKeyed = tree.flat.filter(
+                  (t) => Boolean(t.key) && t.taskKind !== 'proposal',
+                );
+                const blockedByFailure =
+                  found.status === 'pending' &&
+                  Boolean(found.key) &&
+                  found.taskKind !== 'proposal' &&
+                  isSessionTaskBlockedByFailure(found, nonProposalKeyed);
+                const taskUsage =
+                  scope.scopeType === 'work_session' && found.workerSessionId
+                    ? sessionTasks.getTaskTokenUsage(found.id)
+                    : undefined;
+                return {
+                  content: JSON.stringify({
+                    view: 'detail',
+                    scopeType: tree.scopeType,
+                    scopeId: tree.scopeId,
+                    listVersion,
+                    pendingProposalsCount,
+                    task: {
+                      ...found,
+                      blockedByFailure,
+                      isPendingProposal: isPendingWorkerProposal(found),
+                      ...(taskUsage && taskUsage.totalTokens > 0 ? { tokenUsage: taskUsage } : {}),
+                    },
+                  }),
+                  isError: false,
+                };
+              }
+
+              if (compactEnabled && view === 'summary') {
+                const listVersion = computeTaskListVersion(tree.flat);
+                const pendingProposalsCount = tree.flat.filter((t) =>
+                  isPendingWorkerProposal(t),
+                ).length;
+                const nonProposalKeyed = tree.flat.filter(
+                  (t) => Boolean(t.key) && t.taskKind !== 'proposal',
+                );
+                const pageLimit = clampTaskListLimit(args['limit'], TASK_LIST_SUMMARY_DEFAULT_LIMIT);
+                let offset = 0;
+                if (rawCursor) {
+                  const decoded = decodeTaskListCursor(rawCursor);
+                  if (!decoded.valid) {
+                    return {
+                      content: JSON.stringify({
+                        view: 'summary',
+                        scopeId: tree.scopeId,
+                        summary: tree.summary,
+                        listVersion,
+                        staleCursor: true,
+                        refreshHint:
+                          'Invalid pagination cursor. Re-query task_list({ view: "summary" }) without cursor to refresh.',
+                        pendingProposalsCount,
+                        hasMore: tree.flat.length > 0,
+                        tasks: [],
+                      }),
+                      isError: false,
+                    };
+                  }
+                  if (decoded.version !== listVersion) {
+                    return {
+                      content: JSON.stringify({
+                        view: 'summary',
+                        scopeId: tree.scopeId,
+                        summary: tree.summary,
+                        listVersion,
+                        staleCursor: true,
+                        expectedListVersion: decoded.version,
+                        refreshHint:
+                          'Task list changed since cursor was issued. Re-query task_list({ view: "summary" }) without cursor to refresh.',
+                        pendingProposalsCount,
+                        hasMore: tree.flat.length > 0,
+                        tasks: [],
+                      }),
+                      isError: false,
+                    };
+                  }
+                  offset = decoded.offset;
+                }
+                const pageSlice = tree.flat.slice(offset, offset + pageLimit);
+                const nextOffset = offset + pageSlice.length;
+                const hasMore = nextOffset < tree.flat.length;
+                const nextCursor = hasMore
+                  ? encodeTaskListCursor(listVersion, nextOffset)
+                  : undefined;
+                return {
+                  content: JSON.stringify({
+                    view: 'summary',
+                    scopeId: tree.scopeId,
+                    summary: tree.summary,
+                    listVersion,
+                    pendingProposalsCount,
+                    hasMore,
+                    ...(nextCursor ? { nextCursor } : {}),
+                    tasks: pageSlice.map((t) => formatSummaryTaskItem(t, nonProposalKeyed)),
+                  }),
+                  isError: false,
+                };
+              }
+
               const sessionTokenUsage =
                 scope.scopeType === 'work_session'
                   ? workSessions.getWorkSessionTokenUsage(scope.scopeId)
@@ -228,6 +484,62 @@ export function createSessionTasksPlugin(
                     : undefined;
                 return taskUsage && taskUsage.totalTokens > 0 ? { ...t, tokenUsage: taskUsage } : t;
               });
+
+              if (compactEnabled && (rawCursor || hasExplicitLimit)) {
+                const listVersion = computeTaskListVersion(tree.flat);
+                const pageLimit = clampTaskListLimit(args['limit'], TASK_LIST_SUMMARY_DEFAULT_LIMIT);
+                let offset = 0;
+                if (rawCursor) {
+                  const decoded = decodeTaskListCursor(rawCursor);
+                  if (!decoded.valid || decoded.version !== listVersion) {
+                    return {
+                      content: JSON.stringify(
+                        {
+                          scopeType: tree.scopeType,
+                          scopeId: tree.scopeId,
+                          summary: tree.summary,
+                          listVersion,
+                          staleCursor: true,
+                          ...(decoded.valid ? { expectedListVersion: decoded.version } : {}),
+                          refreshHint:
+                            'Task list changed since cursor was issued. Re-query task_list without cursor to refresh.',
+                          hasMore: tasksWithUsage.length > 0,
+                          tasks: [],
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: false,
+                    };
+                  }
+                  offset = decoded.offset;
+                }
+                const pageSlice = tasksWithUsage.slice(offset, offset + pageLimit);
+                const nextOffset = offset + pageSlice.length;
+                const hasMore = nextOffset < tasksWithUsage.length;
+                const nextCursor = hasMore
+                  ? encodeTaskListCursor(listVersion, nextOffset)
+                  : undefined;
+                return {
+                  content: JSON.stringify(
+                    {
+                      scopeType: tree.scopeType,
+                      scopeId: tree.scopeId,
+                      summary: tree.summary,
+                      ...(sessionTokenUsage ? { sessionTokenUsage } : {}),
+                      listVersion,
+                      hasMore,
+                      ...(nextCursor ? { nextCursor } : {}),
+                      formatted: formatSessionTaskTreeLines(tree.roots, { showIds: true }),
+                      tasks: pageSlice,
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+
               return {
                 content: JSON.stringify(
                   {
@@ -267,6 +579,11 @@ export function createSessionTasksPlugin(
                 description:
                   'Set true only if you intentionally want to overwrite already-completed tasks (default false; use task_replan instead to preserve completed work)',
               },
+              compact: {
+                type: 'boolean',
+                description:
+                  'When true, return compact changed fields, validation result, and next step instead of verbose formatted tree.',
+              },
               tasks: {
                 type: 'array',
                 description:
@@ -292,6 +609,21 @@ export function createSessionTasksPlugin(
               const nodes = parseTreeNodes(args['tasks']);
               const tree = sessionTasks.setTree(scope.scopeType, scope.scopeId, nodes);
               notify(scope.scopeType, scope.scopeId);
+              if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    changed: ['tasks'],
+                    taskCount: tree.flat.length,
+                    keys: tree.flat.map((t) => t.key ?? t.id),
+                    summary: tree.summary,
+                    listVersion: computeTaskListVersion(tree.flat),
+                    validation: { valid: true },
+                    nextStep: 'Dispatch ready tasks with task_dispatch({ mode: "next_wave" }).',
+                  }),
+                  isError: false,
+                };
+              }
               return {
                 content: JSON.stringify(
                   {
@@ -360,6 +692,11 @@ export function createSessionTasksPlugin(
                 ],
               },
               note: { type: ['string', 'null'] },
+              compact: {
+                type: 'boolean',
+                description:
+                  'When true, return compact changed fields, remaining retries, validation result, and next step.',
+              },
             },
           },
           execute(args) {
@@ -456,6 +793,40 @@ export function createSessionTasksPlugin(
                   : {}),
               });
               notify(scope.scopeType, scope.scopeId);
+              if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                const changedFields = [
+                  'title',
+                  'objective',
+                  'acceptance',
+                  'dependsOn',
+                  'roleId',
+                  'reuseWorkerFromTaskKey',
+                  'status',
+                  'note',
+                  'priority',
+                  'stepId',
+                  'parentId',
+                ].filter((k) => args[k] !== undefined);
+                const remainingRetries = Math.max(0, MAX_TASK_ATTEMPTS - item.attempts);
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: item.id,
+                    ...(item.key ? { key: item.key } : {}),
+                    status: item.status,
+                    ...(item.roleId ? { roleId: item.roleId } : {}),
+                    attempts: item.attempts,
+                    remainingRetries,
+                    changed: changedFields,
+                    validation: { valid: true },
+                    nextStep:
+                      item.status === 'pending'
+                        ? 'Dispatch with task_dispatch or inspect with task_list({ view: "summary" }).'
+                        : `Task ${item.key ?? item.id} updated (${item.status}).`,
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(item, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -472,6 +843,7 @@ export function createSessionTasksPlugin(
             properties: {
               sessionRef: { type: 'string' },
               taskRef: { type: 'string', description: 'Task id or key (e.g. T1)' },
+              compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
             },
             required: ['taskRef'],
           },
@@ -502,6 +874,18 @@ export function createSessionTasksPlugin(
               }
               const removed = sessionTasks.removeTask(scope.scopeType, scope.scopeId, taskRef);
               if (removed) notify(scope.scopeType, scope.scopeId);
+              if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    removed,
+                    taskRef,
+                    changed: removed ? ['removed'] : [],
+                    validation: { valid: true },
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify({ removed, taskRef }), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -524,6 +908,7 @@ export function createSessionTasksPlugin(
                 description:
                   'Specialist role reference ("@explorer", "@oracle", "@reviewer", "@designer", "@fixer", "@helper", or "role:<id>") or "default" to clear explicit override. Raw provider/model specs (e.g. "native:...", "pi:...", "acp:...") are prohibited.',
               },
+              compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
             },
             required: ['taskRef', 'spec'],
           },
@@ -559,6 +944,19 @@ export function createSessionTasksPlugin(
                 };
               }
               notify(scope.scopeType, scope.scopeId);
+              if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: updated.id,
+                    ...(updated.key ? { key: updated.key } : {}),
+                    roleId: updated.roleId ?? null,
+                    changed: ['roleId', 'binding'],
+                    validation: { valid: true },
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(updated, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -576,6 +974,7 @@ export function createSessionTasksPlugin(
               sessionRef: { type: 'string' },
               taskRef: { type: 'string' },
               summary: { type: 'string' },
+              compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
             },
             required: ['taskRef'],
           },
@@ -597,6 +996,22 @@ export function createSessionTasksPlugin(
                       ...(typeof args['summary'] === 'string' ? { note: args['summary'] } : {}),
                     });
               notify(scope.scopeType, scope.scopeId);
+              if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: updated.id,
+                    ...(updated.key ? { key: updated.key } : {}),
+                    status: updated.status,
+                    changed: [
+                      'status',
+                      ...(typeof args['summary'] === 'string' ? ['summary'] : []),
+                    ],
+                    validation: { valid: true },
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(updated, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -628,6 +1043,7 @@ export function createSessionTasksPlugin(
                 enum: ['explorer', 'oracle', 'reviewer', 'designer', 'fixer', 'helper'],
               },
               priority: { type: 'number' },
+              compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
             },
             required: ['title'],
           },
@@ -652,6 +1068,21 @@ export function createSessionTasksPlugin(
                 ...(ctx.taskKey ? { proposedByTaskRef: ctx.taskKey } : {}),
               });
               notify(scope.scopeType, scope.scopeId);
+              if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    id: proposal.id,
+                    status: proposal.status,
+                    taskKind: proposal.taskKind ?? 'proposal',
+                    pendingApproval: true,
+                    changed: ['proposal_created'],
+                    validation: { valid: true },
+                    nextStep: 'Awaiting WorkSession Sage review via task_adopt_proposal.',
+                  }),
+                  isError: false,
+                };
+              }
               return { content: JSON.stringify(proposal, null, 2), isError: false };
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -675,6 +1106,10 @@ export function createSessionTasksPlugin(
                 keepFailed: {
                   type: 'boolean',
                   description: 'Preserve failed tasks instead of replacing them (default false)',
+                },
+                compact: {
+                  type: 'boolean',
+                  description: 'Return compact changed keys, summary, and next step without formatted tree.',
                 },
                 tasks: {
                   type: 'array',
@@ -744,6 +1179,22 @@ export function createSessionTasksPlugin(
                     : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
+                if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                  return {
+                    content: JSON.stringify({
+                      ok: true,
+                      keptKeys: res.keptKeys,
+                      removedKeys: res.removedKeys,
+                      createdKeys: res.createdTasks.map((t) => t.key ?? t.id),
+                      summary: res.tree.summary,
+                      listVersion: computeTaskListVersion(res.tree.flat),
+                      changed: ['replanned'],
+                      validation: { valid: true },
+                      nextStep: 'Dispatch ready tasks with task_dispatch({ mode: "next_wave" }).',
+                    }),
+                    isError: false,
+                  };
+                }
                 return {
                   content: JSON.stringify(
                     {
@@ -809,6 +1260,7 @@ export function createSessionTasksPlugin(
                     'Optional prior task key whose worker session/context should be reused in the same worktree',
                 },
                 note: { type: 'string' },
+                compact: { type: 'boolean', description: 'Return compact changed fields and validation result.' },
               },
               required: ['title'],
             },
@@ -865,6 +1317,24 @@ export function createSessionTasksPlugin(
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
+                if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                  return {
+                    content: JSON.stringify({
+                      ok: true,
+                      id: res.task.id,
+                      ...(res.task.key ? { key: res.task.key } : {}),
+                      status: res.task.status,
+                      ...(res.task.roleId ? { roleId: res.task.roleId } : {}),
+                      attempts: res.task.attempts,
+                      remainingRetries: Math.max(0, MAX_TASK_ATTEMPTS - res.task.attempts),
+                      rewiredKeys: res.rewiredTasks.map((t) => t.key ?? t.id),
+                      changed: ['inserted'],
+                      validation: { valid: true },
+                      nextStep: 'Dispatch ready tasks with task_dispatch({ mode: "next_wave" }).',
+                    }),
+                    isError: false,
+                  };
+                }
                 return { content: JSON.stringify(res, null, 2), isError: false };
               } catch (err) {
                 return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -886,6 +1356,7 @@ export function createSessionTasksPlugin(
                   type: 'boolean',
                   description: 'Chain sub-tasks sequentially by default (false for parallel)',
                 },
+                compact: { type: 'boolean', description: 'Return compact changed keys and validation result.' },
                 subTasks: {
                   type: 'array',
                   description:
@@ -937,6 +1408,21 @@ export function createSessionTasksPlugin(
                   ...(typeof args['chain'] === 'boolean' ? { chain: args['chain'] } : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
+                if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                  return {
+                    content: JSON.stringify({
+                      ok: true,
+                      originalKey: res.originalTask.key ?? res.originalTask.id,
+                      originalStatus: res.originalTask.status,
+                      subTaskKeys: res.subTasks.map((t) => t.key ?? t.id),
+                      rewiredKeys: res.rewiredTasks.map((t) => t.key ?? t.id),
+                      changed: ['split'],
+                      validation: { valid: true },
+                      nextStep: 'Dispatch split subtasks with task_dispatch({ mode: "next_wave" }).',
+                    }),
+                    isError: false,
+                  };
+                }
                 return { content: JSON.stringify(res, null, 2), isError: false };
               } catch (err) {
                 return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -956,6 +1442,7 @@ export function createSessionTasksPlugin(
                 taskRef: { type: 'string' },
                 reason: { type: 'string' },
                 cascade: { type: 'boolean' },
+                compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
               },
               required: ['taskRef'],
             },
@@ -974,6 +1461,19 @@ export function createSessionTasksPlugin(
                   { ...(typeof args['cascade'] === 'boolean' ? { cascade: args['cascade'] } : {}) },
                 );
                 notify(scope.scopeType, scope.scopeId);
+                if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                  return {
+                    content: JSON.stringify({
+                      ok: true,
+                      key: res.task.key ?? res.task.id,
+                      status: res.task.status,
+                      cascadedKeys: res.cascadedKeys,
+                      changed: ['status'],
+                      validation: { valid: true },
+                    }),
+                    isError: false,
+                  };
+                }
                 return { content: JSON.stringify(res, null, 2), isError: false };
               } catch (err) {
                 return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1001,6 +1501,7 @@ export function createSessionTasksPlugin(
                 },
                 priority: { type: 'number' },
                 note: { type: 'string' },
+                compact: { type: 'boolean', description: 'Return compact confirmation and pending approvals count.' },
               },
               required: ['proposalRef', 'action'],
             },
@@ -1041,6 +1542,31 @@ export function createSessionTasksPlugin(
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
+                if (args['compact'] === true && sessionTasks.isCompactToolsEnabled()) {
+                  const pendingProposalsCount = sessionTasks
+                    .listTasks(scope.scopeId)
+                    .filter((t) => isPendingWorkerProposal(t)).length;
+                  return {
+                    content: JSON.stringify({
+                      ok: true,
+                      action,
+                      id: res.task.id,
+                      ...(res.task.key ? { key: res.task.key } : {}),
+                      status: res.task.status,
+                      rewiredKeys: res.rewiredTasks.map((t) => t.key ?? t.id),
+                      pendingProposalsCount,
+                      changed: [`proposal_${action}`],
+                      validation: { valid: true },
+                      nextStep:
+                        pendingProposalsCount > 0
+                          ? `${pendingProposalsCount} proposal(s) still await review.`
+                          : action === 'adopt'
+                            ? 'Dispatch adopted task via task_dispatch.'
+                            : 'Proposal rejected.',
+                    }),
+                    isError: false,
+                  };
+                }
                 return { content: JSON.stringify(res, null, 2), isError: false };
               } catch (err) {
                 return { content: err instanceof Error ? err.message : String(err), isError: true };
@@ -1715,7 +2241,7 @@ export function createSessionTasksPlugin(
             tier: 'side_effect',
             name: 'task_retry',
             description:
-              'Retry a failed or pending task worker using its role’s user-configured model (at most 2 retries / 3 total attempts; exhausting retries automatically pauses the WorkSession). Arbitrary provider/model overrides are disallowed.',
+              'Retry a failed or pending task worker using its role’s user-configured model (at most 2 retries / 3 total attempts; exhausting retries automatically pauses the WorkSession). Pass async=true (with optional requestId for idempotent replay) to dispatch in background and collect results via task_wait without risking 180s MCP timeouts. Arbitrary provider/model overrides are disallowed.',
             parameters: {
               type: 'object',
               properties: {
@@ -1736,19 +2262,39 @@ export function createSessionTasksPlugin(
                   type: 'string',
                   description: 'Optional guidance note passed to the worker as Orchestrator Guidance',
                 },
+                async: {
+                  type: 'boolean',
+                  description:
+                    'When true, pre-validate and dispatch the retry asynchronously in background, returning { runId, status, dispatchedKeys } immediately for collection via task_wait (default false preserves legacy synchronous return).',
+                },
+                requestId: {
+                  type: 'string',
+                  description:
+                    'Optional idempotency key for async=true retries. Replaying the same (session, task, requestId) with identical parameters returns the existing run without decrementing retry budget again; conflicting parameters return an error.',
+                },
               },
               required: ['taskRef'],
             },
             async execute(args, execCtx) {
-              const scope = resolveScope(ctx, workSessions, args);
+              let scope:
+                | { readonly scopeType: SessionTaskScopeType; readonly scopeId: string }
+                | undefined;
               const taskRef = String(args['taskRef'] ?? '').trim();
+              const useAsync = args['async'] === true && sessionTasks.isAsyncRetryEnabled();
               try {
+                scope = resolveScope(ctx, workSessions, args);
                 if (scope.scopeType !== 'work_session') {
                   return { content: 'task_retry requires a WorkSession scope.', isError: true };
                 }
                 if (!taskRef) return { content: 'Missing taskRef.', isError: true };
                 const callbacks = buildTaskRunCallbacks(scope, ctx, notify);
                 let roleId = normalizeSpecialistRoleId(args['roleId']);
+                if (args['roleId'] !== undefined && !roleId) {
+                  return {
+                    content: `Invalid roleId '${String(args['roleId'])}'. Expected one of: explorer, oracle, reviewer, designer, fixer, helper.`,
+                    isError: true,
+                  };
+                }
                 if (typeof args['spec'] === 'string' && args['spec'].trim()) {
                   const specStr = args['spec'].trim();
                   const parsedRole = parseRoleAssignReference(specStr);
@@ -1760,6 +2306,36 @@ export function createSessionTasksPlugin(
                   }
                   roleId = parsedRole;
                 }
+
+                if (useAsync) {
+                  let requestId: string | undefined;
+                  if (args['requestId'] !== undefined) {
+                    if (typeof args['requestId'] !== 'string' || !args['requestId'].trim()) {
+                      return {
+                        content: 'Invalid requestId: must be a non-empty string.',
+                        isError: true,
+                      };
+                    }
+                    requestId = args['requestId'].trim();
+                  }
+                  const dispatched = sessionTasks.dispatchRetryTask(scope.scopeId, taskRef, {
+                    ...(requestId ? { requestId } : {}),
+                    ...(roleId ? { roleId, newBinding: null } : {}),
+                    ...(typeof args['objective'] === 'string'
+                      ? { objective: args['objective'] }
+                      : {}),
+                    ...(typeof args['acceptance'] === 'string'
+                      ? { acceptance: args['acceptance'] }
+                      : {}),
+                    ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
+                    permissionMode: ctx.permissionMode,
+                    enforceRetryLimit: true,
+                    callbacks,
+                  });
+                  notify(scope.scopeType, scope.scopeId);
+                  return { content: JSON.stringify(dispatched, null, 2), isError: false };
+                }
+
                 const res = await sessionTasks.retryTask(scope.scopeId, taskRef, {
                   ...(roleId ? { roleId, newBinding: null } : {}),
                   ...(typeof args['objective'] === 'string'
@@ -1778,7 +2354,7 @@ export function createSessionTasksPlugin(
                 return { content: JSON.stringify(res.task, null, 2), isError: false };
               } catch (err) {
                 if (err instanceof TaskRetryExhaustedError) {
-                  notify(scope.scopeType, scope.scopeId);
+                  if (scope) notify(scope.scopeType, scope.scopeId);
                   return {
                     content: JSON.stringify(
                       {
@@ -1802,7 +2378,24 @@ export function createSessionTasksPlugin(
                     isError: true,
                   };
                 }
-                if (scope.scopeType === 'work_session' && taskRef) {
+                if (err instanceof TaskRetryConflictError) {
+                  return {
+                    content: JSON.stringify(
+                      {
+                        ok: false,
+                        code: err.code,
+                        taskKey: err.taskKey ?? taskRef,
+                        ...(err.requestId ? { requestId: err.requestId } : {}),
+                        ...(err.activeRunId ? { activeRunId: err.activeRunId } : {}),
+                        error: err.message,
+                      },
+                      null,
+                      2,
+                    ),
+                    isError: true,
+                  };
+                }
+                if (!useAsync && scope && scope.scopeType === 'work_session' && taskRef) {
                   const fresh = sessionTasks
                     .listTasks(scope.scopeId)
                     .find(

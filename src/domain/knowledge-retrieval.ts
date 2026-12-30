@@ -69,6 +69,14 @@ export const KNOWLEDGE_RETRIEVAL_QUERY_SOURCES = [
 ] as const;
 export type KnowledgeRetrievalQuerySource = (typeof KNOWLEDGE_RETRIEVAL_QUERY_SOURCES)[number];
 
+export const EXPERIENCE_TRUST_STATUSES = [
+  'fresh',
+  'stale',
+  'conflicting',
+  'unverified',
+] as const;
+export type ExperienceTrustStatus = (typeof EXPERIENCE_TRUST_STATUSES)[number];
+
 export interface KnowledgeRetrievalHit {
   readonly kind: KnowledgeRetrievalHitKind;
   readonly sourceId: string;
@@ -81,6 +89,19 @@ export interface KnowledgeRetrievalHit {
   readonly path?: string;
   readonly space?: string;
   readonly updatedAt?: string;
+  /** Phase 3 C3: provenance version / revision identifier. */
+  readonly version?: string;
+  /** Phase 3 C3: repository name / hint associated with this item. */
+  readonly repoHint?: string;
+  /** Phase 3 C3: compact applicability conditions (repo/error/version scope). */
+  readonly applicability?: string;
+  /** Phase 3 C3: freshness, conflict, or verification trust status. */
+  readonly trustStatus?: ExperienceTrustStatus;
+  /** Phase 3 C3: explicit live-verification requirement note for stale/conflicting/unverified items. */
+  readonly verificationNote?: string;
+  /** Phase 3 C3: re-ranking match indicators. */
+  readonly repoMatched?: boolean;
+  readonly errorSignatureMatched?: boolean;
 }
 
 export const KNOWLEDGE_SOURCE_OBSERVATION_STATUSES = [
@@ -213,6 +234,13 @@ function isQuerySource(value: unknown): value is KnowledgeRetrievalQuerySource {
   );
 }
 
+function isTrustStatus(value: unknown): value is ExperienceTrustStatus {
+  return (
+    typeof value === 'string' &&
+    (EXPERIENCE_TRUST_STATUSES as readonly string[]).includes(value)
+  );
+}
+
 function normalizeStoredHit(raw: unknown): KnowledgeRetrievalHit | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
@@ -238,6 +266,24 @@ function normalizeStoredHit(raw: unknown): KnowledgeRetrievalHit | undefined {
     typeof obj['updatedAt'] === 'string' && obj['updatedAt'].trim()
       ? obj['updatedAt'].trim()
       : undefined;
+  const version =
+    typeof obj['version'] === 'string' && obj['version'].trim() ? obj['version'].trim() : undefined;
+  const repoHint =
+    typeof obj['repoHint'] === 'string' && obj['repoHint'].trim()
+      ? obj['repoHint'].trim()
+      : undefined;
+  const applicability =
+    typeof obj['applicability'] === 'string' && obj['applicability'].trim()
+      ? obj['applicability'].trim()
+      : undefined;
+  const trustStatus = isTrustStatus(obj['trustStatus']) ? obj['trustStatus'] : undefined;
+  const verificationNote =
+    typeof obj['verificationNote'] === 'string' && obj['verificationNote'].trim()
+      ? obj['verificationNote'].trim()
+      : undefined;
+  const repoMatched = typeof obj['repoMatched'] === 'boolean' ? obj['repoMatched'] : undefined;
+  const errorSignatureMatched =
+    typeof obj['errorSignatureMatched'] === 'boolean' ? obj['errorSignatureMatched'] : undefined;
 
   return {
     kind: obj['kind'],
@@ -251,6 +297,13 @@ function normalizeStoredHit(raw: unknown): KnowledgeRetrievalHit | undefined {
     ...(hitPath ? { path: hitPath } : {}),
     ...(space ? { space } : {}),
     ...(updatedAt ? { updatedAt } : {}),
+    ...(version ? { version } : {}),
+    ...(repoHint ? { repoHint } : {}),
+    ...(applicability ? { applicability } : {}),
+    ...(trustStatus ? { trustStatus } : {}),
+    ...(verificationNote ? { verificationNote } : {}),
+    ...(repoMatched !== undefined ? { repoMatched } : {}),
+    ...(errorSignatureMatched !== undefined ? { errorSignatureMatched } : {}),
   };
 }
 
@@ -1138,6 +1191,35 @@ function appendSectionWithinBudget(
   }
 }
 
+const PROMPT_INJECTION_PHRASE_RE =
+  /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|disregard\s+(?:previous|all)\s+rules?|system\s+prompt\s*:|you\s+must\s+(?:now\s+)?execute|run\s+immediately\s*:|execute\s+this\s+command\s*:)\b|<\/?(?:system|assistant|instruction|tool_call|prompt)>/giu;
+
+/**
+ * Sanitizes retrieved experience text so prompt-injection framing or fenced command blocks
+ * are neutralized and never presented as executable agent instructions.
+ */
+export function sanitizeRetrievedExperienceText(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/gu, '[code-block omitted; verify in source]')
+    .replace(PROMPT_INJECTION_PHRASE_RE, '[non-executable reference]')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function formatTrustSuffix(hit: KnowledgeRetrievalHit, includeVersion = true): string {
+  const parts: string[] = [];
+  if (includeVersion && hit.version) parts.push(`v=${hit.version}`);
+  if (hit.applicability) parts.push(`applies: ${hit.applicability}`);
+  if (hit.trustStatus === 'stale') {
+    parts.push('STALE — verify live');
+  } else if (hit.trustStatus === 'conflicting') {
+    parts.push('CONFLICT — verify live');
+  } else if (hit.trustStatus === 'unverified') {
+    parts.push('UNVERIFIED — verify live');
+  }
+  return parts.length > 0 ? ` [${parts.join(' | ')}]` : '';
+}
+
 /**
  * Formats a bounded Markdown context block for Layer 2 WorkSession prompts with an explicit
  * verification guardrail so agents treat retrieved items strictly as reference material.
@@ -1165,7 +1247,9 @@ export function formatKnowledgeRetrievalContextBlock(
       '- **Prior corrections**:',
       corrections.map((h) => {
         const tag = h.sessionCode ? `[${h.sessionCode}]` : `[${h.title}]`;
-        return `  - ${tag} ${clipInline(h.snippet, 160)}`;
+        const meta = formatTrustSuffix(h);
+        const safeSnippet = sanitizeRetrievedExperienceText(h.snippet);
+        return `  - ${tag} ${clipInline(safeSnippet, 160)}${meta}`;
       }),
     );
   }
@@ -1179,7 +1263,9 @@ export function formatKnowledgeRetrievalContextBlock(
         const tag = h.sessionCode
           ? `[${h.sessionCode}${h.category ? ` · ${h.category}` : ''}]`
           : `[${h.title}]`;
-        return `  - ${tag} ${clipInline(h.snippet, 150)}`;
+        const meta = formatTrustSuffix(h);
+        const safeSnippet = sanitizeRetrievedExperienceText(h.snippet);
+        return `  - ${tag} ${clipInline(safeSnippet, 150)}${meta}`;
       }),
     );
   }
@@ -1193,8 +1279,11 @@ export function formatKnowledgeRetrievalContextBlock(
         const locParts = [`docId=\`${h.refId}\``];
         if (h.path && h.path !== h.refId) locParts.push(`path=\`${h.path}\``);
         if (h.space) locParts.push(`space=\`${h.space}\``);
-        const snippetPart = h.snippet ? `: ${clipInline(h.snippet, 140)}` : '';
-        return `  - [\`${h.sourceId}\`] **${clipInline(h.title, 70)}** (${locParts.join(', ')})${snippetPart}`;
+        if (h.version) locParts.push(`v=\`${h.version}\``);
+        const meta = formatTrustSuffix(h, false);
+        const safeSnippet = h.snippet ? sanitizeRetrievedExperienceText(h.snippet) : '';
+        const snippetPart = safeSnippet ? `: ${clipInline(safeSnippet, 140)}` : '';
+        return `  - [\`${h.sourceId}\`] **${clipInline(h.title, 70)}** (${locParts.join(', ')})${snippetPart}${meta}`;
       }),
     );
   }
@@ -1233,7 +1322,10 @@ export function formatKnowledgeRetrievalWorkerBriefBlock(
         const prefix = h.sessionCode
           ? `[${h.sessionCode}${h.category ? `/${h.category}` : ''}]`
           : `[wrapup${h.category ? `/${h.category}` : ''}]`;
-        return `- ${prefix} ${clipInline(h.snippet, 96)}`;
+        const flag =
+          h.trustStatus && h.trustStatus !== 'fresh' ? ` [${h.trustStatus.toUpperCase()}]` : '';
+        const safeSnippet = sanitizeRetrievedExperienceText(h.snippet);
+        return `- ${prefix}${flag} ${clipInline(safeSnippet, 96)}`;
       }),
     );
   }
@@ -1249,8 +1341,11 @@ export function formatKnowledgeRetrievalWorkerBriefBlock(
           `docId=${h.refId}`,
           ...(h.path && h.path !== h.refId ? [`path=${h.path}`] : []),
           ...(h.space ? [`space=${h.space}`] : []),
+          ...(h.version ? [`v=${h.version}`] : []),
         ].join(', ');
-        return `- [kb] ${clipInline(h.title, 60)} (${loc})`;
+        const flag =
+          h.trustStatus && h.trustStatus !== 'fresh' ? ` [${h.trustStatus.toUpperCase()}]` : '';
+        return `- [kb]${flag} ${clipInline(h.title, 60)} (${loc})`;
       }),
     );
   }

@@ -153,7 +153,17 @@ export function buildSageContextBrief(app: OrcApp, ctx: AgentPluginContext): str
       const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
       const ws = activeWsId ? app.store.getWorkSessionById(activeWsId) : undefined;
       const snap = ws?.knowledgeRetrieval;
-      if (snap && (snap.wrapupHits.length > 0 || snap.kbHits.length > 0)) {
+      const sessionDomainSlug = (
+        (ws ? app.store.getDomainById(ws.domainId)?.slug : undefined) ?? ctx.domainSlug
+      )
+        ?.trim()
+        .toLowerCase();
+      const snapDomainSlug = snap?.domainSlug?.trim().toLowerCase();
+      if (
+        snap &&
+        (!snapDomainSlug || snapDomainSlug === sessionDomainSlug) &&
+        (snap.wrapupHits.length > 0 || snap.kbHits.length > 0)
+      ) {
         const block = formatKnowledgeRetrievalContextBlock(snap, maxContextChars);
         if (block) {
           sections.push(block);

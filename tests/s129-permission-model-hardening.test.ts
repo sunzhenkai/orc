@@ -210,7 +210,14 @@ describe('S-129 Permission Model Hardening (Phase 1 + Phase 2)', () => {
         cwd: dir,
         permissionMode: 'readonly',
       });
-      expect(workerBundle.tools.map((t) => t.name).sort()).toEqual(['task_list', 'task_propose']);
+      expect(workerBundle.tools.map((t) => t.name).sort()).toEqual([
+        'code_outline',
+        'read_symbol',
+        'task_list',
+        'task_propose',
+      ]);
+      expect(workerBundle.toolTierByName.get('code_outline')).toBe('readonly');
+      expect(workerBundle.toolTierByName.get('read_symbol')).toBe('readonly');
 
       const gatedHandler = buildPermissionHandler({
         mode: 'auto',
