@@ -566,6 +566,7 @@ export class ReviewService {
       inspection.gitRoot,
       {
         mode,
+        inspection,
         ...(options.commit ? { commit: options.commit } : {}),
         ...(options.fromRef ? { fromRef: options.fromRef } : {}),
         ...(options.toRef ? { toRef: options.toRef } : {}),

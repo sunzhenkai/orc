@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { HarnessKind } from 'harnix';
 import { normalizeLanguagePreference } from '../../domain/i18n.js';
 import { normalizeOutputMode } from '../../domain/output-mode.js';
@@ -1432,6 +1432,8 @@ export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.versi
 
 export const DEFAULT_RUN_EVENTS_RETENTION_DAYS = 14;
 export const DEFAULT_RUN_EVENTS_MAX_ROWS = 20_000;
+export const DEFAULT_DECISION_LOGS_RETENTION_DAYS = 14;
+export const DEFAULT_DECISION_LOGS_MAX_ROWS = 5_000;
 export const DEFAULT_MIGRATION_BACKUP_KEEP = 2;
 export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 export const STARTUP_VACUUM_BUSY_TIMEOUT_MS = 250;
@@ -1450,6 +1452,8 @@ export interface SqliteStoreOptions {
   readonly orcHome?: string;
   readonly runEventsRetentionDays?: number;
   readonly runEventsMaxRows?: number;
+  readonly decisionLogsRetentionDays?: number;
+  readonly decisionLogsMaxRows?: number;
   readonly maxMigrationBackups?: number;
   readonly vacuumMinFreelistBytes?: number;
   readonly vacuumMinFreelistRatio?: number;
@@ -1461,14 +1465,20 @@ export class SqliteStore {
   readonly dbPath: string;
   private readonly runEventsRetentionDays: number;
   private readonly runEventsMaxRows: number;
+  private readonly decisionLogsRetentionDays: number;
+  private readonly decisionLogsMaxRows: number;
   private readonly maxMigrationBackups: number;
   private readonly vacuumMinFreelistBytes: number;
   private readonly vacuumMinFreelistRatio: number;
+  private readonly stmtCache = new Map<string, StatementSync>();
 
   constructor(options: SqliteStoreOptions = {}) {
     this.runEventsRetentionDays =
       options.runEventsRetentionDays ?? DEFAULT_RUN_EVENTS_RETENTION_DAYS;
     this.runEventsMaxRows = options.runEventsMaxRows ?? DEFAULT_RUN_EVENTS_MAX_ROWS;
+    this.decisionLogsRetentionDays =
+      options.decisionLogsRetentionDays ?? DEFAULT_DECISION_LOGS_RETENTION_DAYS;
+    this.decisionLogsMaxRows = options.decisionLogsMaxRows ?? DEFAULT_DECISION_LOGS_MAX_ROWS;
     this.maxMigrationBackups = options.maxMigrationBackups ?? DEFAULT_MIGRATION_BACKUP_KEEP;
     this.vacuumMinFreelistBytes =
       options.vacuumMinFreelistBytes ?? DEFAULT_VACUUM_MIN_FREELIST_BYTES;
@@ -1489,6 +1499,9 @@ export class SqliteStore {
     if (this.dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+      this.db.exec('PRAGMA temp_store = MEMORY;');
+      this.db.exec('PRAGMA cache_size = -16384;');
     }
 
     const didUpgradeExistingDb = this.migrate();
@@ -1496,6 +1509,11 @@ export class SqliteStore {
     if (!didUpgradeExistingDb && !options.skipAutoMaintenance && this.dbPath !== ':memory:') {
       try {
         this.pruneOldRunEvents();
+      } catch {
+        // Non-fatal startup maintenance
+      }
+      try {
+        this.pruneOldDecisionLogs();
       } catch {
         // Non-fatal startup maintenance
       }
@@ -1513,7 +1531,17 @@ export class SqliteStore {
   }
 
   close(): void {
+    this.stmtCache.clear();
     this.db.close();
+  }
+
+  private prepareCached(sql: string): StatementSync {
+    let stmt = this.stmtCache.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.stmtCache.set(sql, stmt);
+    }
+    return stmt;
   }
 
   private hasColumn(table: string, column: string): boolean {
@@ -1699,7 +1727,7 @@ export class SqliteStore {
   }
 
   getDomainById(id: string): Domain | undefined {
-    const row = this.db.prepare('SELECT * FROM domains WHERE id = ?').get(id) as
+    const row = this.prepareCached('SELECT * FROM domains WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
     return row ? this.mapDomain(row) : undefined;
@@ -2355,7 +2383,7 @@ export class SqliteStore {
   }
 
   getWorkSessionById(id: string): WorkSession | undefined {
-    const row = this.db.prepare('SELECT * FROM work_sessions WHERE id = ?').get(id) as
+    const row = this.prepareCached('SELECT * FROM work_sessions WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
     return row ? this.mapWorkSession(row) : undefined;
@@ -3373,9 +3401,9 @@ export class SqliteStore {
   }
 
   appendRunEvent(runId: string, type: string, payload: Record<string, unknown>): void {
-    this.db
-      .prepare('INSERT INTO run_events (run_id, type, payload_json, created_at) VALUES (?, ?, ?, ?)')
-      .run(runId, type, JSON.stringify(payload), nowIso());
+    this.prepareCached(
+      'INSERT INTO run_events (run_id, type, payload_json, created_at) VALUES (?, ?, ?, ?)',
+    ).run(runId, type, JSON.stringify(payload), nowIso());
   }
 
   private mapRun(row: Record<string, unknown>): RunRecord {
@@ -3810,6 +3838,61 @@ export class SqliteStore {
                JOIN runs r ON r.id = re.run_id
                WHERE r.status != 'running'
                ORDER BY re.id ASC
+               LIMIT ?
+             )`,
+          )
+          .run(excess);
+        deletedByCap = Number(res.changes ?? 0);
+      }
+    }
+
+    return { deletedByAge, deletedByCap };
+  }
+
+  /**
+   * Prunes expired or excess `decision_logs` rows without user feedback (`feedback IS NULL`).
+   * Never deletes rows with explicit or implicit user feedback (`feedback IS NOT NULL`).
+   */
+  pruneOldDecisionLogs(options?: {
+    readonly retentionDays?: number;
+    readonly maxRows?: number;
+    readonly nowMs?: number;
+  }): { readonly deletedByAge: number; readonly deletedByCap: number } {
+    const retentionDays = options?.retentionDays ?? this.decisionLogsRetentionDays;
+    const maxRows = options?.maxRows ?? this.decisionLogsMaxRows;
+    const nowMs = options?.nowMs ?? Date.now();
+    let deletedByAge = 0;
+    let deletedByCap = 0;
+
+    if (retentionDays > 0) {
+      const cutoffIso = new Date(nowMs - retentionDays * 86_400_000).toISOString();
+      const res = this.db
+        .prepare(
+          `DELETE FROM decision_logs
+           WHERE created_at < ?
+             AND feedback IS NULL`,
+        )
+        .run(cutoffIso);
+      deletedByAge = Number(res.changes ?? 0);
+    }
+
+    if (maxRows > 0) {
+      const countRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM decision_logs
+           WHERE feedback IS NULL`,
+        )
+        .get() as { n?: number } | undefined;
+      const totalPrunable = asNumber(countRow?.n);
+      const excess = totalPrunable - maxRows;
+      if (excess > 0) {
+        const res = this.db
+          .prepare(
+            `DELETE FROM decision_logs
+             WHERE id IN (
+               SELECT id FROM decision_logs
+               WHERE feedback IS NULL
+               ORDER BY created_at ASC, rowid ASC
                LIMIT ?
              )`,
           )
@@ -5217,32 +5300,58 @@ export class SqliteStore {
   createDecisionLog(input: CreateDecisionLogInput): DecisionLogRecord {
     const id = newId('dec');
     const now = nowIso();
-    this.db
-      .prepare(`
+    const latencyMs = Math.max(0, Math.round(input.latencyMs));
+    const signals = Array.isArray(input.signals)
+      ? input.signals.filter((s): s is string => typeof s === 'string')
+      : [];
+    const decisionJson = JSON.stringify(input.decision);
+    const signalsJson = JSON.stringify(signals);
+    this.prepareCached(`
         INSERT INTO decision_logs (
           id, domain_id, work_session_id, session_id, scenario, source,
           binding_label, model, confidence, decision_json, rationale,
           signals_json, latency_ms, fallback_reason, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        id,
-        input.domainId ?? null,
-        input.workSessionId ?? null,
-        input.sessionId ?? null,
-        input.scenario,
-        input.source,
-        input.bindingLabel ?? null,
-        input.model ?? null,
-        input.confidence,
-        JSON.stringify(input.decision),
-        input.rationale,
-        JSON.stringify(input.signals ?? []),
-        Math.max(0, Math.round(input.latencyMs)),
-        input.fallbackReason ?? null,
-        now,
-      );
-    return this.getDecisionLog(id)!;
+      `).run(
+      id,
+      input.domainId ?? null,
+      input.workSessionId ?? null,
+      input.sessionId ?? null,
+      input.scenario,
+      input.source,
+      input.bindingLabel ?? null,
+      input.model ?? null,
+      input.confidence,
+      decisionJson,
+      input.rationale,
+      signalsJson,
+      latencyMs,
+      input.fallbackReason ?? null,
+      now,
+    );
+    const domainId = asOptString(input.domainId);
+    const workSessionId = asOptString(input.workSessionId);
+    const sessionId = asOptString(input.sessionId);
+    const bindingLabel = asOptString(input.bindingLabel);
+    const model = asOptString(input.model);
+    const fallbackReason = asOptString(input.fallbackReason);
+    return {
+      id,
+      ...(domainId ? { domainId } : {}),
+      ...(workSessionId ? { workSessionId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      scenario: input.scenario,
+      source: input.source,
+      ...(bindingLabel ? { bindingLabel } : {}),
+      ...(model ? { model } : {}),
+      confidence: input.confidence,
+      decision: parseJson<Record<string, unknown>>(decisionJson) ?? {},
+      rationale: input.rationale,
+      signals,
+      latencyMs,
+      ...(fallbackReason ? { fallbackReason } : {}),
+      createdAt: now,
+    };
   }
 
   getDecisionLog(id: string): DecisionLogRecord | undefined {

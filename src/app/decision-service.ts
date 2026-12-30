@@ -78,6 +78,7 @@ export interface DecisionExecutionContext {
   readonly timeoutMsOverride?: number;
   readonly signal?: AbortSignal;
   readonly skipAudit?: boolean;
+  readonly forceAudit?: boolean;
   readonly forceLlm?: boolean;
 }
 
@@ -1261,6 +1262,16 @@ export class DecisionService {
     },
   ): string | undefined {
     if (!config.auditEnabled || ctx.skipAudit) return undefined;
+    if (
+      ctx.forceAudit !== true &&
+      entry.scenario === 'danger_guard' &&
+      entry.source === 'fast_path' &&
+      typeof entry.result === 'object' &&
+      entry.result !== null &&
+      (entry.result as { dangerous?: unknown }).dangerous === false
+    ) {
+      return undefined;
+    }
     try {
       const domainId =
         ctx.domainId ?? (ctx.domainSlug ? this.domains.resolve(ctx.domainSlug).id : undefined);
