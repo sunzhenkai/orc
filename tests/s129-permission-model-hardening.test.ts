@@ -3,7 +3,19 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildPermissionHandler, type ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
+import {
+  defaultHarnixSettings,
+  type AcpHarness,
+  type HarnessRunRequest,
+  type HarnessRunResult,
+  type PermissionDecision,
+} from 'harnix';
+import {
+  buildPermissionHandler,
+  HarnixBridge,
+  type ExecuteAgentRequest,
+} from '../src/adapters/harnix/bridge.js';
+import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
 import { OrcIpcServer } from '../src/adapters/ipc/orc-ipc-server.js';
 import {
   isReadOnlyTaskRunInvocation,
@@ -541,6 +553,166 @@ describe('S-129 Permission Model Hardening (Phase 1 + Phase 2)', () => {
       ).rejects.toThrow(/permission denial/i);
     } finally {
       await app.close();
+    }
+  });
+
+  it('S-182 Stage 4: concurrency=1 approval yielding isolates requestId and never leaks Task B auto permissions into denied Task A', async () => {
+    const aAskEntered = { resolve: () => {} };
+    const aAskEnteredPromise = new Promise<void>((res) => {
+      aAskEntered.resolve = res;
+    });
+    const aAskDecision = { resolve: (_v: 'allow_once' | 'allow_kind' | 'deny') => {} };
+    const aAskDecisionPromise = new Promise<'allow_once' | 'allow_kind' | 'deny'>((res) => {
+      aAskDecision.resolve = res;
+    });
+    const decisionsByReqId = new Map<string, PermissionDecision>();
+    let unauthorizedWriteAttempted = false;
+
+    const sessions = new Map<string, string>();
+    const bridge = new HarnixBridge(new MemorySecretStore(), {
+      defaultIdleTtlMs: 0,
+      workerIdleTtlMs: 0,
+      createAcpHarness: () =>
+        ({
+          hasSessionCapacity: () => true,
+          listSessionIds: () => [...sessions.keys()],
+          getRemoteSessionId: (sid: string) => sessions.get(sid),
+          getSessionModels: () => undefined,
+          getCachedModels: () => undefined,
+          async run(
+            req: HarnessRunRequest,
+            opts?: {
+              readonly signal?: AbortSignal;
+              readonly onPermission?: (
+                permReq: {
+                  readonly requestId: string;
+                  readonly toolName: string;
+                  readonly toolKind?: string;
+                  readonly title?: string;
+                  readonly input?: Record<string, unknown>;
+                  readonly options?: readonly {
+                    readonly optionId: string;
+                    readonly name: string;
+                    readonly kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
+                  }[];
+                },
+                signal: AbortSignal,
+              ) => Promise<PermissionDecision>;
+            },
+          ): Promise<HarnessRunResult> {
+            const sid = req.sessionId ?? 'ephemeral';
+            sessions.set(sid, `remote_${sid}`);
+            const permReqId = sid === 'ses_ask_A' ? 'perm_A_strict' : 'perm_B_auto';
+            const decision = await opts?.onPermission?.(
+              {
+                requestId: permReqId,
+                toolName: 'write_file',
+                toolKind: 'edit',
+                title: `Edit from ${sid}`,
+                input: { path: `/tmp/${sid}.ts` },
+                options: [
+                  { optionId: 'opt_allow', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'opt_deny', name: 'Deny', kind: 'reject_once' },
+                ],
+              },
+              opts.signal ?? new AbortController().signal,
+            );
+            if (decision) {
+              decisionsByReqId.set(permReqId, decision);
+            }
+            if (sid === 'ses_ask_A' && decision?.outcome === 'allow') {
+              unauthorizedWriteAttempted = true;
+            }
+            return {
+              runId: `run_${sid}`,
+              sessionId: sid,
+              text: `${sid}:${decision?.outcome ?? 'none'}`,
+              stopReason: 'completed',
+              messages: [],
+              usage: { turns: 1, toolCalls: 1 },
+            };
+          },
+          closeSession: async (sid: string) => {
+            sessions.delete(sid);
+          },
+          close: async () => {
+            sessions.clear();
+          },
+        }) as unknown as AcpHarness,
+    });
+
+    const base = defaultHarnixSettings();
+    const settings = {
+      ...base,
+      defaultKind: 'acp' as const,
+      acp: {
+        ...base.acp,
+        defaultAgentId: 'antigravity',
+        maxConcurrentSessions: 1,
+        agents: {
+          ...base.acp.agents,
+          antigravity: {
+            id: 'antigravity',
+            name: 'Antigravity',
+            enabled: true,
+            command: '/bin/true',
+            args: ['acp'],
+            envPassthrough: [],
+            initTimeoutMs: 5000,
+            promptTimeoutMs: 0,
+            idleTimeoutMs: 120_000,
+            idleTimeoutAction: 'warn' as const,
+            permission: {
+              mode: 'ask' as const,
+              allowRead: true,
+              allowSearch: true,
+              allowFetch: false,
+              allowWrite: false,
+              allowExecute: false,
+            },
+            cwdPolicy: 'workspace' as const,
+          },
+        },
+      },
+    };
+
+    try {
+      const execA = bridge.execute({
+        concurrencyLane: 'worker',
+        sessionId: 'ses_ask_A',
+        cwd: '/tmp',
+        input: 'write A',
+        binding: { harnessKind: 'acp', acpAgentId: 'antigravity', permissionMode: 'ask' },
+        settings,
+        onAskPermission: async (permReq) => {
+          expect(permReq.requestId).toBe('perm_A_strict');
+          aAskEntered.resolve();
+          return aAskDecisionPromise;
+        },
+      });
+
+      await aAskEnteredPromise;
+
+      // Task B runs concurrently in `auto` mode while Task A is yielded
+      const resB = await bridge.execute({
+        concurrencyLane: 'worker',
+        sessionId: 'ses_auto_B',
+        cwd: '/tmp',
+        input: 'write B',
+        binding: { harnessKind: 'acp', acpAgentId: 'antigravity', permissionMode: 'auto' },
+        settings,
+      });
+      expect(resB.result.text).toBe('ses_auto_B:allow');
+      expect(decisionsByReqId.get('perm_B_auto')?.outcome).toBe('allow');
+
+      // Deny Task A -> Task A MUST stay denied with zero unauthorized write
+      aAskDecision.resolve('deny');
+      const resA = await execA;
+      expect(resA.result.text).toBe('ses_ask_A:deny');
+      expect(decisionsByReqId.get('perm_A_strict')?.outcome).toBe('deny');
+      expect(unauthorizedWriteAttempted).toBe(false);
+    } finally {
+      await bridge.closeAll();
     }
   });
 });

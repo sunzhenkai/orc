@@ -980,4 +980,207 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       await app.close();
     }
   });
+
+  it('S-182 Stage 4: handoffSimpleWaitRule defaults OFF, skips LLM only for strictly qualifying multi-task ordinary waiting turns when ON, and routes all complex/risky cases to LLM', async () => {
+    const dir = await makeTempDir('orc-s182-handoff-rule-');
+    let distillCalls = 0;
+
+    const makeBridge = () =>
+      new FakeBridge(async (req: ExecuteAgentRequest) => {
+        if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+          distillCalls += 1;
+          return {
+            text: JSON.stringify({
+              headline: `LLM提炼 #${distillCalls}`,
+              conclusion: 'LLM提炼结论。',
+              outputs: [],
+              nextStep: '请确认下一步',
+              quickActions: [],
+            }),
+          };
+        }
+        return { text: 'ok' };
+      });
+
+    // 1. Default OFF: multi-task (>=2 keyed tasks) short plain waiting reply STILL calls LLM
+    const appOff = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge: makeBridge(),
+      handoffDistillTimeoutMs: 5000,
+      env: {},
+    });
+    try {
+      seedProvider(appOff);
+      expect(appOff.efficiencyFlags.handoffSimpleWaitRule).toBe(false);
+      const wsOff = appOff.workSessions.createWorkSession({
+        title: 'Multi-task flag OFF',
+        goal: 'Test default OFF',
+        cwd: dir,
+      });
+      appOff.sessionTasks.upsertTask('work_session', wsOff.id, { key: 'T1', title: 'T1', status: 'done' });
+      appOff.sessionTasks.upsertTask('work_session', wsOff.id, { key: 'T2', title: 'T2', status: 'done' });
+      appOff.workSessions.transitionWorkSession(wsOff.id, 'waiting', { reason: 'waiting', actor: 'agent' });
+
+      const hOff = await appOff.handoffs.recordFromBackgroundFinish({
+        workSessionId: wsOff.id,
+        turnOutcome: 'completed',
+        replyText: '已完成第一批任务整理，等待你补充后续范围。',
+        durationMs: 300,
+      });
+      expect(hOff?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(1);
+    } finally {
+      await appOff.close();
+    }
+
+    // 2. Flag ON: strictly qualifying multi-task waiting skips LLM and preserves explicit next step + quick actions
+    distillCalls = 0;
+    const appOn = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge: makeBridge(),
+      handoffDistillTimeoutMs: 5000,
+      efficiencyFlags: { handoffSimpleWaitRule: true },
+    });
+    try {
+      seedProvider(appOn);
+      const ws = appOn.workSessions.createWorkSession({
+        title: 'Multi-task flag ON',
+        goal: 'Test fast-path qualification',
+        cwd: dir,
+      });
+      const t1 = appOn.sessionTasks.upsertTask('work_session', ws.id, { key: 'T1', title: 'T1', status: 'done' });
+      const t2 = appOn.sessionTasks.upsertTask('work_session', ws.id, { key: 'T2', title: 'T2', status: 'done' });
+      appOn.workSessions.transitionWorkSession(ws.id, 'waiting', { reason: 'waiting', actor: 'agent' });
+
+      const hFast = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '已完成第一批任务整理，等待你补充后续范围。',
+        durationMs: 300,
+      });
+      expect(hFast?.summarySource).toBe('heuristic');
+      expect(distillCalls).toBe(0);
+      expect(hFast?.followUpHint).toBeTruthy();
+      expect(hFast?.summaryMarkdown).toContain('**需关注与下一步**');
+      expect(hFast?.quickActions.length).toBeGreaterThan(0);
+
+      // Disqualifier A: code fence -> routes to LLM
+      const hCode = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '```ts\nconst a = 1;\n```',
+        durationMs: 200,
+      });
+      expect(hCode?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(1);
+
+      // Disqualifier B: markdown table -> routes to LLM
+      const hTable = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '| ColA | ColB |\n|---|---|\n| 1 | 2 |',
+        durationMs: 200,
+      });
+      expect(hTable?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(2);
+
+      // Disqualifier C: nested list -> routes to LLM
+      const hNested = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '- 外层事项\n  - 嵌套子项',
+        durationMs: 200,
+      });
+      expect(hNested?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(3);
+
+      // Disqualifier D: multi-option choice -> routes to LLM
+      const hChoice = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '请选择方案 A 还是方案 B？',
+        durationMs: 200,
+      });
+      expect(hChoice?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(4);
+
+      // Disqualifier E: pending approval task -> routes to LLM
+      appOn.store.updateSessionTask(t2.id, { status: 'waiting_approval' });
+      const hApproval = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '已完成第一批任务整理，等待你补充后续范围。',
+        durationMs: 200,
+      });
+      expect(hApproval?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(5);
+
+      // Disqualifier F: failed task -> routes to LLM
+      appOn.store.updateSessionTask(t2.id, { status: 'failed', error: 'lint error' });
+      const hFailTask = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '已完成第一批任务整理，等待你补充后续范围。',
+        durationMs: 200,
+      });
+      expect(hFailTask?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(6);
+
+      // Disqualifier G: pending draft plan -> routes to LLM
+      appOn.store.updateSessionTask(t1.id, { status: 'done' });
+      appOn.store.updateSessionTask(t2.id, { status: 'done' });
+      appOn.store.createSessionPlan({
+        workSessionId: ws.id,
+        markdown: '## 问题分析\nA\n## 实施步骤\nB\n## 风险与应对\nC\n## 验收标准\nD',
+        sections: {
+          analysis: 'A',
+          steps: 'B',
+          risks: 'C',
+          acceptance: 'D',
+        },
+      });
+      const hPlan = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '已完成方案整理，等待你查看。',
+        durationMs: 200,
+      });
+      expect(hPlan?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(7);
+
+      // Disqualifier H: plan_approval gate pending even BEFORE any draft plan row exists -> routes to LLM
+      const wsPlanGate = appOn.workSessions.createWorkSession({
+        title: 'Plan gate pending without draft',
+        goal: 'Test planGatePending disqualifier',
+        cwd: dir,
+        policy: { phaseGate: 'plan_approval' },
+      });
+      appOn.sessionTasks.upsertTask('work_session', wsPlanGate.id, {
+        key: 'P1',
+        title: 'P1',
+        status: 'done',
+      });
+      appOn.sessionTasks.upsertTask('work_session', wsPlanGate.id, {
+        key: 'P2',
+        title: 'P2',
+        status: 'done',
+      });
+      appOn.workSessions.transitionWorkSession(wsPlanGate.id, 'waiting', {
+        reason: 'waiting',
+        actor: 'agent',
+      });
+      const hPlanGate = await appOn.handoffs.recordFromBackgroundFinish({
+        workSessionId: wsPlanGate.id,
+        turnOutcome: 'completed',
+        replyText: '已完成只读探查，等待你确认方案方向。',
+        durationMs: 200,
+      });
+      expect(hPlanGate?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(8);
+    } finally {
+      await appOn.close();
+    }
+  });
 });

@@ -16,6 +16,11 @@ import {
   type LanguagePreference,
   type ResolvedLocaleInfo,
 } from '../domain/i18n.js';
+import {
+  resolveEfficiencyFlags,
+  type EfficiencyFlags,
+  type EfficiencyFlagsOverride,
+} from '../domain/efficiency-flags.js';
 import { normalizeOutputMode } from '../domain/output-mode.js';
 import { isTaskActivelyExecuting } from '../domain/session-task-tree.js';
 import {
@@ -120,11 +125,13 @@ export interface CreateOrcAppOptions {
   readonly recoverOnStart?: boolean;
   readonly staleLeaseTtlMs?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly efficiencyFlags?: EfficiencyFlagsOverride;
 }
 
 export class OrcApp {
   readonly instanceToken: string;
   readonly staleLeaseTtlMs: number;
+  readonly efficiencyFlags: EfficiencyFlags;
   readonly store: SqliteStore;
   readonly secrets: SecretStore;
   readonly mcpClients: McpClientManager;
@@ -164,6 +171,10 @@ export class OrcApp {
   constructor(options: CreateOrcAppOptions = {}) {
     this.instanceToken = `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
+    this.efficiencyFlags = resolveEfficiencyFlags({
+      env: options.env ?? process.env,
+      ...(options.efficiencyFlags ? { overrides: options.efficiencyFlags } : {}),
+    });
     this.store = new SqliteStore({
       ...(options.dbPath ? { dbPath: options.dbPath } : {}),
       ...(options.orcHome ? { orcHome: options.orcHome } : {}),
@@ -321,6 +332,7 @@ export class OrcApp {
         bridge: this.bridge,
         turnDangerGrants: this.turnDangerGrants,
         knowledgeRetrieval: this.knowledgeRetrieval,
+        efficiencyFlags: this.efficiencyFlags,
       },
     );
     this.checkpoints = new CheckpointService(this.store, this.workSessions, this.sessionTasks);
@@ -334,6 +346,7 @@ export class OrcApp {
       this.checkpoints,
       {
         decisions: this.decisions,
+        efficiencyFlags: this.efficiencyFlags,
         ...(options.handoffDistillTimeoutMs !== undefined
           ? { distillTimeoutMs: options.handoffDistillTimeoutMs }
           : {}),
@@ -384,6 +397,7 @@ export class OrcApp {
         roles: this.roles,
         turnDangerGrants: this.turnDangerGrants,
         knowledgeRetrieval: this.knowledgeRetrieval,
+        efficiencyFlags: this.efficiencyFlags,
       },
     );
     this.mainRunner = new MainSessionRunner(

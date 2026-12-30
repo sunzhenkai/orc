@@ -147,11 +147,15 @@ export function createSessionTasksPlugin(
         ].join('\n');
       }
       if (ctx.mode === 'task_worker') {
+        const scopedReadLine = sessionTasks.getEfficiencyFlags().contextScopedReadHint
+          ? '- **Scoped Range Reading (Opt-In)**: On known paths, locate target symbols/lines first and read bounded ranges (suggested initial read <= 8 KiB or 160 lines); expand freely for full-file verification, independent review, unknown scope, or changed files.'
+          : undefined;
         return [
           '## Layer 3 Task Worker Protocol',
           '- You are an isolated **Task Worker** executing one scoped task under a Layer 2 WorkSession Sage.',
           '- Use `task_list` to inspect sibling context. Do NOT rewrite the session DAG or expand scope silently.',
           '- If you uncover out-of-scope defects, missing prerequisites, or extra work needed, call `task_propose` so the parent WorkSession Sage can review and decide whether to adopt it into the DAG.',
+          ...(scopedReadLine ? [scopedReadLine] : []),
         ].join('\n');
       }
       const activeWsId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
@@ -167,6 +171,13 @@ export function createSessionTasksPlugin(
         '- **Direct Answer for Simple Q&A / Lightweight Read-Only Lookup**: If the user request is a pure question, concept explanation, config/status query, or single-point/lightweight read-only or diagnostic lookup (no workspace file changes, no build/test/mutating commands, and no cross-module deep research), complete it directly in this WorkSession main process using read-only tools (`read_file`, internal read-only `orc_*`/`orch_*`/`kb_*` tools) or lightweight read-only/diagnostic shell scripts governed by `dangerGuard` & `permissionMode`, and deliver via `session_complete` — do NOT call `task_set_tree` or `task_run` to dispatch Layer 3 Workers.';
       const mediumComplexLine =
         '- **Preset Workflow & Task Orchestration**: Follow the preset workflow steps strictly (`session_advance_step` as required) and decompose work into Layer 3 tasks (`task_set_tree` + async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })`) as needed; do not skip required workflow steps to deliver via `session_complete`.';
+      const efficiencyFlags = sessionTasks.getEfficiencyFlags();
+      const waitYieldHintLine = efficiencyFlags.waitYield
+        ? '- **Event-Driven Wait Yield (Opt-In)**: For `waitFor="all"` on a single active batch with an explicit `runId`, you may pass `task_wait({ runId, yieldToRunner: true })`. When `{ "yieldAccepted": true }` is returned, end your turn immediately without extra polling; the runner will automatically resume you once the batch settles.'
+        : undefined;
+      const scopedReadHintLine = efficiencyFlags.contextScopedReadHint
+        ? '- **Scoped Range Reading (Opt-In)**: For known paths, locate symbols first and read bounded slices (suggested initial read <= 8 KiB or 160 lines), expanding as needed for full-file verification, independent review, unknown scope, or changed files.'
+        : undefined;
       return [
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
@@ -174,6 +185,8 @@ export function createSessionTasksPlugin(
         '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any" })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
         '- **Strict Role Model Binding (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured model. NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
         '- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async `task_dispatch` (defaults to `mode: "next_wave"`) followed by `task_wait({ runId, maxWaitMs: 120000 })` (repeating `task_wait` while tasks remain running) instead of blocking `task_run`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via `reuseWorkerFromTaskKey` where appropriate, and inspect structured reports (`summary`, `outputExcerpt`, `artifacts`, `error`, `attempts`, `remainingRetries`, `failedKeys`, `blockedKeys`, `sessionPaused`, `pauseReason`, `pendingProposals`, `remainingTasks`). Each failing task has at most **2 retries** (3 total attempts, carried over across remediation/replan replacements). When retries are exhausted, `orc` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, configured model, and exact failure reason to the user so they can resolve it and resume (`$resume`).',
+        ...(waitYieldHintLine ? [waitYieldHintLine] : []),
+        ...(scopedReadHintLine ? [scopedReadHintLine] : []),
         '- **Dynamic task adaptation after every wave**: Adjust the remaining task list based on real task outcomes — use `task_replan` to rebuild remaining unfinished tasks while preserving completed tasks, `task_insert` (with `afterTaskKeys`/`beforeTaskKeys` or `replacesFailedTaskKeys`) to splice new/remediation tasks, `task_split` to break down a complex pending task, `task_upsert` to revise a pending task’s objective/role/dependencies/`reuseWorkerFromTaskKey`, `task_skip`/`task_remove` to prune unneeded tasks, `task_retry` (with optional revised `roleId`/`objective`/`note`, within the 2-retry limit) to retry a failed task, `task_message` to guide a worker, and `task_adopt_proposal` to accept/reject worker discoveries.',
       ].join('\n');
     },
@@ -1615,6 +1628,11 @@ export function createSessionTasksPlugin(
                   description:
                     'Default "all": wait until all targets finish; "any": return as soon as any target settles',
                 },
+                yieldToRunner: {
+                  type: 'boolean',
+                  description:
+                    'Optional opt-in flag (active only when waitYield experiment flag is ON, explicit runId, waitFor="all", single active batch): hand waiting off to WorkSessionRunner outside the model turn and return immediately with yieldAccepted: true',
+                },
               },
             },
             async execute(args, execCtx) {
@@ -1639,6 +1657,35 @@ export function createSessionTasksPlugin(
                     : undefined;
                 const waitFor: 'all' | 'any' | undefined =
                   rawWaitFor === 'any' ? 'any' : rawWaitFor === 'all' ? 'all' : undefined;
+                const yieldToRunner = args['yieldToRunner'] === true;
+                const flags = sessionTasks.getEfficiencyFlags();
+                const callerWorkSessionId = ctx.getActiveWorkSessionId?.() ?? ctx.workSessionId;
+
+                if (yieldToRunner && flags.waitYield) {
+                  if (!callerWorkSessionId || scope.scopeId !== callerWorkSessionId) {
+                    return {
+                      content: `Cross-session yieldToRunner is not allowed (target '${scope.scopeId}' does not match caller WorkSession '${callerWorkSessionId ?? 'none'}').`,
+                      isError: true,
+                    };
+                  }
+                  const regRes = sessionTasks.registerYieldWait(scope.scopeId, {
+                    ...(runId ? { runId } : {}),
+                    ...(waitFor ? { waitFor } : {}),
+                  });
+                  if (regRes.accepted) {
+                    notify(scope.scopeType, scope.scopeId);
+                    return {
+                      content: JSON.stringify({
+                        yieldAccepted: true,
+                        runId: regRes.entry.runId,
+                        status: 'running',
+                        runningKeys: regRes.runningKeys,
+                        hint: 'Yield accepted by runner. End this turn now; runner will automatically resume once this batch settles.',
+                      }),
+                      isError: false,
+                    };
+                  }
+                }
 
                 const res = await sessionTasks.waitForDispatch(scope.scopeId, {
                   ...(runId ? { runId } : {}),
@@ -1647,6 +1694,13 @@ export function createSessionTasksPlugin(
                   ...(execCtx?.signal ? { signal: execCtx.signal } : {}),
                 });
                 notify(scope.scopeType, scope.scopeId);
+                if (flags.waitCompactResult) {
+                  const compact = sessionTasks.formatCompactWaitResult(scope.scopeId, res);
+                  return {
+                    content: JSON.stringify(compact),
+                    isError: false,
+                  };
+                }
                 return {
                   content: JSON.stringify(res, null, 2),
                   isError: false,

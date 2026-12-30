@@ -14,6 +14,8 @@ import { ConcurrencySemaphore } from '../domain/concurrency.js';
 import type { AgentBinding, ProviderConfig, UiPreferences } from '../domain/types.js';
 import {
   parseUsageCommandArgs,
+  type FixedWindowUsageOptions,
+  type FixedWindowUsageReport,
   type LocalTokenUsageReport,
   type UsageCommandScope,
   type UsageReport,
@@ -127,6 +129,10 @@ export class UsageService {
     readonly days?: number;
   }): LocalTokenUsageReport {
     return this.store.getGlobalTokenUsageBreakdown(options);
+  }
+
+  getFixedWindowUsageReport(options?: FixedWindowUsageOptions): FixedWindowUsageReport {
+    return this.store.getFixedWindowUsageReport(options);
   }
 
   computeInUseAttribution(): TargetAttribution {

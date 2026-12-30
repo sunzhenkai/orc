@@ -7,6 +7,10 @@ import {
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
+  DEFAULT_EFFICIENCY_FLAGS,
+  type EfficiencyFlags,
+} from '../domain/efficiency-flags.js';
+import {
   buildSessionTaskTree,
   flattenActionableSessionTasks,
   summarizeSessionTasks,
@@ -152,6 +156,7 @@ export function trimReplyForHandoffDistill(
 export interface SessionHandoffServiceOptions {
   readonly distillTimeoutMs?: number;
   readonly decisions?: DecisionService;
+  readonly efficiencyFlags?: EfficiencyFlags;
 }
 
 export type SessionHandoffEvent =
@@ -2316,21 +2321,28 @@ function shouldUseLlmDistillation(
   options?: {
     readonly sessionStatus?: WorkSessionStatus;
     readonly errorText?: string;
+    readonly handoffSimpleWaitRule?: boolean;
+    readonly hasInterruptedReason?: boolean;
+    readonly hasDeniedPermissions?: boolean;
+    readonly hasPendingDraftPlan?: boolean;
+    readonly isShapeAwaitingConfirm?: boolean;
+    readonly planGatePending?: boolean;
+    readonly hasPendingGitDelivery?: boolean;
+    readonly explicitNextStep?: string;
   },
 ): boolean {
-  if (tasks.filter((t) => Boolean(t.key)).length >= 2) return true;
   const trimmed = rawText.trim();
-  if (!trimmed) return false;
-  if (outcome === 'done' && hasPriorAssistantTurn) return true;
-  if (outcome === 'failed' && trimmed.length <= SHORT_PLAIN_REPLY_LIMIT) return false;
-
   const hasCodeBlock = /```/u.test(trimmed);
-  const hasTable = /\n\|[^\n]+\|/u.test(trimmed);
+  const hasTable = /\n\|[^\n]+\|/u.test(trimmed) || /^\|[^\n]+\|$/mu.test(trimmed);
   const headings = trimmed.match(/^#{1,4}\s+/gmu);
   const headingCount = headings?.length ?? 0;
   const listItemCount = trimmed.match(/^\s*(?:[-*•]|\d+[.)、])\s+/gmu)?.length ?? 0;
+  const hasNestedList = /^[ \t]{2,}(?:[-*•]|\d+[.)、])\s+/mu.test(trimmed);
   const hasErrorSignal =
-    Boolean(options?.errorText?.trim()) || HANDOFF_ERROR_CUE_RE.test(trimmed);
+    Boolean(options?.errorText?.trim()) ||
+    Boolean(options?.hasInterruptedReason) ||
+    Boolean(options?.hasDeniedPermissions) ||
+    HANDOFF_ERROR_CUE_RE.test(trimmed);
 
   const extractedChoiceCount = extractReplyQuickActionsFromText(trimmed).length;
   const nonEmptyLineCount = trimmed
@@ -2349,6 +2361,52 @@ function shouldUseLlmDistillation(
     hasExplicitActionPrompt &&
     multiAltChoiceRe.test(trimmed) &&
     extractedChoiceCount === 0;
+
+  // Opt-in Stage 4 fast-path (default OFF): evaluate strict ordinary-wait qualification BEFORE
+  // the multi-task (>=2 keyed tasks) early LLM return. Any ambiguity routes to existing LLM path.
+  if (options?.handoffSimpleWaitRule === true) {
+    const hasFailedOrBlockedTask = tasks.some(
+      (t) => t.status === 'failed' || t.status === 'blocked',
+    );
+    const hasPendingApproval = tasks.some((t) => t.status === 'waiting_approval');
+    const hasPlanConfirmation = Boolean(
+      options?.hasPendingDraftPlan ||
+        options?.isShapeAwaitingConfirm ||
+        options?.planGatePending,
+    );
+    const hasPendingGitDelivery = Boolean(options?.hasPendingGitDelivery);
+    const hasExplicitNextStep = Boolean(
+      options?.explicitNextStep?.trim() && !isPlaceholderSummaryText(options.explicitNextStep),
+    );
+    if (
+      outcome === 'awaiting_action' &&
+      options?.sessionStatus === 'waiting' &&
+      trimmed.length > 0 &&
+      trimmed.length < WAITING_SIMPLE_PLAIN_REPLY_LIMIT &&
+      nonEmptyLineCount <= 2 &&
+      !hasCodeBlock &&
+      !hasTable &&
+      headingCount === 0 &&
+      listItemCount < 2 &&
+      !hasNestedList &&
+      extractedChoiceCount === 0 &&
+      !hasErrorSignal &&
+      !hasFailedOrBlockedTask &&
+      !hasPendingApproval &&
+      !hasPlanConfirmation &&
+      !hasPendingGitDelivery &&
+      !hasExplicitActionPrompt &&
+      !hasUnparsedMultiAltChoice &&
+      hasExplicitNextStep
+    ) {
+      return false;
+    }
+  }
+
+  if (tasks.filter((t) => Boolean(t.key)).length >= 2) return true;
+  if (!trimmed) return false;
+  if (outcome === 'done' && hasPriorAssistantTurn) return true;
+  if (outcome === 'failed' && trimmed.length <= SHORT_PLAIN_REPLY_LIMIT) return false;
 
   // Simple waiting intermediate turn (<400 chars, <=2 lines of plain prose without
   // headings/code/tables/lists/choices/action prompts/errors):
@@ -2537,6 +2595,7 @@ export class SessionHandoffService {
   private readonly distillTimeoutMs: number;
   private readonly hasExplicitDistillTimeout: boolean;
   private readonly decisions: DecisionService | undefined;
+  private readonly efficiencyFlags: EfficiencyFlags;
   private showDonePostCompletionActionsProvider: (() => boolean) | undefined;
   private readonly distillDedupCache = new Map<
     string,
@@ -2555,6 +2614,7 @@ export class SessionHandoffService {
     this.hasExplicitDistillTimeout = options.distillTimeoutMs !== undefined;
     this.distillTimeoutMs = options.distillTimeoutMs ?? DEFAULT_DISTILL_TIMEOUT_MS;
     this.decisions = options.decisions;
+    this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
   }
 
   setShowDonePostCompletionActionsProvider(provider: (() => boolean) | undefined): void {
@@ -2800,7 +2860,13 @@ export class SessionHandoffService {
         ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
         : checkpoint?.nextAction && outcome !== 'done' && outcome !== 'awaiting_action'
           ? clipText(checkpoint.nextAction, 320)
-          : undefined;
+          : this.efficiencyFlags.handoffSimpleWaitRule &&
+              outcome === 'awaiting_action' &&
+              session.status === 'waiting'
+            ? (checkpoint?.nextAction?.trim()
+                ? clipText(checkpoint.nextAction.trim(), 320)
+                : followUpHint)
+            : undefined;
       return {
         headline: clipText(stripMarkdownNoise(conclusionForBody) || stripMarkdownNoise(conclusionSource), 110),
         summaryMarkdown: formatStructuredMarkdown({
@@ -3243,11 +3309,20 @@ export class SessionHandoffService {
     const rawText = input.replyText?.trim() || input.directSummary?.trim() || '';
     const priorAssistantContext =
       outcome === 'done' ? this.getPriorAssistantContextForDone(session, rawText) : undefined;
+    const confirmCtx = this.inspectSessionConfirmationContext(session);
     let chosen = heuristic;
     if (
       shouldUseLlmDistillation(outcome, rawText, tasks, Boolean(priorAssistantContext), {
         sessionStatus: session.status,
         ...(input.error ? { errorText: input.error } : {}),
+        handoffSimpleWaitRule: this.efficiencyFlags.handoffSimpleWaitRule,
+        hasInterruptedReason: Boolean(input.interruptedReason?.trim()),
+        hasDeniedPermissions: (input.deniedPermissions?.length ?? 0) > 0,
+        hasPendingDraftPlan: confirmCtx.hasPendingDraftPlan,
+        isShapeAwaitingConfirm: confirmCtx.isShapeAwaitingConfirm,
+        planGatePending: session.policy.phaseGate === 'plan_approval' && !confirmCtx.hasApprovedPlan,
+        hasPendingGitDelivery: Boolean(input.gitDelivery?.hasPendingDelivery),
+        explicitNextStep: heuristic.followUpHint,
       })
     ) {
       input.onDistillingStart?.();

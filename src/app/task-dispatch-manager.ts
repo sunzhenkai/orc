@@ -26,6 +26,69 @@ export interface TaskWaitOptions {
   readonly signal?: AbortSignal;
 }
 
+export interface CompactTaskCompletedDeltaItem {
+  readonly key: string;
+  readonly status: 'done' | 'failed';
+  readonly summary?: string;
+  readonly artifacts?: readonly string[];
+  readonly error?: string;
+  readonly attempts?: number;
+  readonly remainingRetries?: number;
+}
+
+export interface CompactTaskWaitResult {
+  readonly runId: string;
+  readonly status: 'running' | 'completed';
+  readonly timedOut: boolean;
+  readonly cancelledWait?: boolean;
+  readonly runningKeys?: readonly string[];
+  readonly failedKeys: readonly string[];
+  readonly blockedKeys: readonly string[];
+  readonly completed: readonly CompactTaskCompletedDeltaItem[];
+  readonly nextRunnableKeys?: readonly string[];
+  readonly remainingCount?: number;
+  readonly sessionPaused?: boolean;
+  readonly pauseReason?: string;
+  readonly pendingProposals?: readonly { readonly id: string; readonly title: string }[];
+  readonly hint?: string;
+}
+
+export interface YieldWaitAcceptedResult {
+  readonly yieldAccepted: true;
+  readonly runId: string;
+  readonly status: 'running';
+  readonly runningKeys: readonly string[];
+  readonly hint: string;
+}
+
+export interface PendingYieldWait {
+  readonly workSessionId: string;
+  readonly runId: string;
+  readonly turnSeq: number;
+  readonly registeredAt: number;
+  readonly settledPromise: Promise<void>;
+  isSettled(): boolean;
+  isConsumed(): boolean;
+}
+
+export type RegisterYieldWaitResult =
+  | {
+      readonly accepted: true;
+      readonly entry: PendingYieldWait;
+      readonly alreadyRegistered?: boolean;
+      readonly runningKeys: readonly string[];
+    }
+  | {
+      readonly accepted: false;
+      readonly reason:
+        | 'missing_run_id'
+        | 'wait_for_any'
+        | 'no_active_runner_turn'
+        | 'multiple_active_batches'
+        | 'already_completed'
+        | 'yield_already_registered';
+    };
+
 export interface TaskWaitResult {
   readonly runId: string;
   readonly sessionCode: string;
@@ -107,6 +170,20 @@ interface ManagedDispatch {
   readonly donePromise: Promise<void>;
   readonly resolveDone: () => void;
   readonly anyWaiters: Set<() => void>;
+  readonly completionListeners: Set<() => void>;
+  readonly reportedCompletedKeys: Set<string>;
+}
+
+interface InternalYieldWaitEntry {
+  readonly workSessionId: string;
+  readonly runId: string;
+  readonly turnSeq: number;
+  readonly registeredAt: number;
+  settled: boolean;
+  consumed: boolean;
+  readonly settledPromise: Promise<void>;
+  readonly resolveSettled: () => void;
+  unsubscribe: () => void;
 }
 
 const DEFAULT_WAIT_MS = 120_000;
@@ -130,6 +207,8 @@ export class TaskDispatchManager {
   private readonly runningTaskIds = new Set<string>();
   private readonly sessionControllers = new Map<string, AbortController>();
   private readonly latestRunBySession = new Map<string, string>();
+  private readonly activeRunnerTurnBySession = new Map<string, number>();
+  private readonly yieldWaitBySession = new Map<string, InternalYieldWaitEntry>();
 
   startDispatch(input: StartDispatchInput): TaskDispatchResult {
     if (input.targetTaskIds.length === 0) {
@@ -180,6 +259,8 @@ export class TaskDispatchManager {
       donePromise,
       resolveDone,
       anyWaiters: new Set<() => void>(),
+      completionListeners: new Set<() => void>(),
+      reportedCompletedKeys: new Set<string>(),
     };
 
     this.dispatches.set(runId, entry);
@@ -221,6 +302,7 @@ export class TaskDispatchManager {
         entry.finishedAt = Date.now();
         this.cleanupSessionControllerIfIdle(entry.workSessionId);
         this.notifyAnyWaiters(entry);
+        this.notifyCompletionListeners(entry);
         entry.resolveDone();
         this.pruneCompletedHistory();
       });
@@ -364,6 +446,7 @@ export class TaskDispatchManager {
   }
 
   cancelSession(workSessionId: string): void {
+    this.clearYieldWait(workSessionId);
     const controller = this.sessionControllers.get(workSessionId);
     if (controller) {
       this.sessionControllers.delete(workSessionId);
@@ -383,6 +466,10 @@ export class TaskDispatchManager {
   }
 
   close(): void {
+    for (const wsId of Array.from(this.yieldWaitBySession.keys())) {
+      this.clearYieldWait(wsId);
+    }
+    this.activeRunnerTurnBySession.clear();
     for (const controller of this.sessionControllers.values()) {
       if (!controller.signal.aborted) {
         controller.abort(new Error('TaskDispatchManager closed'));
@@ -397,12 +484,234 @@ export class TaskDispatchManager {
         entry.status = 'completed';
         entry.finishedAt = Date.now();
         this.notifyAnyWaiters(entry);
+        this.notifyCompletionListeners(entry);
         entry.resolveDone();
       }
     }
     this.runningTaskIds.clear();
     this.dispatches.clear();
     this.latestRunBySession.clear();
+  }
+
+  setActiveRunnerTurn(workSessionId: string, turnSeq: number): void {
+    this.activeRunnerTurnBySession.set(workSessionId, turnSeq);
+  }
+
+  clearActiveRunnerTurn(workSessionId: string, turnSeq?: number): void {
+    if (turnSeq === undefined || this.activeRunnerTurnBySession.get(workSessionId) === turnSeq) {
+      this.activeRunnerTurnBySession.delete(workSessionId);
+    }
+  }
+
+  getActiveRunnerTurn(workSessionId: string): number | undefined {
+    return this.activeRunnerTurnBySession.get(workSessionId);
+  }
+
+  getRunningDispatchIds(workSessionId: string): string[] {
+    const ids: string[] = [];
+    for (const entry of this.dispatches.values()) {
+      if (entry.workSessionId === workSessionId && entry.status === 'running') {
+        ids.push(entry.runId);
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Subscribes to dispatch completion with strict subscribe-before-read semantics:
+   * the listener is registered before reading `entry.status === 'completed'`, so a dispatch
+   * that completed before registration invokes the listener immediately (at most once).
+   * Rejects invalid or cross-session `runId`.
+   */
+  subscribeCompletion(
+    workSessionId: string,
+    sessionCode: string,
+    runId: string,
+    onCompleted: () => void,
+  ): () => void {
+    const entry = this.dispatches.get(runId);
+    if (!entry || entry.workSessionId !== workSessionId) {
+      throw new Error(`Dispatch run '${runId}' not found for session '${sessionCode}'.`);
+    }
+    let fired = false;
+    const wrapped = (): void => {
+      if (fired) return;
+      fired = true;
+      entry.completionListeners.delete(wrapped);
+      onCompleted();
+    };
+    // Subscribe BEFORE reading terminal state
+    entry.completionListeners.add(wrapped);
+    if (entry.status === 'completed') {
+      wrapped();
+    }
+    return () => {
+      fired = true;
+      entry.completionListeners.delete(wrapped);
+    };
+  }
+
+  /**
+   * Registers a one-shot yield wait entry keyed by `(workSessionId, runId, turnSeq)` (max 1 per session).
+   * Rejects invalid or cross-session `runId` by throwing an Error.
+   */
+  registerYieldWait(input: {
+    readonly workSessionId: string;
+    readonly sessionCode: string;
+    readonly runId?: string;
+    readonly waitFor?: 'all' | 'any';
+    /** When true (default), returns `{ accepted: false, reason: 'already_completed' }` if dispatch already settled so caller can return results immediately. */
+    readonly rejectIfAlreadyCompleted?: boolean;
+  }): RegisterYieldWaitResult {
+    const runId = input.runId?.trim();
+    if (!runId) {
+      return { accepted: false, reason: 'missing_run_id' };
+    }
+    const entry = this.dispatches.get(runId);
+    if (!entry || entry.workSessionId !== input.workSessionId) {
+      throw new Error(
+        `Dispatch run '${runId}' not found for session '${input.sessionCode}'.`,
+      );
+    }
+    if ((input.waitFor ?? 'all') !== 'all') {
+      return { accepted: false, reason: 'wait_for_any' };
+    }
+    const turnSeq = this.activeRunnerTurnBySession.get(input.workSessionId);
+    if (turnSeq === undefined) {
+      return { accepted: false, reason: 'no_active_runner_turn' };
+    }
+    const runningIds = this.getRunningDispatchIds(input.workSessionId);
+    if (runningIds.some((id) => id !== runId)) {
+      return { accepted: false, reason: 'multiple_active_batches' };
+    }
+
+    const existing = this.yieldWaitBySession.get(input.workSessionId);
+    if (existing && !existing.consumed) {
+      if (existing.runId === runId && existing.turnSeq === turnSeq) {
+        return {
+          accepted: true,
+          alreadyRegistered: true,
+          entry: this.toPublicYieldWait(existing),
+          runningKeys: this.getRunningKeysForEntry(entry),
+        };
+      }
+      return { accepted: false, reason: 'yield_already_registered' };
+    }
+
+    if (input.rejectIfAlreadyCompleted !== false && entry.status === 'completed') {
+      return { accepted: false, reason: 'already_completed' };
+    }
+
+    let resolveSettled!: () => void;
+    const settledPromise = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+
+    const reg: InternalYieldWaitEntry = {
+      workSessionId: input.workSessionId,
+      runId,
+      turnSeq,
+      registeredAt: Date.now(),
+      settled: false,
+      consumed: false,
+      settledPromise,
+      resolveSettled,
+      unsubscribe: () => {},
+    };
+
+    const markSettled = (): void => {
+      if (reg.settled) return;
+      reg.settled = true;
+      reg.resolveSettled();
+    };
+
+    // Subscribe BEFORE re-checking terminal state so completion-before-register is never missed.
+    this.yieldWaitBySession.set(input.workSessionId, reg);
+    reg.unsubscribe = this.subscribeCompletion(
+      input.workSessionId,
+      input.sessionCode,
+      runId,
+      markSettled,
+    );
+
+    return {
+      accepted: true,
+      entry: this.toPublicYieldWait(reg),
+      runningKeys: this.getRunningKeysForEntry(entry),
+    };
+  }
+
+  getPendingYieldWait(workSessionId: string, turnSeq?: number): PendingYieldWait | undefined {
+    const reg = this.yieldWaitBySession.get(workSessionId);
+    if (!reg || reg.consumed) return undefined;
+    if (turnSeq !== undefined && reg.turnSeq !== turnSeq) return undefined;
+    return this.toPublicYieldWait(reg);
+  }
+
+  /**
+   * Atomically consumes a pending yield wait registration (at most once) and detaches its listener.
+   */
+  consumeYieldWait(workSessionId: string, turnSeq?: number): PendingYieldWait | undefined {
+    const reg = this.yieldWaitBySession.get(workSessionId);
+    if (!reg || reg.consumed) return undefined;
+    if (turnSeq !== undefined && reg.turnSeq !== turnSeq) return undefined;
+    reg.consumed = true;
+    this.yieldWaitBySession.delete(workSessionId);
+    reg.unsubscribe();
+    return this.toPublicYieldWait(reg);
+  }
+
+  clearYieldWait(workSessionId: string): void {
+    const reg = this.yieldWaitBySession.get(workSessionId);
+    if (!reg) return;
+    reg.consumed = true;
+    this.yieldWaitBySession.delete(workSessionId);
+    reg.unsubscribe();
+  }
+
+  getActiveCompletionListenerCount(runId: string): number {
+    return this.dispatches.get(runId)?.completionListeners.size ?? 0;
+  }
+
+  getReportedCompletedKeys(runId: string): Set<string> | undefined {
+    return this.dispatches.get(runId)?.reportedCompletedKeys;
+  }
+
+  private toPublicYieldWait(reg: InternalYieldWaitEntry): PendingYieldWait {
+    return {
+      workSessionId: reg.workSessionId,
+      runId: reg.runId,
+      turnSeq: reg.turnSeq,
+      registeredAt: reg.registeredAt,
+      settledPromise: reg.settledPromise,
+      isSettled: () => reg.settled,
+      isConsumed: () => reg.consumed,
+    };
+  }
+
+  private getRunningKeysForEntry(entry: ManagedDispatch): string[] {
+    const keys: string[] = [];
+    for (let i = 0; i < entry.targetTaskIds.length; i += 1) {
+      const id = entry.targetTaskIds[i]!;
+      const key = entry.targetKeys[i] ?? id;
+      if (this.runningTaskIds.has(id)) {
+        keys.push(key);
+      }
+    }
+    return keys;
+  }
+
+  private notifyCompletionListeners(entry: ManagedDispatch): void {
+    if (entry.completionListeners.size === 0) return;
+    const listeners = Array.from(entry.completionListeners);
+    entry.completionListeners.clear();
+    for (const notify of listeners) {
+      try {
+        notify();
+      } catch {
+        // Isolate listener failures from dispatch lifecycle
+      }
+    }
   }
 
   isTaskRunning(taskId: string): boolean {

@@ -1661,4 +1661,134 @@ describe('S-148.6: OrcTuiController context denominator & live override', () => 
       await app.close();
     }
   });
+
+  it('S-182 Stage 3: auto-reuse threshold reads ONLY latest completed non-externalContext contextTokens and falls back on missing/totalTokens-only usage', async () => {
+    const dir = await makeTempDir('orc-s182-trusted-ctx-');
+    let callIdx = 0;
+    const bridge = new UsageAwareFakeBridge(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        // Run 1: huge cumulative totalTokens (260k) but NO explicit contextTokens -> MUST NOT infer from totalTokens!
+        return {
+          text: '## Summary\nT1 done without contextTokens.',
+          usage: {
+            inputTokens: 250_000,
+            outputTokens: 10_000,
+            totalTokens: 260_000,
+            turns: 3,
+            toolCalls: 4,
+          },
+        };
+      }
+      if (callIdx === 2) {
+        // Run 2 on reused worker: explicit trusted contextTokens = 210_000 (above default 200_000 threshold)
+        return {
+          text: '## Summary\nT2 done with trusted contextTokens.',
+          usage: {
+            inputTokens: 210_000,
+            outputTokens: 2_000,
+            totalTokens: 212_000,
+            contextTokens: 210_000,
+            contextWindow: 256_000,
+            turns: 1,
+            toolCalls: 1,
+          },
+        };
+      }
+      return {
+        text: '## Summary\nT3 rotated cleanly.',
+        usage: {
+          inputTokens: 20_000,
+          outputTokens: 500,
+          totalTokens: 20_500,
+          contextTokens: 20_000,
+          contextWindow: 256_000,
+          turns: 1,
+          toolCalls: 0,
+        },
+      };
+    });
+
+    const app = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge,
+      efficiencyFlags: { contextAutoReuseThreshold: true }, // default trial threshold = 200_000
+    });
+    try {
+      seedOpenAiProvider(app);
+      const ws = app.workSessions.createWorkSession({
+        title: 'Trusted contextTokens check',
+        goal: 'Never use cumulative totalTokens or externalContext for auto-reuse threshold',
+        cwd: dir,
+      });
+
+      app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T1',
+        title: 'Task 1',
+        objective: 'Run T1',
+        roleId: 'fixer',
+      });
+      app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T2',
+        title: 'Task 2',
+        objective: 'Run T2',
+        roleId: 'fixer',
+      });
+      app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T3',
+        title: 'Task 3',
+        objective: 'Run T3',
+        roleId: 'fixer',
+      });
+
+      const r1 = await app.sessionTasks.runTask(ws.id, 'T1', { stickyWorker: true });
+      const sid1 = r1.task.workerSessionId!;
+
+      // Inject an externalContext delegation run on sid1 with contextTokens: 300_000 -> MUST be ignored!
+      const extRun = app.store.createRun({
+        sessionId: sid1,
+        workSessionId: ws.id,
+        harnessKind: 'native',
+        agentRef: 'native:openai',
+      });
+      app.store.finishRun(extRun.id, {
+        status: 'completed',
+        usage: {
+          inputTokens: 300_000,
+          outputTokens: 1_000,
+          totalTokens: 301_000,
+          contextTokens: 300_000,
+          externalContext: true,
+        },
+      });
+
+      // Latest completed non-externalContext run on sid1 has NO contextTokens -> returns undefined
+      expect(app.sessionTasks.getLatestTrustedContextTokens(sid1)).toBeUndefined();
+
+      // T2 falls back to original reuse path (reuses sid1) and increments fallbackMissingContextTokens
+      const r2 = await app.sessionTasks.runTask(ws.id, 'T2', { stickyWorker: true });
+      expect(r2.task.workerSessionId).toBe(sid1);
+      expect(app.sessionTasks.getAutoReuseThresholdStats()).toMatchObject({
+        checked: 1,
+        fallbackMissingContextTokens: 1,
+        skippedOverThreshold: 0,
+      });
+
+      // Now sid1's latest completed non-externalContext run has explicit trusted contextTokens: 210_000 >= 200_000
+      expect(app.sessionTasks.getLatestTrustedContextTokens(sid1)).toBe(210_000);
+
+      // T3 rotates cleanly to a fresh worker session
+      const r3 = await app.sessionTasks.runTask(ws.id, 'T3', { stickyWorker: true });
+      expect(r3.task.workerSessionId).not.toBe(sid1);
+      expect(app.sessionTasks.getAutoReuseThresholdStats()).toMatchObject({
+        checked: 2,
+        fallbackMissingContextTokens: 1,
+        skippedOverThreshold: 1,
+        rotatedToNewWorker: 1,
+      });
+    } finally {
+      await app.close();
+    }
+  });
 });

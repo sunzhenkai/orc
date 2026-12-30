@@ -796,4 +796,117 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
 
     await app.close();
   });
+
+  it('S-182 Stage 2: recovers cleanly after process restart during an active yieldToRunner wait without phantom listeners', async () => {
+    const homeDir = await makeTempDir('orc-s182-yield-restart-');
+    const dbPath = path.join(homeDir, '.orc', 'orc.db');
+    const workerGate = new Deferred<void>();
+    const workerStarted = new Deferred<void>();
+    let runId1 = '';
+
+    const bridge1 = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.agentMode === 'task_worker') {
+        workerStarted.resolve();
+        await workerGate.promise;
+        return { text: '## Summary\nWorker finished.' };
+      }
+      const dispatchTool = req.extraTools?.find((t) => t.name === 'task_dispatch')!;
+      const waitTool = req.extraTools?.find((t) => t.name === 'task_wait')!;
+      const dRes = JSON.parse(
+        (
+          await dispatchTool.execute(
+            { mode: 'single', taskRef: 'T1' },
+            { runId: 'd_rst', sessionId: req.sessionId, signal: req.signal! },
+          )
+        ).content,
+      ) as { runId: string };
+      runId1 = dRes.runId;
+      await workerStarted.promise;
+      await waitTool.execute(
+        { runId: dRes.runId, yieldToRunner: true },
+        { runId: 'w_rst', sessionId: req.sessionId, signal: req.signal! },
+      );
+      return { text: 'Yielding before restart.' };
+    });
+
+    const app1 = createOrcApp({
+      homeDir,
+      dbPath,
+      bridge: bridge1,
+      efficiencyFlags: { waitYield: true, waitCompactResult: true },
+    });
+    seedProvider(app1);
+
+    const ws = app1.workSessions.createWorkSession({
+      title: 'Yield restart recovery',
+      goal: 'Recover cleanly after restart during yield wait',
+      cwd: homeDir,
+    });
+    app1.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T1',
+      title: 'In-flight worker',
+      objective: 'Run across restart',
+      roleId: 'explorer',
+    });
+
+    const h1 = app1.workSessionRunner.dispatchTurn({
+      sessionRef: ws.id,
+      input: 'Dispatch and yield',
+      emitHandoff: false,
+    });
+    await waitFor(
+      () => app1.workSessionRunner.getLiveView(ws.id)?.activeToolName === 'task_wait (yielded)',
+    );
+    expect(app1.sessionTasks.getActiveDispatchCompletionListenerCount(runId1)).toBe(1);
+
+    // Clean shutdown of app1 unsubscribes active yield wait listeners in finally
+    await app1.close();
+    workerGate.resolve();
+    await h1.promise;
+    expect(app1.sessionTasks.getActiveDispatchCompletionListenerCount(runId1)).toBe(0);
+
+    // Simulate hard crash state in SQLite (active session + stale lease heartbeat + in_progress task)
+    const appCrashPatch = createOrcApp({
+      homeDir,
+      dbPath,
+      bridge: new FakeBridge(),
+      recoverOnStart: false,
+    });
+    appCrashPatch.store.db
+      .prepare(
+        "UPDATE work_sessions SET status = 'active', owner_pid = 999999, owner_token = 'crashed_inst', heartbeat_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+      )
+      .run(ws.id);
+    appCrashPatch.store.db
+      .prepare("UPDATE session_tasks SET status = 'in_progress' WHERE scope_id = ? AND key = 'T1'")
+      .run(ws.id);
+    await appCrashPatch.close();
+
+    // Restart with recoverOnStart: true -> recovers stale active session cleanly with zero phantom yields
+    const app2 = createOrcApp({
+      homeDir,
+      dbPath,
+      bridge: new FakeBridge(async () => ({ text: 'Resumed after restart cleanly.' })),
+      recoverOnStart: true,
+      staleLeaseTtlMs: 1_000,
+      efficiencyFlags: { waitYield: true, waitCompactResult: true },
+    });
+    try {
+      const recoveredWs = app2.workSessions.getWorkSession(ws.id);
+      expect(recoveredWs.status).toBe('paused');
+      const recoveredTask = app2.store.getSessionTaskByKey('work_session', ws.id, 'T1')!;
+      expect(recoveredTask.status).toBe('pending');
+      expect(app2.sessionTasks.getPendingYieldWait(ws.id)).toBeUndefined();
+
+      // Resuming after restart runs normally without hanging
+      const resumed = await app2.workSessionRunner.dispatchTurn({
+        sessionRef: ws.id,
+        input: 'Resume after restart',
+        emitHandoff: false,
+      }).promise;
+      expect(resumed.outcome).toBe('completed');
+    } finally {
+      await app2.close();
+    }
+  });
 });

@@ -21,6 +21,10 @@ import {
   runDeliveryPreflightCheck,
 } from '../domain/delivery-preflight.js';
 import {
+  DEFAULT_EFFICIENCY_FLAGS,
+  type EfficiencyFlags,
+} from '../domain/efficiency-flags.js';
+import {
   buildSessionTaskTree,
   isPendingWorkerProposal,
   isTaskActivelyExecuting,
@@ -73,14 +77,28 @@ import { runChatWithPermissionRecovery } from './permission-recovery.js';
 import type { RoleService } from './role-service.js';
 import {
   TaskDispatchManager,
+  type CompactTaskCompletedDeltaItem,
+  type CompactTaskWaitResult,
+  type PendingYieldWait,
+  type RegisterYieldWaitResult,
   type TaskDispatchResult,
   type TaskWaitOptions,
   type TaskWaitResult,
+  type YieldWaitAcceptedResult,
 } from './task-dispatch-manager.js';
 import type { WorkSessionService } from './work-session-service.js';
 import type { WorktreeService } from './worktree-service.js';
 
-export type { TaskDispatchResult, TaskWaitOptions, TaskWaitResult };
+export type {
+  CompactTaskCompletedDeltaItem,
+  CompactTaskWaitResult,
+  PendingYieldWait,
+  RegisterYieldWaitResult,
+  TaskDispatchResult,
+  TaskWaitOptions,
+  TaskWaitResult,
+  YieldWaitAcceptedResult,
+};
 
 const MAX_TASK_DEPTH = 8;
 const MAX_PENDING_PROPOSALS_PER_WORKER = 5;
@@ -91,6 +109,7 @@ export const MAX_TASK_ATTEMPTS = 1 + MAX_TASK_RETRIES;
 export const MAX_STICKY_WORKER_TASKS = 8;
 
 const WORKER_BRIEF_GOAL_MAX_CHARS = 1200;
+export const WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS = 2000;
 const STRICT_READONLY_PREFLIGHT_ROLES = new Set<SpecialistRoleId>([
   'explorer',
   'oracle',
@@ -406,6 +425,14 @@ export interface WorkSessionOverview {
   readonly tokenUsage: WorkSessionTokenUsageSummary;
 }
 
+export interface AutoReuseThresholdStats {
+  readonly checked: number;
+  readonly skippedOverThreshold: number;
+  readonly fallbackMissingContextTokens: number;
+  readonly rotatedToNewWorker: number;
+  readonly reusedAlternateCandidate: number;
+}
+
 export interface SessionTaskServiceOptions {
   readonly instanceToken?: string;
   readonly staleLeaseTtlMs?: number;
@@ -413,6 +440,7 @@ export interface SessionTaskServiceOptions {
   readonly bridge?: AgentExecutionPort;
   readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly knowledgeRetrieval?: KnowledgeRetrievalService;
+  readonly efficiencyFlags?: EfficiencyFlags;
 }
 
 export function sessionTaskStatusIcon(
@@ -545,6 +573,7 @@ export class SessionTaskService {
   private readonly bridge: AgentExecutionPort | undefined;
   private readonly turnDangerGrants: TurnDangerGrantStore | undefined;
   private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
+  private readonly efficiencyFlags: EfficiencyFlags;
   private checkpoints: CheckpointService | undefined;
   private defaultTaskMcpBridgeProvider: TaskMcpBridgeProvider | undefined;
   private defaultWorkSessionMcpBridgeProvider: WorkSessionMcpBridgeProvider | undefined;
@@ -554,6 +583,13 @@ export class SessionTaskService {
   private readonly activeWorkerSessionIds = new Set<string>();
   private readonly activeTaskByWorkerSession = new Map<string, string>();
   private readonly stickyWorkerTaskHistory = new Map<string, string[]>();
+  private readonly autoReuseStats = {
+    checked: 0,
+    skippedOverThreshold: 0,
+    fallbackMissingContextTokens: 0,
+    rotatedToNewWorker: 0,
+    reusedAlternateCandidate: 0,
+  };
 
   constructor(
     private readonly store: SqliteStore,
@@ -571,6 +607,42 @@ export class SessionTaskService {
     this.bridge = options.bridge;
     this.turnDangerGrants = options.turnDangerGrants;
     this.knowledgeRetrieval = options.knowledgeRetrieval;
+    this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
+  }
+
+  getEfficiencyFlags(): EfficiencyFlags {
+    return this.efficiencyFlags;
+  }
+
+  getAutoReuseThresholdStats(): AutoReuseThresholdStats {
+    return { ...this.autoReuseStats };
+  }
+
+  /**
+   * Returns the latest completed non-externalContext run's explicit `contextTokens` for a worker
+   * session. Never infers or falls back to cumulative `totalTokens` or `inputTokens + outputTokens`.
+   */
+  getLatestTrustedContextTokens(workerSessionId: string): number | undefined {
+    const runs = this.store.listRunsBySession(workerSessionId, 20);
+    for (const run of runs) {
+      if (run.status !== 'completed') continue;
+      if (run.agentRef.startsWith('council:')) continue;
+      if (run.usage?.externalContext === true) continue;
+      const ctx = run.usage?.contextTokens;
+      if (typeof ctx === 'number' && Number.isFinite(ctx) && ctx > 0) {
+        return Math.round(ctx);
+      }
+      // Latest completed non-externalContext run lacks trusted contextTokens -> do NOT fall back to older runs or totalTokens
+      return undefined;
+    }
+    return undefined;
+  }
+
+  private isWorkerOverAutoReuseThreshold(workerSessionId: string): boolean {
+    if (!this.efficiencyFlags.contextAutoReuseThreshold) return false;
+    const trusted = this.getLatestTrustedContextTokens(workerSessionId);
+    if (trusted === undefined) return false;
+    return trusted >= this.efficiencyFlags.contextAutoReuseThresholdTokens;
   }
 
   subscribe(listener: (event: SessionTaskServiceEvent) => void): () => void {
@@ -1953,10 +2025,20 @@ export class SessionTaskService {
     session: WorkSession,
     effectiveRoleId?: SpecialistRoleId,
     binding?: AgentBinding,
+    allTasks?: readonly SessionTask[],
   ): boolean {
     const sid = candidate.workerSessionId;
     if (!sid) return false;
     if (this.activeWorkerSessionIds.has(sid)) return false;
+    if (
+      allTasks?.some(
+        (t) =>
+          t.workerSessionId === sid &&
+          (t.status === 'in_progress' || t.status === 'waiting_approval'),
+      )
+    ) {
+      return false;
+    }
     const sess = this.store.getSession(sid);
     if (!sess || sess.cwd !== session.cwd) return false;
     if (candidate.roleId !== effectiveRoleId) return false;
@@ -1990,6 +2072,7 @@ export class SessionTaskService {
       task.attempts > 0 &&
       !this.activeWorkerSessionIds.has(task.workerSessionId!)
     ) {
+      // Same-task retry NEVER force-rotates on auto-reuse threshold
       const history = this.stickyWorkerTaskHistory.get(task.workerSessionId!) ?? [];
       const selfKey = task.key ?? task.id;
       return { task, reusedFromKeys: history.filter((k) => k !== selfKey) };
@@ -2002,8 +2085,13 @@ export class SessionTaskService {
 
       const explicitKey = task.reuseWorkerFromTaskKey?.trim();
       if (explicitKey) {
+        const explicitKeyLower = explicitKey.toLowerCase();
+        // Explicit reuseWorkerFromTaskKey NEVER force-rotates on auto-reuse threshold
         const explicit = candidatesPool.find(
-          (t) => t.id !== task.id && (t.key === explicitKey || t.id === explicitKey),
+          (t) =>
+            t.id !== task.id &&
+            (t.id === explicitKey ||
+              (Boolean(t.key) && t.key!.trim().toLowerCase() === explicitKeyLower)),
         );
         if (
           explicit &&
@@ -2012,6 +2100,7 @@ export class SessionTaskService {
             session,
             stickyOpts.effectiveRoleId,
             stickyOpts.binding,
+            candidatesPool,
           )
         ) {
           reusedCandidate = explicit;
@@ -2032,6 +2121,7 @@ export class SessionTaskService {
                 session,
                 stickyOpts.effectiveRoleId,
                 stickyOpts.binding,
+                candidatesPool,
               ),
           )
           .sort((a, b) => {
@@ -2039,7 +2129,41 @@ export class SessionTaskService {
             const bTs = b.finishedAt ? Date.parse(b.finishedAt) || 0 : 0;
             return bTs !== aTs ? bTs - aTs : b.position - a.position;
           });
-        reusedCandidate = doneCandidates[0];
+
+        if (this.efficiencyFlags.contextAutoReuseThreshold) {
+          const threshold = this.efficiencyFlags.contextAutoReuseThresholdTokens;
+          const seenSids = new Set<string>();
+          let skippedAnyOverThreshold = false;
+          for (const candidate of doneCandidates) {
+            const sid = candidate.workerSessionId;
+            if (!sid || seenSids.has(sid)) continue;
+            seenSids.add(sid);
+            this.autoReuseStats.checked += 1;
+            const trustedContextTokens = this.getLatestTrustedContextTokens(sid);
+            if (trustedContextTokens === undefined) {
+              // Missing or inferred-only contextTokens -> fall back to original reuse path
+              this.autoReuseStats.fallbackMissingContextTokens += 1;
+              reusedCandidate = candidate;
+              break;
+            }
+            if (trustedContextTokens >= threshold) {
+              this.autoReuseStats.skippedOverThreshold += 1;
+              skippedAnyOverThreshold = true;
+              continue;
+            }
+            reusedCandidate = candidate;
+            break;
+          }
+          if (skippedAnyOverThreshold) {
+            if (reusedCandidate) {
+              this.autoReuseStats.reusedAlternateCandidate += 1;
+            } else {
+              this.autoReuseStats.rotatedToNewWorker += 1;
+            }
+          }
+        } else {
+          reusedCandidate = doneCandidates[0];
+        }
       }
 
       if (reusedCandidate?.workerSessionId) {
@@ -2121,47 +2245,122 @@ export class SessionTaskService {
       );
     }
     const latestCheckpoint = this.store.getLatestSessionCheckpoint(session.id);
-    if (latestCheckpoint) {
-      const constraintLines: string[] = [];
-      if (latestCheckpoint.confirmedIntent?.trim()) {
-        constraintLines.push(
-          `- Confirmed Intent: ${clipHeadTail(latestCheckpoint.confirmedIntent.trim(), 400)}`,
-        );
-      }
-      if (latestCheckpoint.criterion?.trim()) {
-        constraintLines.push(
-          `- Acceptance Criterion: ${clipHeadTail(latestCheckpoint.criterion.trim(), 400)}`,
-        );
-      }
-      const decisions = latestCheckpoint.decisions.map((d) => d.trim()).filter(Boolean);
-      if (decisions.length > 0) {
-        constraintLines.push('- Confirmed Decisions:');
-        for (const decision of decisions.slice(-10)) {
-          constraintLines.push(`  - ${clipHeadTail(decision, 240)}`);
+    if (this.efficiencyFlags.contextAutoReuseThreshold) {
+      const supplementalSections: string[] = [];
+      const seenNormalized = new Set<string>();
+      const pushUnique = (target: string[], rawLine: string): void => {
+        const norm = rawLine.replace(/\s+/gu, ' ').trim().toLowerCase();
+        if (!norm || seenNormalized.has(norm)) return;
+        seenNormalized.add(norm);
+        target.push(rawLine);
+      };
+
+      if (latestCheckpoint) {
+        const constraintLines: string[] = [];
+        if (latestCheckpoint.confirmedIntent?.trim()) {
+          pushUnique(
+            constraintLines,
+            `- Confirmed Intent: ${clipHeadTail(latestCheckpoint.confirmedIntent.trim(), 320)}`,
+          );
+        }
+        if (latestCheckpoint.criterion?.trim()) {
+          pushUnique(
+            constraintLines,
+            `- Acceptance Criterion: ${clipHeadTail(latestCheckpoint.criterion.trim(), 320)}`,
+          );
+        }
+        const uniqueDecisions: string[] = [];
+        for (const decision of latestCheckpoint.decisions.map((d) => d.trim()).filter(Boolean).slice(-10)) {
+          pushUnique(uniqueDecisions, `  - ${clipHeadTail(decision, 200)}`);
+        }
+        if (uniqueDecisions.length > 0) {
+          constraintLines.push('- Confirmed Decisions:', ...uniqueDecisions);
+        }
+        const uniqueBlockers: string[] = [];
+        for (const blocker of latestCheckpoint.blockers.map((b) => b.trim()).filter(Boolean).slice(-6)) {
+          pushUnique(uniqueBlockers, `  - ${clipHeadTail(blocker, 200)}`);
+        }
+        if (uniqueBlockers.length > 0) {
+          constraintLines.push('- Known Blockers / Constraints:', ...uniqueBlockers);
+        }
+        if (constraintLines.length > 0) {
+          supplementalSections.push(
+            ['## Confirmed Constraints & Decisions', ...constraintLines].join('\n'),
+          );
         }
       }
-      const blockers = latestCheckpoint.blockers.map((b) => b.trim()).filter(Boolean);
-      if (blockers.length > 0) {
-        constraintLines.push('- Known Blockers / Constraints:');
-        for (const blocker of blockers.slice(-6)) {
-          constraintLines.push(`  - ${clipHeadTail(blocker, 240)}`);
+
+      if (task.dependsOn.length > 0) {
+        const upstreamLines: string[] = [];
+        const seenDeps = new Set<string>();
+        for (const depKey of task.dependsOn) {
+          if (seenDeps.has(depKey)) continue;
+          seenDeps.add(depKey);
+          const up = byKey.get(depKey);
+          if (!up) continue;
+          const uniqueArtifacts = Array.from(new Set(up.artifacts.map((a) => a.trim()).filter(Boolean)));
+          const conciseSummary = up.summary?.trim() ? clipHeadTail(up.summary.trim(), 280) : '';
+          pushUnique(
+            upstreamLines,
+            `- [${up.key}] ${up.title} (${up.status})${conciseSummary ? `: ${conciseSummary}` : ''}${uniqueArtifacts.length > 0 ? ` | artifacts: ${uniqueArtifacts.join(', ')}` : ''}`,
+          );
+        }
+        if (upstreamLines.length > 0) {
+          supplementalSections.push(['## Upstream Results', ...upstreamLines].join('\n'));
         }
       }
-      if (constraintLines.length > 0) {
-        lines.push('', '## Confirmed Constraints & Decisions', ...constraintLines);
+
+      if (supplementalSections.length > 0) {
+        const combinedSupplemental = supplementalSections.join('\n\n');
+        const cappedSupplemental =
+          combinedSupplemental.length <= WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS
+            ? combinedSupplemental
+            : clipHeadTail(combinedSupplemental, WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS);
+        lines.push('', cappedSupplemental);
       }
-    }
-    if (task.dependsOn.length > 0) {
-      const upstreamLines: string[] = [];
-      for (const depKey of task.dependsOn) {
-        const up = byKey.get(depKey);
-        if (!up) continue;
-        upstreamLines.push(
-          `- [${up.key}] ${up.title} (${up.status})${up.summary ? `: ${up.summary}` : ''}${up.artifacts.length > 0 ? ` | artifacts: ${up.artifacts.join(', ')}` : ''}`,
-        );
+    } else {
+      if (latestCheckpoint) {
+        const constraintLines: string[] = [];
+        if (latestCheckpoint.confirmedIntent?.trim()) {
+          constraintLines.push(
+            `- Confirmed Intent: ${clipHeadTail(latestCheckpoint.confirmedIntent.trim(), 400)}`,
+          );
+        }
+        if (latestCheckpoint.criterion?.trim()) {
+          constraintLines.push(
+            `- Acceptance Criterion: ${clipHeadTail(latestCheckpoint.criterion.trim(), 400)}`,
+          );
+        }
+        const decisions = latestCheckpoint.decisions.map((d) => d.trim()).filter(Boolean);
+        if (decisions.length > 0) {
+          constraintLines.push('- Confirmed Decisions:');
+          for (const decision of decisions.slice(-10)) {
+            constraintLines.push(`  - ${clipHeadTail(decision, 240)}`);
+          }
+        }
+        const blockers = latestCheckpoint.blockers.map((b) => b.trim()).filter(Boolean);
+        if (blockers.length > 0) {
+          constraintLines.push('- Known Blockers / Constraints:');
+          for (const blocker of blockers.slice(-6)) {
+            constraintLines.push(`  - ${clipHeadTail(blocker, 240)}`);
+          }
+        }
+        if (constraintLines.length > 0) {
+          lines.push('', '## Confirmed Constraints & Decisions', ...constraintLines);
+        }
       }
-      if (upstreamLines.length > 0) {
-        lines.push('', '## Upstream Results', ...upstreamLines);
+      if (task.dependsOn.length > 0) {
+        const upstreamLines: string[] = [];
+        for (const depKey of task.dependsOn) {
+          const up = byKey.get(depKey);
+          if (!up) continue;
+          upstreamLines.push(
+            `- [${up.key}] ${up.title} (${up.status})${up.summary ? `: ${up.summary}` : ''}${up.artifacts.length > 0 ? ` | artifacts: ${up.artifacts.join(', ')}` : ''}`,
+          );
+        }
+        if (upstreamLines.length > 0) {
+          lines.push('', '## Upstream Results', ...upstreamLines);
+        }
       }
     }
     if (plan) {
@@ -2188,6 +2387,14 @@ export class SessionTaskService {
           );
         }
       }
+    }
+    if (this.efficiencyFlags.contextScopedReadHint) {
+      lines.push(
+        '',
+        '## Scoped Reading Guidance',
+        '- For known file paths, locate target symbols/lines first (`rg`/`grep`) and read bounded ranges (suggested initial read <= 8 KiB or 160 lines) rather than dumping entire large files by default.',
+        '- Expand to wider or full-file reads whenever needed for full-file verification, independent review, unknown scope, or files you change.',
+      );
     }
     lines.push(
       '',
@@ -2630,21 +2837,29 @@ export class SessionTaskService {
         const autoStickyActive =
           options.stickyWorker === true ||
           (session.worktree?.status === 'active' && options.stickyWorker !== false);
-        const hasExplicitReuseTarget =
-          Boolean(started.key) &&
-          this.store
-            .listSessionTasks('work_session', session.id)
-            .some(
-              (t) =>
-                (t.status === 'pending' || t.status === 'in_progress') &&
-                t.reuseWorkerFromTaskKey === started.key,
+        const startedKeyLower = started.key?.trim().toLowerCase();
+        const hasExplicitReuseTarget = this.store
+          .listSessionTasks('work_session', session.id)
+          .some((t) => {
+            if (t.id === started.id) return false;
+            if (t.status !== 'pending' && t.status !== 'in_progress') return false;
+            const ref = t.reuseWorkerFromTaskKey?.trim();
+            if (!ref) return false;
+            return (
+              ref === started.id ||
+              (Boolean(startedKeyLower) && ref.toLowerCase() === startedKeyLower)
             );
+          });
+        const overAutoReuseBudget =
+          this.efficiencyFlags.contextAutoReuseThreshold &&
+          !hasExplicitReuseTarget &&
+          this.isWorkerOverAutoReuseThreshold(started.workerSessionId);
         const keepWarmForSticky =
           options.retainWorkerSession === true ||
           (options.retainWorkerSession !== false &&
             taskDone &&
             executedCount < MAX_STICKY_WORKER_TASKS &&
-            (autoStickyActive || hasExplicitReuseTarget));
+            (hasExplicitReuseTarget || (autoStickyActive && !overAutoReuseBudget)));
         if (!keepWarmForSticky) {
           await Promise.resolve(this.bridge.closeSession(started.workerSessionId)).catch(() => {});
         }
@@ -3384,6 +3599,161 @@ export class SessionTaskService {
       // Allow direct workSessionId cancellation even after session removal
     }
     this.dispatchManager.cancelSession(workSessionId);
+  }
+
+  setActiveRunnerTurn(workSessionId: string, turnSeq: number): void {
+    this.dispatchManager.setActiveRunnerTurn(workSessionId, turnSeq);
+  }
+
+  clearActiveRunnerTurn(workSessionId: string, turnSeq?: number): void {
+    this.dispatchManager.clearActiveRunnerTurn(workSessionId, turnSeq);
+  }
+
+  getActiveRunnerTurn(workSessionId: string): number | undefined {
+    return this.dispatchManager.getActiveRunnerTurn(workSessionId);
+  }
+
+  registerYieldWait(
+    sessionRef: string,
+    options: {
+      readonly runId?: string;
+      readonly waitFor?: 'all' | 'any';
+      readonly rejectIfAlreadyCompleted?: boolean;
+    },
+  ): RegisterYieldWaitResult {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    return this.dispatchManager.registerYieldWait({
+      workSessionId: session.id,
+      sessionCode: session.code,
+      ...(options.runId !== undefined ? { runId: options.runId } : {}),
+      ...(options.waitFor !== undefined ? { waitFor: options.waitFor } : {}),
+      ...(options.rejectIfAlreadyCompleted !== undefined
+        ? { rejectIfAlreadyCompleted: options.rejectIfAlreadyCompleted }
+        : {}),
+    });
+  }
+
+  getPendingYieldWait(workSessionId: string, turnSeq?: number): PendingYieldWait | undefined {
+    return this.dispatchManager.getPendingYieldWait(workSessionId, turnSeq);
+  }
+
+  consumeYieldWait(workSessionId: string, turnSeq?: number): PendingYieldWait | undefined {
+    return this.dispatchManager.consumeYieldWait(workSessionId, turnSeq);
+  }
+
+  clearYieldWait(workSessionId: string): void {
+    this.dispatchManager.clearYieldWait(workSessionId);
+  }
+
+  getActiveDispatchCompletionListenerCount(runId: string): number {
+    return this.dispatchManager.getActiveCompletionListenerCount(runId);
+  }
+
+  formatCompactWaitResult(
+    sessionRef: string,
+    result: TaskWaitResult,
+    options?: { readonly markDeltaReported?: boolean },
+  ): CompactTaskWaitResult {
+    const session = this.workSessions.getWorkSession(sessionRef);
+    const allTasks = this.store.listSessionTasks('work_session', session.id);
+    const byKey = new Map(allTasks.filter((t) => Boolean(t.key)).map((t) => [t.key!, t]));
+    const executedByKey = new Map(
+      (result.waveResult?.executed ?? []).map((item) => [item.key ?? item.id, item]),
+    );
+
+    const markDelta = options?.markDeltaReported !== false;
+    const reportedSet = result.runId
+      ? this.dispatchManager.getReportedCompletedKeys(result.runId)
+      : undefined;
+
+    const settledKeys = Array.from(
+      new Set([...result.completedKeys, ...result.failedKeys]),
+    );
+    const completedDelta: CompactTaskCompletedDeltaItem[] = [];
+    for (const key of settledKeys) {
+      if (reportedSet?.has(key)) continue;
+      const execItem = executedByKey.get(key);
+      const taskRow = byKey.get(key);
+      const status: 'done' | 'failed' =
+        result.failedKeys.includes(key) || execItem?.status === 'failed' || taskRow?.status === 'failed'
+          ? 'failed'
+          : 'done';
+      const rawSummary = execItem?.summary ?? taskRow?.summary;
+      const summary = rawSummary?.trim()
+        ? clipHeadTail(rawSummary.trim(), 240)
+        : undefined;
+      const artifacts = execItem?.artifacts ?? taskRow?.artifacts ?? [];
+      const rawError = execItem?.error ?? taskRow?.error;
+      const error = rawError?.trim() ? clipHeadTail(rawError.trim(), 240) : undefined;
+      const attempts = execItem?.attempts ?? taskRow?.attempts;
+      const remainingRetries =
+        execItem?.remainingRetries ??
+        (status === 'failed' && attempts !== undefined
+          ? Math.max(0, MAX_TASK_ATTEMPTS - attempts)
+          : undefined);
+
+      completedDelta.push({
+        key,
+        status,
+        ...(summary ? { summary } : {}),
+        ...(artifacts.length > 0 ? { artifacts } : {}),
+        ...(error ? { error } : {}),
+        ...(status === 'failed' && attempts !== undefined ? { attempts } : {}),
+        ...(status === 'failed' && remainingRetries !== undefined ? { remainingRetries } : {}),
+      });
+      if (markDelta) {
+        reportedSet?.add(key);
+      }
+    }
+
+    const blockedKeys = result.waveResult?.blockedKeys
+      ? [...result.waveResult.blockedKeys]
+      : result.remainingTasks
+          .filter((t) => t.status === 'blocked' || t.blockedByFailure)
+          .map((t) => t.key);
+
+    const pendingProposals = (result.waveResult?.pendingProposals ?? [])
+      .slice(0, 5)
+      .map((p) => ({ id: p.id, title: p.title }));
+
+    const sessionPaused =
+      result.waveResult?.sessionPaused || session.status === 'paused' || undefined;
+    const pauseReason =
+      result.waveResult?.pauseReason ??
+      (sessionPaused ? this.getLatestPauseReason(session.id) : undefined);
+
+    return {
+      runId: result.runId,
+      status: result.status,
+      timedOut: result.timedOut,
+      ...(result.cancelledWait ? { cancelledWait: true } : {}),
+      ...(result.runningKeys.length > 0 ? { runningKeys: result.runningKeys } : {}),
+      failedKeys: result.failedKeys,
+      blockedKeys,
+      completed: completedDelta,
+      ...(result.nextRunnableKeys.length > 0 ? { nextRunnableKeys: result.nextRunnableKeys } : {}),
+      ...(result.remainingTasks.length > 0 ? { remainingCount: result.remainingTasks.length } : {}),
+      ...(sessionPaused ? { sessionPaused: true } : {}),
+      ...(pauseReason ? { pauseReason } : {}),
+      ...(pendingProposals.length > 0 ? { pendingProposals } : {}),
+      ...(result.hint ? { hint: result.hint } : {}),
+    };
+  }
+
+  async getCompactDispatchSnapshot(
+    sessionRef: string,
+    runId: string,
+  ): Promise<CompactTaskWaitResult | undefined> {
+    try {
+      const snap = await this.waitForDispatch(sessionRef, {
+        runId,
+        maxWaitMs: 50,
+        signal: AbortSignal.abort(),
+      });
+      return this.formatCompactWaitResult(sessionRef, snap, { markDeltaReported: true });
+    } catch {
+      return undefined;
+    }
   }
 
   close(): void {

@@ -85,6 +85,8 @@ class CustomUsageBridge extends FakeBridge {
     ) => Promise<{
       readonly text: string;
       readonly usage?: HarnessUsage;
+      readonly omitUsage?: boolean;
+      readonly stopReason?: ExecuteAgentResponse['result']['stopReason'];
       readonly events?: readonly HarnessEvent[];
       readonly throwError?: Error;
     }>,
@@ -104,24 +106,26 @@ class CustomUsageBridge extends FakeBridge {
     if (out.throwError) {
       throw out.throwError;
     }
-    const usage: HarnessUsage = out.usage ?? {
-      inputTokens: 100,
-      outputTokens: 50,
-      totalTokens: 150,
-      turns: 1,
-      toolCalls: 0,
-    };
+    const usage: HarnessUsage | undefined = out.omitUsage
+      ? undefined
+      : (out.usage ?? {
+          inputTokens: 100,
+          outputTokens: 50,
+          totalTokens: 150,
+          turns: 1,
+          toolCalls: 0,
+        });
     return {
       result: {
         runId: `run_fake_${idx}`,
         sessionId: request.sessionId,
         text: out.text,
-        stopReason: 'completed',
+        stopReason: out.stopReason ?? 'completed',
         messages: [
           { role: 'user', content: request.input },
           { role: 'assistant', content: out.text },
         ],
-        usage,
+        ...(usage !== undefined ? { usage } : {}),
       },
       warnings: [],
     };
@@ -1249,5 +1253,268 @@ describe('S-155.3: TUI components token display & width safety (140 cols & 60 co
     expect(TUI_ZH['tui.app.ctxTokenBreakdown']).toContain('{breakdown}');
     expect(CLI_EN['cli.col.tokens']).toBeTruthy();
     expect(CLI_ZH['cli.col.tokens']).toBeTruthy();
+  });
+});
+
+describe('S-182 Stage 1: A/B consecutive task attribution calibration', () => {
+  it('calibrates A/B consecutive sticky-worker attribution across retry, truncation continuation, externalContext, and missing usage', async () => {
+    const dir = await makeTempDir('orc-s182-ab-attr-');
+    let t2Calls = 0;
+    const bridge = new CustomUsageBridge(async (req) => {
+      if (req.input.includes('TASK_A_OBJECTIVE')) {
+        return {
+          text: '## Summary\nTask A completed.\n## Artifacts\n- a.ts',
+          // Anthropic-style exclusive input + cacheRead + cacheWrite
+          usage: {
+            inputTokens: 1_000,
+            cacheReadTokens: 8_000,
+            cacheWriteTokens: 1_000,
+            outputTokens: 200,
+            totalTokens: 10_200,
+            turns: 1,
+            toolCalls: 2,
+          },
+        };
+      }
+      if (req.input.includes('TASK_B_OBJECTIVE')) {
+        t2Calls += 1;
+        if (t2Calls === 1) {
+          // Attempt 1 fails mid-turn after partial usage
+          return {
+            text: '',
+            events: [
+              {
+                type: 'usage.updated',
+                runId: 'r_b_try1',
+                timestamp: new Date().toISOString(),
+                usage: {
+                  inputTokens: 2_000,
+                  cacheReadTokens: 1_500,
+                  outputTokens: 100,
+                  totalTokens: 2_100,
+                },
+              },
+            ],
+            throwError: new Error('transient worker crash'),
+          };
+        }
+        // Attempt 2 hits max_tokens truncation with unclosed code fence -> triggers L0 warm continuation
+        return {
+          text: 'Partial output before truncation:\n```ts\nconst x = 1;',
+          stopReason: 'max_tokens',
+          usage: {
+            inputTokens: 5_000,
+            cacheReadTokens: 4_000,
+            outputTokens: 300,
+            totalTokens: 5_300,
+            turns: 1,
+            toolCalls: 1,
+          },
+        };
+      }
+      if (req.input.includes('Your previous response appears truncated before completion.')) {
+        return {
+          text: '\n```\n## Summary\nTask B continued cleanly.\n## Artifacts\n- b.ts',
+          usage: {
+            inputTokens: 3_000,
+            cacheReadTokens: 2_500,
+            outputTokens: 150,
+            totalTokens: 3_150,
+            turns: 1,
+            toolCalls: 0,
+          },
+        };
+      }
+      if (req.input.includes('TASK_C_MISSING_USAGE')) {
+        return {
+          text: '## Summary\nTask C completed without provider usage telemetry.\n## Artifacts\n- c.ts',
+          omitUsage: true,
+        };
+      }
+      // Role delegation call
+      return {
+        text: 'Explorer externalContext report',
+        usage: {
+          inputTokens: 6_000,
+          cacheReadTokens: 4_000,
+          outputTokens: 400,
+          totalTokens: 6_400,
+          turns: 1,
+          toolCalls: 1,
+        },
+      };
+    });
+
+    const app = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      orcHome: path.join(dir, '.orc'),
+      bridge,
+    });
+    try {
+      seedProvider(app);
+      const ws = app.workSessions.createWorkSession({
+        title: 'S-182 A/B calibration',
+        goal: 'Verify consecutive same-worker attribution',
+      });
+      const tA = app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T1',
+        title: 'Task A',
+        roleId: 'fixer',
+        objective: 'TASK_A_OBJECTIVE',
+      });
+      const tB = app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T2',
+        title: 'Task B',
+        roleId: 'fixer',
+        objective: 'TASK_B_OBJECTIVE',
+        reuseWorkerFromTaskKey: 'T1',
+      });
+      const tC = app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T3',
+        title: 'Task C',
+        roleId: 'fixer',
+        objective: 'TASK_C_MISSING_USAGE',
+        reuseWorkerFromTaskKey: 'T1',
+      });
+
+      // 1. Run Task A cold on worker session S1
+      await app.sessionTasks.runTask(ws.id, 'T1', { stickyWorker: true });
+
+      // 2. Run Task B reusing S1: attempt 1 fails with partial usage, retry hits truncation + L0 continuation
+      await expect(app.sessionTasks.runTask(ws.id, 'T2', { stickyWorker: true })).rejects.toThrow(
+        'transient worker crash',
+      );
+      await app.sessionTasks.retryTask(ws.id, 'T2');
+
+      // 3. Run Task C reusing S1 with missing usage telemetry
+      await app.sessionTasks.runTask(ws.id, 'T3', { stickyWorker: true });
+
+      // 4. Run an externalContext role delegation on the same WorkSession + a tagged externalContext run on tB
+      await app.delegations.runSpecialist('explorer', 'Check repo structure', {
+        cwd: dir,
+        parentSessionId: ws.transcriptSessionId,
+        persistToSessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+      });
+      const taggedDlgRun = app.store.createRun({
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        sessionTaskId: tB.id,
+        harnessKind: 'native',
+        agentRef: 'native:openai',
+        model: 'gpt-4o',
+      });
+      app.store.finishRun(taggedDlgRun.id, {
+        status: 'completed',
+        usage: {
+          inputTokens: 7_000,
+          outputTokens: 500,
+          totalTokens: 7_500,
+          externalContext: true,
+        },
+      });
+
+      // Confirm all 3 tasks shared the exact same workerSessionId while sessions.session_task_id remained tA.id
+      const freshA = app.store.getSessionTaskById(tA.id)!;
+      const freshB = app.store.getSessionTaskById(tB.id)!;
+      const freshC = app.store.getSessionTaskById(tC.id)!;
+      expect(freshA.workerSessionId).toBeTruthy();
+      expect(freshB.workerSessionId).toBe(freshA.workerSessionId);
+      expect(freshC.workerSessionId).toBe(freshA.workerSessionId);
+      expect(app.store.getSession(freshA.workerSessionId!)?.sessionTaskId).toBe(tA.id);
+
+      // Verify per-task attribution: zero bleed from B/C into A, zero externalContext bleed into B, zero leak into C
+      const aStats = app.sessionTasks.getTaskTokenUsage(tA.id);
+      expect(aStats.runCount).toBe(1);
+      expect(aStats.inputTokens).toBe(10_000);
+      expect(aStats.uncachedInputTokens).toBe(1_000);
+      expect(aStats.cacheReadTokens).toBe(8_000);
+      expect(aStats.cacheWriteTokens).toBe(1_000);
+      expect(aStats.outputTokens).toBe(200);
+      expect(aStats.totalTokens).toBe(10_200);
+
+      const bStats = app.sessionTasks.getTaskTokenUsage(tB.id);
+      expect(bStats.runCount).toBe(3); // attempt 1 partial + attempt 2 truncated + L0 continuation
+      expect(bStats.totalTokens).toBe(2_100 + 5_300 + 3_150);
+      expect(bStats.cacheReadTokens).toBe(1_500 + 4_000 + 2_500);
+
+      // Task C had missing usage -> 0 in TaskTokenUsageStats, no fallback leak from S1
+      const cStats = app.sessionTasks.getTaskTokenUsage(tC.id);
+      expect(cStats.runCount).toBe(0);
+      expect(cStats.totalTokens).toBe(0);
+
+      // Consistency across getWorkSessionTokenUsage, getTaskTokenUsageMapByWorkSessions, and getSessionTaskTokenUsage
+      const wsSummary = app.workSessions.getWorkSessionTokenUsage(ws.id);
+      expect(wsSummary.byTaskId[tA.id]?.totalTokens).toBe(10_200);
+      expect(wsSummary.byTaskId[tB.id]?.totalTokens).toBe(10_550);
+      expect(wsSummary.byTaskId[tC.id]).toBeUndefined();
+      expect(wsSummary.delegations.totalTokens).toBe(6_400 + 7_500);
+
+      const batchMap = app.workSessions.getTaskTokenUsageMapByWorkSessions([ws.id]);
+      expect(batchMap.get(tA.id)?.totalTokens).toBe(10_200);
+      expect(batchMap.get(tB.id)?.totalTokens).toBe(10_550);
+
+      // Fixed-window report reflects explicit unknown usage for T3 (never 0-filled), cold vs warm, and separated delegations
+      const fixed = app.usage.getFixedWindowUsageReport({ workSessionId: ws.id });
+      expect(fixed.byTaskId[tA.id]).toMatchObject({
+        totalRunCount: 1,
+        knownUsageRunCount: 1,
+        unknownUsageRunCount: 0,
+        usageCoverage: 'complete',
+        inputTokens: 10_000,
+        uncachedInputTokens: 1_000,
+        cacheReadTokens: 8_000,
+        cacheWriteTokens: 1_000,
+        outputTokens: 200,
+        totalTokens: 10_200,
+      });
+      expect(fixed.byTaskId[tB.id]).toMatchObject({
+        totalRunCount: 3,
+        knownUsageRunCount: 3,
+        unknownUsageRunCount: 0,
+        usageCoverage: 'complete',
+        totalTokens: 10_550,
+      });
+      expect(fixed.byTaskId[tC.id]).toMatchObject({
+        totalRunCount: 1,
+        knownUsageRunCount: 0,
+        unknownUsageRunCount: 1,
+        usageCoverage: 'unknown',
+        inputTokens: null,
+        uncachedInputTokens: null,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        outputTokens: null,
+        thoughtTokens: null,
+        totalTokens: null,
+      });
+      expect(fixed.byTaskId[tC.id]?.knownUsage).toBeUndefined();
+      expect(fixed.byContextWarmth.cold).toMatchObject({
+        totalRunCount: 1,
+        knownUsageRunCount: 1,
+        unknownUsageRunCount: 0,
+        usageCoverage: 'complete',
+        totalTokens: 10_200,
+      });
+      expect(fixed.byContextWarmth.warm).toMatchObject({
+        totalRunCount: 4,
+        knownUsageRunCount: 3,
+        unknownUsageRunCount: 1,
+        usageCoverage: 'partial',
+        totalTokens: 10_550,
+      });
+      expect(fixed.delegations).toMatchObject({
+        totalRunCount: 2,
+        knownUsageRunCount: 2,
+        unknownUsageRunCount: 0,
+        usageCoverage: 'complete',
+        totalTokens: 13_900,
+      });
+      expect(fixed.primary.totalTokens).toBe(20_750);
+      expect(fixed.total.totalTokens).toBe(34_650);
+    } finally {
+      await app.close();
+    }
   });
 });

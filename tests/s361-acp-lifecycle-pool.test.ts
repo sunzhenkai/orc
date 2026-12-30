@@ -430,4 +430,116 @@ describe('S361 — ACP lifecycle pool governance (global cap, LRU eviction, idle
     await failHandle.promise;
     expect(closedSessions).toContain(ws3.transcriptSessionId);
   });
+
+  it('S-182 Stage 3: closes over-threshold sticky worker session on completion unless an explicit reuseWorkerFromTaskKey targets it', async () => {
+    const cwd = makeTempDir('orc-s361-s182-');
+    const closedSessions: string[] = [];
+    let nextContextTokens = 180_000;
+
+    const fakeBridge: AgentExecutionPort = {
+      listDescriptors: () => [],
+      discoverLocalAcpAgents: async () => [],
+      probe: async () => ({ kind: 'native', ok: true, message: 'ok' }),
+      probeAcpModels: async () => ({ availableModels: [], source: 'none' }),
+      async execute(req: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
+        return {
+          result: {
+            runId: `run_${req.sessionId}`,
+            sessionId: req.sessionId,
+            text: '## Summary\nCompleted.',
+            stopReason: 'completed',
+            messages: [],
+            usage: {
+              turns: 1,
+              toolCalls: 0,
+              inputTokens: nextContextTokens,
+              outputTokens: 200,
+              totalTokens: nextContextTokens + 200,
+              contextTokens: nextContextTokens,
+              contextWindow: 256_000,
+            },
+          },
+          warnings: [],
+        };
+      },
+      async closeSession(sessionId: string): Promise<void> {
+        closedSessions.push(sessionId);
+      },
+      async closeAll(): Promise<void> {},
+    };
+
+    const orcHome = makeTempDir('orc-s361-s182-home-');
+    const app = createOrcApp({
+      orcHome,
+      dbPath: path.join(orcHome, 'orc.db'),
+      bridge: fakeBridge,
+      efficiencyFlags: {
+        contextAutoReuseThreshold: true,
+        contextAutoReuseThresholdTokens: 150_000,
+      },
+    });
+    openApps.push(app);
+    app.agents.addProvider({
+      id: 'openai',
+      kind: 'openai-compatible',
+      name: 'OpenAI',
+      baseUrl: 'https://fake.local/v1',
+      defaultModel: 'gpt-4o',
+      models: ['gpt-4o'],
+      enabled: true,
+      apiKey: 'sk-test-fake',
+    });
+    app.agents.useProvider('openai');
+    app.agents.setDefaultHarnessKind('native');
+    app.domains.update('personal', { defaultCwd: cwd });
+
+    const ws = app.workSessions.createWorkSession({
+      domainSlug: 'personal',
+      title: 'Over-threshold worker reclaim',
+      goal: 'Reclaim over-threshold worker sessions cleanly',
+      cwd,
+    });
+
+    // 1. Over-threshold without explicit downstream reuse target -> closed immediately in finally
+    nextContextTokens = 180_000;
+    const t1 = app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T1',
+      title: 'Over threshold auto',
+      objective: 'Run T1',
+      roleId: 'fixer',
+    });
+    const r1 = await app.sessionTasks.runTask(ws.id, t1.id, { stickyWorker: true });
+    expect(closedSessions).toContain(r1.task.workerSessionId);
+
+    // 2. Under-threshold -> kept warm for sticky reuse
+    closedSessions.length = 0;
+    nextContextTokens = 80_000;
+    const t2 = app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T2',
+      title: 'Under threshold auto',
+      objective: 'Run T2',
+      roleId: 'fixer',
+    });
+    const r2 = await app.sessionTasks.runTask(ws.id, t2.id, { stickyWorker: true });
+    expect(closedSessions).not.toContain(r2.task.workerSessionId);
+
+    // 3. Over-threshold WITH pending explicit lowercase reuseWorkerFromTaskKey ('t3' -> 'T3') -> MUST stay warm!
+    closedSessions.length = 0;
+    nextContextTokens = 190_000;
+    const t3 = app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T3',
+      title: 'Over threshold with explicit target',
+      objective: 'Run T3',
+      roleId: 'fixer',
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T4',
+      title: 'Explicit consumer',
+      objective: 'Run T4',
+      roleId: 'fixer',
+      reuseWorkerFromTaskKey: 't3',
+    });
+    const r3 = await app.sessionTasks.runTask(ws.id, t3.id, { stickyWorker: false });
+    expect(closedSessions).not.toContain(r3.task.workerSessionId);
+  });
 });

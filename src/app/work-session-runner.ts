@@ -1,3 +1,7 @@
+import {
+  DEFAULT_EFFICIENCY_FLAGS,
+  type EfficiencyFlags,
+} from '../domain/efficiency-flags.js';
 import { formatToolCompletedOutput } from '../domain/tool-error-summary.js';
 import crypto from 'node:crypto';
 import {
@@ -178,6 +182,7 @@ export interface WorkSessionRunnerOptions {
   readonly roles?: RoleService;
   readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly knowledgeRetrieval?: KnowledgeRetrievalService;
+  readonly efficiencyFlags?: EfficiencyFlags;
 }
 
 export interface ExplicitConfirmationMeta {
@@ -497,6 +502,8 @@ interface ActiveRun {
   suppressedByAbort: boolean;
   suppressedByCancel: boolean;
   suppressedByPause: boolean;
+  turnSeq: number;
+  notifyFollowUp: (() => void) | undefined;
 }
 
 /**
@@ -536,6 +543,7 @@ export class WorkSessionRunner {
   private readonly turnDangerGrants: TurnDangerGrantStore;
   private readonly pendingAutoWrapSessionIds = new Set<string>();
   private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
+  private readonly efficiencyFlags: EfficiencyFlags;
 
   constructor(
     private readonly store: SqliteStore,
@@ -561,6 +569,7 @@ export class WorkSessionRunner {
     this.roles = options.roles;
     this.turnDangerGrants = options.turnDangerGrants ?? new TurnDangerGrantStore();
     this.knowledgeRetrieval = options.knowledgeRetrieval;
+    this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
     this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
       if (this.closed || ev.kind !== 'title_updated') return;
       const run = this.activeRuns.get(ev.session.id);
@@ -1056,6 +1065,7 @@ export class WorkSessionRunner {
         ...(options.displayInput ? { displayInput: options.displayInput } : {}),
         options,
       });
+      existing.notifyFollowUp?.();
       this.emit({
         kind: 'updated',
         workSessionId: session.id,
@@ -1125,6 +1135,8 @@ export class WorkSessionRunner {
       suppressedByAbort: false,
       suppressedByCancel: false,
       suppressedByPause: false,
+      turnSeq: 0,
+      notifyFollowUp: undefined,
     };
 
     this.activeRuns.set(session.id, run);
@@ -1272,6 +1284,7 @@ export class WorkSessionRunner {
         }
       }
 
+      let isInternalYieldResume = false;
       while (true) {
         if (run.controller.signal.aborted) {
           lastOutcome = 'cancelled';
@@ -1285,33 +1298,37 @@ export class WorkSessionRunner {
         }
         currentSession = fresh;
         const statusBeforeTurn = currentSession.status;
+        run.turnSeq += 1;
+        this.sessionTasks.setActiveRunnerTurn(currentSession.id, run.turnSeq);
 
         // Register single-turn temporary remote_publish grants strictly when user explicitly confirmed push
         this.turnDangerGrants.clearWorkSessionGrants(currentSession.id);
-        const confirmMeta = currentOptions.explicitConfirmationMeta;
-        const confirmUserMessage = currentOptions.displayInput ?? currentOptions.input;
-        const inferredGrants = inferTurnDangerGrantsFromUserConfirmation({
-          ...(confirmMeta?.selectedActionLabel
-            ? { selectedActionLabel: confirmMeta.selectedActionLabel }
-            : {}),
-          ...(confirmMeta?.selectedActionPrompt
-            ? { selectedActionPrompt: confirmMeta.selectedActionPrompt }
-            : {}),
-          userMessage: confirmUserMessage,
-          sessionStatus: statusBeforeTurn,
-        });
-        if (inferredGrants.length > 0) {
-          this.turnDangerGrants.grantForTurn(currentSession.id, inferredGrants);
-        }
-        if (confirmMeta?.autoWrapAfterComplete === false) {
-          this.pendingAutoWrapSessionIds.delete(currentSession.id);
-        } else if (
-          confirmMeta?.autoWrapAfterComplete === true ||
-          ((statusBeforeTurn === 'waiting' ||
-            Boolean(confirmMeta?.selectedActionLabel || confirmMeta?.selectedActionPrompt)) &&
-            inferAutoWrapAfterComplete(confirmMeta, confirmUserMessage))
-        ) {
-          this.pendingAutoWrapSessionIds.add(currentSession.id);
+        if (!isInternalYieldResume) {
+          const confirmMeta = currentOptions.explicitConfirmationMeta;
+          const confirmUserMessage = currentOptions.displayInput ?? currentOptions.input;
+          const inferredGrants = inferTurnDangerGrantsFromUserConfirmation({
+            ...(confirmMeta?.selectedActionLabel
+              ? { selectedActionLabel: confirmMeta.selectedActionLabel }
+              : {}),
+            ...(confirmMeta?.selectedActionPrompt
+              ? { selectedActionPrompt: confirmMeta.selectedActionPrompt }
+              : {}),
+            userMessage: confirmUserMessage,
+            sessionStatus: statusBeforeTurn,
+          });
+          if (inferredGrants.length > 0) {
+            this.turnDangerGrants.grantForTurn(currentSession.id, inferredGrants);
+          }
+          if (confirmMeta?.autoWrapAfterComplete === false) {
+            this.pendingAutoWrapSessionIds.delete(currentSession.id);
+          } else if (
+            confirmMeta?.autoWrapAfterComplete === true ||
+            ((statusBeforeTurn === 'waiting' ||
+              Boolean(confirmMeta?.selectedActionLabel || confirmMeta?.selectedActionPrompt)) &&
+              inferAutoWrapAfterComplete(confirmMeta, confirmUserMessage))
+          ) {
+            this.pendingAutoWrapSessionIds.add(currentSession.id);
+          }
         }
 
         // Auto-complete $shape's 'align' preset step when Turn 2+ begins after user confirmation
@@ -1327,9 +1344,10 @@ export class WorkSessionRunner {
         }
 
         if (
-          currentSession.status === 'paused' ||
-          currentSession.status === 'failed' ||
-          currentSession.status === 'blocked'
+          !isInternalYieldResume &&
+          (currentSession.status === 'paused' ||
+            currentSession.status === 'failed' ||
+            currentSession.status === 'blocked')
         ) {
           this.sessionTasks.resetTasksForUserResume(currentSession.id, { resetFailed: true });
         }
@@ -1462,11 +1480,21 @@ export class WorkSessionRunner {
               continue;
             }
 
-            const emptyCheck = detectEmptyOrInterruptedTurn({
-              ...(res.stopReason ? { stopReason: res.stopReason } : {}),
-              replyContent: res.reply.content,
-              ...(res.deniedPermissions ? { deniedPermissions: res.deniedPermissions } : {}),
-            });
+            const hasTrustedYield =
+              this.efficiencyFlags.waitYield &&
+              !run.controller.signal.aborted &&
+              res.stopReason !== 'error' &&
+              res.stopReason !== 'cancelled' &&
+              (res.deniedPermissions?.length ?? 0) === 0 &&
+              Boolean(this.sessionTasks.getPendingYieldWait(currentSession.id, run.turnSeq));
+
+            const emptyCheck = hasTrustedYield
+              ? null
+              : detectEmptyOrInterruptedTurn({
+                  ...(res.stopReason ? { stopReason: res.stopReason } : {}),
+                  replyContent: res.reply.content,
+                  ...(res.deniedPermissions ? { deniedPermissions: res.deniedPermissions } : {}),
+                });
             if (emptyCheck) {
               const finalEmptyWarnings =
                 emptyDenialWarnings.length > 0
@@ -1505,6 +1533,7 @@ export class WorkSessionRunner {
             break;
           }
         } finally {
+          this.sessionTasks.clearActiveRunnerTurn(currentSession.id, run.turnSeq);
           this.turnDangerGrants.clearWorkSessionGrants(currentSession.id);
         }
 
@@ -1524,8 +1553,131 @@ export class WorkSessionRunner {
           });
         }
 
-        if (lastOutcome !== 'completed' || run.followUpQueue.length === 0) {
-          break;
+        let nextFollowUpItem: QueuedFollowUp | undefined;
+        let nextYieldResumeInput: string | undefined;
+
+        const pendingYield =
+          lastOutcome === 'completed' &&
+          this.efficiencyFlags.waitYield &&
+          !run.controller.signal.aborted &&
+          !this.closed
+            ? this.sessionTasks.getPendingYieldWait(currentSession.id, run.turnSeq)
+            : undefined;
+
+        if (pendingYield) {
+          const liveAfterTurn = this.store.getWorkSessionById(currentSession.id);
+          if (!liveAfterTurn || liveAfterTurn.status !== 'active') {
+            this.sessionTasks.clearYieldWait(currentSession.id);
+          } else {
+            // Wait outside the model turn (turnDangerGrants already cleared, session stays active)
+            let wakeReason: 'settled' | 'followup' | 'aborted' = 'settled';
+            if (run.followUpQueue.length > 0) {
+              wakeReason = 'followup';
+            } else if (pendingYield.isSettled()) {
+              wakeReason = 'settled';
+            } else {
+              (run.view as { lastActivityAt: number; activeToolName?: string }).lastActivityAt =
+                Date.now();
+              (run.view as { activeToolName?: string }).activeToolName = 'task_wait (yielded)';
+              run.view.stream.livenessNote = '等待后台子任务完成后自动续跑…';
+              this.emit({
+                kind: 'updated',
+                workSessionId: run.workSessionId,
+                sessionCode: run.view.sessionCode,
+                view: this.snapshotView(run),
+              });
+
+              wakeReason = await new Promise<'settled' | 'followup' | 'aborted'>((resolve) => {
+                let done = false;
+                const finish = (reason: 'settled' | 'followup' | 'aborted'): void => {
+                  if (done) return;
+                  done = true;
+                  run.notifyFollowUp = undefined;
+                  run.controller.signal.removeEventListener('abort', onAbort);
+                  resolve(reason);
+                };
+                const onAbort = (): void => finish('aborted');
+                run.notifyFollowUp = () => finish('followup');
+                run.controller.signal.addEventListener('abort', onAbort, { once: true });
+
+                if (run.controller.signal.aborted || this.closed) {
+                  finish('aborted');
+                  return;
+                }
+                if (run.followUpQueue.length > 0) {
+                  finish('followup');
+                  return;
+                }
+                if (pendingYield.isSettled()) {
+                  finish('settled');
+                  return;
+                }
+                void pendingYield.settledPromise.then(() => finish('settled'));
+              });
+            }
+
+            // Atomically consume registration so duplicate/late events can NEVER trigger >1 resume
+            const consumed = this.sessionTasks.consumeYieldWait(currentSession.id, run.turnSeq);
+            if (wakeReason === 'aborted' || run.controller.signal.aborted || this.closed) {
+              lastOutcome = 'cancelled';
+              break;
+            }
+            if (!consumed) {
+              // Already consumed/cleared concurrently; do not double-resume
+              if (run.followUpQueue.length === 0) break;
+            } else if (run.followUpQueue.length > 0) {
+              // User follow-up takes priority and merges settled/current dispatch summary
+              const userItem = run.followUpQueue.shift()!;
+              const snap = await this.sessionTasks.getCompactDispatchSnapshot(
+                currentSession.id,
+                consumed.runId,
+              );
+              const mergedInput = snap
+                ? [
+                    userItem.input,
+                    '',
+                    `[Background dispatch ${snap.status === 'completed' ? 'settled' : 'status'}: ${consumed.runId}]`,
+                    JSON.stringify(snap),
+                  ].join('\n')
+                : userItem.input;
+              nextFollowUpItem = {
+                input: mergedInput,
+                displayInput: userItem.displayInput ?? userItem.input,
+                options: {
+                  ...userItem.options,
+                  input: mergedInput,
+                  displayInput: userItem.displayInput ?? userItem.input,
+                },
+              };
+            } else {
+              const liveAfterYield = this.store.getWorkSessionById(currentSession.id);
+              if (
+                !liveAfterYield ||
+                liveAfterYield.status === 'paused' ||
+                liveAfterYield.status === 'cancelled' ||
+                liveAfterYield.status === 'done'
+              ) {
+                break;
+              }
+              const snap = await this.sessionTasks.getCompactDispatchSnapshot(
+                currentSession.id,
+                consumed.runId,
+              );
+              nextYieldResumeInput = [
+                `[Background dispatch settled: ${consumed.runId}]`,
+                snap ? JSON.stringify(snap) : JSON.stringify({ runId: consumed.runId, status: 'completed' }),
+                '',
+                'Continue orchestrating the WorkSession based on these settled results.',
+              ].join('\n');
+            }
+          }
+        }
+
+        if (!nextFollowUpItem && !nextYieldResumeInput) {
+          if (lastOutcome !== 'completed' || run.followUpQueue.length === 0) {
+            break;
+          }
+          nextFollowUpItem = run.followUpQueue.shift()!;
         }
 
         const turnDoneAt = Date.now();
@@ -1536,8 +1688,22 @@ export class WorkSessionRunner {
         prevStream.livenessNote = undefined;
         prevStream.suspectedStuck = false;
 
-        const nextItem = run.followUpQueue.shift()!;
-        currentOptions = nextItem.options;
+        if (nextYieldResumeInput) {
+          isInternalYieldResume = true;
+          const {
+            displayInput: _ignoredDisplay,
+            explicitConfirmationMeta: _ignoredConfirm,
+            ...baseResumeOpts
+          } = currentOptions;
+          currentOptions = {
+            ...baseResumeOpts,
+            input: nextYieldResumeInput,
+            skipUserMessagePersist: true,
+          };
+        } else {
+          isInternalYieldResume = false;
+          currentOptions = nextFollowUpItem!.options;
+        }
         turnStartedAt = turnDoneAt;
         lastDenied = undefined;
         run.toolById.clear();
@@ -1554,16 +1720,22 @@ export class WorkSessionRunner {
           healthAssessment?: TaskStuckAssessment;
           stream: WorkSessionLiveStream;
         };
-        mutableView.userInput = nextItem.displayInput ?? nextItem.input;
-        if (nextItem.options.activatedSkills) {
-          mutableView.activatedSkills = nextItem.options.activatedSkills;
-        } else {
+        if (nextYieldResumeInput) {
+          mutableView.userInput = '[后台任务完成后自动续跑]';
           delete mutableView.activatedSkills;
-        }
-        if (nextItem.options.attachedFiles) {
-          mutableView.attachedFiles = nextItem.options.attachedFiles;
-        } else {
           delete mutableView.attachedFiles;
+        } else {
+          mutableView.userInput = nextFollowUpItem!.displayInput ?? nextFollowUpItem!.input;
+          if (nextFollowUpItem!.options.activatedSkills) {
+            mutableView.activatedSkills = nextFollowUpItem!.options.activatedSkills;
+          } else {
+            delete mutableView.activatedSkills;
+          }
+          if (nextFollowUpItem!.options.attachedFiles) {
+            mutableView.attachedFiles = nextFollowUpItem!.options.attachedFiles;
+          } else {
+            delete mutableView.attachedFiles;
+          }
         }
         mutableView.lastActivityAt = turnDoneAt;
         delete mutableView.activeToolName;
@@ -1571,7 +1743,9 @@ export class WorkSessionRunner {
         delete mutableView.lastLiveness;
         delete mutableView.healthAssessment;
 
-        const nextAgentLabel = nextItem.options.agentLabel ?? prevStream.agentLabel;
+        const nextAgentLabel = nextYieldResumeInput
+          ? prevStream.agentLabel
+          : (nextFollowUpItem!.options.agentLabel ?? prevStream.agentLabel);
         mutableView.stream = {
           agentLabel: nextAgentLabel,
           thinking: '',
@@ -1602,6 +1776,9 @@ export class WorkSessionRunner {
         lastError = err instanceof Error ? err.message : String(err);
       }
     } finally {
+      run.notifyFollowUp = undefined;
+      this.sessionTasks.clearYieldWait(run.workSessionId);
+      this.sessionTasks.clearActiveRunnerTurn(run.workSessionId, run.turnSeq);
       this.turnDangerGrants.clearWorkSessionGrants(run.workSessionId);
     }
 
@@ -1853,6 +2030,8 @@ export class WorkSessionRunner {
       suppressedByAbort: false,
       suppressedByCancel: false,
       suppressedByPause: false,
+      turnSeq: 0,
+      notifyFollowUp: undefined,
     };
 
     this.activeRuns.set(session.id, run);
@@ -2352,6 +2531,7 @@ export class WorkSessionRunner {
       this.emit({ kind: 'cancelled', workSessionId: ws.id, sessionCode: ws.code });
     }
     void this.bridge.closeSession(ws.transcriptSessionId).catch(() => {});
+    this.sessionTasks.clearYieldWait(ws.id);
     this.delegations.cancelDelegationsForWorkSession(ws.id);
 
     const updated =
@@ -2406,6 +2586,7 @@ export class WorkSessionRunner {
         void this.bridge.closeSession(task.workerSessionId).catch(() => {});
       }
     }
+    this.sessionTasks.clearYieldWait(ws.id);
     this.delegations.cancelDelegationsForWorkSession(ws.id);
     this.turnDangerGrants.clearWorkSessionGrants(ws.id);
     this.pendingAutoWrapSessionIds.delete(ws.id);
@@ -2573,6 +2754,8 @@ export class WorkSessionRunner {
     this.activeRuns.clear();
     for (const run of runs) {
       run.suppressedByCancel = true;
+      run.notifyFollowUp = undefined;
+      this.sessionTasks.clearYieldWait(run.workSessionId);
       run.controller.abort(new Error('Process shutting down'));
       this.releaseLease(run);
     }

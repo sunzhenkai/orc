@@ -674,4 +674,79 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
       app.close();
     }
   });
+
+  it('S-182 Stage 4: undelivered Git items always route to LLM distillation even when handoffSimpleWaitRule is ON', async () => {
+    const orcHome = await makeTempDir('orc-s182-s50-home-');
+    const dir = await makeTempDir('orc-s182-s50-ws-');
+    let distillCalls = 0;
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        distillCalls += 1;
+        return {
+          text: JSON.stringify({
+            headline: '存在未交付 Git 改动',
+            conclusion: '目标仓库仍有未提交改动。',
+            outputs: [],
+            nextStep: '请确认是否提交推送',
+            quickActions: [],
+          }),
+        };
+      }
+      return { text: 'ok' };
+    });
+
+    const app = createOrcApp({
+      orcHome,
+      bridge,
+      efficiencyFlags: { handoffSimpleWaitRule: true },
+    });
+    try {
+      seedProvider(app);
+      const ws = app.workSessions.createWorkSession({
+        title: 'Undelivered git guard',
+        goal: 'Ensure undelivered git never uses simple-wait bypass',
+        cwd: dir,
+      });
+      app.sessionTasks.upsertTask('work_session', ws.id, { key: 'T1', title: 'T1', status: 'done' });
+      app.sessionTasks.upsertTask('work_session', ws.id, { key: 'T2', title: 'T2', status: 'done' });
+      app.workSessions.transitionWorkSession(ws.id, 'waiting', { reason: 'waiting', actor: 'agent' });
+
+      const handoff = await app.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        replyText: '已完成第一批任务整理，等待你确认。',
+        gitDelivery: {
+          touchedPaths: [path.join(dir, 'src', 'a.ts')],
+          touchedDisplayPaths: ['src/a.ts'],
+          hasPendingDelivery: true,
+          summaryLine: 'orc(feat/test): dirty=1, ahead=0',
+          repos: [
+            {
+              repoRoot: dir,
+              displayRoot: dir,
+              repoName: 'orc',
+              branch: 'feat/test',
+              defaultBranch: 'main',
+              isWorktree: false,
+              dirtyCount: 1,
+              untrackedCount: 0,
+              aheadCount: 0,
+              unmergedCount: 0,
+              hasUpstream: true,
+              hasRemote: true,
+              touchedInRepo: ['src/a.ts'],
+              pendingItems: ['uncommitted_changes'],
+            },
+          ],
+        },
+        durationMs: 300,
+      });
+
+      expect(handoff?.summarySource).toBe('llm');
+      expect(distillCalls).toBe(1);
+    } finally {
+      await app.close();
+    }
+  });
 });
