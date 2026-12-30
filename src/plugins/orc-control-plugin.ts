@@ -339,19 +339,43 @@ export async function formatOrcConfigSummary(
   const envWt = app.worktrees.getEnvOverride();
   const wtEffective = app.worktrees.isAutoWorktreeEnabled();
   const wtLabel = `${wtEffective ? 'on' : 'off'}${envWt !== undefined ? ' (env)' : ''}`;
+  const roleLines =
+    roles.length > 0
+      ? roles.map((r) => {
+          const chain =
+            r.configuredFallbacks.length > 0
+              ? `${r.effectiveLabel} -> ${r.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
+              : r.effectiveLabel;
+          return `  ${r.id}=${chain}`;
+        })
+      : ['  (none)'];
   const lines: string[] = [
-    `Preferences: defaultStyle=${prefs.defaultSessionStyle}  mainEffort=${prefs.mainReasoningEffort}  mainOffload=${prefs.mainOffloadMaxReadonlySteps}steps/${Math.round(prefs.mainOffloadMaxElapsedMs / 1000)}s  permission=${prefs.permissionMode}  delivery=${prefs.deliveryMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}  worktree=${wtLabel}  effort=${prefs.reasoningEffort}  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  sidebar=${prefs.showSessionSidebar ? 'on' : 'off'}`,
-    `Harness: default=${settings.defaultKind}  activeProvider=${app.agents.getActiveProviderId() ?? '-'}  acpDefault=${settings.acp.defaultAgentId ?? '-'}  acpReadonlyOnly=${settings.acp.defaults.readonlyOnly ? 'yes' : 'no'}`,
-    `Providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
-    `Presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
-    `Roles: ${roles.map((r) => `${r.id}=${r.configuredFallbacks.length > 0 ? `${r.effectiveLabel} -> ${r.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}` : r.effectiveLabel}`).join(' | ')}`,
-    `Decision: ${decisionStatus.config.enabled ? 'on' : 'off'}  mode=${decisionStatus.config.mode}  effective=${decisionStatus.effectiveLabel}  think=${decisionStatus.config.reasoningEffort}  minConf=${decisionStatus.config.minConfidence}`,
-    `Domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (active cwd: ${activeDomain.defaultCwd ?? cwd}, policy: ${formatDomainPolicySummary(activeDomain.policy)})`,
-    `Review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
-    `Knowledge (${kbCfg.sources.length}): default=${kbCfg.defaultSourceId ?? '-'}  [${kbCfg.sources.map((s) => `${s.id}:${s.kind}${s.enabled ? '' : '(off)'}`).join(', ') || 'none'}]`,
-    `Knowledge Retrieval: ${krCfg.enabled ? 'on' : 'off'}  timeout=${krCfg.timeoutMs}ms  hits=${krCfg.maxWrapupHits}w/${krCfg.maxKbHits}kb  budget=${krCfg.maxContextChars}/${krCfg.maxWorkerBriefChars}chars  decisionQuery=${krCfg.useDecisionQuery ? 'on' : 'off'}  quickExternalKb=${krCfg.includeQuickExternalKb ? 'on' : 'off'}`,
-    `Post-Completion: doneQuickActions=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}  issueRepo=${wrapCfg.issueRepo ?? 'off'}  hooks=[${Object.keys(wrapCfg.hooks).join(', ') || 'none'}]`,
-    `Workspace (${ws.cwd}): ${dirStatus}  ${gitSummary}`,
+    'Preferences:',
+    `  defaultStyle=${prefs.defaultSessionStyle}  permission=${prefs.permissionMode}  delivery=${prefs.deliveryMode}  dangerGuard=${prefs.dangerGuard ? 'on' : 'off'}`,
+    `  worktree=${wtLabel}  effort=${prefs.reasoningEffort}  mainEffort=${prefs.mainReasoningEffort}  mainOffload=${prefs.mainOffloadMaxReadonlySteps}steps/${Math.round(prefs.mainOffloadMaxElapsedMs / 1000)}s`,
+    `  output=${prefs.outputMode}  context=${prefs.injectWorkspaceContext ? 'on' : 'off'}  sidebar=${prefs.showSessionSidebar ? 'on' : 'off'}`,
+    '',
+    'Agents & Harness:',
+    `  harness=${settings.defaultKind}  activeProvider=${app.agents.getActiveProviderId() ?? '-'}  acpDefault=${settings.acp.defaultAgentId ?? '-'}  acpReadonlyOnly=${settings.acp.defaults.readonlyOnly ? 'yes' : 'no'}`,
+    `  presets (${presets.presets.length}): active=${presets.activePresetId ?? '-'}  [${presets.presets.map((p) => p.id).join(', ')}]`,
+    `  providers (${providers.length}): ${providers.map((p) => `${p.id}${p.enabled ? '' : '(off)'}`).join(', ') || '(none)'}`,
+    '',
+    `Roles (${roles.length}):`,
+    ...roleLines,
+    '',
+    'Workflows:',
+    `  decision: ${decisionStatus.config.enabled ? 'on' : 'off'}  mode=${decisionStatus.config.mode}  think=${decisionStatus.config.reasoningEffort}  minConf=${decisionStatus.config.minConfidence}`,
+    `    effective=${decisionStatus.effectiveLabel}`,
+    `  review: engine=${reviewPrefs.defaultEngine ?? 'builtin'}  saveByDefault=${reviewPrefs.saveByDefault ? 'on' : 'off'}`,
+    `  post-completion: doneQuickActions=${wrapCfg.showDoneQuickActions ? 'on' : 'off'}  issueRepo=${wrapCfg.issueRepo ?? 'off'}  hooks=[${Object.keys(wrapCfg.hooks).join(', ') || 'none'}]`,
+    '',
+    'Knowledge:',
+    `  sources (${kbCfg.sources.length}): default=${kbCfg.defaultSourceId ?? '-'}  [${kbCfg.sources.map((s) => `${s.id}:${s.kind}${s.enabled ? '' : '(off)'}`).join(', ') || 'none'}]`,
+    `  retrieval: ${krCfg.enabled ? 'on' : 'off'}  timeout=${krCfg.timeoutMs}ms  hits=${krCfg.maxWrapupHits}w/${krCfg.maxKbHits}kb  budget=${krCfg.maxContextChars}/${krCfg.maxWorkerBriefChars}chars  decisionQuery=${krCfg.useDecisionQuery ? 'on' : 'off'}  quickExternalKb=${krCfg.includeQuickExternalKb ? 'on' : 'off'}`,
+    '',
+    'Domains & Workspace:',
+    `  domains (${domains.length}): ${domains.map((d) => `${d.isActive ? '*' : ''}${d.slug}`).join(', ')}  (cwd: ${activeDomain.defaultCwd ?? cwd}, policy: ${formatDomainPolicySummary(activeDomain.policy)})`,
+    `  workspace (${ws.cwd}): ${dirStatus}  ${gitSummary}`,
   ];
   return lines.join('\n');
 }

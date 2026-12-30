@@ -13,6 +13,7 @@ import {
   type SettingsOverlayData,
 } from '../src/cli/tui/components/settings-overlay.js';
 import { getActiveLocale, setActiveLocale } from '../src/domain/i18n.js';
+import { formatOrcConfigSummary } from '../src/plugins/orc-control-plugin.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 // eslint-disable-next-line no-control-regex
@@ -856,6 +857,147 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
       }
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe('s211: Structured config summary and Overview soft-wrapping', () => {
+  it('formats formatOrcConfigSummary(app, cwd, "all") into grouped multi-line sections with one role per line', async () => {
+    const dir = await makeTempDir('orc-s211-summary-');
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
+    try {
+      seedProvider(app);
+      const summary = await formatOrcConfigSummary(app, dir, 'all');
+      const lines = summary.split('\n');
+
+      // Expect grouped section headers separated by blank lines
+      expect(lines).toContain('Preferences:');
+      expect(lines).toContain('Agents & Harness:');
+      expect(lines.some((l) => /^Roles \(\d+\):$/u.test(l))).toBe(true);
+      expect(lines).toContain('Workflows:');
+      expect(lines).toContain('Knowledge:');
+      expect(lines).toContain('Domains & Workspace:');
+      expect(summary).toContain('\n\nAgents & Harness:\n');
+      expect(summary).toContain('\n\nWorkflows:\n');
+      expect(summary).toContain('\n\nKnowledge:\n');
+      expect(summary).toContain('\n\nDomains & Workspace:\n');
+
+      // Legacy flat single-line Roles dump is gone; each role sits on its own indented line
+      expect(summary).not.toMatch(/^Roles: .* \| /mu);
+      const rolesStart = lines.findIndex((l) => /^Roles \(\d+\):$/u.test(l));
+      const nextBlank = lines.indexOf('', rolesStart);
+      const roleEntries = lines.slice(rolesStart + 1, nextBlank);
+      expect(roleEntries.length).toBeGreaterThan(0);
+      for (const entry of roleEntries) {
+        expect(entry).toMatch(/^  [A-Za-z0-9._-]+=.+/u);
+        expect(entry).not.toContain(' | ');
+      }
+
+      // Existing key=value tokens stay intact
+      expect(summary).toContain('defaultStyle=');
+      expect(summary).toContain('delivery=');
+      expect(summary).toContain('mainOffload=');
+      expect(summary).toContain('harness=');
+      expect(summary).toContain('presets (');
+      expect(summary).toContain('providers (');
+      expect(summary).toContain('post-completion:');
+      expect(summary).toContain('retrieval:');
+      expect(summary).toContain('domains (');
+      expect(summary).toContain('workspace (');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('soft-wraps long Overview lines with hanging indent without ellipsis, styles headers/badges, and syncs scroll to wrapped line count', () => {
+    setActiveLocale('en-US');
+    const prevNoColor = process.env['NO_COLOR'];
+    const prevTerm = process.env['TERM'];
+    delete process.env['NO_COLOR'];
+    if (prevTerm === 'dumb') process.env['TERM'] = 'xterm-256color';
+    try {
+      const overviewText = [
+        'Preferences:',
+        '  dangerGuard=on  context=off',
+        '',
+        'Agents & Harness:',
+        '  providers (6): prov-alpha, prov-beta, prov-gamma, prov-delta, prov-epsilon, prov-zeta',
+        '',
+        'Roles (2):',
+        '  fixer=native:prov-alpha@alpha-1 -> native:prov-beta@beta-1 -> native:prov-gamma@gamma-1',
+        '  reviewer=native:prov-alpha@alpha-1',
+        '',
+        'Domains & Workspace:',
+        '  workspace (/tmp/demo): .tmp/✓  .worktrees/✗  git (.gitignore missing: .tmp/, .worktrees/)',
+      ].join('\n');
+
+      for (const width of [80, 44] as const) {
+        const modal = new SettingsOverlayComponent(
+          makeSampleData({ overviewText, overviewLoading: false }),
+          () => {},
+          () => {},
+          'overview',
+        );
+        modal.setMaxHeightProvider(() => 18); // inner=16, header=2, inspector=4, body=10
+
+        const rawRendered = modal.render(width);
+        expect(rawRendered.length).toBe(18);
+        for (const line of rawRendered) {
+          expect(visibleWidth(line)).toBe(width);
+        }
+
+        const strippedJoined = rawRendered.map(stripAnsi).join('\n');
+        const bodyRows = rawRendered.slice(3, 13).map(stripAnsi);
+        expect(bodyRows.join('\n')).not.toContain('…');
+
+        // Header styling uses bold + info ANSI codes; keys/badges use ok / warn / subtle
+        const ansiJoined = rawRendered.join('\n');
+        expect(ansiJoined).toContain('\x1b[1m\x1b[38;2;96;165;250mPreferences:');
+        expect(ansiJoined).toContain('\x1b[38;2;100;116;139mdangerGuard=');
+        expect(ansiJoined).toContain('\x1b[38;2;52;211;153mon\x1b[39m');
+        expect(ansiJoined).toContain('\x1b[38;2;100;116;139moff\x1b[39m');
+        expect(ansiJoined).toContain('\x1b[1m\x1b[38;2;96;165;250mAgents & Harness:');
+
+        // Total visual lines strictly exceed the raw lines due to wrapping
+        const headerMatch = strippedJoined.match(/Lines (\d+)-(\d+) \/ (\d+)/u);
+        expect(headerMatch).not.toBeNull();
+        const totalVisual = Number(headerMatch![3]);
+        expect(totalVisual).toBeGreaterThan(overviewText.split('\n').length);
+
+        // Wrapped continuation lines preserve the 2-space hanging indent
+        const innerBodies = bodyRows.map((row) => row.slice(2, -2));
+        expect(innerBodies.some((b) => b.startsWith('  prov-') || b.startsWith('  native:'))).toBe(true);
+
+        // Jump to bottom ('G') uses wrapped visual line count and reveals role chain + workspace badges
+        modal.handleInput('G');
+        const bottomRendered = modal.render(width);
+        const bottomStripped = bottomRendered.map(stripAnsi).join('\n');
+        const bottomBodyRows = bottomRendered.slice(3, 13).map(stripAnsi);
+        const bottomAnsi = bottomRendered.join('\n');
+        expect(bottomStripped).toContain(`Lines ${totalVisual - 9}-${totalVisual} / ${totalVisual}`);
+        expect(bottomBodyRows.join('\n')).not.toContain('…');
+        expect(bottomAnsi).toContain('\x1b[38;2;100;116;139mfixer=');
+        expect(bottomAnsi).toContain('\x1b[38;2;100;116;139m->');
+        expect(bottomAnsi).toContain('\x1b[38;2;52;211;153m✓');
+        expect(bottomAnsi).toContain('\x1b[38;2;251;191;36m✗');
+        expect(bottomAnsi).toContain('\x1b[38;2;251;191;36mmissing:');
+
+        // Re-rendering wider clamps scroll offset to the smaller wrapped total
+        const widerStripped = modal.render(140).map(stripAnsi).join('\n');
+        const widerMatch = widerStripped.match(/Lines (\d+)-(\d+) \/ (\d+)/u);
+        expect(widerMatch).not.toBeNull();
+        expect(Number(widerMatch![3])).toBeLessThan(totalVisual);
+        expect(Number(widerMatch![2])).toBe(Number(widerMatch![3]));
+
+        modal.handleInput('g');
+        expect(modal.getOverviewScrollOffset()).toBe(0);
+        modal.dispose();
+      }
+    } finally {
+      if (prevNoColor === undefined) delete process.env['NO_COLOR'];
+      else process.env['NO_COLOR'] = prevNoColor;
+      if (prevTerm === undefined) delete process.env['TERM'];
+      else process.env['TERM'] = prevTerm;
     }
   });
 });

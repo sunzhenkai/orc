@@ -4,6 +4,7 @@ import {
   matchesKey,
   truncateToWidth,
   visibleWidth,
+  wrapTextWithAnsi,
   type Component,
 } from '@mariozechner/pi-tui';
 import type { DecisionMode } from '../../../domain/decision.js';
@@ -155,6 +156,89 @@ function formatCycleValue(value: string): string {
   return palette.chat(`↻ ${sanitizeInlineText(value)}`);
 }
 
+// eslint-disable-next-line no-control-regex
+const OVERVIEW_ANSI_RE =
+  /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b_[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/gu;
+// eslint-disable-next-line no-control-regex
+const OVERVIEW_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu;
+const OVERVIEW_HEADER_SECTION_RE = /^\s*\[.*\]\s*$/u;
+const OVERVIEW_HEADER_LABEL_RE = /^[A-Za-z0-9 _&/()-]+:\s*$/u;
+const OVERVIEW_TOKEN_RE =
+  /(missing:|(?<=^|\s)->(?=$|\s)|(?<=^|[\s([,])(?:[A-Za-z][A-Za-z0-9._-]*=)|(?<=^|[\s=(])(?:on|off)(?=$|[\s,)\]])|[✓✗])/gu;
+
+/**
+ * Strips ANSI/control characters from an overview line while preserving
+ * leading indentation and column-separator spacing.
+ */
+function sanitizeOverviewLine(line: string): string {
+  if (!line) return '';
+  return line
+    .replace(OVERVIEW_ANSI_RE, '')
+    .replace(/\r\n|\r|\n/gu, ' ')
+    .replace(/\t/gu, '  ')
+    .replace(OVERVIEW_CTRL_RE, '');
+}
+
+function styleOverviewBody(body: string): string {
+  let out = '';
+  let last = 0;
+  for (const match of body.matchAll(OVERVIEW_TOKEN_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > last) {
+      out += palette.ink(body.slice(last, idx));
+    }
+    const tok = match[0];
+    if (tok === 'missing:' || tok === '✗') {
+      out += palette.warn(tok);
+    } else if (tok === 'on' || tok === '✓') {
+      out += palette.ok(tok);
+    } else if (tok === 'off' || tok === '->' || tok.endsWith('=')) {
+      out += palette.subtle(tok);
+    } else {
+      out += palette.ink(tok);
+    }
+    last = idx + tok.length;
+  }
+  if (last < body.length) {
+    out += palette.ink(body.slice(last));
+  }
+  return out;
+}
+
+function formatOverviewVisualLines(rawText: string | undefined, innerWidth: number): string[] {
+  if (!rawText) return [];
+  const rawLines = rawText.split(/\r?\n/u);
+  if (innerWidth <= 0) {
+    return rawLines.map(() => '');
+  }
+  const visualLines: string[] = [];
+  for (const rawLine of rawLines) {
+    const clean = sanitizeOverviewLine(rawLine);
+    if (clean.trim().length === 0) {
+      visualLines.push('');
+      continue;
+    }
+    const isHeader =
+      OVERVIEW_HEADER_SECTION_RE.test(clean) || OVERVIEW_HEADER_LABEL_RE.test(clean);
+    const indentMatch = clean.match(/^( +)/u);
+    const leadingIndent = indentMatch ? indentMatch[1]! : '';
+    const useIndent =
+      leadingIndent.length > 0 && innerWidth - leadingIndent.length >= 4 ? leadingIndent : '';
+    const body = useIndent.length > 0 ? clean.slice(useIndent.length) : clean.trimStart();
+    const styledBody = isHeader ? palette.bold(palette.info(body)) : styleOverviewBody(body);
+    const wrapWidth = Math.max(1, innerWidth - useIndent.length);
+    const wrapped = wrapTextWithAnsi(styledBody, wrapWidth);
+    if (wrapped.length === 0) {
+      visualLines.push('');
+      continue;
+    }
+    for (const part of wrapped) {
+      visualLines.push(useIndent + part);
+    }
+  }
+  return visualLines;
+}
+
 /**
  * Fixed-size 5-tab Settings modal (`$setting`):
  * - Tab 1: Preferences (lang, output, permission, dangerGuard, delivery, context, worktree)
@@ -178,6 +262,7 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
     extensions: 0,
   };
   private overviewScrollOffset = 0;
+  private lastOverviewWidth = 80;
   private lastOverviewViewportHeight = 10;
   private lastOverviewLineCount = 0;
   private data: SettingsOverlayData;
@@ -283,21 +368,20 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
     }
   }
 
-  private overviewLines(): string[] {
-    const raw = this.data.overviewText;
-    if (!raw) return [];
-    return raw.split(/\r?\n/u);
+  private overviewVisualLines(innerWidth = this.lastOverviewWidth): string[] {
+    return formatOverviewVisualLines(this.data.overviewText, innerWidth);
   }
 
-  private clampOverviewScroll(): void {
-    const total = this.overviewLines().length;
+  private clampOverviewScroll(knownTotal?: number): void {
+    const total = knownTotal ?? this.overviewVisualLines().length;
     this.lastOverviewLineCount = total;
     const maxOffset = Math.max(0, total - Math.max(1, this.lastOverviewViewportHeight));
     this.overviewScrollOffset = Math.max(0, Math.min(this.overviewScrollOffset, maxOffset));
   }
 
   private scrollOverview(delta: number): void {
-    const total = this.overviewLines().length;
+    const total = this.overviewVisualLines().length;
+    this.lastOverviewLineCount = total;
     const maxOffset = Math.max(0, total - Math.max(1, this.lastOverviewViewportHeight));
     const next = Math.max(0, Math.min(this.overviewScrollOffset + delta, maxOffset));
     if (next === this.overviewScrollOffset) return;
@@ -804,10 +888,10 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
     let rightTitleText = palette.subtle('$setting');
 
     if (this.activeTab === 'overview') {
+      this.lastOverviewWidth = innerWidth;
       this.lastOverviewViewportHeight = bodyHeight;
-      const lines = this.overviewLines();
-      this.lastOverviewLineCount = lines.length;
-      this.clampOverviewScroll();
+      const lines = this.overviewVisualLines(innerWidth);
+      this.clampOverviewScroll(lines.length);
 
       if (this.data.overviewLoading && lines.length === 0) {
         bodyLines.push(fitWidth(`  ${palette.muted(t('tui.settings.loadingOverview'))}`, innerWidth));
@@ -816,12 +900,8 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
       } else {
         const start = this.overviewScrollOffset;
         const slice = lines.slice(start, start + bodyHeight);
-        for (const rawLine of slice) {
-          const clean = sanitizeInlineText(rawLine);
-          const styled = /^\s*\[.*\]\s*$/u.test(clean) || /^[A-Za-z0-9 _-]+:\s*$/u.test(clean)
-            ? palette.bold(palette.info(clean))
-            : palette.ink(clean);
-          bodyLines.push(fitWidth(styled, innerWidth));
+        for (const styledLine of slice) {
+          bodyLines.push(fitWidth(styledLine, innerWidth));
         }
         const rangeLabel = t('tui.settings.overviewLines', {
           start: start + 1,
