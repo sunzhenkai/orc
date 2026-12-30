@@ -10,7 +10,12 @@ import type {
 } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
-import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
+import {
+  ORC_HANDOFF_SUMMARIZER_MARKER,
+  extractReplyQuickActionsFromDispositionSection,
+  extractReplyQuickActionsFromDispositions,
+  resolveEffectiveQuickActions,
+} from '../src/app/session-handoff-service.js';
 import { OrcTuiController } from '../src/cli/tui/app.js';
 import { OrcAutocompleteProvider } from '../src/cli/tui/commands.js';
 import {
@@ -1147,5 +1152,275 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     } finally {
       await app.close();
     }
+  });
+
+  it('S-204 regression: self-heals persisted Completed handoffs with selectable **处置方案** options even when followUpHint is default boilerplate', () => {
+    const persistedS203 = makeHandoffFixture({
+      id: 'hof_s203_repro',
+      workSessionId: 'wses_s203',
+      sessionCode: 'S-203',
+      sessionTitle: '排查 S-200 信息显示在 S-199 中的串台问题',
+      workSessionStatus: 'done',
+      currentSessionStatus: 'done',
+      outcome: 'done',
+      headline: '排查完成：recordSessionDispositionNotice() 固定写入 3 个 feed，修复方向待选',
+      followUpHint: '会话已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。',
+      summaryMarkdown: [
+        '**结论**：排查已完成：recordSessionDispositionNotice() 会固定把处置通知同时写入 activeFeedSessionId（当前窗口）、Main 与目标会话共 3 个 feed。另有 8 处调用有同样行为。',
+        '',
+        '**处置方案**：',
+        '- **修复方向 [1]** [推荐]：最小修复：仅写入目标会话与 Main feed，不再同时写 activeFeedSessionId — 依据：改动小、回归风险最低',
+        '- **修复方向 [2]** [可选]：彻底治理：审计并统一清理全部 9 处 activeFeedSessionId 跨会话写入 — 依据：一次性根除同类串台',
+        '',
+        '**关键产出**：',
+        '1. 定位到 recordSessionDispositionNotice() 写入逻辑',
+        '2. 盘点出其余 8 处同类调用点',
+      ].join('\n'),
+      quickActions: [
+        {
+          id: 'ack',
+          label: '标已读',
+          kind: 'dismiss',
+          description: '从待处置列表移除（会话已完成）',
+          recommended: true,
+        },
+        {
+          id: 'archive',
+          label: '归档',
+          kind: 'archive',
+          description: '归档工作会话并移出待处置列表',
+        },
+        {
+          id: 'open',
+          label: '进会话',
+          kind: 'inspect',
+          description: '切入工作会话查看完整详情',
+        },
+        {
+          id: 'wrap',
+          label: '统一收尾',
+          kind: 'wrap',
+          description: '一键三合一收尾：知识总结 + Skill 优化 + orc 优化（GitHub 提 Issue）',
+        },
+      ],
+    });
+
+    const resolved = resolveEffectiveQuickActions(persistedS203);
+    expect(resolved.map((a) => a.id)).toEqual(['1', '2', 'ack', 'archive', 'open', 'wrap']);
+    expect(resolved[0]).toMatchObject({
+      id: '1',
+      kind: 'reply',
+      recommended: true,
+    });
+    expect(resolved[0]!.label).not.toContain('修复方向');
+    expect(resolved[1]).toMatchObject({
+      id: '2',
+      kind: 'reply',
+    });
+    expect(resolved[1]!.recommended).toBeUndefined();
+    expect(resolved[1]!.label).not.toBe(resolved[0]!.label);
+    expect(resolved.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
+
+    // TUI overlay reflects self-healed recommended option [1] pre-selected in Quick bar
+    const overlay = new TaskInboxOverlayComponent(
+      {
+        domainSlug: 'personal',
+        handoffs: [persistedS203],
+        busy: false,
+      },
+      () => {},
+      () => {},
+    );
+    expect(overlay.getSelectedReplyIds()).toEqual(['1']);
+    const rendered = stripAnsi(overlay.render(132).join('\n'));
+    expect(rendered).toContain('[☑ 1:');
+    expect(rendered).toContain('[▸ 2:');
+
+    // Non-done (waiting, without pending draft plan) also recovers selectable dispositions when replies are empty
+    const persistedWaiting = makeHandoffFixture({
+      id: 'hof_s204_waiting',
+      workSessionStatus: 'waiting',
+      currentSessionStatus: 'waiting',
+      outcome: 'awaiting_action',
+      followUpHint: '本轮对话已结束（等待确认或继续）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。',
+      summaryMarkdown: [
+        '**结论**：已盘点 2 个仓库待处置。',
+        '',
+        '**处置方案**：',
+        '- **solo-skills (dirty 2)** [建议保留提交]：先 `git stash -u` 拉取后提交推送',
+        '- **demo-invest (dirty 1)** [建议丢弃]：直接清理 `uv.lock` 并 `git pull --ff-only`',
+      ].join('\n'),
+      quickActions: [
+        { id: 'done', label: '验收完成', kind: 'complete', recommended: true },
+        { id: 'open', label: '进会话', kind: 'inspect' },
+        { id: 'ack', label: '标已读', kind: 'dismiss' },
+        { id: 'cancel', label: '取消', kind: 'cancel' },
+      ],
+    });
+    const waitingResolved = resolveEffectiveQuickActions(persistedWaiting);
+    expect(waitingResolved.filter((a) => a.kind === 'reply').map((a) => a.id)).toEqual(['1', '2']);
+    expect(waitingResolved[0]!.label).toContain('solo-skills');
+    expect(waitingResolved[1]!.label).toContain('demo-invest');
+  });
+
+  it('S-204 regression: write-time tryDistillWithLlm synthesizes reply quickActions from cleanDispositions when LLM returns quickActions: [] on a done session', async () => {
+    const dir = await makeTempDir('orc-s204-write-time-');
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.systemPrompt?.includes(ORC_HANDOFF_SUMMARIZER_MARKER)) {
+        return {
+          text: JSON.stringify({
+            headline: '排查完成：发现 9 处跨会话 feed 写入，修复方向待选',
+            conclusion:
+              'recordSessionDispositionNotice() 固定写入 activeFeedSessionId、Main 和目标会话，另有 8 处同类调用。',
+            dispositions: [
+              {
+                target: '修复方向 [1]',
+                tag: '推荐',
+                action: '方案：最小修复 recordSessionDispositionNotice()，仅写目标会话与 Main feed',
+                reason: '改动面最小',
+              },
+              {
+                target: '修复方向 [2]',
+                tag: '可选',
+                action: '方案：统一治理全部 9 处 activeFeedSessionId 写入并补齐单测',
+                reason: '彻底根治串台',
+              },
+            ],
+            outputs: ['本次仅排查，未改动代码'],
+            nextStep: '',
+            quickActions: [],
+          }),
+        };
+      }
+      return { text: 'ok' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
+    try {
+      seedProvider(app);
+      const ws = app.workSessions.createWorkSession({
+        title: '排查 S-200 串台问题',
+        goal: '排查 S-200 串台问题并给出修复方案',
+        cwd: dir,
+      });
+      app.workSessions.completeWorkSession(ws.id, {
+        verificationSummary: 'Root cause identified',
+        actor: 'agent',
+      });
+
+      const handoff = await app.handoffs.recordFromBackgroundFinish({
+        workSessionId: ws.id,
+        turnOutcome: 'completed',
+        toolCallCount: 8,
+        replyText: [
+          '## 根因定位',
+          '排查已完成：recordSessionDispositionNotice() 固定把处置通知写入 activeFeedSessionId、Main 与目标会话共 3 个 feed，另有 8 处调用有同样行为。',
+          '',
+          '## 修复方向',
+          '可选择仅修复当前调用点（改动最小）或统一治理全部 9 处跨会话写入调用。',
+        ].join('\n'),
+        durationMs: 1800,
+      });
+
+      expect(handoff).toBeDefined();
+      expect(handoff!.outcome).toBe('done');
+      expect(handoff!.summarySource).toBe('llm');
+      expect(handoff!.quickActions?.map((a) => a.id)).toEqual([
+        '1',
+        '2',
+        'ack',
+        'archive',
+        'open',
+        'wrap',
+      ]);
+      expect(handoff!.quickActions?.[0]).toMatchObject({
+        id: '1',
+        kind: 'reply',
+        recommended: true,
+      });
+      expect(handoff!.quickActions?.[0]!.label).not.toMatch(/^方案[：:]/u);
+      expect(handoff!.quickActions?.[1]).toMatchObject({
+        id: '2',
+        kind: 'reply',
+      });
+      expect(handoff!.quickActions?.[1]!.recommended).toBeUndefined();
+      expect(handoff!.quickActions?.find((a) => a.id === 'ack')?.recommended).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('S-204 negative: keeps ack recommended and avoids spurious reply actions when done handoff has no selectable dispositions', () => {
+    const doneQuickActions = [
+      {
+        id: 'ack',
+        label: '标已读',
+        kind: 'dismiss' as const,
+        description: '从待处置列表移除（会话已完成）',
+        recommended: true,
+      },
+      { id: 'archive', label: '归档', kind: 'archive' as const },
+      { id: 'open', label: '进会话', kind: 'inspect' as const },
+      { id: 'wrap', label: '统一收尾', kind: 'wrap' as const },
+    ];
+
+    // 1. No **处置方案** section (with numbered items in **关键产出** that must NOT be misclassified)
+    const noDispositionHandoff = makeHandoffFixture({
+      id: 'hof_s204_neg_none',
+      followUpHint: '会话已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。',
+      summaryMarkdown: [
+        '**结论**：已完成全部单元测试修复。',
+        '',
+        '**关键产出**：',
+        '1. 修复 parser 边界条件',
+        '2. 补充回归测试并通过全量检查',
+      ].join('\n'),
+      quickActions: doneQuickActions,
+    });
+    const resolvedNone = resolveEffectiveQuickActions(noDispositionHandoff);
+    expect(resolvedNone.map((a) => a.id)).toEqual(['ack', 'archive', 'open', 'wrap']);
+    expect(resolvedNone.find((a) => a.id === 'ack')?.recommended).toBe(true);
+
+    // 2. Untagged plain factual bullets inside **处置方案** must NOT convert into reply actions
+    const factualDispositionHandoff = makeHandoffFixture({
+      id: 'hof_s204_neg_factual',
+      followUpHint: '会话已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。',
+      summaryMarkdown: [
+        '**结论**：已完成排查并合入。',
+        '',
+        '**处置方案**：',
+        '- **说明**：已直接合入 main 分支',
+        '- **验证**：全量单测已通过',
+      ].join('\n'),
+      quickActions: doneQuickActions,
+    });
+    const resolvedFactual = resolveEffectiveQuickActions(factualDispositionHandoff);
+    expect(resolvedFactual.map((a) => a.id)).toEqual(['ack', 'archive', 'open', 'wrap']);
+    expect(resolvedFactual.find((a) => a.id === 'ack')?.recommended).toBe(true);
+
+    // 3. Direct helper edge cases: untagged factual notes and single non-recommended item return []
+    expect(
+      extractReplyQuickActionsFromDispositions([
+        { target: '说明', action: '已完成全部检查' },
+        { target: '验证', action: '单测全部通过' },
+      ]),
+    ).toEqual([]);
+    expect(
+      extractReplyQuickActionsFromDispositions([
+        { target: 'transit', tag: '建议丢弃', action: '直接 rm uv.lock' },
+      ]),
+    ).toEqual([]);
+    expect(
+      extractReplyQuickActionsFromDispositionSection(
+        [
+          '**处置方案**：',
+          '- **修复方向** [推荐]：仅写入目标会话与 Main feed',
+          '',
+          '**关键产出**：',
+          '- [1] 不应被误提取的条目',
+          '- [2] 另一条产出记录',
+        ].join('\n'),
+      ).map((a) => ({ id: a.id, recommended: a.recommended })),
+    ).toEqual([{ id: '1', recommended: true }]);
   });
 });
