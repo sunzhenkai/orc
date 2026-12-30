@@ -1,5 +1,6 @@
 import {
   DEFAULT_EFFICIENCY_FLAGS,
+  resolveStablePromptPrefixEnabled,
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
 import { sanitizeArtifacts } from '../domain/handoff-content.js';
@@ -184,6 +185,7 @@ export interface WorkSessionRunnerOptions {
   readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly knowledgeRetrieval?: KnowledgeRetrievalService;
   readonly efficiencyFlags?: EfficiencyFlags;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface ExplicitConfirmationMeta {
@@ -553,6 +555,7 @@ export class WorkSessionRunner {
   private readonly pendingAutoWrapSessionIds = new Set<string>();
   private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
+  private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -579,6 +582,7 @@ export class WorkSessionRunner {
     this.turnDangerGrants = options.turnDangerGrants ?? new TurnDangerGrantStore();
     this.knowledgeRetrieval = options.knowledgeRetrieval;
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
+    this.envOverride = options.env;
     this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
       if (this.closed || ev.kind !== 'title_updated') return;
       const run = this.activeRuns.get(ev.session.id);
@@ -591,6 +595,12 @@ export class WorkSessionRunner {
         view: this.snapshotView(run),
       });
     });
+  }
+
+  isStablePromptPrefixEnabled(): boolean {
+    return resolveStablePromptPrefixEnabled(
+      this.envOverride ? { env: this.envOverride } : undefined,
+    );
   }
 
   subscribe(listener: (event: WorkSessionRunnerEvent) => void): () => void {

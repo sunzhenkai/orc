@@ -51,7 +51,86 @@ import {
   type ReasoningEffort,
   type UiPreferences,
 } from '../domain/types.js';
+import {
+  resolvePromptSlimEnabled,
+  resolveToolSchemaSlimEnabled,
+} from '../domain/efficiency-flags.js';
+import { slimToolSchema, type SlimToolSchemaOverride } from './registry.js';
 import type { AgentPlugin, RegisteredPluginTool } from './types.js';
+
+const ORC_CONTROL_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>> = {
+  orc_get_state: {
+    description: 'Read live orc process state (domain, session, active task, agent/model, modes).',
+  },
+  orc_get_config: {
+    description: 'Read sanitized orc configuration snapshot (never exposes secrets).',
+    paramDescriptions: { section: 'Config section (default: "all")', cwd: null },
+  },
+  orc_update_config: {
+    description: 'Update orc config (preferences, harness/provider/role/domain/decision/knowledge/postCompletion).',
+    paramDescriptions: {
+      preferences: 'Prefs patch: defaultSessionStyle, mainReasoningEffort, showSessionSidebar, deliveryMode, dangerGuard, outputMode, useWorktree, permissionMode, reasoningEffort',
+      defaultHarness: 'Default harness kind',
+      activeProviderId: 'Active provider id',
+      providerEnabled: '{ id, enabled }',
+      acpDefaultAgentId: 'Default ACP agent id',
+      acpReadonlyOnly: 'ACP readonlyOnly guard',
+      acpTimeouts: '{ agentId, promptTimeoutMs?, idleTimeoutMs?, initTimeoutMs?, idleTimeoutAction? }',
+      reviewPreferences: '{ defaultEngine?, saveByDefault? }',
+      domain: '{ action: use|create|update|delete, slug, ... }',
+      preset: '{ action: use|save|remove, id, ... }',
+      role: '{ action: set|reset|reset_all, roleId?, spec?, reasoningEffort? }',
+      decision: '{ enabled?, mode?, agentSpec?, reasoningEffort?, timeoutMs?, minConfidence?, scenarios? }',
+      knowledge: '{ action: add|update|remove|default, id, ... }',
+      knowledgeRetrieval: '{ enabled?, timeoutMs?, maxWrapupHits?, maxKbHits?, maxContextChars?, maxWorkerBriefChars? }',
+      postCompletion: '{ showDoneQuickActions?, issueRepo?, hook?, hooks? }',
+      wrap: 'Alias for postCompletion',
+    },
+  },
+  orc_init_workspace: {
+    description: 'Initialize .tmp/ and .worktrees/ in workspace (optional .gitignore update).',
+    paramDescriptions: { cwd: null, addToGitignore: null, dryRun: null },
+  },
+  orc_record_issue: {
+    description: 'Record redacted orc diagnostic issue snapshot to ~/.orc/logs/.',
+    paramDescriptions: {
+      title: null,
+      summary: null,
+      severity: null,
+      category: null,
+      reproSteps: null,
+      expected: null,
+      actual: null,
+      suggestedFix: null,
+      tags: null,
+    },
+  },
+  orc_github_issue: {
+    description: 'Check gh status, search open orc issues, preview (dryRun), or create redacted issue.',
+    paramDescriptions: {
+      action: null,
+      query: null,
+      title: null,
+      body: null,
+      labels: null,
+      dryRun: null,
+      limit: null,
+      fallbackLocal: null,
+    },
+  },
+  orc_list_issues: {
+    description: 'List recent recorded orc issues, runtime errors, and doctor reports.',
+    paramDescriptions: { limit: null, kind: null },
+  },
+  orc_doctor_evolve: {
+    description: 'Run orc self-evolution diagnostics and save Markdown report.',
+    paramDescriptions: { mode: null, focus: null, cwd: null },
+  },
+  orc_exec_command: {
+    description: 'Execute a built-in orc command (e.g. $board, $session list, $setting show).',
+    paramDescriptions: { command: 'Built-in $command string' },
+  },
+};
 
 export { isReadOnlyOrcPluginInvocation, isReadOnlyOrcSlashCommand, normalizeOrcCommand };
 
@@ -290,6 +369,22 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
 
     buildSystemPrompt(ctx) {
       if (!ctx.processControl && !app) return undefined;
+      const slimPrompt = app ? app.isPromptSlimEnabled() : resolvePromptSlimEnabled();
+      if (slimPrompt && ctx.mode === 'work_session') {
+        const lines = ['## Live orc Control (Internal MCP)'];
+        if (ctx.processControl) {
+          lines.push(
+            '- `orc_get_state` / `orc_exec_command` (read-only/session-safe `$` commands; global `$role`/`$agent`/`$model`/`$provider`/`$preset` blocked in WorkSessions).',
+          );
+        }
+        if (app) {
+          lines.push(
+            '- `orc_get_config` / `orc_update_config` (non-binding settings only when requested; global harness/provider/preset/role bindings are blocked in WorkSessions).',
+            '- `orc_init_workspace`, `orc_record_issue`, `orc_github_issue`, `orc_list_issues` for workspace init & redacted diagnostics.',
+          );
+        }
+        return lines.join('\n');
+      }
       const lines = [
         '## Live orc Process & Configuration Control (Internal MCP)',
         'You can inspect and manage the currently running `orc` process and configuration directly:',
@@ -1878,7 +1973,11 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
       };
       tools.push(execCommandTool);
 
-      return tools;
+      const slimSchema = app ? app.isToolSchemaSlimEnabled() : resolveToolSchemaSlimEnabled();
+      if (!slimSchema) {
+        return tools;
+      }
+      return tools.map((tool) => slimToolSchema(tool, ORC_CONTROL_SLIM_SCHEMAS[tool.name]));
     },
   };
 }

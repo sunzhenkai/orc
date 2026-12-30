@@ -14,6 +14,11 @@ import type {
 import { isReadOnlyTaskRunForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import type { McpClientManager } from '../adapters/mcp/mcp-client-manager.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { clipHeadTail } from '../domain/delivery-preflight.js';
+import {
+  resolveContextBudgetEnabled,
+  resolveStablePromptPrefixEnabled,
+} from '../domain/efficiency-flags.js';
 import {
   applyAcpTurnOutputModeDirective,
   buildOutputModeSystemPrompt,
@@ -78,6 +83,128 @@ import type { WorkspaceService } from './workspace-service.js';
 
 export const EMPTY_REPLY_AFTER_PERMISSION_DENIAL_PREFIX =
   'Empty reply after permission denial:';
+
+export const MAX_WORKSPACE_CONTEXT_CHARS_BUDGETED = 6000;
+export const MAX_WORKER_WORKSPACE_CONTEXT_CHARS_BUDGETED = 4000;
+
+function budgetContextFilesSection(contextPart: string, maxChars: number): string {
+  if (contextPart.length <= maxChars) return contextPart;
+  const blockMatches = [...contextPart.matchAll(/(?:^|\n\n)(# Context File \[[^\]]+\]:[^\n]*)/gu)];
+  if (blockMatches.length <= 1) {
+    return clipHeadTail(contextPart, maxChars);
+  }
+
+  const firstMatch = blockMatches[0]!;
+  const firstIdx = firstMatch.index! + (firstMatch[0].startsWith('\n\n') ? 2 : 0);
+  const preamble = contextPart.slice(0, firstIdx).trimEnd();
+  const blocks: { readonly isProject: boolean; readonly text: string }[] = [];
+  for (let i = 0; i < blockMatches.length; i += 1) {
+    const cur = blockMatches[i]!;
+    const start = cur.index! + (cur[0].startsWith('\n\n') ? 2 : 0);
+    const next = blockMatches[i + 1];
+    const end = next ? next.index! : contextPart.length;
+    const text = contextPart.slice(start, end).trim();
+    blocks.push({ isProject: cur[1]!.includes('[project]'), text });
+  }
+
+  const sepOverhead = (preamble ? preamble.length + 2 : 0) + (blocks.length - 1) * 2;
+  const available = Math.max(200, maxChars - sepOverhead);
+  const weights = blocks.map((b) => (b.isProject ? 2 : 1));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+  // Two-pass water-filling: small blocks take only what they need; excess flows to larger blocks.
+  const allocations = blocks.map((b, i) =>
+    Math.min(b.text.length, Math.max(120, Math.floor((available * weights[i]!) / totalWeight))),
+  );
+  let remaining = available - allocations.reduce((a, b) => a + b, 0);
+  if (remaining > 0) {
+    const needy = blocks
+      .map((b, i) => ({ i, deficit: b.text.length - allocations[i]!, weight: weights[i]! }))
+      .filter((x) => x.deficit > 0);
+    const needyWeight = needy.reduce((a, b) => a + b.weight, 0);
+    if (needyWeight > 0) {
+      for (const item of needy) {
+        const extra = Math.min(item.deficit, Math.floor((remaining * item.weight) / needyWeight));
+        allocations[item.i] = allocations[item.i]! + extra;
+      }
+    }
+  }
+
+  const trimmedBlocks = blocks.map((b, i) =>
+    b.text.length <= allocations[i]! ? b.text : clipHeadTail(b.text, allocations[i]!),
+  );
+  const joined = preamble
+    ? `${preamble}\n\n${trimmedBlocks.join('\n\n')}`
+    : trimmedBlocks.join('\n\n');
+  return joined.length <= maxChars ? joined : clipHeadTail(joined, maxChars);
+}
+
+/**
+ * Applies deterministic char budget to auto-injected workspace context (`AGENTS.md` /
+ * `CLAUDE.md` + available skills) when `ORC_EXP_CONTEXT_BUDGET` is enabled.
+ * Preserves head + tail of oversized context files and reserves room for skills sections.
+ */
+export function applyWorkspaceContextBudget(
+  prompt: string | undefined,
+  agentMode: AgentMode,
+): string | undefined {
+  if (!prompt) return prompt;
+  const maxChars =
+    agentMode === 'task_worker'
+      ? MAX_WORKER_WORKSPACE_CONTEXT_CHARS_BUDGETED
+      : MAX_WORKSPACE_CONTEXT_CHARS_BUDGETED;
+  if (prompt.length <= maxChars) return prompt;
+
+  const skillsMarkerIdx = prompt.search(
+    /\n\n(?:Available Agent Skills|Universal Agent Skills|#{1,3}\s+(?:Available Skills|Eagerly Loaded Skills)|Available Skills|<available_skills>)/u,
+  );
+  if (skillsMarkerIdx > 0) {
+    const contextPart = prompt.slice(0, skillsMarkerIdx);
+    const skillsPart = prompt.slice(skillsMarkerIdx + 2);
+    const maxSkillsBudget = Math.min(skillsPart.length, Math.floor(maxChars * 0.3));
+    const cappedSkills =
+      skillsPart.length <= maxSkillsBudget
+        ? skillsPart
+        : clipHeadTail(skillsPart, maxSkillsBudget);
+    const contextBudget = Math.max(400, maxChars - cappedSkills.length - 2);
+    const cappedContext = budgetContextFilesSection(contextPart, contextBudget);
+    const combined = `${cappedContext}\n\n${cappedSkills}`;
+    return combined.length <= maxChars ? combined : clipHeadTail(combined, maxChars);
+  }
+
+  return budgetContextFilesSection(prompt, maxChars);
+}
+
+function normalizeWorktreeContextFileHeaders(
+  prompt: string | undefined,
+  worktree:
+    | {
+        readonly status: string;
+        readonly worktreeCwd: string;
+        readonly worktreePath: string;
+        readonly sourceCwd?: string;
+        readonly repoRoot: string;
+      }
+    | undefined,
+  sessionCwd: string,
+): string | undefined {
+  if (!prompt || !worktree || worktree.status !== 'active') return prompt;
+  const canonicalRoot = path.resolve(worktree.sourceCwd ?? worktree.repoRoot ?? sessionCwd);
+  const wtCwd = path.resolve(worktree.worktreeCwd);
+  const wtPath = path.resolve(worktree.worktreePath);
+  const prefixes = [...new Set([wtCwd, wtPath])].filter((p) => p && p !== canonicalRoot);
+  if (prefixes.length === 0) return prompt;
+
+  return prompt.replace(/^(# Context File \[project\]: )(.+)$/gmu, (full, head: string, p: string) => {
+    for (const prefix of prefixes) {
+      if (p === prefix) return `${head}${canonicalRoot}`;
+      if (p.startsWith(`${prefix}/`) || p.startsWith(`${prefix}${path.sep}`)) {
+        return `${head}${canonicalRoot}${p.slice(prefix.length)}`;
+      }
+    }
+    return full;
+  });
+}
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 
@@ -187,6 +314,7 @@ export class ChatService {
   private readonly lastAppliedOutputModeBySession = new Map<string, OutputMode>();
   private readonly lastAppliedPhaseGateBySession = new Map<string, WorkSessionPhaseGate>();
   private readonly lastAppliedShapeFirstTurnBySession = new Map<string, boolean>();
+  private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -201,7 +329,22 @@ export class ChatService {
     private readonly issueLog?: IssueLogService,
     private readonly approvalStore?: SessionApprovalStore,
     private turnDangerGrants?: TurnDangerGrantStore,
-  ) {}
+    options?: { readonly env?: Readonly<Record<string, string | undefined>> },
+  ) {
+    this.envOverride = options?.env;
+  }
+
+  isStablePromptPrefixEnabled(): boolean {
+    return resolveStablePromptPrefixEnabled(
+      this.envOverride ? { env: this.envOverride } : undefined,
+    );
+  }
+
+  isContextBudgetEnabled(): boolean {
+    return resolveContextBudgetEnabled(
+      this.envOverride ? { env: this.envOverride } : undefined,
+    );
+  }
 
   private mcpClients: McpClientManager | undefined;
   private lifecycleHooks: LifecycleHookService | undefined;
@@ -659,14 +802,66 @@ export class ChatService {
       Boolean(options.mcpServers && options.mcpServers.length > 0);
     const helperRoleSystemPrompt =
       isQuickWorkSession && this.roles ? this.roles.buildRoleSystemPrompt('helper') : undefined;
-    const systemPromptParts = [
-      domain.systemPrompt,
-      workspaceSystemPrompt,
-      helperRoleSystemPrompt,
-      pluginsReachable ? pluginBundle?.systemPrompt : undefined,
-      options.systemPromptOverride,
-      outputModeSystemPrompt,
-    ].filter((s): s is string => Boolean(s && s.trim()));
+    const normalizedWorkspaceSystemPrompt = this.isStablePromptPrefixEnabled()
+      ? normalizeWorktreeContextFileHeaders(
+          workspaceSystemPrompt,
+          workSession?.worktree,
+          session.cwd,
+        )
+      : workspaceSystemPrompt;
+    const budgetedWorkspaceSystemPrompt = this.isContextBudgetEnabled()
+      ? applyWorkspaceContextBudget(normalizedWorkspaceSystemPrompt, effectiveAgentMode)
+      : normalizedWorkspaceSystemPrompt;
+
+    let systemPromptParts: string[];
+    let staticSystemPrompt: string | undefined;
+    let dynamicSystemPrompt: string | undefined;
+    if (this.isStablePromptPrefixEnabled()) {
+      const staticPluginPrompt = pluginsReachable
+        ? (pluginBundle?.staticSystemPrompt ?? pluginBundle?.systemPrompt)
+        : undefined;
+      const dynamicPluginPrompt = pluginsReachable ? pluginBundle?.dynamicSystemPrompt : undefined;
+      const isWorkerRoleOverride = effectiveAgentMode === 'task_worker';
+      const keepOverrideStatic = isWorkerRoleOverride || Boolean(options.disablePlugins);
+      const transientOverride = !keepOverrideStatic
+        ? options.systemPromptOverride?.trim()
+        : undefined;
+
+      const trailingDynamicBlock = (() => {
+        if (dynamicPluginPrompt && transientOverride) {
+          return `${dynamicPluginPrompt}\n\n${transientOverride}`;
+        }
+        if (dynamicPluginPrompt) return dynamicPluginPrompt;
+        if (transientOverride) {
+          return `## Dynamic Session State\n${transientOverride}`;
+        }
+        return undefined;
+      })();
+
+      const staticParts = [
+        domain.systemPrompt,
+        budgetedWorkspaceSystemPrompt,
+        helperRoleSystemPrompt,
+        staticPluginPrompt,
+        keepOverrideStatic ? options.systemPromptOverride : undefined,
+        outputModeSystemPrompt,
+      ].filter((s): s is string => Boolean(s && s.trim()));
+
+      staticSystemPrompt = staticParts.length > 0 ? staticParts.join('\n\n') : undefined;
+      dynamicSystemPrompt = trailingDynamicBlock;
+      systemPromptParts = trailingDynamicBlock
+        ? [...staticParts, trailingDynamicBlock]
+        : staticParts;
+    } else {
+      systemPromptParts = [
+        domain.systemPrompt,
+        budgetedWorkspaceSystemPrompt,
+        helperRoleSystemPrompt,
+        pluginsReachable ? pluginBundle?.systemPrompt : undefined,
+        options.systemPromptOverride,
+        outputModeSystemPrompt,
+      ].filter((s): s is string => Boolean(s && s.trim()));
+    }
     const systemPrompt =
       systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;
 
@@ -826,6 +1021,9 @@ export class ChatService {
         cwd: effectiveCwd,
         input: effectiveModelInput,
         ...(systemPrompt ? { systemPrompt } : {}),
+        ...(dynamicSystemPrompt
+          ? { staticSystemPrompt: staticSystemPrompt ?? '', dynamicSystemPrompt }
+          : {}),
         history,
         binding: resolved.binding,
         settings: resolved.settings,

@@ -1,5 +1,6 @@
 import { t } from '../i18n/index.js';
 import type { DomainDeliveryMode, DomainMergeStrategy } from './domain-policy.js';
+import { resolvePromptSlimEnabled } from './efficiency-flags.js';
 import type { SpecialistRoleId } from './roles.js';
 import type { DeliveryMode } from './types.js';
 import {
@@ -607,7 +608,15 @@ export function formatWorkSessionPresetBadge(
   return preset;
 }
 
-export function buildDangerousActionGuardLines(): readonly string[] {
+export function buildDangerousActionGuardLines(options?: {
+  readonly slim?: boolean;
+}): readonly string[] {
+  const slim = options?.slim ?? resolvePromptSlimEnabled();
+  if (slim) {
+    return [
+      '- **Dangerous & Irreversible Action Guard**: Never execute without explicit user confirmation in this session: remote publish/push (`git push`, `grepom push`, `publish`, `gh/glab merge`), destructive git (`reset --hard`, `clean -f`, `branch -D`, `checkout --`, `restore` without `--staged`, `stash drop|clear`, `tag -d`), recursive/disk delete (`rm -rf`, `find -delete`, `shred`, `mkfs`, `dd`), destructive DB (`DROP`/`TRUNCATE`/unfiltered `DELETE`/`FLUSH*`), infra/deploy mutations (`kubectl`/`helm`/`docker rm|down|prune`/`terraform`/`systemctl`), or privilege/guard bypass (`sudo`, `curl|sh`, `permissionMode=auto`, `dangerGuard=false`). Stop first with numbered options (`- [1]`/`- [2]`); if denied by runtime guard, never work around—report and hand back.',
+    ];
+  }
   return [
     '- **Dangerous & Irreversible Action Guard (mandatory confirmation baseline)**:',
     '  - Never execute risky or irreversible operations without explicit user confirmation in the current session: remote publishing/pushing (`git push`, `grepom push`, `npm/pnpm/yarn/cargo publish`, `twine upload`, `docker push`, `gh release`, `gh pr merge`, `glab mr merge`), destructive Git history/working-tree commands (`git reset --hard`, `git clean -f`, `git branch -D`, `git checkout -- <path>`, `git restore` without `--staged`, `git stash drop|clear`, `git tag -d`), recursive/disk deletions (`rm -rf`/`-r`, `find -delete`, `shred`, `mkfs`, `dd of=`), destructive database operations (`DROP`, `TRUNCATE`, unfiltered `DELETE FROM`, `ALTER TABLE ... DROP`, `FLUSHALL`/`FLUSHDB`), infrastructure/deploy mutations (`kubectl delete|apply|drain|rollout`, `helm install|upgrade|uninstall|rollback`, `docker rm|rmi|prune|compose down`, `terraform|pulumi apply|destroy`, `systemctl stop|disable`), or privilege/guard escalation (`sudo`, `curl|wget ... | sh`, switching `permissionMode` to `auto`, or turning off `dangerGuard`).',
@@ -616,7 +625,15 @@ export function buildDangerousActionGuardLines(): readonly string[] {
   ];
 }
 
-export function buildNonInteractiveCliDisciplineLines(): readonly string[] {
+export function buildNonInteractiveCliDisciplineLines(options?: {
+  readonly slim?: boolean;
+}): readonly string[] {
+  const slim = options?.slim ?? resolvePromptSlimEnabled();
+  if (slim) {
+    return [
+      '- **Non-interactive CLI discipline**: Background sessions/workers have no human TTY. Use `--no-pager`/`--batch`/`< /dev/null` ONLY on read-only/idempotent commands; **NEVER** pass `--yes`/`-y`/`--force`/`-f`/`-auto-approve` to bypass prompts on destructive, remote-publish, DB, or infra commands—pause for user confirmation.',
+    ];
+  }
   return [
     '- **Non-interactive CLI discipline (background sessions & task workers)**: Background work sessions and task workers have NO human attached to a terminal even if an ACP runner allocates a PTY. Pass non-interactive flags (`--no-pager`, `--batch`, `--non-interactive`) or redirect `< /dev/null` ONLY for **read-only or idempotent** commands that could hang on a pager or stdin prompt. **NEVER** pass `--yes`, `-y`, `--force`, `-f`, or `-auto-approve` to bypass confirmation prompts on destructive, remote-publishing, database, or infrastructure-mutating commands — pause and hand those actions back to the user instead.',
   ];
@@ -629,12 +646,14 @@ export interface DeliveryWrapupProtocolOptions {
   readonly approvalRequiredStages?: readonly string[];
   readonly reviewRequiredBeforeDelivery?: boolean;
   readonly requireTrackerUpdate?: boolean;
+  readonly slim?: boolean;
 }
 
 export function buildDeliveryWrapupProtocolLines(
   deliveryMode: DeliveryMode | DomainDeliveryMode = 'auto_local_confirm_remote',
   options?: DeliveryWrapupProtocolOptions,
 ): readonly string[] {
+  const slim = options?.slim ?? resolvePromptSlimEnabled();
   const protectDefaultBranch =
     options?.protectDefaultBranch ?? (deliveryMode === 'mr_required');
   const mergeStrategy: DomainMergeStrategy =
@@ -642,23 +661,66 @@ export function buildDeliveryWrapupProtocolLines(
   const extraStageLines: string[] = [];
   if (options?.reviewRequiredBeforeDelivery) {
     extraStageLines.push(
-      '  - **Pre-Delivery Review Gate**: This domain requires a read-only code review before delivery (`review.requiredBeforeDelivery=true`). Run or confirm review findings before pushing/opening MR or calling `session_complete`.',
+      slim
+        ? '  - **Pre-Delivery Review Gate**: Read-only review required before push/MR or `session_complete`.'
+        : '  - **Pre-Delivery Review Gate**: This domain requires a read-only code review before delivery (`review.requiredBeforeDelivery=true`). Run or confirm review findings before pushing/opening MR or calling `session_complete`.',
     );
   }
   if (options?.releaseStages && options.releaseStages.length > 0) {
     extraStageLines.push(
-      `  - **Domain Release Stages**: Follow the configured release pipeline in order: ${options.releaseStages.map((s) => `\`${s}\``).join(' → ')}.`,
+      slim
+        ? `  - **Domain Release Stages**: ${options.releaseStages.map((s) => `\`${s}\``).join(' → ')}.`
+        : `  - **Domain Release Stages**: Follow the configured release pipeline in order: ${options.releaseStages.map((s) => `\`${s}\``).join(' → ')}.`,
     );
   }
   if (options?.approvalRequiredStages && options.approvalRequiredStages.length > 0) {
     extraStageLines.push(
-      `  - **Approval-Required Release Stages**: Stop and obtain explicit user confirmation before executing any of: ${options.approvalRequiredStages.map((s) => `\`${s}\``).join(', ')}.`,
+      slim
+        ? `  - **Approval-Required Release Stages**: Confirm before: ${options.approvalRequiredStages.map((s) => `\`${s}\``).join(', ')}.`
+        : `  - **Approval-Required Release Stages**: Stop and obtain explicit user confirmation before executing any of: ${options.approvalRequiredStages.map((s) => `\`${s}\``).join(', ')}.`,
     );
   }
   if (options?.requireTrackerUpdate) {
     extraStageLines.push(
-      '  - **External Tracker Update Required**: Before closing (`session_complete`), verify or propose the required external tracker status/comment update (`postCompletion.requireTrackerUpdate=true`).',
+      slim
+        ? '  - **External Tracker Update Required**: Verify/propose tracker update before `session_complete`.'
+        : '  - **External Tracker Update Required**: Before closing (`session_complete`), verify or propose the required external tracker status/comment update (`postCompletion.requireTrackerUpdate=true`).',
     );
+  }
+
+  if (slim) {
+    if (deliveryMode === 'mr_required') {
+      return [
+        `- **Delivery Wrap-up Protocol (\`deliveryMode=mr_required\` · \`mergeStrategy=${mergeStrategy}\` · protected=${protectDefaultBranch ? 'on' : 'off'})**:`,
+        '  - **NEVER merge directly into or push directly to the default branch (`main`/`master`)**: commit scoped changes on an isolated branch, audit once read-only (status, secret-scan, target MR), and hold in `waiting` to confirm push + MR/PR in ONE round (`- [1] (推荐)` full MR chain, `- [2]` unified wrap-up, `- [3]` local branch only). Close via `session_complete` once confirmed (pass `force: true` with reason if closing before MR merge).',
+        ...extraStageLines,
+      ];
+    }
+    if (deliveryMode === 'auto_all') {
+      return [
+        `- **Delivery Wrap-up Protocol (\`deliveryMode=auto_all\`${protectDefaultBranch ? ' · Protected Default Branch' : ''})**:`,
+        protectDefaultBranch
+          ? '  - **Protected Default Branch**: Commit on feature branch and confirm MR/PR merge; never push/merge directly to default branch. Still confirm high-risk external actions (deploy/migration/release).'
+          : '  - After clean verification, complete local commit/merge and secret-scanned routine push, then call `session_complete` with `verificationSummary`; still confirm high-risk external actions (deploy/migration/release).',
+        ...extraStageLines,
+      ];
+    }
+    if (deliveryMode === 'confirm_all') {
+      return [
+        '- **Delivery Wrap-up Protocol (`deliveryMode=confirm_all` · single-round confirmation)**:',
+        '  - While uncommitted, unmerged, unpushed changes remain, do **NOT** call `session_complete`—end in `waiting`. **Audit once read-only before asking** (dirty/junk files, branch/remote state, secret-scan, rebuild/cleanup, release signals).',
+        '  - **Bundle the full routine chain into ONE explicit choice**: `- [1] (推荐)` complete end-to-end delivery (commit → merge → rebuild/cleanup → secret-scan & push), `- [2] 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化）`, plus narrower fallbacks (`- [3]` local only); keep high-risk actions separate. **Multi-repo two-phase parallel delivery**: Phase 1 parallel `@helper` scan+commit+push, Phase 2 batch MR/tracker. **Concurrent-session isolation**: push only this session’s SHA via exact refspec. Include `**Usage**：` if user-facing, then call `session_complete`.',
+        ...extraStageLines,
+      ];
+    }
+    return [
+      `- **Delivery Wrap-up Protocol (\`deliveryMode=auto_local_confirm_remote\`${protectDefaultBranch ? ' · Protected Default Branch' : ''})**:`,
+      protectDefaultBranch
+        ? '  - **Protected Default Branch**: Commit clean scoped changes on session branch (never auto-merge/push default branch); while uncommitted, unmerged, unpushed changes remain, do **NOT** call `session_complete`—hold in `waiting` for ONE remote/MR confirmation round.'
+        : '  - While uncommitted, unmerged, unpushed changes remain, `session_complete` gates delivery. After clean verification with no conflicts/destructive ops, **automatically complete local Git delivery** (commit scoped changes + clean merge to default branch + cleanup). If purely local (`hasRemote=false`), call `session_complete` directly; if unpushed/remote/external actions remain, do **NOT** call `session_complete`—end in `waiting`.',
+      '  - **Audit once read-only before asking** and **Bundle the full routine chain into ONE explicit choice**: `- [1] (推荐)` secret-scan & push + remaining cleanup, `- [2] 交付并自动启动统一收尾（知识总结 + Skill 优化 + orc 优化）`, `- [3]` 暂不推送; keep high-risk actions separate. **Multi-repo two-phase parallel delivery**: Phase 1 parallel `@helper` scan+commit+push, Phase 2 batch MR/tracker. **Concurrent-session isolation**: push only this session’s SHA via exact refspec. Include `**Usage**：` if user-facing, then call `session_complete`.',
+      ...extraStageLines,
+    ];
   }
 
   if (deliveryMode === 'mr_required') {
@@ -717,11 +779,66 @@ export function buildWorkSessionPresetSystemDirective(
     readonly status: WorkSessionStatus;
     readonly policy: WorkSessionPolicy;
   },
-  ctx?: { readonly hasApprovedPlan?: boolean; readonly isFirstTurn?: boolean },
+  ctx?: { readonly hasApprovedPlan?: boolean; readonly isFirstTurn?: boolean; readonly slim?: boolean },
 ): string | undefined {
   const preset = session.policy.preset;
   if (!preset) return undefined;
   const effectiveGate = resolveEffectivePhaseGate(session, ctx);
+  const slim = ctx?.slim ?? resolvePromptSlimEnabled();
+
+  if (slim) {
+    switch (preset) {
+      case 'ship':
+        return [
+          `## Work Session Preset: $ship (快交付 · ${session.code})`,
+          '- Clear scoped delivery: skip 4-section plan; decompose writes/execution into 1–2 role tasks (`@fixer`/`@designer`) via `task_set_tree` + async dispatch, or answer any pure question or lightweight read-only lookup directly.',
+          '- Follow **Delivery Wrap-up Protocol** while uncommitted/unmerged/unpushed changes remain (route mechanical delivery to `@helper`); otherwise call `session_complete`.',
+        ].join('\n');
+      case 'shape':
+        if (ctx?.isFirstTurn) {
+          return [
+            `## Work Session Preset: $shape (先对齐 · ${session.code} · 首轮只读护栏)`,
+            '- Turn 1 writes/mutating commands locked (unlocks on Turn 2 confirmation). Inspect read-only and end in `waiting` with: 1. 意图理解 2. 方案要点 3. 2–3 编号确认选项 (`- [1] (推荐)` / `- [2]`).',
+          ].join('\n');
+        }
+        return [
+          `## Work Session Preset: $shape (${session.code} · 意图已对齐)`,
+          '- Guardrail unlocked: delegate confirmed work via role tasks, adapt per wave, and close via **Delivery Wrap-up Protocol**.',
+        ].join('\n');
+      case 'fix':
+        return [
+          `## Work Session Preset: $fix (查因修复 · ${session.code})`,
+          '- Reproduce & root-cause (`@explorer`/`@oracle`) → minimal fix + regression test (`@fixer`) → verify (`@reviewer`), then close via **Delivery Wrap-up Protocol** + `session_complete`.',
+        ].join('\n');
+      case 'epic':
+        if (effectiveGate === 'plan_approval') {
+          return [
+            `## Work Session Preset: $epic (重编排 · ${session.code} · 审批前禁写工作区)`,
+            '- `phaseGate=plan_approval`: writes/mutating commands locked until 4-section plan (`## 问题分析`/`## 实施步骤`/`## 风险与应对`/`## 验收标准`) is saved via `session_save_plan` and approved.',
+          ].join('\n');
+        }
+        return [
+          `## Work Session Preset: $epic (${session.code} · 方案已批准)`,
+          '- Plan approved: supervise DAG waves, advance workflow steps (`session_advance_step`), verify end-to-end, and close via **Delivery Wrap-up Protocol**.',
+        ].join('\n');
+      case 'research':
+        if (effectiveGate === 'readonly_only') {
+          return [
+            `## Work Session Preset: $research (只读调研 · ${session.code} · 全程工作区只读)`,
+            '- `phaseGate=readonly_only`: no workspace edits. Answer lightweight/focused read-only questions directly or delegate deep research to `@explorer`/`@oracle`, cite exact files/symbols, and call `session_complete`.',
+          ].join('\n');
+        }
+        return [
+          `## Work Session Preset: $research (${session.code} · 已解锁执行)`,
+          '- Read-only lock lifted (`phaseGate=none`); proceed per updated policy.',
+        ].join('\n');
+      case 'quick':
+        return [
+          `## Work Session Preset: $quick (快办 · ${session.code})`,
+          '- Single-layer direct execution (`@helper`): handle directly without Layer 3 Tasks (`task_set_tree`/`task_run`), escalate to `$ship`/`$fix`/`$shape` if complex, obey **Delivery Wrap-up Protocol** & **Dangerous & Irreversible Action Guard**, then call `session_complete`.',
+        ].join('\n');
+    }
+  }
 
   switch (preset) {
     case 'ship':
@@ -803,38 +920,65 @@ export function buildWorkflowStepsPromptLines(
     readonly policy: WorkSessionPolicy;
     readonly workflowSteps?: readonly WorkflowStep[];
   },
+  options?: {
+    readonly slim?: boolean;
+    readonly includeComplexityHeader?: boolean;
+    readonly includeSteps?: boolean;
+  },
 ): readonly string[] {
+  const slim = options?.slim ?? resolvePromptSlimEnabled();
+  const includeComplexityHeader = options?.includeComplexityHeader ?? true;
+  const includeSteps = options?.includeSteps ?? true;
   const complexity = resolveEffectiveComplexity(session.policy);
   const steps = session.workflowSteps;
   const lines: string[] = [];
 
-  if (complexity === 'simple') {
-    lines.push(
-      `### Execution Complexity: \`simple\` (Lightweight Orchestration)`,
-      '- For pure Q&A, concept consultation, or lightweight read-only lookup: complete directly in the WorkSession main process and deliver via `session_complete` — do NOT create `task_set_tree` tasks or call `task_run` for this.',
-      '- For clearly scoped code changes or execution tasks (such as `$ship`, or tasks needing file writes / build / test): keep orchestration lean (1–2 role-assigned tasks, e.g. `@fixer`/`@designer`, via `task_set_tree` + `task_run({ mode: "next_wave" })`) without multi-step ceremony.',
-      '- Never edit repository files or run mutating shell commands directly inside the WorkSession — delegate write/execution work to specialist role Task Workers and dynamically adapt remaining tasks if the result reveals new findings or failures.',
-      '- If you discover hidden cross-module complexity mid-way, escalate via `session_update_policy(complexity="medium"|"complex")` to activate structured workflow steps.',
-    );
-  } else if (complexity === 'medium') {
-    lines.push(
-      `### Execution Complexity: \`medium\` (Preset Workflow Steps + Role-Delegated Task Waves)`,
-      '- Follow the **preset workflow steps** below in order and call `session_advance_step` after completing each step with concrete `summary`/`evidence` (`session_complete` will gate incomplete required steps).',
-      '- Act strictly as the **Layer 2 Orchestrator / Task Sage**: decompose work into keyed tasks assigned to specialist roles (`@explorer`, `@oracle`, `@designer`, `@fixer`, `@reviewer`, `@helper`), dispatch wave-by-wave via `task_dispatch` + `task_wait(maxWaitMs=120000)` (or `task_run({ mode: "next_wave" })`), and dynamically adjust the remaining task list (`task_insert` / `task_split` / `task_upsert` / `task_skip` / `task_replan` / `task_retry`) based on every wave result.',
-    );
-  } else {
-    lines.push(
-      `### Execution Complexity: \`complex\` (Strict Preset Steps + Task Sage Supervision)`,
-      '- You are the **Task Sage / Orchestrator (Layer 2)** strictly orchestrating **Layer 3 Role Task Workers** across the preset workflow steps below.',
-      '- Advance each preset step explicitly via `session_advance_step` (`session_complete` blocks skipped required steps or unfinished active tasks).',
-      '- Decompose work into a keyed, role-assigned Task DAG (`task_set_tree` / `task_insert` / `task_split` / `task_replan`), dispatch wave-by-wave via `task_run({ mode: "next_wave" })`, review every wave’s summaries/excerpts/artifacts and worker proposals (`task_adopt_proposal`), guide workers via `task_message` when needed, and dynamically mutate the remaining DAG as new facts emerge.',
-    );
+  if (includeComplexityHeader) {
+    if (slim) {
+      if (complexity === 'simple') {
+        lines.push(
+          '### Execution Complexity: `simple`',
+          '- Pure read-only Q&A: answer directly and call `session_complete`; scoped edits: 1–2 role tasks (`@fixer`/`@designer`). Escalate via `session_update_policy(complexity="medium"|"complex")` if cross-module.',
+        );
+      } else if (complexity === 'medium') {
+        lines.push(
+          '### Execution Complexity: `medium`',
+          '- Advance preset workflow steps in order via `session_advance_step` with `summary`/`evidence` (`session_complete` gates incomplete required steps).',
+        );
+      } else {
+        lines.push(
+          '### Execution Complexity: `complex`',
+          '- Advance each preset step via `session_advance_step` (`session_complete` blocks skipped required steps or unfinished tasks) while supervising Layer 3 DAG waves.',
+        );
+      }
+    } else if (complexity === 'simple') {
+      lines.push(
+        `### Execution Complexity: \`simple\` (Lightweight Orchestration)`,
+        '- For pure Q&A, concept consultation, or lightweight read-only lookup: complete directly in the WorkSession main process and deliver via `session_complete` — do NOT create `task_set_tree` tasks or call `task_run` for this.',
+        '- For clearly scoped code changes or execution tasks (such as `$ship`, or tasks needing file writes / build / test): keep orchestration lean (1–2 role-assigned tasks, e.g. `@fixer`/`@designer`, via `task_set_tree` + `task_run({ mode: "next_wave" })`) without multi-step ceremony.',
+        '- Never edit repository files or run mutating shell commands directly inside the WorkSession — delegate write/execution work to specialist role Task Workers and dynamically adapt remaining tasks if the result reveals new findings or failures.',
+        '- If you discover hidden cross-module complexity mid-way, escalate via `session_update_policy(complexity="medium"|"complex")` to activate structured workflow steps.',
+      );
+    } else if (complexity === 'medium') {
+      lines.push(
+        `### Execution Complexity: \`medium\` (Preset Workflow Steps + Role-Delegated Task Waves)`,
+        '- Follow the **preset workflow steps** below in order and call `session_advance_step` after completing each step with concrete `summary`/`evidence` (`session_complete` will gate incomplete required steps).',
+        '- Act strictly as the **Layer 2 Orchestrator / Task Sage**: decompose work into keyed tasks assigned to specialist roles (`@explorer`, `@oracle`, `@designer`, `@fixer`, `@reviewer`, `@helper`), dispatch wave-by-wave via `task_dispatch` + `task_wait(maxWaitMs=120000)` (or `task_run({ mode: "next_wave" })`), and dynamically adjust the remaining task list (`task_insert` / `task_split` / `task_upsert` / `task_skip` / `task_replan` / `task_retry`) based on every wave result.',
+      );
+    } else {
+      lines.push(
+        `### Execution Complexity: \`complex\` (Strict Preset Steps + Task Sage Supervision)`,
+        '- You are the **Task Sage / Orchestrator (Layer 2)** strictly orchestrating **Layer 3 Role Task Workers** across the preset workflow steps below.',
+        '- Advance each preset step explicitly via `session_advance_step` (`session_complete` blocks skipped required steps or unfinished active tasks).',
+        '- Decompose work into a keyed, role-assigned Task DAG (`task_set_tree` / `task_insert` / `task_split` / `task_replan`), dispatch wave-by-wave via `task_run({ mode: "next_wave" })`, review every wave’s summaries/excerpts/artifacts and worker proposals (`task_adopt_proposal`), guide workers via `task_message` when needed, and dynamically mutate the remaining DAG as new facts emerge.',
+      );
+    }
   }
 
-  if (steps && steps.length > 0 && complexity !== 'simple') {
+  if (includeSteps && steps && steps.length > 0 && complexity !== 'simple') {
     const active = getActiveWorkflowStep(steps);
     lines.push(
-      '',
+      ...(lines.length > 0 ? [''] : []),
       `#### Preset Workflow Steps (${session.code})`,
       ...steps.map((s, idx) => {
         const icon =
