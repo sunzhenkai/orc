@@ -186,13 +186,13 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
       });
       await waitFor(() => app.workSessionRunner.isRunning(orchHandle.session.id));
 
-      // Create two Layer 3 worker tasks under the same WorkSession
+      // Create two Layer 3 worker tasks with disjoint target paths so B6 runs both concurrently
       app.store.createSessionTask({
         scopeType: 'work_session',
         scopeId: orchHandle.session.id,
         key: 'W1',
         title: 'Pull workflow image',
-        objective: 'WORKER_ONE_SUDO',
+        objective: 'WORKER_ONE_SUDO (deploy/workflow-a/compose.yml)',
         roleId: 'fixer',
         status: 'pending',
       });
@@ -201,7 +201,7 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
         scopeId: orchHandle.session.id,
         key: 'W2',
         title: 'Restart workflow container',
-        objective: 'WORKER_TWO_SUDO',
+        objective: 'WORKER_TWO_SUDO (deploy/workflow-b/compose.yml)',
         roleId: 'fixer',
         status: 'pending',
       });

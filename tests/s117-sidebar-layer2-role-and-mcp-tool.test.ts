@@ -279,16 +279,16 @@ describe('S-117: Layer 2 session role visibility and call_mcp_tool role extracti
 
     // Both running sessions surface their Layer 2 primary role (+ active workflow step / model detail)
     const runningWide = renderSidebarPlain(60);
-    expect(runningWide).toContain('└─ ⠋ @sage · reproduce · antigravity@gemini-4-neon');
-    expect(runningWide).toContain('└─ ⠋ @orchestrator · openai@gpt-4o');
+    expect(runningWide).toMatch(/└─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] @sage · reproduce · antigravity@gemini-4-neon/u);
+    expect(runningWide).toMatch(/└─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] @orchestrator · openai@gpt-4o/u);
 
     // Standard 48-col and narrow 32-col sidebars keep both primary role labels visible without overflow
     const runningStd = renderSidebarPlain(48);
-    expect(runningStd).toContain('└─ ⠋ @sage · reproduce · antigravity@');
-    expect(runningStd).toContain('└─ ⠋ @orchestrator · openai@gpt-4o');
+    expect(runningStd).toMatch(/└─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] @sage · reproduce · antigravity@/u);
+    expect(runningStd).toMatch(/└─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] @orchestrator · openai@gpt-4o/u);
     const runningNarrow = renderSidebarPlain(32);
-    expect(runningNarrow).toContain('└─ ⠋ @sage');
-    expect(runningNarrow).toContain('└─ ⠋ @orchestrator');
+    expect(runningNarrow).toMatch(/└─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] @sage/u);
+    expect(runningNarrow).toMatch(/└─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] @orchestrator/u);
 
     // When wsSage delegates to @oracle, sidebar switches wsSage's role row to @oracle (no duplicate @sage)
     const consultPromise = app.delegations.runSpecialist('oracle', 'review architecture', {
@@ -429,8 +429,8 @@ describe('S-117: Layer 2 session role visibility and call_mcp_tool role extracti
       .map(stripAnsi)
       .join('\n');
 
-    expect(sidebarPlain).toContain('└─ ⠋ @explorer');
-    expect(sidebarPlain).toContain('└─ ⠋ @oracle');
+    expect(sidebarPlain).toMatch(/└─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] @explorer/u);
+    expect(sidebarPlain).toMatch(/└─ [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] @oracle/u);
     expect(sidebarPlain).not.toContain('@sage');
 
     releaseWs.resolve();

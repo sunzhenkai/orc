@@ -40,7 +40,7 @@ function createSeededApp(
     bridge: new FakeBridge(async () => ({ text: 'ok' })),
     env,
   });
-  app.domains.update('personal', { defaultCwd: cwd });
+  app.domains.update(app.domains.getActive().slug, { defaultCwd: cwd });
   openApps.push(app);
   return app;
 }

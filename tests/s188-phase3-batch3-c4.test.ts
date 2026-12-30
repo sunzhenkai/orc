@@ -198,6 +198,7 @@ describe('S188 Phase 3 Batch 3 C4: CLI lazy-loading startup acceleration', () =>
       env: {},
     });
     openApps.push(app);
+    const activeSlug = app.domains.getActive().slug;
 
     let captured = '';
     const origWrite = process.stdout.write.bind(process.stdout);
@@ -214,7 +215,7 @@ describe('S188 Phase 3 Batch 3 C4: CLI lazy-loading startup acceleration', () =>
 
     const parsed = JSON.parse(captured) as { domains: Array<{ slug: string }> };
     expect(Array.isArray(parsed.domains)).toBe(true);
-    expect(parsed.domains.some((d) => d.slug === 'personal')).toBe(true);
+    expect(parsed.domains.some((d) => d.slug === activeSlug)).toBe(true);
   });
 
   it('achieves fast cold-start latency (< 80 ms median) for built dist/cli/bin.js --help and --version', () => {

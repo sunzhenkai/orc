@@ -304,7 +304,7 @@ describe('S-188 Phase 3 Batch 1 A4: Immediate deterministic handoff delivery, ve
     });
     const f1 = await h1.promise;
     const v1Before = app.handoffs.getHandoffVersion(f1.session.id);
-    app.handoffs.markDismissed([f1.handoff!.id], 'personal');
+    app.handoffs.markDismissed([f1.handoff!.id], app.domains.getActive().slug);
     expect(app.handoffs.getHandoffVersion(f1.session.id)).toBeGreaterThan(v1Before);
 
     distillGate1.resolve(
