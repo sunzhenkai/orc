@@ -1321,4 +1321,135 @@ describe('S-169: Bunny Harness Improvements (Items 1–5)', () => {
       expect(digestPrompt.input).not.toContain(fullMarkdown);
     });
   });
+
+  describe('S-182 Stage 4: concurrency=1 approval yielding across approval, rejection, cancel, and timeout', () => {
+    it('yields permit once for Task A, lets Task B finish, and resumes Task A cleanly across approve, deny, cancel, and timeout with exact requestId routing and zero unauthorized actions', async () => {
+      type OutcomeMode = 'approve' | 'deny' | 'cancel' | 'timeout';
+
+      for (const mode of ['approve', 'deny', 'cancel', 'timeout'] as readonly OutcomeMode[]) {
+        const aAskEntered = new Deferred<void>();
+        const aAskGate = new Deferred<'allow_once' | 'allow_kind' | 'deny'>();
+        const events: string[] = [];
+        let seenRequestId: string | undefined;
+        let unauthorizedExecuted = false;
+        let authorizedExecuted = false;
+        let aDecision: PermissionDecision | undefined;
+
+        const bridge = new HarnixBridge(new MemorySecretStore(), {
+          defaultIdleTtlMs: 0,
+          workerIdleTtlMs: 0,
+          ...(mode === 'timeout' ? { approvalWaitTimeoutMs: 45 } : {}),
+          createAcpHarness: (params) =>
+            makeFakeAcpHarness({
+              maxConcurrentSessions: params.settings.acp.maxConcurrentSessions,
+              onRun: async (req, runOptions) => {
+                if (req.sessionId === `ses_A_${mode}`) {
+                  events.push('A:start');
+                  const decision = await runOptions?.onPermission?.(
+                    {
+                      requestId: `req_A_${mode}`,
+                      toolName: 'write_file',
+                      toolKind: 'edit',
+                      title: `Write file (${mode})`,
+                      input: { path: `src/${mode}.ts` },
+                      options: [
+                        { optionId: 'opt_allow', name: 'Allow once', kind: 'allow_once' },
+                        { optionId: 'opt_deny', name: 'Deny', kind: 'reject_once' },
+                      ],
+                    },
+                    runOptions.signal ?? new AbortController().signal,
+                  );
+                  aDecision = decision;
+                  if (decision?.outcome === 'allow') {
+                    if (mode === 'approve') {
+                      authorizedExecuted = true;
+                    } else {
+                      unauthorizedExecuted = true;
+                    }
+                  }
+                  events.push(`A:done:${decision?.outcome ?? 'none'}`);
+                  return `A-${mode}`;
+                }
+                events.push(`B:run:${req.sessionId}`);
+                return `B-${req.sessionId}`;
+              },
+            }),
+        });
+        openBridges.push(bridge);
+
+        const settings = makeAcpSettings(1);
+        const abortA = new AbortController();
+
+        const execA = bridge.execute({
+          concurrencyLane: 'worker',
+          sessionId: `ses_A_${mode}`,
+          cwd: '/tmp',
+          input: `run A ${mode}`,
+          binding: { harnessKind: 'acp', acpAgentId: 'antigravity', permissionMode: 'ask' },
+          settings,
+          signal: abortA.signal,
+          onAskPermission: async (permReq) => {
+            seenRequestId = permReq.requestId;
+            aAskEntered.resolve();
+            return aAskGate.promise;
+          },
+        });
+
+        await aAskEntered.promise;
+        expect(seenRequestId).toBe(`req_A_${mode}`);
+
+        // Task B enters the yielded concurrency=1 slot and completes while Task A awaits approval
+        const resB = await bridge.execute({
+          concurrencyLane: 'worker',
+          sessionId: `ses_B_${mode}`,
+          cwd: '/tmp',
+          input: `run B ${mode}`,
+          binding: { harnessKind: 'acp', acpAgentId: 'antigravity', permissionMode: 'auto' },
+          settings,
+        });
+        expect(resB.result.text).toBe(`B-ses_B_${mode}`);
+
+        if (mode === 'approve') {
+          aAskGate.resolve('allow_once');
+          const resA = await execA;
+          expect(resA.result.text).toBe('A-approve');
+          expect(aDecision?.outcome).toBe('allow');
+          expect(authorizedExecuted).toBe(true);
+          expect(unauthorizedExecuted).toBe(false);
+          expect(events).toEqual(['A:start', `B:run:ses_B_${mode}`, 'A:done:allow']);
+        } else if (mode === 'deny') {
+          aAskGate.resolve('deny');
+          const resA = await execA;
+          expect(resA.result.text).toBe('A-deny');
+          expect(aDecision?.outcome).toBe('deny');
+          expect(unauthorizedExecuted).toBe(false);
+          expect(events).toEqual(['A:start', `B:run:ses_B_${mode}`, 'A:done:deny']);
+        } else if (mode === 'cancel') {
+          abortA.abort(new Error('user cancelled A'));
+          await expect(execA).rejects.toThrow(/cancelled/iu);
+          expect(unauthorizedExecuted).toBe(false);
+          expect(events).toEqual(['A:start', `B:run:ses_B_${mode}`]);
+        } else {
+          // timeout: fails closed with approval_wait_timeout
+          const resA = await execA;
+          expect(resA.result.text).toBe('A-timeout');
+          expect(aDecision?.outcome).toBe('deny');
+          expect(aDecision?.reason).toBe('approval_wait_timeout');
+          expect(unauthorizedExecuted).toBe(false);
+          expect(events).toEqual(['A:start', `B:run:ses_B_${mode}`, 'A:done:deny']);
+        }
+
+        // Subsequent Task C runs immediately proving zero semaphore permit leak after every outcome
+        const resC = await bridge.execute({
+          concurrencyLane: 'worker',
+          sessionId: `ses_C_${mode}`,
+          cwd: '/tmp',
+          input: `run C ${mode}`,
+          binding: { harnessKind: 'acp', acpAgentId: 'antigravity', permissionMode: 'auto' },
+          settings,
+        });
+        expect(resC.result.text).toBe(`B-ses_C_${mode}`);
+      }
+    });
+  });
 });

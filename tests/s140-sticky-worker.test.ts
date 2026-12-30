@@ -2,12 +2,20 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { defaultHarnixSettings, type HarnixSettings } from 'harnix';
-import { HarnixBridge, type ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
+import { defaultHarnixSettings, type HarnessUsage, type HarnixSettings } from 'harnix';
+import {
+  HarnixBridge,
+  type ExecuteAgentRequest,
+  type ExecuteAgentResponse,
+} from '../src/adapters/harnix/bridge.js';
 import { findScopedTask } from '../src/adapters/ipc/ipc-scope-policy.js';
 import { MemorySecretStore } from '../src/adapters/secrets/secret-store.js';
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
-import { MAX_STICKY_WORKER_TASKS } from '../src/app/session-task-service.js';
+import {
+  MAX_STICKY_WORKER_TASKS,
+  WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS,
+} from '../src/app/session-task-service.js';
+import { createSessionTasksPlugin } from '../src/plugins/session-tasks-plugin.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -509,5 +517,332 @@ describe('S-140 P1-4: Sticky Worker reuse, concurrency isolation, cap, SQLite re
     } finally {
       await realBridge.closeAll();
     }
+  });
+});
+
+class UsageStickyBridge extends FakeBridge {
+  constructor(
+    private readonly usageHandler: (
+      req: ExecuteAgentRequest,
+      callIndex: number,
+    ) => Promise<{ readonly text: string; readonly usage?: HarnessUsage }>,
+  ) {
+    super();
+  }
+
+  override async execute(request: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
+    const idx = this.calls.length;
+    this.calls.push(request);
+    const out = await this.usageHandler(request, idx);
+    return {
+      result: {
+        runId: `run_sticky_${idx}`,
+        sessionId: request.sessionId,
+        text: out.text,
+        stopReason: 'completed',
+        messages: [
+          { role: 'user', content: request.input },
+          { role: 'assistant', content: out.text },
+        ],
+        usage: out.usage ?? {
+          turns: 1,
+          toolCalls: 0,
+          inputTokens: 10,
+          outputTokens: 20,
+          totalTokens: 30,
+        },
+      },
+      warnings: [],
+    };
+  }
+}
+
+describe('S-182 Stage 3: auto-reuse contextTokens threshold, <=2000 brief cap & scoped read hint', () => {
+  it('rotates auto-reuse over threshold, prefers eligible alternate, never force-rotates explicit reuse or retry, and rolls back when OFF', async () => {
+    const dir = await makeTempDir('orc-s182-ctx-threshold-');
+    let failRetryOnce = true;
+
+    const bridge = new UsageStickyBridge(async (req: ExecuteAgentRequest) => {
+      if (req.input.includes('RETRY_OVER_THRESHOLD') && failRetryOnce) {
+        failRetryOnce = false;
+        throw new Error('transient retryable failure');
+      }
+      if (req.input.includes('OVER_THRESHOLD_TASK')) {
+        return {
+          text: '## Summary\nHeavy task done.\n## Artifacts\n- heavy.ts',
+          usage: {
+            inputTokens: 180_000,
+            outputTokens: 2_000,
+            totalTokens: 182_000,
+            contextTokens: 180_000,
+            contextWindow: 256_000,
+            turns: 1,
+            toolCalls: 1,
+          },
+        };
+      }
+      return {
+        text: '## Summary\nLight task done.\n## Artifacts\n- light.ts',
+        usage: {
+          inputTokens: 60_000,
+          outputTokens: 1_000,
+          totalTokens: 61_000,
+          contextTokens: 60_000,
+          contextWindow: 256_000,
+          turns: 1,
+          toolCalls: 1,
+        },
+      };
+    });
+
+    const app = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge,
+      efficiencyFlags: {
+        contextAutoReuseThreshold: true,
+        contextAutoReuseThresholdTokens: 150_000,
+      },
+    });
+    openApps.push(app);
+    seedProviders(app);
+
+    const ws = app.workSessions.createWorkSession({
+      title: 'Auto-reuse threshold test',
+      goal: 'Verify threshold rotation and explicit/retry protection',
+      cwd: dir,
+    });
+
+    // T1 runs on sid1 and finishes over threshold (180k >= 150k)
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T1',
+      title: 'Heavy T1',
+      objective: 'OVER_THRESHOLD_TASK',
+      roleId: 'fixer',
+    });
+    const r1 = await app.sessionTasks.runTask(ws.id, 'T1', { stickyWorker: true });
+    const sid1 = r1.task.workerSessionId!;
+    expect(app.sessionTasks.getLatestTrustedContextTokens(sid1)).toBe(180_000);
+
+    // T2 auto-reuse skips over-threshold sid1 and creates 1 new worker sid2 (60k < 150k)
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T2',
+      title: 'Light T2',
+      objective: 'LIGHT_TASK_2',
+      roleId: 'fixer',
+    });
+    const r2 = await app.sessionTasks.runTask(ws.id, 'T2', { stickyWorker: true });
+    const sid2 = r2.task.workerSessionId!;
+    expect(sid2).not.toBe(sid1);
+    expect(app.sessionTasks.getAutoReuseThresholdStats()).toMatchObject({
+      skippedOverThreshold: 1,
+      rotatedToNewWorker: 1,
+    });
+
+    // Make sid1 appear more recent than sid2; T3 auto-reuse must skip sid1 and reuse eligible alternate sid2
+    app.store.updateSessionTask(r1.task.id, { finishedAt: '2099-01-01T00:00:00.000Z' });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T3',
+      title: 'Light T3',
+      objective: 'LIGHT_TASK_3',
+      roleId: 'fixer',
+    });
+    const r3 = await app.sessionTasks.runTask(ws.id, 'T3', { stickyWorker: true });
+    expect(r3.task.workerSessionId).toBe(sid2);
+    expect(app.sessionTasks.getAutoReuseThresholdStats().reusedAlternateCandidate).toBe(1);
+
+    // Explicit reuseWorkerFromTaskKey: 't1' (case-insensitive match against 'T1') MUST reuse sid1 even though sid1 is over threshold
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T4',
+      title: 'Explicit reuse over threshold',
+      objective: 'RETRY_OVER_THRESHOLD',
+      roleId: 'fixer',
+      reuseWorkerFromTaskKey: 't1',
+    });
+    await expect(app.sessionTasks.runTask(ws.id, 'T4', { stickyWorker: true })).rejects.toThrow(
+      'transient retryable failure',
+    );
+    const t4Failed = app.store.getSessionTaskByKey('work_session', ws.id, 'T4')!;
+    expect(t4Failed.workerSessionId).toBe(sid1);
+
+    // Same-task retry MUST keep sid1 (never force-rotated)
+    const t4Retried = await app.sessionTasks.retryTask(ws.id, 'T4');
+    expect(t4Retried.task.workerSessionId).toBe(sid1);
+    expect(t4Retried.task.status).toBe('done');
+
+    // Rollback check: with flag OFF (default), over-threshold sid is still auto-reused
+    const appOff = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge: new UsageStickyBridge(async () => ({
+        text: '## Summary\nOff mode done.',
+        usage: {
+          inputTokens: 300_000,
+          outputTokens: 1_000,
+          totalTokens: 301_000,
+          contextTokens: 300_000,
+        },
+      })),
+      env: {},
+    });
+    openApps.push(appOff);
+    seedProviders(appOff);
+    const wsOff = appOff.workSessions.createWorkSession({ title: 'Flag off', goal: 'Off', cwd: dir });
+    appOff.sessionTasks.upsertTask('work_session', wsOff.id, {
+      key: 'A1',
+      title: 'A1',
+      objective: 'A1',
+      roleId: 'fixer',
+    });
+    appOff.sessionTasks.upsertTask('work_session', wsOff.id, {
+      key: 'A2',
+      title: 'A2',
+      objective: 'A2',
+      roleId: 'fixer',
+    });
+    const off1 = await appOff.sessionTasks.runTask(wsOff.id, 'A1', { stickyWorker: true });
+    const off2 = await appOff.sessionTasks.runTask(wsOff.id, 'A2', { stickyWorker: true });
+    expect(off2.task.workerSessionId).toBe(off1.task.workerSessionId);
+  });
+
+  it('caps deduplicated supplemental brief context to <=2000 chars and toggles scoped read hints cleanly', async () => {
+    const dir = await makeTempDir('orc-s182-brief-cap-');
+    const capturedOn: string[] = [];
+    const appOn = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge: new FakeBridge(async (req: ExecuteAgentRequest) => {
+        capturedOn.push(req.input);
+        return { text: '## Summary\nDone.' };
+      }),
+      efficiencyFlags: {
+        contextAutoReuseThreshold: true,
+        contextScopedReadHint: true,
+      },
+    });
+    openApps.push(appOn);
+    seedProviders(appOn);
+
+    const ws = appOn.workSessions.createWorkSession({
+      title: 'Brief cap test',
+      goal: 'ORIGINAL_GOAL_MUST_STAY_INTACT',
+      cwd: dir,
+    });
+    appOn.checkpoints.saveCheckpoint(ws.id, {
+      stage: 'active',
+      confirmedIntent: 'KEEP_CONFIRMED_INTENT',
+      criterion: 'KEEP_ACCEPTANCE_CRITERION',
+      decisions: [
+        'DECISION_DUP: Use bounded reads',
+        'DECISION_DUP: Use bounded reads',
+        ...Array.from({ length: 8 }, (_, i) => `DECISION_${i}: ${'detail '.repeat(35)}`),
+      ],
+      blockers: ['BLOCKER_DUP: No schema change', 'BLOCKER_DUP: No schema change'],
+      nextAction: 'run downstream',
+      contextSummary: 'active',
+    });
+
+    const depKeys: string[] = [];
+    for (let i = 1; i <= 5; i += 1) {
+      const key = `U${i}`;
+      depKeys.push(key);
+      const t = appOn.sessionTasks.upsertTask('work_session', ws.id, {
+        key,
+        title: `Upstream ${i}`,
+        objective: `Upstream ${i}`,
+        roleId: 'explorer',
+      });
+      appOn.store.updateSessionTask(t.id, {
+        status: 'done',
+        summary: `Verified symbols src/mod${i}.ts:L10-L80 (${'context '.repeat(60)})`,
+        artifacts: [`src/mod${i}.ts`, `src/mod${i}.ts`],
+      });
+    }
+
+    appOn.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'TARGET',
+      title: 'Target task',
+      objective: 'TARGET_OBJECTIVE_PRESERVED',
+      acceptance: 'TARGET_ACCEPTANCE_PRESERVED',
+      note: 'ORCHESTRATOR_CORRECTION_PRESERVED',
+      dependsOn: depKeys,
+      roleId: 'fixer',
+    });
+
+    await appOn.sessionTasks.runTask(ws.id, 'TARGET');
+    const brief = capturedOn[0]!;
+
+    // Core sections preserved
+    expect(brief).toContain('TARGET_OBJECTIVE_PRESERVED');
+    expect(brief).toContain('TARGET_ACCEPTANCE_PRESERVED');
+    expect(brief).toContain('ORCHESTRATOR_CORRECTION_PRESERVED');
+    expect(brief).toContain('ORIGINAL_GOAL_MUST_STAY_INTACT');
+    expect(brief).toContain('KEEP_CONFIRMED_INTENT');
+
+    // Duplicate decision deduplicated
+    expect(brief.match(/DECISION_DUP: Use bounded reads/gu)?.length ?? 0).toBe(1);
+
+    // Supplemental handoff block between `## Confirmed Constraints & Decisions` and `## Scoped Reading Guidance` <= 2000 chars
+    const startIdx = brief.indexOf('## Confirmed Constraints & Decisions');
+    const endIdx = brief.indexOf('\n\n## Scoped Reading Guidance');
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const supplementalSlice = brief.slice(startIdx, endIdx);
+    expect(supplementalSlice.length).toBeLessThanOrEqual(
+      WORKER_BRIEF_SUPPLEMENTAL_HANDOFF_MAX_CHARS,
+    );
+
+    // Scoped reading guidance present in brief and plugin prompt when ON
+    expect(brief).toContain('## Scoped Reading Guidance');
+    expect(brief).toContain('8 KiB');
+    expect(brief).toContain('160 lines');
+    const pluginOn = createSessionTasksPlugin(appOn.sessionTasks, appOn.workSessions);
+    const domain = appOn.domains.getActive();
+    const workerSysOn = pluginOn.buildSystemPrompt!({
+      mode: 'task_worker',
+      domainId: domain.id,
+      domainSlug: domain.slug,
+      sessionId: ws.transcriptSessionId,
+      workSessionId: ws.id,
+      sessionCode: ws.code,
+      cwd: dir,
+      permissionMode: 'auto',
+    });
+    expect(workerSysOn).toContain('Scoped Range Reading');
+
+    // With flags OFF: no scoped reading section in brief or plugin prompt
+    const capturedOff: string[] = [];
+    const appOff = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge: new FakeBridge(async (req: ExecuteAgentRequest) => {
+        capturedOff.push(req.input);
+        return { text: '## Summary\nOff.' };
+      }),
+      env: {},
+    });
+    openApps.push(appOff);
+    seedProviders(appOff);
+    const wsOff = appOff.workSessions.createWorkSession({ title: 'Off brief', goal: 'G', cwd: dir });
+    appOff.sessionTasks.upsertTask('work_session', wsOff.id, {
+      key: 'T1',
+      title: 'T1',
+      objective: 'O1',
+      roleId: 'fixer',
+    });
+    await appOff.sessionTasks.runTask(wsOff.id, 'T1');
+    expect(capturedOff[0]).not.toContain('## Scoped Reading Guidance');
+    const pluginOff = createSessionTasksPlugin(appOff.sessionTasks, appOff.workSessions);
+    const workerSysOff = pluginOff.buildSystemPrompt!({
+      mode: 'task_worker',
+      domainId: appOff.domains.getActive().id,
+      domainSlug: appOff.domains.getActive().slug,
+      sessionId: wsOff.transcriptSessionId,
+      workSessionId: wsOff.id,
+      sessionCode: wsOff.code,
+      cwd: dir,
+      permissionMode: 'auto',
+    });
+    expect(workerSysOff).not.toContain('Scoped Range Reading');
   });
 });

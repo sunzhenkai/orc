@@ -984,4 +984,199 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       await app.close();
     }
   });
+
+  it('S-182 Stage 2: user followUp takes priority during active yield wait, merges dispatch snapshot, and prevents duplicate resume; cancel cleans up listeners', async () => {
+    const dir = await makeTempDir('orc-s182-yield-races-');
+    const workerGate1 = createDeferred<void>();
+    const workerStarted1 = createDeferred<void>();
+    let dispatchedRunId1 = '';
+    const orchPrompts1: string[] = [];
+    let orchTurn1 = 0;
+
+    const bridge1 = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.agentMode === 'task_worker') {
+        workerStarted1.resolve();
+        await workerGate1.promise;
+        return { text: '## Summary\nBackground T1 finished.\n## Artifacts\n- t1.ts' };
+      }
+      orchTurn1 += 1;
+      orchPrompts1.push(req.input);
+      if (orchTurn1 === 1) {
+        const dispatchTool = req.extraTools?.find((t) => t.name === 'task_dispatch')!;
+        const waitTool = req.extraTools?.find((t) => t.name === 'task_wait')!;
+        const dRes = JSON.parse(
+          (
+            await dispatchTool.execute(
+              { mode: 'single', taskRef: 'T1' },
+              { runId: 'd1', sessionId: req.sessionId, signal: req.signal! },
+            )
+          ).content,
+        ) as { runId: string };
+        dispatchedRunId1 = dRes.runId;
+        await workerStarted1.promise;
+        const wRes = JSON.parse(
+          (
+            await waitTool.execute(
+              { runId: dRes.runId, yieldToRunner: true },
+              { runId: 'w1', sessionId: req.sessionId, signal: req.signal! },
+            )
+          ).content,
+        ) as { yieldAccepted?: boolean };
+        expect(wRes.yieldAccepted).toBe(true);
+        return { text: 'Yielding while T1 runs.' };
+      }
+      return { text: 'Handled user follow-up cleanly.' };
+    });
+
+    const app = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge: bridge1,
+      efficiencyFlags: { waitYield: true, waitCompactResult: true },
+    });
+    try {
+      app.agents.addProvider({
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        defaultModel: 'gpt-4o',
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+
+      const ws = app.workSessions.createWorkSession({
+        title: 'Yield followUp race',
+        goal: 'Test user followUp priority during yield wait',
+        cwd: dir,
+      });
+      app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T1',
+        title: 'Slow worker',
+        objective: 'Run slow task',
+        roleId: 'explorer',
+      });
+
+      const handle = app.workSessionRunner.dispatchTurn({
+        sessionRef: ws.id,
+        input: 'Start wave 1',
+        emitHandoff: false,
+      });
+
+      await waitFor(
+        () => app.workSessionRunner.getLiveView(ws.id)?.activeToolName === 'task_wait (yielded)',
+      );
+
+      // User sends follow-up while runner is waiting outside model turn -> takes immediate priority
+      const followUpHandle = app.workSessionRunner.dispatchTurn({
+        sessionRef: ws.id,
+        input: 'Prioritize checking edge case Y',
+        emitHandoff: false,
+      });
+      expect(followUpHandle.queued).toBe(true);
+
+      const finished = await handle.promise;
+      expect(finished.outcome).toBe('completed');
+      expect(orchTurn1).toBe(2);
+      expect(orchPrompts1[1]).toContain('Prioritize checking edge case Y');
+      expect(orchPrompts1[1]).toContain(`[Background dispatch status: ${dispatchedRunId1}]`);
+      expect(app.sessionTasks.getPendingYieldWait(ws.id)).toBeUndefined();
+      expect(app.sessionTasks.getActiveDispatchCompletionListenerCount(dispatchedRunId1)).toBe(0);
+
+      // Late completion of background worker after follow-up consumed yield must NOT trigger stray resume
+      workerGate1.resolve();
+      await app.sessionTasks.waitForDispatch(ws.id, { runId: dispatchedRunId1, maxWaitMs: 2000 });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(orchTurn1).toBe(2);
+      expect(app.workSessionRunner.isRunning(ws.id)).toBe(false);
+
+      // Cancel during active yield wait cleans up subscription and stops without resume
+      const workerGate2 = createDeferred<void>();
+      const workerStarted2 = createDeferred<void>();
+      let dispatchedRunId2 = '';
+      let orchTurn2 = 0;
+
+      const bridge2 = new FakeBridge(async (req: ExecuteAgentRequest) => {
+        if (req.agentMode === 'task_worker') {
+          workerStarted2.resolve();
+          await workerGate2.promise;
+          return { text: '## Summary\nNever resumed.' };
+        }
+        orchTurn2 += 1;
+        const dispatchTool = req.extraTools?.find((t) => t.name === 'task_dispatch')!;
+        const waitTool = req.extraTools?.find((t) => t.name === 'task_wait')!;
+        const dRes = JSON.parse(
+          (
+            await dispatchTool.execute(
+              { mode: 'single', taskRef: 'T2' },
+              { runId: 'd2', sessionId: req.sessionId, signal: req.signal! },
+            )
+          ).content,
+        ) as { runId: string };
+        dispatchedRunId2 = dRes.runId;
+        await workerStarted2.promise;
+        await waitTool.execute(
+          { runId: dRes.runId, yieldToRunner: true },
+          { runId: 'w2', sessionId: req.sessionId, signal: req.signal! },
+        );
+        return { text: 'Yielding before cancel.' };
+      });
+
+      const app2 = createOrcApp({
+        dbPath: ':memory:',
+        homeDir: dir,
+        bridge: bridge2,
+        efficiencyFlags: { waitYield: true },
+      });
+      try {
+        app2.agents.addProvider({
+          id: 'openai',
+          name: 'OpenAI',
+          kind: 'openai-compatible',
+          baseUrl: 'https://api.example.com/v1',
+          defaultModel: 'gpt-4o',
+          apiKey: 'unit-test-key',
+        });
+        app2.agents.setDefaultHarnessKind('native');
+
+        const ws2 = app2.workSessions.createWorkSession({
+          title: 'Yield cancel race',
+          goal: 'Verify cancel cleans up listener',
+          cwd: dir,
+        });
+        app2.sessionTasks.upsertTask('work_session', ws2.id, {
+          key: 'T2',
+          title: 'Slow worker 2',
+          objective: 'Run slow task 2',
+          roleId: 'explorer',
+        });
+
+        const hCancel = app2.workSessionRunner.dispatchTurn({
+          sessionRef: ws2.id,
+          input: 'Start wave 2',
+          emitHandoff: false,
+        });
+        await waitFor(
+          () => app2.workSessionRunner.getLiveView(ws2.id)?.activeToolName === 'task_wait (yielded)',
+        );
+        expect(app2.sessionTasks.getActiveDispatchCompletionListenerCount(dispatchedRunId2)).toBe(1);
+
+        const cancelled = app2.workSessionRunner.pauseOrCancelSession(ws2.id, 'cancel');
+        expect(cancelled.hadRunningJob).toBe(true);
+        const resCancel = await hCancel.promise;
+        expect(resCancel.outcome).toBe('cancelled');
+        expect(app2.sessionTasks.getPendingYieldWait(ws2.id)).toBeUndefined();
+        expect(app2.sessionTasks.getActiveDispatchCompletionListenerCount(dispatchedRunId2)).toBe(0);
+        expect(orchTurn2).toBe(1);
+
+        workerGate2.resolve();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(orchTurn2).toBe(1);
+      } finally {
+        await app2.close();
+      }
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -5,7 +5,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { isReadOnlyTaskRunForStore } from '../src/adapters/ipc/ipc-scope-policy.js';
 import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
-import type { TaskDispatchResult, TaskWaitResult } from '../src/app/task-dispatch-manager.js';
+import type {
+  CompactTaskWaitResult,
+  TaskDispatchResult,
+  TaskWaitResult,
+  YieldWaitAcceptedResult,
+} from '../src/app/task-dispatch-manager.js';
+import { DEFAULT_EFFICIENCY_FLAGS, resolveEfficiencyFlags } from '../src/domain/efficiency-flags.js';
 import type { WorkSession } from '../src/domain/types.js';
 import { createSessionTasksPlugin } from '../src/plugins/session-tasks-plugin.js';
 import type { AgentPluginContext, RegisteredPluginTool } from '../src/plugins/types.js';
@@ -544,5 +550,464 @@ describe('S-140 P0-1: async task_dispatch / task_wait, abort rollback, split att
 
     // Allow aborted runTask cleanup microtask to settle before afterEach closes SQLite
     await new Promise((resolve) => setTimeout(resolve, 15));
+  });
+});
+
+describe('S-182 Stage 2: opt-in waitYield, compact wait result & backward compatibility', () => {
+  it('defaults all efficiency flags to OFF and keeps task_wait / task_run / waitFor="any" untouched when OFF', async () => {
+    const resolvedDefault = resolveEfficiencyFlags({ env: {} });
+    expect(resolvedDefault).toEqual(DEFAULT_EFFICIENCY_FLAGS);
+    expect(resolvedDefault.waitYield).toBe(false);
+    expect(resolvedDefault.waitCompactResult).toBe(false);
+    expect(resolvedDefault.contextAutoReuseThreshold).toBe(false);
+    expect(resolvedDefault.contextScopedReadHint).toBe(false);
+    expect(resolvedDefault.handoffSimpleWaitRule).toBe(false);
+
+    const fromEnv = resolveEfficiencyFlags({
+      env: {
+        ORC_EXP_WAIT_YIELD: '1',
+        ORC_EXP_WAIT_COMPACT_RESULT: 'true',
+        ORC_EXP_CONTEXT_AUTO_REUSE_THRESHOLD: '150000',
+        ORC_EXP_CONTEXT_SCOPED_READ_HINT: 'on',
+        ORC_EXP_HANDOFF_SIMPLE_WAIT_RULE: 'yes',
+      },
+    });
+    expect(fromEnv).toEqual({
+      waitYield: true,
+      waitCompactResult: true,
+      contextAutoReuseThreshold: true,
+      contextAutoReuseThresholdTokens: 150_000,
+      contextScopedReadHint: true,
+      handoffSimpleWaitRule: true,
+    });
+
+    const dir = await makeTempDir('orc-s182-flag-off-');
+    const gate = createDeferred();
+    const workerStarted = createDeferred();
+    const bridge = new FakeBridge(async () => {
+      workerStarted.resolve();
+      await gate.promise;
+      return { text: '## Summary\nDone with full output.\n## Artifacts\n- a.ts' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge, env: {} });
+    openApps.push(app);
+    seedProviders(app);
+    expect(app.efficiencyFlags).toEqual(DEFAULT_EFFICIENCY_FLAGS);
+
+    const ws = app.workSessions.createWorkSession({
+      title: 'Flag OFF compat',
+      goal: 'Keep legacy wait untouched',
+      cwd: dir,
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T1',
+      title: 'Task 1',
+      objective: 'Run T1',
+      roleId: 'explorer',
+    });
+
+    // Simulate active runner turn to prove yieldToRunner is ignored when waitYield=false
+    app.sessionTasks.setActiveRunnerTurn(ws.id, 1);
+    const tools = getSessionTaskTools(app, ws);
+    const dispatchRes = JSON.parse(
+      (
+        await tools.get('task_dispatch')!.execute(
+          { mode: 'next_wave' },
+          { runId: 'c1', sessionId: ws.transcriptSessionId, signal: new AbortController().signal },
+        )
+      ).content,
+    ) as TaskDispatchResult;
+    await workerStarted.promise;
+
+    // With waitYield=false, yieldToRunner: true must NOT yield; falls back to legacy wait timeout
+    const waitTimeout = JSON.parse(
+      (
+        await tools.get('task_wait')!.execute(
+          { runId: dispatchRes.runId, maxWaitMs: 60, yieldToRunner: true },
+          { runId: 'c2', sessionId: ws.transcriptSessionId, signal: new AbortController().signal },
+        )
+      ).content,
+    ) as TaskWaitResult & { yieldAccepted?: boolean };
+    expect(waitTimeout.yieldAccepted).toBeUndefined();
+    expect(waitTimeout.timedOut).toBe(true);
+    expect(app.sessionTasks.getPendingYieldWait(ws.id)).toBeUndefined();
+
+    // Release and verify legacy verbose payload (waveResult included)
+    gate.resolve();
+    const waitDone = JSON.parse(
+      (
+        await tools.get('task_wait')!.execute(
+          { runId: dispatchRes.runId, maxWaitMs: 2000 },
+          { runId: 'c3', sessionId: ws.transcriptSessionId, signal: new AbortController().signal },
+        )
+      ).content,
+    ) as TaskWaitResult;
+    expect(waitDone.status).toBe('completed');
+    expect(waitDone.waveResult?.executed[0]?.summary).toBe('Done with full output.');
+    app.sessionTasks.clearActiveRunnerTurn(ws.id, 1);
+  });
+
+  it('returns compact JSON with completed delta across repeated task_wait calls when waitCompactResult=true', async () => {
+    const dir = await makeTempDir('orc-s182-compact-');
+    const t1Gate = createDeferred();
+    const t2Gate = createDeferred();
+    const t1Started = createDeferred();
+    const t2Started = createDeferred();
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.input.includes('COMPACT_T1')) {
+        t1Started.resolve();
+        await t1Gate.promise;
+        return {
+          text: `## Summary\nT1 compact summary\n## Artifacts\n- src/t1.ts\n${'verbose_body '.repeat(120)}`,
+        };
+      }
+      t2Started.resolve();
+      await t2Gate.promise;
+      return {
+        text: '## Summary\nT2 compact summary\n## Artifacts\n- src/t2.ts',
+      };
+    });
+
+    const app = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge,
+      efficiencyFlags: { waitCompactResult: true },
+    });
+    openApps.push(app);
+    seedProviders(app);
+
+    const ws = app.workSessions.createWorkSession({
+      title: 'Compact wait test',
+      goal: 'Verify compact delta payload',
+      cwd: dir,
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T1',
+      title: 'Task 1',
+      objective: 'COMPACT_T1',
+      roleId: 'explorer',
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T2',
+      title: 'Task 2',
+      objective: 'COMPACT_T2',
+      roleId: 'explorer',
+    });
+
+    const tools = getSessionTaskTools(app, ws);
+    const dispatchRes = JSON.parse(
+      (
+        await tools.get('task_dispatch')!.execute(
+          { mode: 'next_wave', concurrency: 2 },
+          { runId: 'cd1', sessionId: ws.transcriptSessionId, signal: new AbortController().signal },
+        )
+      ).content,
+    ) as TaskDispatchResult;
+
+    await Promise.all([t1Started.promise, t2Started.promise]);
+    t1Gate.resolve();
+    // Wait until T1 settles while T2 is still running
+    const wait1Raw = await tools.get('task_wait')!.execute(
+      { runId: dispatchRes.runId, waitFor: 'any', maxWaitMs: 2000 },
+      { runId: 'cw1', sessionId: ws.transcriptSessionId, signal: new AbortController().signal },
+    );
+    expect(wait1Raw.isError).toBe(false);
+    // Compact JSON has no pretty-print newlines
+    expect(wait1Raw.content).not.toContain('\n  "runId"');
+    const wait1 = JSON.parse(wait1Raw.content) as CompactTaskWaitResult & { waveResult?: unknown };
+    expect(wait1.runId).toBe(dispatchRes.runId);
+    expect(wait1.status).toBe('running');
+    expect(wait1.timedOut).toBe(false);
+    expect(wait1.failedKeys).toEqual([]);
+    expect(wait1.blockedKeys).toEqual([]);
+    expect(wait1.waveResult).toBeUndefined();
+    expect(wait1.completed.map((c) => c.key)).toEqual(['T1']);
+    expect(wait1.completed[0]?.summary).toBe('T1 compact summary');
+
+    // Now finish T2; second task_wait must emit ONLY T2 in completed delta (T1 not repeated)
+    t2Gate.resolve();
+    const wait2Raw = await tools.get('task_wait')!.execute(
+      { runId: dispatchRes.runId, maxWaitMs: 2000 },
+      { runId: 'cw2', sessionId: ws.transcriptSessionId, signal: new AbortController().signal },
+    );
+    const wait2 = JSON.parse(wait2Raw.content) as CompactTaskWaitResult;
+    expect(wait2.status).toBe('completed');
+    expect(wait2.timedOut).toBe(false);
+    expect(wait2.failedKeys).toEqual([]);
+    expect(wait2.blockedKeys).toEqual([]);
+    expect(wait2.completed.map((c) => c.key)).toEqual(['T2']);
+    expect(wait2.completed[0]?.artifacts).toEqual(['src/t2.ts']);
+  });
+
+  it('rejects cross-session / invalid runId on yieldToRunner and enforces single-batch + completion-before-register + duplicate-callback safety', async () => {
+    const dir = await makeTempDir('orc-s182-yield-guards-');
+    const gateA = createDeferred();
+    const gateB = createDeferred();
+    const startedA = createDeferred();
+    const startedB = createDeferred();
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.input.includes('BATCH_A')) {
+        startedA.resolve();
+        await gateA.promise;
+        return { text: '## Summary\nBatch A done.' };
+      }
+      startedB.resolve();
+      await gateB.promise;
+      return { text: '## Summary\nBatch B done.' };
+    });
+
+    const app = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge,
+      efficiencyFlags: { waitYield: true, waitCompactResult: true },
+    });
+    openApps.push(app);
+    seedProviders(app);
+
+    const ws1 = app.workSessions.createWorkSession({ title: 'WS1', goal: 'G1', cwd: dir });
+    const ws2 = app.workSessions.createWorkSession({ title: 'WS2', goal: 'G2', cwd: dir });
+    app.sessionTasks.upsertTask('work_session', ws1.id, {
+      key: 'A1',
+      title: 'A1',
+      objective: 'BATCH_A',
+      roleId: 'explorer',
+    });
+    app.sessionTasks.upsertTask('work_session', ws1.id, {
+      key: 'B1',
+      title: 'B1',
+      objective: 'BATCH_B',
+      roleId: 'explorer',
+    });
+
+    app.sessionTasks.setActiveRunnerTurn(ws1.id, 1);
+    app.sessionTasks.setActiveRunnerTurn(ws2.id, 1);
+
+    const tools1 = getSessionTaskTools(app, ws1);
+    const tools2 = getSessionTaskTools(app, ws2);
+
+    const dA = JSON.parse(
+      (
+        await tools1.get('task_dispatch')!.execute(
+          { mode: 'single', taskRef: 'A1' },
+          { runId: 'dA', sessionId: ws1.transcriptSessionId, signal: new AbortController().signal },
+        )
+      ).content,
+    ) as TaskDispatchResult;
+    await startedA.promise;
+
+    // 1. Invalid runId rejected
+    const invalidRes = await tools1.get('task_wait')!.execute(
+      { runId: 'run_nonexistent', yieldToRunner: true },
+      { runId: 'w_inv', sessionId: ws1.transcriptSessionId, signal: new AbortController().signal },
+    );
+    expect(invalidRes.isError).toBe(true);
+    expect(invalidRes.content).toMatch(/not found/i);
+
+    // 2. Cross-session runId rejected (both without sessionRef and via explicit cross-session args.sessionRef)
+    const crossRes = await tools2.get('task_wait')!.execute(
+      { runId: dA.runId, yieldToRunner: true },
+      { runId: 'w_cross', sessionId: ws2.transcriptSessionId, signal: new AbortController().signal },
+    );
+    expect(crossRes.isError).toBe(true);
+    expect(crossRes.content).toMatch(/not found/i);
+
+    const crossSessionRefRes = await tools2.get('task_wait')!.execute(
+      { sessionRef: ws1.code, runId: dA.runId, yieldToRunner: true },
+      { runId: 'w_cross_ref', sessionId: ws2.transcriptSessionId, signal: new AbortController().signal },
+    );
+    expect(crossSessionRefRes.isError).toBe(true);
+    expect(crossSessionRefRes.content).toMatch(/Cross-session yieldToRunner/i);
+    expect(app.sessionTasks.getPendingYieldWait(ws1.id)).toBeUndefined();
+
+    // 3. Multiple active batches in same workSessionId -> yield NOT accepted, falls back safely
+    const dB = JSON.parse(
+      (
+        await tools1.get('task_dispatch')!.execute(
+          { mode: 'single', taskRef: 'B1' },
+          { runId: 'dB', sessionId: ws1.transcriptSessionId, signal: new AbortController().signal },
+        )
+      ).content,
+    ) as TaskDispatchResult;
+    await startedB.promise;
+
+    const multiReg = app.sessionTasks.registerYieldWait(ws1.id, { runId: dA.runId });
+    expect(multiReg).toEqual({ accepted: false, reason: 'multiple_active_batches' });
+
+    // Finish B so only A remains active; waitFor="any" must not yield
+    gateB.resolve();
+    await app.sessionTasks.waitForDispatch(ws1.id, { runId: dB.runId, maxWaitMs: 2000 });
+    expect(
+      app.sessionTasks.registerYieldWait(ws1.id, { runId: dA.runId, waitFor: 'any' }),
+    ).toEqual({ accepted: false, reason: 'wait_for_any' });
+
+    // Register yield on single active batch A -> accepted (idempotent max 1 per session)
+    const reg1 = app.sessionTasks.registerYieldWait(ws1.id, { runId: dA.runId });
+    expect(reg1.accepted).toBe(true);
+    const regDup = app.sessionTasks.registerYieldWait(ws1.id, { runId: dA.runId });
+    expect(regDup.accepted).toBe(true);
+    if (regDup.accepted) {
+      expect(regDup.alreadyRegistered).toBe(true);
+    }
+    expect(app.sessionTasks.getActiveDispatchCompletionListenerCount(dA.runId)).toBe(1);
+
+    // Atomic consume: first succeeds and detaches listener, second returns undefined
+    const c1 = app.sessionTasks.consumeYieldWait(ws1.id, 1);
+    const c2 = app.sessionTasks.consumeYieldWait(ws1.id, 1);
+    expect(c1?.runId).toBe(dA.runId);
+    expect(c2).toBeUndefined();
+    expect(app.sessionTasks.getActiveDispatchCompletionListenerCount(dA.runId)).toBe(0);
+
+    // Completion-before-register: finish A, then register with rejectIfAlreadyCompleted=false -> immediately settled!
+    gateA.resolve();
+    await app.sessionTasks.waitForDispatch(ws1.id, { runId: dA.runId, maxWaitMs: 2000 });
+
+    const preCompletedReg = app.sessionTasks.registerYieldWait(ws1.id, {
+      runId: dA.runId,
+      rejectIfAlreadyCompleted: false,
+    });
+    expect(preCompletedReg.accepted).toBe(true);
+    if (preCompletedReg.accepted) {
+      expect(preCompletedReg.entry.isSettled()).toBe(true);
+      await preCompletedReg.entry.settledPromise; // resolves immediately with zero hang
+    }
+    app.sessionTasks.clearYieldWait(ws1.id);
+    app.sessionTasks.clearActiveRunnerTurn(ws1.id, 1);
+  });
+
+  it('WorkSessionRunner takes over on yieldAccepted, clears turnDangerGrants, wakes once on settled/partial-failure, and handles completion-before-turn-end', async () => {
+    const dir = await makeTempDir('orc-s182-runner-yield-');
+    const workerGate = createDeferred();
+    const workerStarted = createDeferred();
+    const turn1ReadyToFinish = createDeferred();
+    let orchTurnCount = 0;
+    const orchInputs: string[] = [];
+    let grantsObservedInTurn1: boolean | undefined;
+    let grantsObservedDuringYield: boolean | undefined;
+    let statusObservedDuringYield: string | undefined;
+    let grantsObservedInResumeTurn: boolean | undefined;
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.agentMode === 'task_worker') {
+        workerStarted.resolve();
+        await workerGate.promise;
+        if (req.input.includes('FAIL_WORKER')) {
+          throw new Error('worker failed partway');
+        }
+        return { text: '## Summary\nWorker ok.\n## Artifacts\n- ok.ts' };
+      }
+
+      orchTurnCount += 1;
+      orchInputs.push(req.input);
+
+      if (orchTurnCount === 1) {
+        const wsId = app.workSessions.listWorkSessions()[0]!.id;
+        grantsObservedInTurn1 = (req.turnDangerGrants?.getActiveGrants(wsId).length ?? 0) > 0;
+        const dispatchTool = req.extraTools?.find((t) => t.name === 'task_dispatch')!;
+        const waitTool = req.extraTools?.find((t) => t.name === 'task_wait')!;
+        const dRes = JSON.parse(
+          (
+            await dispatchTool.execute(
+              { mode: 'next_wave', concurrency: 2 },
+              { runId: 'r_d', sessionId: req.sessionId, signal: req.signal! },
+            )
+          ).content,
+        ) as TaskDispatchResult;
+        await workerStarted.promise;
+
+        const wRes = JSON.parse(
+          (
+            await waitTool.execute(
+              { runId: dRes.runId, yieldToRunner: true },
+              { runId: 'r_w', sessionId: req.sessionId, signal: req.signal! },
+            )
+          ).content,
+        ) as YieldWaitAcceptedResult;
+        expect(wRes.yieldAccepted).toBe(true);
+        expect(wRes.runId).toBe(dRes.runId);
+        expect(wRes.status).toBe('running');
+
+        // Also test empty reply text after yieldAccepted is allowed (not marked blocked/failed)
+        await turn1ReadyToFinish.promise;
+        return { text: '' };
+      }
+
+      // Turn 2: internal resume after yield settles
+      grantsObservedInResumeTurn =
+        (req.turnDangerGrants?.getActiveGrants(app.workSessions.listWorkSessions()[0]!.id).length ??
+          0) > 0;
+      return { text: 'All settled results processed and summarized.' };
+    });
+
+    const app = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge,
+      efficiencyFlags: { waitYield: true, waitCompactResult: true },
+    });
+    openApps.push(app);
+    seedProviders(app);
+
+    const ws = app.workSessions.createWorkSession({
+      title: 'Runner yield e2e',
+      goal: 'Verify event-driven resume outside model turn',
+      cwd: dir,
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T1',
+      title: 'Task 1 ok',
+      objective: 'OK_WORKER',
+      roleId: 'fixer',
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'T2',
+      title: 'Task 2 fail',
+      objective: 'FAIL_WORKER',
+      roleId: 'fixer',
+    });
+
+    const handle = app.workSessionRunner.dispatchTurn({
+      sessionRef: ws.id,
+      input: '确认推送到远端并执行任务',
+      explicitConfirmationMeta: { selectedActionLabel: '确认推送到远端' },
+      emitHandoff: false,
+    });
+
+    // Wait for Turn 1 to yield, then release Turn 1 while workers are still running
+    await workerStarted.promise;
+    turn1ReadyToFinish.resolve();
+
+    // Poll until runner enters yielded wait state outside model turn
+    const deadline = Date.now() + 3000;
+    while (
+      app.workSessionRunner.getLiveView(ws.id)?.activeToolName !== 'task_wait (yielded)' &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(app.workSessionRunner.getLiveView(ws.id)?.activeToolName).toBe('task_wait (yielded)');
+
+    // While yielded: temporary per-turn danger grants and activeRunnerTurn MUST both be cleared, session stays active
+    grantsObservedDuringYield = app.turnDangerGrants.getActiveGrants(ws.id).length > 0;
+    statusObservedDuringYield = app.workSessions.getWorkSession(ws.id).status;
+    expect(grantsObservedInTurn1).toBe(true);
+    expect(grantsObservedDuringYield).toBe(false);
+    expect(app.sessionTasks.getActiveRunnerTurn(ws.id)).toBeUndefined();
+    expect(statusObservedDuringYield).toBe('active');
+    expect(orchTurnCount).toBe(1);
+
+    // Settle workers (T1 done, T2 failed -> partial failure) -> runner wakes for EXACTLY 1 internal resume
+    workerGate.resolve();
+    const finished = await handle.promise;
+    expect(finished.outcome).toBe('completed');
+    expect(orchTurnCount).toBe(2);
+    expect(grantsObservedInResumeTurn).toBe(false);
+    expect(orchInputs[1]).toContain('[Background dispatch settled:');
+    expect(orchInputs[1]).toContain('"failedKeys":["T2"]');
+    expect(app.sessionTasks.getPendingYieldWait(ws.id)).toBeUndefined();
   });
 });

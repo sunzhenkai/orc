@@ -319,4 +319,101 @@ describe('S364 — Token & Decision optimization (ACP native skills dedup, dange
     expect(h3?.headline).toContain('提炼结论 #2');
     expect(distillCalls).toBe(2);
   });
+
+  it('S-182 Stage 4: preserves fingerprint dedup & timeout fallback when handoffSimpleWaitRule is ON', async () => {
+    const cwd = await makeTempDir('orc-s182-s364-');
+    const orcHome = await makeTempDir('orc-s182-s364-home-');
+    let distillCalls = 0;
+
+    const bridge: AgentExecutionPort = {
+      listDescriptors: () => [],
+      discoverLocalAcpAgents: async () => [],
+      probe: async () => ({ kind: 'native', ok: true, message: 'ok' }),
+      probeAcpModels: async () => ({ availableModels: [], source: 'none' }),
+      async execute(req: ExecuteAgentRequest): Promise<ExecuteAgentResponse> {
+        distillCalls += 1;
+        return {
+          result: {
+            runId: `run_s182_${distillCalls}`,
+            sessionId: req.sessionId,
+            text: JSON.stringify({
+              headline: `复核提炼 #${distillCalls}`,
+              conclusion: `复杂内容提炼 #${distillCalls}`,
+              dispositions: [],
+              usage: [],
+              outputs: [],
+              nextStep: '请确认方案',
+              quickActions: [],
+            }),
+            stopReason: 'completed',
+            messages: [],
+            usage: { turns: 1, toolCalls: 0, inputTokens: 80, outputTokens: 25, totalTokens: 105 },
+          },
+          warnings: [],
+        };
+      },
+      closeSession: async () => {},
+      closeAll: async () => {},
+    };
+
+    const app = createOrcApp({
+      orcHome,
+      dbPath: path.join(orcHome, 'orc.db'),
+      bridge,
+      handoffDistillTimeoutMs: 5000,
+      efficiencyFlags: { handoffSimpleWaitRule: true },
+    });
+    openApps.push(app);
+    app.agents.addProvider({
+      id: 'openai',
+      kind: 'openai-compatible',
+      name: 'OpenAI',
+      baseUrl: 'https://fake.local/v1',
+      defaultModel: 'gpt-4o-mini',
+      models: ['gpt-4o-mini'],
+      enabled: true,
+      apiKey: 'sk-test-fake',
+    });
+    app.agents.useProvider('openai');
+    app.agents.setDefaultHarnessKind('native');
+
+    const ws = app.workSessions.createWorkSession({
+      domainSlug: 'personal',
+      title: 'Dedup + fast-path',
+      goal: 'Verify dedup still works alongside handoffSimpleWaitRule',
+      cwd,
+      style: 'sage',
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, { key: 'T1', title: 'T1', status: 'done' });
+    app.sessionTasks.upsertTask('work_session', ws.id, { key: 'T2', title: 'T2', status: 'done' });
+    app.workSessions.transitionWorkSession(ws.id, 'waiting', { reason: 'waiting', actor: 'agent' });
+
+    // Simple wait -> fast heuristic path (0 LLM calls)
+    const simpleHandoff = await app.handoffs.recordFromBackgroundFinish({
+      workSessionId: ws.id,
+      turnOutcome: 'completed',
+      replyText: '第一阶段两项任务已同步完毕，等待你补充下一阶段目标。',
+      durationMs: 400,
+    });
+    expect(simpleHandoff?.summarySource).toBe('heuristic');
+    expect(distillCalls).toBe(0);
+
+    // Complex wait -> LLM path + fingerprint dedup still active
+    const complexReply = '## 方案对比\n| 方案 | 风险 |\n|---|---|\n| A | 低 |\n| B | 中 |';
+    const c1 = await app.handoffs.recordFromBackgroundFinish({
+      workSessionId: ws.id,
+      turnOutcome: 'completed',
+      replyText: complexReply,
+      durationMs: 600,
+    });
+    const c2 = await app.handoffs.recordFromBackgroundFinish({
+      workSessionId: ws.id,
+      turnOutcome: 'completed',
+      replyText: complexReply,
+      durationMs: 600,
+    });
+    expect(c1?.summarySource).toBe('llm');
+    expect(c2?.summarySource).toBe('llm');
+    expect(distillCalls).toBe(1);
+  });
 });

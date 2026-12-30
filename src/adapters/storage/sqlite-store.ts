@@ -110,6 +110,14 @@ import {
   type WorkSessionTokenUsageSummary,
 } from '../../domain/token-usage.js';
 import type {
+  FixedWindowActivityCounts,
+  FixedWindowContextWarmth,
+  FixedWindowHandoffCounts,
+  FixedWindowRunCategory,
+  FixedWindowTokenMetrics,
+  FixedWindowUsageGroup,
+  FixedWindowUsageOptions,
+  FixedWindowUsageReport,
   LocalTokenUsageReport,
   LocalTokenUsageRow,
 } from '../../domain/usage-command.js';
@@ -157,6 +165,127 @@ function asOptString(v: unknown): string | undefined {
 
 function asNumber(v: unknown): number {
   return typeof v === 'number' ? v : Number(v ?? 0);
+}
+
+const GENERIC_MCP_WRAPPER_TOOLS = new Set([
+  'call_mcp_tool',
+  'mcp_call',
+  'use_mcp_tool',
+  'invoke_mcp_tool',
+  'mcp_tool',
+]);
+
+function normalizeToolLeafName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const parenIdx = trimmed.indexOf('(');
+  const base = parenIdx >= 0 ? trimmed.slice(0, parenIdx).trim() : trimmed;
+  const parts = base.split(/__|[:./]/u).filter(Boolean);
+  return (parts[parts.length - 1] ?? base).toLowerCase();
+}
+
+function isTaskWaitToolEvent(payload: Record<string, unknown> | undefined): boolean {
+  if (!payload) return false;
+  const rawToolName = typeof payload['toolName'] === 'string' ? payload['toolName'] : '';
+  const leaf = normalizeToolLeafName(rawToolName);
+  if (leaf === 'task_wait') return true;
+  if (GENERIC_MCP_WRAPPER_TOOLS.has(leaf)) {
+    const input = payload['input'];
+    if (input && typeof input === 'object' && !Array.isArray(input)) {
+      const rec = input as Record<string, unknown>;
+      for (const key of ['ToolName', 'toolName', 'tool_name', 'name']) {
+        const val = rec[key];
+        if (typeof val === 'string' && normalizeToolLeafName(val) === 'task_wait') {
+          return true;
+        }
+      }
+    }
+    const title = payload['title'];
+    if (typeof title === 'string' && /\btask_wait\b/iu.test(title)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasKnownTokenUsage(stats: TokenUsageStats): boolean {
+  return (
+    stats.runCount > 0 &&
+    (stats.totalTokens > 0 ||
+      stats.inputTokens > 0 ||
+      stats.outputTokens > 0 ||
+      stats.cacheReadTokens > 0 ||
+      stats.cacheWriteTokens > 0 ||
+      stats.thoughtTokens > 0)
+  );
+}
+
+function buildFixedWindowTokenMetrics(
+  knownUsages: readonly TokenUsageStats[],
+  unknownUsageRunCount: number,
+): FixedWindowTokenMetrics {
+  const knownUsageRunCount = knownUsages.length;
+  const totalRunCount = knownUsageRunCount + unknownUsageRunCount;
+
+  if (totalRunCount === 0) {
+    return {
+      totalRunCount: 0,
+      knownUsageRunCount: 0,
+      unknownUsageRunCount: 0,
+      usageCoverage: 'empty',
+      inputTokens: 0,
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 0,
+    };
+  }
+
+  if (knownUsageRunCount === 0) {
+    return {
+      totalRunCount,
+      knownUsageRunCount: 0,
+      unknownUsageRunCount,
+      usageCoverage: 'unknown',
+      inputTokens: null,
+      uncachedInputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      outputTokens: null,
+      thoughtTokens: null,
+      totalTokens: null,
+    };
+  }
+
+  const agg = aggregateTokenUsage(knownUsages);
+  return {
+    totalRunCount,
+    knownUsageRunCount,
+    unknownUsageRunCount,
+    usageCoverage: unknownUsageRunCount > 0 ? 'partial' : 'complete',
+    knownUsage: agg,
+    inputTokens: agg.inputTokens,
+    uncachedInputTokens: agg.uncachedInputTokens,
+    cacheReadTokens: agg.cacheReadTokens,
+    cacheWriteTokens: agg.cacheWriteTokens,
+    outputTokens: agg.outputTokens,
+    thoughtTokens: agg.thoughtTokens,
+    totalTokens: agg.totalTokens,
+    ...(agg.cacheHitRate !== undefined ? { cacheHitRate: agg.cacheHitRate } : {}),
+  };
+}
+
+function normalizeWindowTimestamp(raw: string | undefined, label: string): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) {
+    throw new Error(`Invalid ${label} timestamp '${raw}': expected an ISO-8601 date/time string.`);
+  }
+  return new Date(ms).toISOString();
 }
 
 export const LEASE_HEARTBEAT_INTERVAL_MS = 10_000;
@@ -3826,9 +3955,553 @@ export class SqliteStore {
     };
   }
 
+  getFixedWindowUsageReport(options?: FixedWindowUsageOptions): FixedWindowUsageReport {
+    const startIso = normalizeWindowTimestamp(options?.startIso, 'startIso');
+    const endIso = normalizeWindowTimestamp(options?.endIso, 'endIso');
+    const endExclusive = Boolean(options?.endExclusive);
+
+    if (startIso && endIso && Date.parse(startIso) > Date.parse(endIso)) {
+      throw new Error(
+        `Invalid fixed window: startIso ('${startIso}') must be <= endIso ('${endIso}').`,
+      );
+    }
+
+    const domainId = options?.domainId?.trim() || undefined;
+    const workSessionId = options?.workSessionId?.trim() || undefined;
+    const sessionTaskId = options?.sessionTaskId?.trim() || undefined;
+
+    const conditions: string[] = [];
+    const params: string[] = [];
+
+    if (domainId) {
+      conditions.push('s.domain_id = ?');
+      params.push(domainId);
+    }
+    if (workSessionId) {
+      conditions.push('r.work_session_id = ?');
+      params.push(workSessionId);
+    }
+    if (sessionTaskId) {
+      conditions.push('r.session_task_id = ?');
+      params.push(sessionTaskId);
+    }
+    if (startIso) {
+      conditions.push('r.started_at >= ?');
+      params.push(startIso);
+    }
+    if (endIso) {
+      conditions.push(endExclusive ? 'r.started_at < ?' : 'r.started_at <= ?');
+      params.push(endIso);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const runRows = this.db
+      .prepare(
+        `SELECT r.rowid AS _rowid, r.id, r.session_id, r.work_session_id, r.session_task_id,
+                r.harness_kind, r.agent_ref, r.model, r.usage_json, r.started_at,
+                r.finished_at, s.kind AS session_kind
+         FROM runs r
+         JOIN sessions s ON s.id = r.session_id
+         ${whereClause}
+         ORDER BY r.started_at ASC, r.rowid ASC`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    // Detect failed/null-usage non-council delegation runs cleanly without mutating DB
+    const hasNullUsageCandidate = runRows.some((row) => {
+      const usageRaw = row['usage_json'];
+      const agentRef = asString(row['agent_ref']);
+      const taskId = asOptString(row['session_task_id']);
+      return (
+        (usageRaw === null || usageRaw === undefined) &&
+        !agentRef.startsWith('council:') &&
+        !taskId
+      );
+    });
+
+    interface DelegationWindowRow {
+      readonly parentSessionId?: string;
+      readonly workSessionId?: string;
+      readonly bindingLabel: string;
+      readonly startedAtMs: number;
+      readonly finishedAtMs?: number;
+    }
+
+    const delegationCandidates: DelegationWindowRow[] = [];
+    if (hasNullUsageCandidate) {
+      const dlgConditions: string[] = [];
+      const dlgParams: string[] = [];
+      if (domainId) {
+        dlgConditions.push('domain_id = ?');
+        dlgParams.push(domainId);
+      }
+      if (workSessionId) {
+        dlgConditions.push('work_session_id = ?');
+        dlgParams.push(workSessionId);
+      }
+      if (startIso) {
+        dlgConditions.push('started_at >= ?');
+        dlgParams.push(new Date(Date.parse(startIso) - 5_000).toISOString());
+      }
+      if (endIso) {
+        dlgConditions.push('started_at <= ?');
+        dlgParams.push(new Date(Date.parse(endIso) + 5_000).toISOString());
+      }
+      const dlgWhere = dlgConditions.length > 0 ? `WHERE ${dlgConditions.join(' AND ')}` : '';
+      const dlgRows = this.db
+        .prepare(
+          `SELECT parent_session_id, work_session_id, binding_label, started_at, finished_at
+           FROM role_delegations
+           ${dlgWhere}`,
+        )
+        .all(...dlgParams) as Array<Record<string, unknown>>;
+      for (const d of dlgRows) {
+        const startedAtMs = Date.parse(asString(d['started_at']));
+        if (!Number.isFinite(startedAtMs)) continue;
+        const finishedRaw = asOptString(d['finished_at']);
+        const finishedMs = finishedRaw ? Date.parse(finishedRaw) : Number.NaN;
+        const pSid = asOptString(d['parent_session_id']);
+        const wsId = asOptString(d['work_session_id']);
+        delegationCandidates.push({
+          ...(pSid ? { parentSessionId: pSid } : {}),
+          ...(wsId ? { workSessionId: wsId } : {}),
+          bindingLabel: asString(d['binding_label']),
+          startedAtMs,
+          ...(Number.isFinite(finishedMs) ? { finishedAtMs: finishedMs } : {}),
+        });
+      }
+    }
+
+    const matchesNullUsageDelegation = (
+      sessionId: string,
+      wsId: string | undefined,
+      agentRef: string,
+      startedAt: string,
+      finishedAt: string | undefined,
+    ): boolean => {
+      if (delegationCandidates.length === 0) return false;
+      const runStartMs = Date.parse(startedAt);
+      if (!Number.isFinite(runStartMs)) return false;
+      const runFinishMs = finishedAt ? Date.parse(finishedAt) : Number.NaN;
+      for (const dlg of delegationCandidates) {
+        if (dlg.parentSessionId && dlg.parentSessionId !== sessionId) continue;
+        if (!dlg.parentSessionId && dlg.workSessionId && dlg.workSessionId !== wsId) continue;
+        if (Math.abs(runStartMs - dlg.startedAtMs) > 2_000) continue;
+        if (dlg.bindingLabel && !dlg.bindingLabel.startsWith(agentRef)) continue;
+        if (Number.isFinite(runFinishMs) && dlg.finishedAtMs !== undefined) {
+          if (Math.abs(runFinishMs - dlg.finishedAtMs) > 2_000) continue;
+        }
+        return true;
+      }
+      return false;
+    };
+
+    interface ParsedRunRow {
+      readonly id: string;
+      readonly sessionId: string;
+      readonly workSessionId?: string;
+      readonly sessionTaskId?: string;
+      readonly sessionKind: string;
+      readonly harnessKind: HarnessKind;
+      readonly agentRef: string;
+      readonly model?: string;
+      readonly startedAt: string;
+      readonly isExternalContext: boolean;
+      readonly normalizedUsage?: TokenUsageStats;
+      readonly usageToolCalls: number;
+    }
+
+    const parsedRuns: ParsedRunRow[] = [];
+    const primarySessionIds = new Set<string>();
+    const runIds: string[] = [];
+
+    for (const row of runRows) {
+      const id = asString(row['id']);
+      const sessionId = asString(row['session_id']);
+      const wsId = asOptString(row['work_session_id']);
+      const taskId = asOptString(row['session_task_id']);
+      const sessionKind = asString(row['session_kind']);
+      const rawHarness = asString(row['harness_kind']);
+      const harnessKind: HarnessKind =
+        rawHarness === 'native' || rawHarness === 'pi' || rawHarness === 'acp'
+          ? rawHarness
+          : 'native';
+      const agentRef = asString(row['agent_ref']) || `${harnessKind}:unknown`;
+      const model = asOptString(row['model']);
+      const startedAt = asString(row['started_at']);
+      const finishedAt = asOptString(row['finished_at']);
+      const usage = parseStoredUsage(row['usage_json']);
+
+      const isExternalContext =
+        usage?.externalContext === true ||
+        agentRef.startsWith('council:') ||
+        (!usage &&
+          !taskId &&
+          matchesNullUsageDelegation(sessionId, wsId, agentRef, startedAt, finishedAt));
+
+      const rawNormalized = usage ? normalizeUsageRecord(usage) : undefined;
+      const normalizedUsage =
+        rawNormalized && hasKnownTokenUsage(rawNormalized) ? rawNormalized : undefined;
+      const usageToolCalls = rawNormalized ? rawNormalized.toolCalls : 0;
+
+      runIds.push(id);
+      if (!isExternalContext) {
+        primarySessionIds.add(sessionId);
+      }
+      parsedRuns.push({
+        id,
+        sessionId,
+        ...(wsId ? { workSessionId: wsId } : {}),
+        ...(taskId ? { sessionTaskId: taskId } : {}),
+        sessionKind,
+        harnessKind,
+        agentRef,
+        ...(model ? { model } : {}),
+        startedAt,
+        isExternalContext,
+        ...(normalizedUsage ? { normalizedUsage } : {}),
+        usageToolCalls,
+      });
+    }
+
+    // Determine cold vs warm per session using full read-only session run history
+    const externalRunIds = new Set(
+      parsedRuns.filter((r) => r.isExternalContext).map((r) => r.id),
+    );
+    const firstPrimaryRunIdBySession = new Map<string, string>();
+    const uniqueSessionIds = [...primarySessionIds];
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueSessionIds.length; i += chunkSize) {
+      const chunk = uniqueSessionIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const historyRows = this.db
+        .prepare(
+          `SELECT id, session_id, agent_ref, usage_json
+           FROM runs
+           WHERE session_id IN (${placeholders})
+           ORDER BY started_at ASC, rowid ASC`,
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const h of historyRows) {
+        const sid = asString(h['session_id']);
+        if (firstPrimaryRunIdBySession.has(sid)) continue;
+        const runId = asString(h['id']);
+        if (externalRunIds.has(runId)) continue;
+        const usage = parseStoredUsage(h['usage_json']);
+        const agentRef = asString(h['agent_ref']);
+        if (usage?.externalContext === true || agentRef.startsWith('council:')) continue;
+        firstPrimaryRunIdBySession.set(sid, runId);
+      }
+    }
+
+    // Batch-read run_events for tool, wait, and approval counts
+    const eventCountsByRun = new Map<
+      string,
+      { toolStarted: number; waitCalls: number; permRequested: number; permResolved: number }
+    >();
+    for (let i = 0; i < runIds.length; i += chunkSize) {
+      const chunk = runIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const evRows = this.db
+        .prepare(
+          `SELECT run_id, type, payload_json
+           FROM run_events
+           WHERE run_id IN (${placeholders})
+             AND type IN ('tool.started', 'permission.requested', 'permission.resolved')`,
+        )
+        .all(...chunk) as Array<Record<string, unknown>>;
+      for (const ev of evRows) {
+        const rid = asString(ev['run_id']);
+        const evType = asString(ev['type']);
+        let counts = eventCountsByRun.get(rid);
+        if (!counts) {
+          counts = { toolStarted: 0, waitCalls: 0, permRequested: 0, permResolved: 0 };
+          eventCountsByRun.set(rid, counts);
+        }
+        if (evType === 'tool.started') {
+          counts.toolStarted += 1;
+          const payload = parseJsonSafe<Record<string, unknown>>(ev['payload_json']);
+          if (isTaskWaitToolEvent(payload)) {
+            counts.waitCalls += 1;
+          }
+        } else if (evType === 'permission.requested') {
+          counts.permRequested += 1;
+        } else if (evType === 'permission.resolved') {
+          counts.permResolved += 1;
+        }
+      }
+    }
+
+    interface GroupAcc {
+      readonly category: FixedWindowRunCategory;
+      readonly harnessKind: HarnessKind;
+      readonly agentRef: string;
+      readonly model?: string;
+      readonly contextWarmth: FixedWindowContextWarmth;
+      readonly externalContext: boolean;
+      readonly knownUsages: TokenUsageStats[];
+      unknownUsageRunCount: number;
+      toolCalls: number;
+      waitCalls: number;
+      approvalRequests: number;
+      firstStartedAt?: string;
+      lastStartedAt?: string;
+    }
+
+    const primaryGroupMap = new Map<string, GroupAcc>();
+    const delegationGroupMap = new Map<string, GroupAcc>();
+    const primaryKnown: TokenUsageStats[] = [];
+    let primaryUnknown = 0;
+    const delegationKnown: TokenUsageStats[] = [];
+    let delegationUnknown = 0;
+    const coldKnown: TokenUsageStats[] = [];
+    let coldUnknown = 0;
+    const warmKnown: TokenUsageStats[] = [];
+    let warmUnknown = 0;
+
+    let primaryToolCalls = 0;
+    let primaryWaitCalls = 0;
+    let primaryApprovalRequests = 0;
+    let delegationToolCalls = 0;
+    let delegationWaitCalls = 0;
+    let delegationApprovalRequests = 0;
+
+    const byTaskAcc = new Map<string, { known: TokenUsageStats[]; unknown: number }>();
+
+    for (const run of parsedRuns) {
+      const ev = eventCountsByRun.get(run.id);
+      const runToolCalls = Math.max(ev?.toolStarted ?? 0, run.usageToolCalls);
+      const runWaitCalls = ev?.waitCalls ?? 0;
+      const runApprovals =
+        ev && ev.permRequested > 0 ? ev.permRequested : (ev?.permResolved ?? 0);
+
+      const category: FixedWindowRunCategory = run.isExternalContext
+        ? 'delegation'
+        : run.sessionTaskId || run.sessionKind === 'task_worker'
+          ? 'task'
+          : run.workSessionId || run.sessionKind === 'work'
+            ? 'orchestrator'
+            : 'main';
+
+      const contextWarmth: FixedWindowContextWarmth = run.isExternalContext
+        ? 'cold'
+        : firstPrimaryRunIdBySession.get(run.sessionId) === run.id
+          ? 'cold'
+          : 'warm';
+
+      if (run.isExternalContext) {
+        if (run.normalizedUsage) {
+          delegationKnown.push(run.normalizedUsage);
+        } else {
+          delegationUnknown += 1;
+        }
+        delegationToolCalls += runToolCalls;
+        delegationWaitCalls += runWaitCalls;
+        delegationApprovalRequests += runApprovals;
+      } else {
+        if (run.normalizedUsage) {
+          primaryKnown.push(run.normalizedUsage);
+          if (contextWarmth === 'cold') {
+            coldKnown.push(run.normalizedUsage);
+          } else {
+            warmKnown.push(run.normalizedUsage);
+          }
+        } else {
+          primaryUnknown += 1;
+          if (contextWarmth === 'cold') {
+            coldUnknown += 1;
+          } else {
+            warmUnknown += 1;
+          }
+        }
+        primaryToolCalls += runToolCalls;
+        primaryWaitCalls += runWaitCalls;
+        primaryApprovalRequests += runApprovals;
+
+        if (run.sessionTaskId) {
+          let taskAcc = byTaskAcc.get(run.sessionTaskId);
+          if (!taskAcc) {
+            taskAcc = { known: [], unknown: 0 };
+            byTaskAcc.set(run.sessionTaskId, taskAcc);
+          }
+          if (run.normalizedUsage) {
+            taskAcc.known.push(run.normalizedUsage);
+          } else {
+            taskAcc.unknown += 1;
+          }
+        }
+      }
+
+      const targetMap = run.isExternalContext ? delegationGroupMap : primaryGroupMap;
+      const groupKey = `${category}\0${run.harnessKind}\0${run.agentRef}\0${run.model ?? ''}\0${contextWarmth}`;
+      let acc = targetMap.get(groupKey);
+      if (!acc) {
+        acc = {
+          category,
+          harnessKind: run.harnessKind,
+          agentRef: run.agentRef,
+          ...(run.model ? { model: run.model } : {}),
+          contextWarmth,
+          externalContext: run.isExternalContext,
+          knownUsages: [],
+          unknownUsageRunCount: 0,
+          toolCalls: 0,
+          waitCalls: 0,
+          approvalRequests: 0,
+          firstStartedAt: run.startedAt,
+          lastStartedAt: run.startedAt,
+        };
+        targetMap.set(groupKey, acc);
+      }
+      if (run.normalizedUsage) {
+        acc.knownUsages.push(run.normalizedUsage);
+      } else {
+        acc.unknownUsageRunCount += 1;
+      }
+      acc.toolCalls += runToolCalls;
+      acc.waitCalls += runWaitCalls;
+      acc.approvalRequests += runApprovals;
+      if (!acc.firstStartedAt || run.startedAt < acc.firstStartedAt) {
+        acc.firstStartedAt = run.startedAt;
+      }
+      if (!acc.lastStartedAt || run.startedAt > acc.lastStartedAt) {
+        acc.lastStartedAt = run.startedAt;
+      }
+    }
+
+    const finalizeGroups = (map: Map<string, GroupAcc>): FixedWindowUsageGroup[] => {
+      const list: FixedWindowUsageGroup[] = [];
+      for (const acc of map.values()) {
+        const activity: FixedWindowActivityCounts = {
+          toolCalls: acc.toolCalls,
+          waitCalls: acc.waitCalls,
+          approvalRequests: acc.approvalRequests,
+        };
+        list.push({
+          category: acc.category,
+          harnessKind: acc.harnessKind,
+          agentRef: acc.agentRef,
+          ...(acc.model ? { model: acc.model } : {}),
+          contextWarmth: acc.contextWarmth,
+          externalContext: acc.externalContext,
+          metrics: buildFixedWindowTokenMetrics(acc.knownUsages, acc.unknownUsageRunCount),
+          activity,
+          ...(acc.firstStartedAt ? { firstStartedAt: acc.firstStartedAt } : {}),
+          ...(acc.lastStartedAt ? { lastStartedAt: acc.lastStartedAt } : {}),
+        });
+      }
+      list.sort((a, b) => {
+        const aTok = a.metrics.totalTokens ?? -1;
+        const bTok = b.metrics.totalTokens ?? -1;
+        if (bTok !== aTok) return bTok - aTok;
+        if (b.metrics.totalRunCount !== a.metrics.totalRunCount) {
+          return b.metrics.totalRunCount - a.metrics.totalRunCount;
+        }
+        if (a.category !== b.category) return a.category.localeCompare(b.category);
+        if (a.agentRef !== b.agentRef) return a.agentRef.localeCompare(b.agentRef);
+        const aModel = a.model ?? '';
+        const bModel = b.model ?? '';
+        if (aModel !== bModel) return aModel.localeCompare(bModel);
+        return a.contextWarmth.localeCompare(b.contextWarmth);
+      });
+      return list;
+    };
+
+    // Session-level handoff counts in the fixed window (omitted when scoped to a single task)
+    let handoffs: FixedWindowHandoffCounts = { total: 0, llm: 0, heuristic: 0 };
+    if (!sessionTaskId) {
+      const handoffConditions: string[] = [];
+      const handoffParams: string[] = [];
+      if (domainId) {
+        handoffConditions.push('domain_id = ?');
+        handoffParams.push(domainId);
+      }
+      if (workSessionId) {
+        handoffConditions.push('work_session_id = ?');
+        handoffParams.push(workSessionId);
+      }
+      if (startIso) {
+        handoffConditions.push('created_at >= ?');
+        handoffParams.push(startIso);
+      }
+      if (endIso) {
+        handoffConditions.push(endExclusive ? 'created_at < ?' : 'created_at <= ?');
+        handoffParams.push(endIso);
+      }
+      const handoffWhere =
+        handoffConditions.length > 0 ? `WHERE ${handoffConditions.join(' AND ')}` : '';
+      const handoffRows = this.db
+        .prepare(
+          `SELECT summary_source, COUNT(*) AS cnt
+           FROM session_handoffs
+           ${handoffWhere}
+           GROUP BY summary_source`,
+        )
+        .all(...handoffParams) as Array<{ summary_source?: string; cnt?: number }>;
+      let llm = 0;
+      let heuristic = 0;
+      for (const h of handoffRows) {
+        const cnt = asNumber(h.cnt);
+        if (h.summary_source === 'llm') {
+          llm += cnt;
+        } else if (h.summary_source === 'heuristic') {
+          heuristic += cnt;
+        }
+      }
+      handoffs = { total: llm + heuristic, llm, heuristic };
+    }
+
+    const byTaskId: Record<string, FixedWindowTokenMetrics> = {};
+    for (const [taskId, acc] of byTaskAcc.entries()) {
+      byTaskId[taskId] = buildFixedWindowTokenMetrics(acc.known, acc.unknown);
+    }
+
+    const primary = buildFixedWindowTokenMetrics(primaryKnown, primaryUnknown);
+    const delegations = buildFixedWindowTokenMetrics(delegationKnown, delegationUnknown);
+    const total = buildFixedWindowTokenMetrics(
+      [...primaryKnown, ...delegationKnown],
+      primaryUnknown + delegationUnknown,
+    );
+
+    return {
+      window: {
+        ...(startIso ? { startIso } : {}),
+        ...(endIso ? { endIso } : {}),
+        endExclusive,
+      },
+      filters: {
+        ...(domainId ? { domainId } : {}),
+        ...(workSessionId ? { workSessionId } : {}),
+        ...(sessionTaskId ? { sessionTaskId } : {}),
+      },
+      primary,
+      delegations,
+      total,
+      byContextWarmth: {
+        cold: buildFixedWindowTokenMetrics(coldKnown, coldUnknown),
+        warm: buildFixedWindowTokenMetrics(warmKnown, warmUnknown),
+      },
+      activity: {
+        toolCalls: primaryToolCalls,
+        waitCalls: primaryWaitCalls,
+        approvalRequests: primaryApprovalRequests,
+      },
+      delegationActivity: {
+        toolCalls: delegationToolCalls,
+        waitCalls: delegationWaitCalls,
+        approvalRequests: delegationApprovalRequests,
+      },
+      handoffs,
+      groups: finalizeGroups(primaryGroupMap),
+      delegationGroups: finalizeGroups(delegationGroupMap),
+      byTaskId,
+      generatedAt: nowIso(),
+    };
+  }
+
   getSessionTaskTokenUsage(taskId: string): TokenUsageStats {
     const runRows = this.db
-      .prepare('SELECT usage_json FROM runs WHERE session_task_id = ?')
+      .prepare('SELECT agent_ref, usage_json FROM runs WHERE session_task_id = ?')
       .all(taskId) as Array<Record<string, unknown>>;
 
     if (runRows.length > 0) {
@@ -3836,6 +4509,8 @@ export class SqliteStore {
       for (const row of runRows) {
         const usage = parseStoredUsage(row['usage_json']);
         if (!usage) continue;
+        const agentRef = asString(row['agent_ref']);
+        if (usage.externalContext === true || agentRef.startsWith('council:')) continue;
         const normalized = normalizeUsageRecord(usage);
         if (normalized.runCount > 0) usages.push(normalized);
       }
@@ -3859,7 +4534,7 @@ export class SqliteStore {
     const usages: TokenUsageStats[] = [];
     for (const row of msgRows) {
       const usage = parseStoredUsage(row['usage_json']);
-      if (!usage) continue;
+      if (!usage || usage.externalContext === true) continue;
       const normalized = normalizeUsageRecord(usage);
       if (normalized.runCount > 0) usages.push(normalized);
     }

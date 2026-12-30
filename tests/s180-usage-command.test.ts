@@ -1007,6 +1007,359 @@ describe('s180: SQLite local token breakdown, UsageService & surface parity', ()
     }
   });
 
+  it('S-182 Stage 1: getFixedWindowUsageReport supports explicit [start,end] windows, cold/warm, explicit unknown usage, activity/handoff counts, externalContext separation, and zero DB writes', async () => {
+    const dir = await makeTempDir('orc-s182-fixed-window-');
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge() });
+    try {
+      const domA = app.domains.getActive();
+      const domB = app.domains.create({ slug: 'other-fw', name: 'Other FW' });
+      const ws = app.workSessions.createWorkSession({
+        title: 'Fixed window baseline',
+        goal: 'Measure token and activity metrics in fixed window',
+      });
+      const t1 = app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T1',
+        title: 'Task 1',
+        roleId: 'fixer',
+      });
+      const t2 = app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T2',
+        title: 'Task 2',
+        roleId: 'fixer',
+      });
+      const workerSes = app.store.createSession({
+        domainId: domA.id,
+        kind: 'task_worker',
+        workSessionId: ws.id,
+        sessionTaskId: t1.id,
+        title: 'Shared worker',
+        cwd: dir,
+      });
+      const otherDomSes = app.store.createSession({
+        domainId: domB.id,
+        kind: 'main',
+        title: 'Other domain main',
+        cwd: dir,
+      });
+
+      const setRunTimes = (runId: string, startedAt: string, finishedAt: string): void => {
+        app.store.db
+          .prepare('UPDATE runs SET started_at = ?, finished_at = ? WHERE id = ?')
+          .run(startedAt, finishedAt, runId);
+      };
+
+      // Pre-window run on ws.transcriptSessionId (09:00) so the 10:05 orchestrator run inside window is classified warm
+      const rPre = app.store.createRun({
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        harnessKind: 'acp',
+        agentRef: 'acp:codex',
+        model: 'gpt-5',
+      });
+      app.store.finishRun(rPre.id, {
+        status: 'completed',
+        usage: { inputTokens: 9_000, outputTokens: 500, totalTokens: 9_500 },
+      });
+      setRunTimes(rPre.id, '2026-12-30T09:00:00.000Z', '2026-12-30T09:01:00.000Z');
+
+      // In-window warm orchestrator run (10:05) with tool/wait/approval run_events
+      const rOrch = app.store.createRun({
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        harnessKind: 'acp',
+        agentRef: 'acp:codex',
+        model: 'gpt-5',
+      });
+      app.store.finishRun(rOrch.id, {
+        status: 'completed',
+        usage: {
+          inputTokens: 20_000,
+          cacheReadTokens: 15_000,
+          outputTokens: 600,
+          thoughtTokens: 400,
+          totalTokens: 21_000,
+          turns: 2,
+          toolCalls: 4,
+        },
+      });
+      setRunTimes(rOrch.id, '2026-12-30T10:05:00.000Z', '2026-12-30T10:06:00.000Z');
+      app.store.appendRunEvent(rOrch.id, 'tool.started', { toolName: 'task_dispatch' });
+      app.store.appendRunEvent(rOrch.id, 'tool.started', { toolName: 'task_wait' });
+      app.store.appendRunEvent(rOrch.id, 'tool.started', { toolName: 'mcp__orc__task_wait' });
+      app.store.appendRunEvent(rOrch.id, 'tool.started', {
+        toolName: 'call_mcp_tool',
+        input: { ToolName: 'task_wait' },
+      });
+      app.store.appendRunEvent(rOrch.id, 'permission.requested', {
+        requestId: 'perm_1',
+        toolName: 'run_command',
+      });
+      app.store.appendRunEvent(rOrch.id, 'permission.resolved', {
+        requestId: 'perm_1',
+        decision: { outcome: 'allow' },
+      });
+
+      // In-window cold task run on workerSes (10:10) with Anthropic exclusive usage
+      const rTask1 = app.store.createRun({
+        sessionId: workerSes.id,
+        workSessionId: ws.id,
+        sessionTaskId: t1.id,
+        harnessKind: 'native',
+        agentRef: 'native:anthropic',
+        model: 'claude-sonnet',
+      });
+      app.store.finishRun(rTask1.id, {
+        status: 'completed',
+        usage: {
+          inputTokens: 1_500,
+          cacheReadTokens: 10_000,
+          cacheWriteTokens: 2_500,
+          outputTokens: 500,
+          totalTokens: 14_500,
+          turns: 1,
+          toolCalls: 2,
+        },
+      });
+      setRunTimes(rTask1.id, '2026-12-30T10:10:00.000Z', '2026-12-30T10:11:00.000Z');
+
+      // In-window warm task run on same workerSes (10:20) with token-less usage (explicit unknown, NEVER 0-filled)
+      const rTask2Unknown = app.store.createRun({
+        sessionId: workerSes.id,
+        workSessionId: ws.id,
+        sessionTaskId: t2.id,
+        harnessKind: 'native',
+        agentRef: 'native:anthropic',
+        model: 'claude-sonnet',
+      });
+      app.store.finishRun(rTask2Unknown.id, {
+        status: 'completed',
+        usage: { turns: 1, toolCalls: 3 },
+      });
+      setRunTimes(rTask2Unknown.id, '2026-12-30T10:20:00.000Z', '2026-12-30T10:21:00.000Z');
+
+      // In-window externalContext delegation run (10:25) — must be separated
+      const rDlg = app.store.createRun({
+        sessionId: ws.transcriptSessionId,
+        workSessionId: ws.id,
+        harnessKind: 'native',
+        agentRef: 'native:deepseek',
+        model: 'deepseek-chat',
+      });
+      app.store.finishRun(rDlg.id, {
+        status: 'completed',
+        usage: {
+          inputTokens: 5_000,
+          outputTokens: 300,
+          totalTokens: 5_300,
+          externalContext: true,
+        },
+      });
+      setRunTimes(rDlg.id, '2026-12-30T10:25:00.000Z', '2026-12-30T10:26:00.000Z');
+      app.store.appendRunEvent(rDlg.id, 'tool.started', { toolName: 'read_file' });
+
+      // Boundary run at exact endIso (11:00) in other domain
+      const rBoundary = app.store.createRun({
+        sessionId: otherDomSes.id,
+        harnessKind: 'native',
+        agentRef: 'native:openai',
+        model: 'gpt-4o',
+      });
+      app.store.finishRun(rBoundary.id, {
+        status: 'completed',
+        usage: { inputTokens: 1_000, outputTokens: 200, totalTokens: 1_200 },
+      });
+      setRunTimes(rBoundary.id, '2026-12-30T11:00:00.000Z', '2026-12-30T11:00:30.000Z');
+
+      // Handoffs: 1 llm + 1 heuristic inside window, 1 outside window
+      const h1 = app.store.createSessionHandoff({
+        domainId: domA.id,
+        workSessionId: ws.id,
+        workSessionStatus: 'waiting',
+        outcome: 'awaiting_action',
+        headline: 'H1',
+        summaryMarkdown: 'LLM handoff',
+        summarySource: 'llm',
+        durationMs: 1_000,
+      });
+      const h2 = app.store.createSessionHandoff({
+        domainId: domA.id,
+        workSessionId: ws.id,
+        workSessionStatus: 'waiting',
+        outcome: 'awaiting_action',
+        headline: 'H2',
+        summaryMarkdown: 'Heuristic handoff',
+        summarySource: 'heuristic',
+        durationMs: 100,
+      });
+      const hOut = app.store.createSessionHandoff({
+        domainId: domA.id,
+        workSessionId: ws.id,
+        workSessionStatus: 'done',
+        outcome: 'done',
+        headline: 'HOut',
+        summaryMarkdown: 'Outside window',
+        summarySource: 'llm',
+        durationMs: 500,
+      });
+      app.store.db
+        .prepare('UPDATE session_handoffs SET created_at = ? WHERE id = ?')
+        .run('2026-12-30T10:15:00.000Z', h1.id);
+      app.store.db
+        .prepare('UPDATE session_handoffs SET created_at = ? WHERE id = ?')
+        .run('2026-12-30T10:30:00.000Z', h2.id);
+      app.store.db
+        .prepare('UPDATE session_handoffs SET created_at = ? WHERE id = ?')
+        .run('2026-12-30T12:00:00.000Z', hOut.id);
+
+      // Snapshot DB state before read-only queries
+      const snapshotDb = () => ({
+        runs: app.store.db.prepare('SELECT * FROM runs ORDER BY id').all(),
+        events: app.store.db.prepare('SELECT * FROM run_events ORDER BY id').all(),
+        handoffs: app.store.db.prepare('SELECT * FROM session_handoffs ORDER BY id').all(),
+        tasks: app.store.db.prepare('SELECT * FROM session_tasks ORDER BY id').all(),
+        sessions: app.store.db.prepare('SELECT * FROM sessions ORDER BY id').all(),
+      });
+      const beforeSnap = snapshotDb();
+
+      // 1. Inclusive fixed window [10:00, 11:00] across all domains
+      const report = app.usage.getFixedWindowUsageReport({
+        startIso: '2026-12-30T10:00:00.000Z',
+        endIso: '2026-12-30T11:00:00.000Z',
+      });
+      expect(report.window).toEqual({
+        startIso: '2026-12-30T10:00:00.000Z',
+        endIso: '2026-12-30T11:00:00.000Z',
+        endExclusive: false,
+      });
+
+      // Primary includes rOrch (21k, warm), rTask1 (14.5k, cold), rTask2Unknown (unknown, warm), rBoundary (1.2k, cold)
+      expect(report.primary).toMatchObject({
+        totalRunCount: 4,
+        knownUsageRunCount: 3,
+        unknownUsageRunCount: 1,
+        usageCoverage: 'partial',
+        inputTokens: 20_000 + 14_000 + 1_000,
+        uncachedInputTokens: 5_000 + 1_500 + 1_000,
+        cacheReadTokens: 15_000 + 10_000,
+        cacheWriteTokens: 2_500,
+        outputTokens: 600 + 500 + 200,
+        thoughtTokens: 400,
+        totalTokens: 21_000 + 14_500 + 1_200,
+      });
+
+      // externalContext delegation strictly separated
+      expect(report.delegations).toMatchObject({
+        totalRunCount: 1,
+        knownUsageRunCount: 1,
+        unknownUsageRunCount: 0,
+        usageCoverage: 'complete',
+        totalTokens: 5_300,
+      });
+      expect(report.delegationGroups).toHaveLength(1);
+      expect(report.delegationGroups[0]).toMatchObject({
+        category: 'delegation',
+        externalContext: true,
+        contextWarmth: 'cold',
+        agentRef: 'native:deepseek',
+        model: 'deepseek-chat',
+      });
+      expect(report.delegationActivity).toEqual({
+        toolCalls: 1,
+        waitCalls: 0,
+        approvalRequests: 0,
+      });
+
+      // Cold vs warm breakdown (pre-window rPre made rOrch warm!)
+      expect(report.byContextWarmth.cold).toMatchObject({
+        totalRunCount: 2,
+        knownUsageRunCount: 2,
+        unknownUsageRunCount: 0,
+        usageCoverage: 'complete',
+        totalTokens: 14_500 + 1_200,
+      });
+      expect(report.byContextWarmth.warm).toMatchObject({
+        totalRunCount: 2,
+        knownUsageRunCount: 1,
+        unknownUsageRunCount: 1,
+        usageCoverage: 'partial',
+        totalTokens: 21_000,
+      });
+
+      // Unknown-only group (warm native:anthropic claude-sonnet) has explicit null token metrics, NEVER 0-filled
+      const unknownGroup = report.groups.find(
+        (g) => g.category === 'task' && g.contextWarmth === 'warm',
+      );
+      expect(unknownGroup).toBeDefined();
+      expect(unknownGroup?.metrics).toEqual({
+        totalRunCount: 1,
+        knownUsageRunCount: 0,
+        unknownUsageRunCount: 1,
+        usageCoverage: 'unknown',
+        inputTokens: null,
+        uncachedInputTokens: null,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        outputTokens: null,
+        thoughtTokens: null,
+        totalTokens: null,
+      });
+      expect(unknownGroup?.activity.toolCalls).toBe(3);
+
+      // Activity & handoff counts
+      expect(report.activity).toEqual({
+        toolCalls: 4 + 2 + 3,
+        waitCalls: 3, // task_wait + mcp__orc__task_wait + call_mcp_tool(ToolName=task_wait)
+        approvalRequests: 1, // permission.requested + permission.resolved not double-counted
+      });
+      expect(report.handoffs).toEqual({ total: 2, llm: 1, heuristic: 1 });
+
+      // 2. Half-open window [10:00, 11:00) excludes rBoundary at exact 11:00
+      const halfOpen = app.usage.getFixedWindowUsageReport({
+        startIso: '2026-12-30T10:00:00.000Z',
+        endIso: '2026-12-30T11:00:00.000Z',
+        endExclusive: true,
+      });
+      expect(halfOpen.primary.totalRunCount).toBe(3);
+      expect(halfOpen.primary.totalTokens).toBe(21_000 + 14_500);
+
+      // 3. Filter by workSessionId and sessionTaskId
+      const wsOnly = app.usage.getFixedWindowUsageReport({
+        startIso: '2026-12-30T10:00:00.000Z',
+        endIso: '2026-12-30T11:00:00.000Z',
+        workSessionId: ws.id,
+      });
+      expect(wsOnly.primary.totalRunCount).toBe(3);
+      expect(wsOnly.handoffs).toEqual({ total: 2, llm: 1, heuristic: 1 });
+
+      const task2Only = app.usage.getFixedWindowUsageReport({
+        startIso: '2026-12-30T10:00:00.000Z',
+        endIso: '2026-12-30T11:00:00.000Z',
+        sessionTaskId: t2.id,
+      });
+      expect(task2Only.primary.usageCoverage).toBe('unknown');
+      expect(task2Only.primary.totalTokens).toBeNull();
+      expect(task2Only.byContextWarmth.warm.totalRunCount).toBe(1);
+      expect(task2Only.handoffs).toEqual({ total: 0, llm: 0, heuristic: 0 });
+
+      // 4. Invalid window validation
+      expect(() =>
+        app.usage.getFixedWindowUsageReport({
+          startIso: '2026-12-30T12:00:00.000Z',
+          endIso: '2026-12-30T10:00:00.000Z',
+        }),
+      ).toThrow(/startIso.*must be <= endIso/iu);
+      expect(() =>
+        app.usage.getFixedWindowUsageReport({ startIso: 'not-a-timestamp' }),
+      ).toThrow(/Invalid startIso/iu);
+
+      // 5. Verify zero historical DB writes
+      const afterSnap = snapshotDb();
+      expect(afterSnap).toEqual(beforeSnap);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('computes inUse attribution, caches with 60s TTL, respects --refresh, and filters scopes in UsageService', async () => {
     const dir = await makeTempDir('orc-s180-service-');
     let fetchCount = 0;

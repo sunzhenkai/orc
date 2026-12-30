@@ -91,6 +91,104 @@ export interface LocalTokenUsageReport {
   readonly generatedAt: string;
 }
 
+export type FixedWindowUsageCoverage = 'complete' | 'partial' | 'unknown' | 'empty';
+
+export type FixedWindowRunCategory = 'main' | 'orchestrator' | 'task' | 'delegation';
+
+export type FixedWindowContextWarmth = 'cold' | 'warm';
+
+export interface FixedWindowUsageOptions {
+  /** Inclusive window start timestamp (ISO-8601). */
+  readonly startIso?: string;
+  /** Window end timestamp (ISO-8601). Inclusive by default; set `endExclusive: true` for half-open `[start, end)`. */
+  readonly endIso?: string;
+  /** When true, applies `started_at < endIso` (and `created_at < endIso` for handoffs) instead of `<=`. */
+  readonly endExclusive?: boolean;
+  readonly domainId?: string;
+  readonly workSessionId?: string;
+  readonly sessionTaskId?: string;
+}
+
+export interface FixedWindowTokenMetrics {
+  readonly totalRunCount: number;
+  readonly knownUsageRunCount: number;
+  readonly unknownUsageRunCount: number;
+  readonly usageCoverage: FixedWindowUsageCoverage;
+  /** Normalized token stats aggregated strictly over runs with known usage; omitted when `knownUsageRunCount === 0`. */
+  readonly knownUsage?: TokenUsageStats;
+  /** Summed across known runs; `null` when all runs in the bucket have unknown/missing usage (never 0-filled). */
+  readonly inputTokens: number | null;
+  readonly uncachedInputTokens: number | null;
+  readonly cacheReadTokens: number | null;
+  readonly cacheWriteTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly thoughtTokens: number | null;
+  readonly totalTokens: number | null;
+  readonly cacheHitRate?: number;
+}
+
+export interface FixedWindowActivityCounts {
+  readonly toolCalls: number;
+  readonly waitCalls: number;
+  readonly approvalRequests: number;
+}
+
+export interface FixedWindowHandoffCounts {
+  readonly total: number;
+  readonly llm: number;
+  readonly heuristic: number;
+}
+
+export interface FixedWindowUsageGroup {
+  readonly category: FixedWindowRunCategory;
+  readonly harnessKind: HarnessKind;
+  readonly agentRef: string;
+  readonly model?: string;
+  readonly contextWarmth: FixedWindowContextWarmth;
+  readonly externalContext: boolean;
+  readonly metrics: FixedWindowTokenMetrics;
+  readonly activity: FixedWindowActivityCounts;
+  readonly firstStartedAt?: string;
+  readonly lastStartedAt?: string;
+}
+
+export interface FixedWindowUsageReport {
+  readonly window: {
+    readonly startIso?: string;
+    readonly endIso?: string;
+    readonly endExclusive: boolean;
+  };
+  readonly filters: {
+    readonly domainId?: string;
+    readonly workSessionId?: string;
+    readonly sessionTaskId?: string;
+  };
+  /** Non-externalContext runs (main + orchestrator + task). */
+  readonly primary: FixedWindowTokenMetrics;
+  /** Separated externalContext / council delegation runs. */
+  readonly delegations: FixedWindowTokenMetrics;
+  /** Combined primary + delegations summary. */
+  readonly total: FixedWindowTokenMetrics;
+  /** Cold vs warm context breakdown across primary (non-externalContext) runs. */
+  readonly byContextWarmth: {
+    readonly cold: FixedWindowTokenMetrics;
+    readonly warm: FixedWindowTokenMetrics;
+  };
+  /** Activity counts across primary (non-externalContext) runs. */
+  readonly activity: FixedWindowActivityCounts;
+  /** Activity counts across separated externalContext / council delegation runs. */
+  readonly delegationActivity: FixedWindowActivityCounts;
+  /** Handoff counts in the fixed window (session-level; zeroed when filtered to a single `sessionTaskId`). */
+  readonly handoffs: FixedWindowHandoffCounts;
+  /** Per-group breakdown for primary (non-externalContext) runs. */
+  readonly groups: readonly FixedWindowUsageGroup[];
+  /** Per-group breakdown for separated externalContext / council delegation runs. */
+  readonly delegationGroups: readonly FixedWindowUsageGroup[];
+  /** Per-task breakdown for task runs in the window (excludes externalContext delegations). */
+  readonly byTaskId: Readonly<Record<string, FixedWindowTokenMetrics>>;
+  readonly generatedAt: string;
+}
+
 export type UsageCommandScope =
   | 'default'
   | 'all'
