@@ -14,11 +14,18 @@ import {
   verifyGitPushPreExecution,
   type GitPushScopeBinding,
 } from '../src/adapters/git/git-delivery-inspector.js';
-import { buildPermissionHandler } from '../src/adapters/harnix/bridge.js';
+import {
+  buildPermissionHandler,
+  type ExecuteAgentRequest,
+} from '../src/adapters/harnix/bridge.js';
+import { createOrcApp } from '../src/app/orc-app.js';
 import {
   evaluateIpcPluginPermission,
   TurnDangerGrantStore,
 } from '../src/domain/permission-policy.js';
+import { BUILT_IN_ROLE_SPECS } from '../src/domain/roles.js';
+import { buildDeliveryWrapupProtocolLines } from '../src/domain/work-session-presets.js';
+import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
 
@@ -499,5 +506,574 @@ describe('S-199 Phase 5 Q3 (G3): local bare-repo end-to-end drift, conflict, rea
       expect(conflictExec.preCheck.code).toBe('merge_conflict_detected');
     }
     expect(cleanupRan).toBe(false);
+  });
+});
+
+describe('S-208 regression: Markdown link path resolution, nested sub-repo push scope binding, multi-line artifacts & helper push discipline', () => {
+  it('resolves Markdown file:// links, line anchors, and annotations to nested sub-repo while ignoring external URLs and deleted worktrees', async () => {
+    const root = await makeTempDir('orc-s208-md-links-');
+    // Outer meta-workspace repo (like ~/projects) with its own bare remote and linked session worktree
+    const metaBare = path.join(root, 'meta-origin.git');
+    const metaDir = path.join(root, 'code');
+    await fsp.mkdir(metaBare, { recursive: true });
+    git(metaBare, ['init', '--bare', '-b', 'main']);
+    git(root, ['clone', metaBare, metaDir]);
+    git(metaDir, ['config', 'user.email', 's208@example.com']);
+    git(metaDir, ['config', 'user.name', 'S208']);
+    await fsp.writeFile(path.join(metaDir, 'README.md'), '# meta\n', 'utf8');
+    git(metaDir, ['add', 'README.md']);
+    git(metaDir, ['commit', '-m', 'init meta']);
+    git(metaDir, ['push', '-u', 'origin', 'main']);
+
+    const sessionWt = path.join(metaDir, '.worktrees', 's-208-session');
+    await fsp.mkdir(path.dirname(sessionWt), { recursive: true });
+    git(metaDir, ['worktree', 'add', '-b', 'session/s-208', sessionWt, 'main']);
+
+    // Nested sub-repo (like ~/projects/orc)
+    const subBare = path.join(root, 'orc-origin.git');
+    const subDir = path.join(metaDir, 'repos', 'github', 'sunzhenkai', 'orc');
+    await fsp.mkdir(subBare, { recursive: true });
+    await fsp.mkdir(path.dirname(subDir), { recursive: true });
+    git(subBare, ['init', '--bare', '-b', 'main']);
+    git(path.dirname(subDir), ['clone', subBare, subDir]);
+    git(subDir, ['config', 'user.email', 's208@example.com']);
+    git(subDir, ['config', 'user.name', 'S208']);
+    await fsp.mkdir(path.join(subDir, 'src', 'cli'), { recursive: true });
+    const fileA = path.join(subDir, 'src', 'cli', 'mission-strip.ts');
+    const fileB = path.join(subDir, 'src', 'cli', 'tui.ts');
+    await fsp.writeFile(fileA, 'export const v = 1;\n', 'utf8');
+    await fsp.writeFile(fileB, 'export const t = 1;\n', 'utf8');
+    git(subDir, ['add', '.']);
+    git(subDir, ['commit', '-m', 'init orc']);
+    git(subDir, ['push', '-u', 'origin', 'main']);
+    const shaA = git(subDir, ['rev-parse', 'HEAD']);
+
+    // Simulate T2-FIX editing in a sub-repo worktree, then T4-LOCAL-DELIVER merging to main & removing sub-repo worktree
+    const subWt = path.join(metaDir, 'worktrees', 's-208', 'orc');
+    await fsp.mkdir(path.dirname(subWt), { recursive: true });
+    git(subDir, ['worktree', 'add', '-b', 'fix/s208', subWt, 'main']);
+    const wtFileA = path.join(subWt, 'src', 'cli', 'mission-strip.ts');
+    await fsp.writeFile(wtFileA, 'export const v = 2;\n', 'utf8');
+    git(subWt, ['add', 'src/cli/mission-strip.ts']);
+    git(subWt, ['commit', '-m', 'fix(tui): s208']);
+    const shaB = git(subWt, ['rev-parse', 'HEAD']);
+    git(subDir, ['merge', '--ff-only', 'fix/s208']);
+    git(subDir, ['worktree', 'remove', subWt]);
+    await fsp.rmdir(path.dirname(subWt));
+
+    // Exact S-208-style artifacts: deleted worktree + Markdown file:// links + line anchors + external URL
+    const snapshot = await inspectGitDeliveryState({
+      cwd: metaDir,
+      extraRepoRoots: [sessionWt],
+      touchedPaths: [
+        `[${wtFileA}](file://${wtFileA})`,
+        wtFileA,
+        `[mission-strip.ts](file://${fileA}#L1-L2)`,
+        `[tui.ts](${fileB})`,
+        `\`${fileA}:1\`（已修改）`,
+        '[PR #374](https://github.com/sunzhenkai/orc/pull/374)',
+        'src/cli/mission-strip.ts',
+      ],
+    });
+
+    const subRepo = snapshot.repos.find((r) => r.repoRoot === path.resolve(subDir));
+    expect(subRepo).toBeDefined();
+    expect(subRepo!.aheadCount).toBe(1);
+    expect(subRepo!.candidateSha).toBe(shaB);
+    expect(subRepo!.expectedRemoteOldSha).toBe(shaA);
+    expect(subRepo!.pendingCommitShas).toEqual([shaB]);
+    expect(subRepo!.deliveryScope?.repoRoot).toBe(path.resolve(subDir));
+
+    // Standalone exact push via `git -C <subDir>` matches scope; compound & floating pushes remain denied
+    const standaloneCmd = `git -C ${subDir} push origin ${shaB}:refs/heads/main`;
+    expect(
+      matchesGitPushScopeBinding(standaloneCmd, subRepo!.deliveryScope!, { cwd: sessionWt }),
+    ).toMatchObject({ matched: true });
+    expect(
+      matchesGitPushScopeBinding(
+        `${standaloneCmd} && git -C ${subDir} status -sb`,
+        subRepo!.deliveryScope!,
+        { cwd: sessionWt },
+      ),
+    ).toMatchObject({ matched: false, code: 'compound_shell_not_allowed' });
+    expect(
+      matchesGitPushScopeBinding(`git -C ${subDir} push origin main`, subRepo!.deliveryScope!, {
+        cwd: sessionWt,
+      }),
+    ).toMatchObject({ matched: false, code: 'floating_ref_push_forbidden' });
+  });
+
+  it('binds WorkSession turn gitPushScope to the nested sub-repo on push confirmation (S-208 task Markdown artifacts & direct handoff/run-event artifacts)', async () => {
+    const root = await makeTempDir('orc-s208-runner-');
+    const orcHome = path.join(root, 'orc-home');
+    const metaBare = path.join(root, 'meta.git');
+    const metaDir = path.join(root, 'code');
+    await fsp.mkdir(metaBare, { recursive: true });
+    git(metaBare, ['init', '--bare', '-b', 'main']);
+    git(root, ['clone', metaBare, metaDir]);
+    git(metaDir, ['config', 'user.email', 's208@example.com']);
+    git(metaDir, ['config', 'user.name', 'S208']);
+    await fsp.writeFile(path.join(metaDir, 'README.md'), '# meta\n', 'utf8');
+    git(metaDir, ['add', 'README.md']);
+    git(metaDir, ['commit', '-m', 'init meta']);
+    git(metaDir, ['push', '-u', 'origin', 'main']);
+
+    const subBare = path.join(root, 'sub.git');
+    const subDir = path.join(metaDir, 'repos', 'orc');
+    await fsp.mkdir(subBare, { recursive: true });
+    await fsp.mkdir(path.dirname(subDir), { recursive: true });
+    git(subBare, ['init', '--bare', '-b', 'main']);
+    git(path.dirname(subDir), ['clone', subBare, subDir]);
+    git(subDir, ['config', 'user.email', 's208@example.com']);
+    git(subDir, ['config', 'user.name', 'S208']);
+    const subFile = path.join(subDir, 'src', 'index.ts');
+    await fsp.mkdir(path.dirname(subFile), { recursive: true });
+    await fsp.writeFile(subFile, 'export const a = 1;\n', 'utf8');
+    git(subDir, ['add', '.']);
+    git(subDir, ['commit', '-m', 'init sub']);
+    git(subDir, ['push', '-u', 'origin', 'main']);
+
+    // Local unpushed commit in nested sub-repo
+    await fsp.writeFile(subFile, 'export const a = 2;\n', 'utf8');
+    git(subDir, ['add', '.']);
+    git(subDir, ['commit', '-m', 'fix: s208 subrepo commit']);
+    const shaB = git(subDir, ['rev-parse', 'HEAD']);
+
+    let capturedScopes: readonly GitPushScopeBinding[] = [];
+    let standaloneDecision: { outcome: string; reason?: string } | undefined;
+    let compoundDecision: { outcome: string; reason?: string } | undefined;
+    let activeWsId = '';
+    let appRef: ReturnType<typeof createOrcApp> | undefined;
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (activeWsId && req.input.includes('确认推送')) {
+        capturedScopes = appRef!.turnDangerGrants.getActiveGitPushScopes(activeWsId);
+        const permHandler = buildPermissionHandler({
+          mode: 'auto',
+          agentMode: 'task_worker',
+          cwd: req.cwd,
+          dangerGuard: true,
+          approvalScope: { workSessionId: activeWsId },
+          turnDangerGrants: appRef!.turnDangerGrants,
+        });
+        const sig = new AbortController().signal;
+        compoundDecision = await permHandler(
+          {
+            requestId: 'req_compound',
+            toolName: 'run_command',
+            toolKind: 'execute',
+            title: 'compound push',
+            input: {
+              command: `git -C ${subDir} push origin ${shaB}:refs/heads/main && git -C ${subDir} status -sb`,
+            },
+          },
+          sig,
+        );
+        standaloneDecision = await permHandler(
+          {
+            requestId: 'req_standalone',
+            toolName: 'run_command',
+            toolKind: 'execute',
+            title: 'standalone push',
+            input: {
+              command: `git -C ${subDir} push origin ${shaB}:refs/heads/main`,
+            },
+          },
+          sig,
+        );
+      }
+      return { text: '已核验推送授权。' };
+    });
+
+    const app = createOrcApp({ orcHome, bridge });
+    appRef = app;
+    try {
+      app.agents.addProvider({
+        id: 'mock-openai',
+        name: 'Mock OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        defaultModel: 'mock-model',
+        models: ['mock-model'],
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+      app.updateUiPreferences({ permissionMode: 'auto' });
+
+      const ws = app.workSessions.createWorkSession({
+        title: 'S-208 repro',
+        goal: 'Fix sub-repo and push',
+        cwd: metaDir,
+        useWorktree: true,
+        preset: 'fix',
+      });
+      app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+        reason: 'awaiting push confirmation',
+        actor: 'agent',
+      });
+
+      // Seed T4 task with Markdown file:// link artifact (matching S-208 DB record)
+      const t4 = app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T4-LOCAL-DELIVER',
+        title: 'Local deliver',
+        status: 'done',
+      });
+      app.store.updateSessionTask(t4.id, {
+        artifacts: [`[index.ts](file://${subFile})`, 'src/index.ts'],
+      });
+
+      activeWsId = ws.id;
+      await app.workSessionRunner.dispatchTurn({
+        sessionRef: ws.id,
+        input: '选 1：确认推送 orc 的提交到 origin/main',
+        explicitConfirmationMeta: {
+          selectedActionLabel: '推送到远端',
+          selectedActionPrompt: '密钥扫描并将 orc 的提交推送到 origin/main',
+        },
+      }).promise;
+
+      // Must bind to the nested sub-repo with unpushed commits (not the untouched outer meta worktree)
+      expect(capturedScopes.map((s) => s.repoRoot)).toEqual([path.resolve(subDir)]);
+      expect(capturedScopes[0]?.candidateSha).toBe(shaB);
+      expect(compoundDecision?.outcome).toBe('deny');
+      expect(compoundDecision?.reason).toContain('compound_shell_not_allowed');
+      expect(standaloneDecision?.outcome).toBe('allow');
+
+      // Case B: single-layer session with NO SessionTasks — recovers nested sub-repo from prior run events
+      const wsQuick = app.workSessions.createWorkSession({
+        title: 'Quick sub-repo push',
+        goal: 'Edit sub-repo directly and push',
+        cwd: metaDir,
+        useWorktree: true,
+        preset: 'quick',
+      });
+      const priorRun = app.store.createRun({
+        sessionId: wsQuick.transcriptSessionId,
+        workSessionId: wsQuick.id,
+        harnessKind: 'native',
+        agentRef: 'native:mock-openai',
+      });
+      app.store.appendRunEvent(priorRun.id, 'tool.started', {
+        toolName: 'edit_file',
+        input: { Path: subFile },
+      });
+      app.store.finishRun(priorRun.id, { status: 'completed' });
+      app.workSessions.transitionWorkSession(wsQuick.id, 'waiting', {
+        reason: 'awaiting push confirmation',
+        actor: 'agent',
+      });
+
+      capturedScopes = [];
+      standaloneDecision = undefined;
+      activeWsId = wsQuick.id;
+      await app.workSessionRunner.dispatchTurn({
+        sessionRef: wsQuick.id,
+        input: '选 1：确认推送到 origin/main',
+        explicitConfirmationMeta: {
+          selectedActionLabel: '推送到远端',
+          selectedActionPrompt: '推送到远端',
+        },
+      }).promise;
+
+      expect(capturedScopes.map((s) => s.repoRoot)).toEqual([path.resolve(subDir)]);
+      expect(standaloneDecision?.outcome).toBe('allow');
+    } finally {
+      app.close();
+    }
+  });
+
+  it('captures all lines (including long Markdown links >180 chars) from multi-line ## Artifacts blocks in SessionTaskService', async () => {
+    const root = await makeTempDir('orc-s208-multiline-art-');
+    const orcHome = path.join(root, 'orc-home');
+    const longDir = path.join(
+      root,
+      'very-long-workspace-prefix',
+      'repos',
+      'github',
+      'sunzhenkai',
+      'orc',
+      'tests',
+    );
+    await fsp.mkdir(longDir, { recursive: true });
+    const file1 = path.join(longDir, 'mission-strip.ts');
+    const file2 = path.join(longDir, 's136-mission-strip-todos-visibility-regression.test.ts');
+    await fsp.writeFile(file1, 'export const x = 1;\n', 'utf8');
+    await fsp.writeFile(file2, 'export const y = 2;\n', 'utf8');
+
+    const longMdLink2 = `[${file2}](file://${file2})`;
+    expect(longMdLink2.length).toBeGreaterThan(180);
+
+    const bridge = new FakeBridge(async () => ({
+      text: [
+        '## Summary',
+        'Updated two files cleanly.',
+        '',
+        '## Artifacts',
+        `- [mission-strip.ts](file://${file1})`,
+        `- ${longMdLink2}`,
+      ].join('\n'),
+    }));
+
+    const app = createOrcApp({ orcHome, bridge });
+    try {
+      app.agents.addProvider({
+        id: 'mock-openai',
+        name: 'Mock OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        defaultModel: 'mock-model',
+        models: ['mock-model'],
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+      app.updateUiPreferences({ permissionMode: 'auto' });
+
+      const ws = app.workSessions.createWorkSession({
+        title: 'Multi-line artifacts test',
+        goal: 'Ensure all ## Artifacts bullets are preserved',
+        cwd: root,
+        useWorktree: false,
+      });
+      const task = app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T1',
+        title: 'Update files',
+        objective: 'Update files and list artifacts',
+        roleId: 'helper',
+      });
+
+      const res = await app.sessionTasks.runTask(ws.id, task.key!);
+      expect(res.task.status).toBe('done');
+      expect(res.task.artifacts).toContain(`[mission-strip.ts](file://${file1})`);
+      expect(res.task.artifacts).toContain(longMdLink2);
+    } finally {
+      app.close();
+    }
+  });
+
+  it('instructs @helper and Delivery Wrap-up Protocol to prefer dedicated git_push tool or standalone literal push command', () => {
+    const helperPrompt = BUILT_IN_ROLE_SPECS.helper.systemPrompt;
+    expect(helperPrompt).toContain('git_push');
+    expect(helperPrompt).toContain('git push');
+    expect(helperPrompt).toMatch(/standalone|separate/iu);
+    expect(helperPrompt).toContain('refs/heads/');
+    expect(helperPrompt).toContain('&&');
+
+    for (const mode of ['auto_local_confirm_remote', 'confirm_all'] as const) {
+      const slim = buildDeliveryWrapupProtocolLines(mode, { slim: true }).join('\n');
+      const full = buildDeliveryWrapupProtocolLines(mode, { slim: false }).join('\n');
+      expect(slim).toContain('git_push');
+      expect(slim).toContain('refs/heads/');
+      expect(full).toContain('git_push');
+      expect(full).toContain('refs/heads/');
+      expect(full).toMatch(/standalone|separate/iu);
+      expect(Buffer.byteLength(slim, 'utf8')).toBeLessThan(Buffer.byteLength(full, 'utf8'));
+    }
+  });
+
+  it('preserves nested sub-repo root before sub-repo worktree cleanup, rejects unresolved/ambiguous confirmations without falling back to session repo, and executes authorized push via dedicated git_push tool', async () => {
+    const root = await makeTempDir('orc-s208-git-push-tool-');
+    const orcHome = path.join(root, 'orc-home');
+
+    // Outer meta repo (like ~/projects)
+    const metaBare = path.join(root, 'meta.git');
+    const metaDir = path.join(root, 'code');
+    await fsp.mkdir(metaBare, { recursive: true });
+    git(metaBare, ['init', '--bare', '-b', 'main']);
+    git(root, ['clone', metaBare, metaDir]);
+    git(metaDir, ['config', 'user.email', 's208@example.com']);
+    git(metaDir, ['config', 'user.name', 'S208']);
+    await fsp.writeFile(path.join(metaDir, 'README.md'), '# meta\n', 'utf8');
+    git(metaDir, ['add', 'README.md']);
+    git(metaDir, ['commit', '-m', 'init meta']);
+    git(metaDir, ['push', '-u', 'origin', 'main']);
+
+    // Nested sub-repo (like ~/projects/orc)
+    const subBare = path.join(root, 'orc.git');
+    const subDir = path.join(metaDir, 'repos', 'orc');
+    await fsp.mkdir(subBare, { recursive: true });
+    await fsp.mkdir(path.dirname(subDir), { recursive: true });
+    git(subBare, ['init', '--bare', '-b', 'main']);
+    git(path.dirname(subDir), ['clone', subBare, subDir]);
+    git(subDir, ['config', 'user.email', 's208@example.com']);
+    git(subDir, ['config', 'user.name', 'S208']);
+    const subFile = path.join(subDir, 'src', 'app.ts');
+    await fsp.mkdir(path.dirname(subFile), { recursive: true });
+    await fsp.writeFile(subFile, 'export const v = 1;\n', 'utf8');
+    git(subDir, ['add', '.']);
+    git(subDir, ['commit', '-m', 'init orc']);
+    git(subDir, ['push', '-u', 'origin', 'main']);
+
+    // Sub-repo linked worktree (will be cleaned BEFORE Turn 2 push confirmation)
+    const subWt = path.join(metaDir, 'worktrees', 's-208', 'orc');
+    await fsp.mkdir(path.dirname(subWt), { recursive: true });
+    git(subDir, ['worktree', 'add', '-b', 'fix/s208-wt', subWt, 'main']);
+    const wtFile = path.join(subWt, 'src', 'app.ts');
+    await fsp.writeFile(wtFile, 'export const v = 2;\n', 'utf8');
+    git(subWt, ['add', 'src/app.ts']);
+    git(subWt, ['commit', '-m', 'fix: s208 via worktree']);
+    const shaB = git(subWt, ['rev-parse', 'HEAD']);
+
+    let appRef: ReturnType<typeof createOrcApp> | undefined;
+    let activeWsId = '';
+    let pushToolExecResult: Record<string, unknown> | undefined;
+    let mismatchedPermDecision: { allowed: boolean; policyReason?: string } | undefined;
+    let unresolvedScopeError: string | undefined;
+    let unresolvedActiveScopes = -1;
+
+    const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+      if (req.input.includes('FIX_IN_WORKTREE')) {
+        return {
+          text: `## Summary\nEdited in sub-repo worktree.\n\n## Artifacts\n- ${wtFile}`,
+        };
+      }
+      if (activeWsId && req.input.includes('PUSH_WRONG_SHA')) {
+        unresolvedActiveScopes = appRef!.turnDangerGrants.getActiveGitPushScopes(activeWsId).length;
+        unresolvedScopeError = appRef!.turnDangerGrants.getGitPushScopeError(activeWsId);
+        mismatchedPermDecision = await evaluateIpcPluginPermission({
+          toolName: 'git_push',
+          toolTier: 'side_effect',
+          args: {},
+          permissionMode: 'auto',
+          agentMode: 'task_worker',
+          cwd: req.cwd,
+          approvalScope: { workSessionId: activeWsId },
+          turnDangerGrants: appRef!.turnDangerGrants,
+          preExecuteGitPushCheck: (s, cmd, cwd) =>
+            verifyGitPushPreExecution(s, { commandText: cmd, ...(cwd ? { cwd } : {}) }),
+        });
+        return { text: 'Checked unresolved scope.' };
+      }
+      if (activeWsId && req.input.includes('PUSH_WITH_TOOL')) {
+        const domain = appRef!.domains.getActive();
+        const workerBundle = appRef!.plugins.resolve({
+          mode: 'task_worker',
+          domainId: domain.id,
+          domainSlug: domain.slug,
+          sessionId: req.sessionId,
+          workSessionId: activeWsId,
+          cwd: req.cwd,
+          permissionMode: 'auto',
+        });
+        const gitPushTool = workerBundle.tools.find((t) => t.name === 'git_push');
+        expect(gitPushTool).toBeDefined();
+
+        // Readonly role MUST be blocked from calling git_push
+        const readonlyDec = await evaluateIpcPluginPermission({
+          toolName: 'git_push',
+          toolTier: 'side_effect',
+          args: {},
+          permissionMode: 'readonly',
+          agentMode: 'task_worker',
+          cwd: req.cwd,
+          approvalScope: { workSessionId: activeWsId },
+          turnDangerGrants: appRef!.turnDangerGrants,
+        });
+        expect(readonlyDec.allowed).toBe(false);
+
+        // Authorized worker call passes permission policy and executes push + remote readback
+        const allowDec = await evaluateIpcPluginPermission({
+          toolName: 'git_push',
+          toolTier: 'side_effect',
+          args: { repo: 'orc', sha: shaB.slice(0, 7) },
+          permissionMode: 'auto',
+          agentMode: 'task_worker',
+          cwd: req.cwd,
+          approvalScope: { workSessionId: activeWsId },
+          turnDangerGrants: appRef!.turnDangerGrants,
+          preExecuteGitPushCheck: (s, cmd, cwd) =>
+            verifyGitPushPreExecution(s, { commandText: cmd, ...(cwd ? { cwd } : {}) }),
+        });
+        expect(allowDec.allowed).toBe(true);
+
+        const out = await gitPushTool!.execute(
+          { repo: 'orc', sha: shaB.slice(0, 7) },
+          { signal: req.signal },
+        );
+        pushToolExecResult = JSON.parse(out.content) as Record<string, unknown>;
+        return { text: 'Pushed via git_push tool.' };
+      }
+      return { text: 'ok' };
+    });
+
+    const app = createOrcApp({ orcHome, bridge });
+    appRef = app;
+    try {
+      app.agents.addProvider({
+        id: 'mock-openai',
+        name: 'Mock OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        defaultModel: 'mock-model',
+        models: ['mock-model'],
+        apiKey: 'unit-test-key',
+      });
+      app.agents.setDefaultHarnessKind('native');
+      app.updateUiPreferences({ permissionMode: 'auto' });
+
+      const ws = app.workSessions.createWorkSession({
+        title: 'S-208 worktree root + git_push tool',
+        goal: 'Preserve sub-repo root and push via git_push',
+        cwd: metaDir,
+        useWorktree: true,
+        preset: 'fix',
+      });
+      activeWsId = ws.id;
+
+      // Step 1: T2 runs while sub-repo worktree exists -> preserves real `subDir` in task artifacts
+      const t2 = app.sessionTasks.upsertTask('work_session', ws.id, {
+        key: 'T2-FIX',
+        title: 'Fix in worktree',
+        objective: 'FIX_IN_WORKTREE',
+        roleId: 'fixer',
+      });
+      const t2Res = await app.sessionTasks.runTask(ws.id, t2.key!);
+      expect(t2Res.task.artifacts).toContain(path.resolve(subDir));
+
+      // Step 2: Merge into subDir main and REMOVE subWt (no Markdown link left anywhere!)
+      git(subDir, ['merge', '--ff-only', 'fix/s208-wt']);
+      git(subDir, ['worktree', 'remove', subWt]);
+      await fsp.rmdir(path.dirname(subWt));
+
+      // Step 3: User confirms with wrong SHA -> MUST fail explicitly and NEVER bind outer meta session worktree
+      app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+        reason: 'awaiting push confirmation',
+        actor: 'agent',
+      });
+      await app.workSessionRunner.dispatchTurn({
+        sessionRef: ws.id,
+        input: 'PUSH_WRONG_SHA 选 1：推送 deadbee 到 origin/main',
+        explicitConfirmationMeta: {
+          selectedActionLabel: '推送到远端',
+          selectedActionPrompt: '推送 deadbee 到 origin/main',
+        },
+      }).promise;
+
+      expect(unresolvedActiveScopes).toBe(0);
+      expect(unresolvedScopeError).toContain('deadbee');
+      expect(mismatchedPermDecision?.allowed).toBe(false);
+      expect(mismatchedPermDecision?.policyReason).toContain('git_push_scope_unresolved');
+
+      // Step 4: User confirms real SHA -> binds `subDir` even after `subWt` deletion and `git_push` pushes & verifies remote!
+      app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+        reason: 'awaiting push confirmation',
+        actor: 'agent',
+      });
+      await app.workSessionRunner.dispatchTurn({
+        sessionRef: ws.id,
+        input: `PUSH_WITH_TOOL 选 1：推送 orc 的 ${shaB.slice(0, 7)} 到 origin/main`,
+        explicitConfirmationMeta: {
+          selectedActionLabel: '推送到远端',
+          selectedActionPrompt: `推送 orc 的 ${shaB.slice(0, 7)} 到 origin/main`,
+        },
+      }).promise;
+
+      expect(pushToolExecResult?.['ok']).toBe(true);
+      expect(pushToolExecResult?.['pushed']).toBe(true);
+      expect(pushToolExecResult?.['readbackVerified']).toBe(true);
+      expect(pushToolExecResult?.['verifiedRemoteSha']).toBe(shaB);
+      expect(git(subBare, ['rev-parse', 'refs/heads/main'])).toBe(shaB);
+    } finally {
+      app.close();
+    }
   });
 });

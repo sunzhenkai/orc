@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
+import { resolveGitCommonRepoRoot } from '../adapters/git/git-delivery-inspector.js';
 import type { AgentExecutionPort, InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { isWorkSessionWriteGatedForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import {
@@ -1040,14 +1041,21 @@ function extractSummaryFromOutput(text: string): string {
 
 function extractArtifactsFromOutput(text: string): string[] {
   const raw: string[] = [];
-  const section = /^##\s*(?:Artifacts|Files|产出|改动文件)\s*\n+([\s\S]*?)(?=\n##\s|$)/imu.exec(text);
-  if (section?.[1]) {
-    for (const line of section[1].split(/\r?\n/u)) {
-      const cleaned = line
+  const headerRe = /^##\s*(?:Artifacts|Files|产出|改动文件)[ \t]*$/imu;
+  const headerMatch = headerRe.exec(text);
+  if (headerMatch) {
+    const afterHeader = text.slice(headerMatch.index + headerMatch[0].length);
+    for (const line of afterHeader.split(/\r?\n/u)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (/^#{1,6}\s/u.test(trimmed) || /^\s*ARTIFACTS\s*:/iu.test(trimmed)) {
+        break;
+      }
+      const cleaned = trimmed
         .replace(/^\s*[-*•]\s*/u, '')
         .replace(/`/gu, '')
         .trim();
-      if (cleaned && cleaned.length < 240) {
+      if (cleaned && cleaned.length < 320) {
         raw.push(cleaned);
       }
     }
@@ -1056,7 +1064,33 @@ function extractArtifactsFromOutput(text: string): string[] {
   if (inline?.[1]) {
     raw.push(...splitTopLevelArtifactList(inline[1]));
   }
-  return sanitizeArtifacts(raw, { maxItems: 20, maxItemLength: 180 });
+  return sanitizeArtifacts(raw, { maxItems: 20, maxItemLength: 320 });
+}
+
+/**
+ * Preserves the main/common repository root for any artifact located inside an active nested
+ * sub-repo worktree before a later delivery step cleans up that worktree.
+ */
+async function enrichArtifactsWithWorktreeCommonRoots(
+  artifacts: readonly string[],
+  cwd: string,
+  sessionRepoRoot?: string,
+): Promise<string[]> {
+  if (artifacts.length === 0) return [];
+  const resolvedSessionRoot = sessionRepoRoot ? path.resolve(sessionRepoRoot) : undefined;
+  const extraRoots: string[] = [];
+  const seenRoots = new Set<string>();
+  for (const entry of artifacts) {
+    const commonRoot = await resolveGitCommonRepoRoot(entry, cwd).catch(() => undefined);
+    if (!commonRoot) continue;
+    const norm = path.resolve(commonRoot);
+    if (resolvedSessionRoot && norm === resolvedSessionRoot) continue;
+    if (seenRoots.has(norm)) continue;
+    seenRoots.add(norm);
+    extraRoots.push(norm);
+  }
+  if (extraRoots.length === 0) return [...artifacts];
+  return sanitizeArtifacts([...artifacts, ...extraRoots], { maxItems: 24, maxItemLength: 320 });
 }
 
 /**
@@ -8069,7 +8103,11 @@ export class SessionTaskService {
       }
 
       let summary = extractSummaryFromOutput(finalOutput);
-      const artifacts = extractArtifactsFromOutput(finalOutput);
+      const artifacts = await enrichArtifactsWithWorktreeCommonRoots(
+        extractArtifactsFromOutput(finalOutput),
+        session.cwd,
+        session.worktree?.repoRoot ?? session.cwd,
+      );
       const checkFilesystem = !(
         effectiveRoleId && STRICT_READONLY_PREFLIGHT_ROLES.has(effectiveRoleId)
       );
@@ -8519,7 +8557,11 @@ export class SessionTaskService {
       }
 
       const summary = extractSummaryFromOutput(res.reply.content);
-      const artifacts = extractArtifactsFromOutput(res.reply.content);
+      const artifacts = await enrichArtifactsWithWorktreeCommonRoots(
+        extractArtifactsFromOutput(res.reply.content),
+        active.cwd,
+        active.worktree?.repoRoot ?? active.cwd,
+      );
       let finalSession: WorkSession;
       if (options.enterWaiting) {
         finalSession = this.workSessions.transitionWorkSession(active.id, 'waiting', {

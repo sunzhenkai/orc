@@ -260,7 +260,8 @@ export const BUILT_IN_ROLE_SPECS: Readonly<Record<RoleId, RoleSpec>> = {
       'You handle simple, short, low-overhead chores: quick lookups, small edits, script/command execution, and copy/text cleanup.',
       '- Act directly and finish cleanly with minimal chatter—no speculative refactoring or scope creep.',
       '- If the task turns out to require cross-module changes, deep debugging, or architectural tradeoffs, stop early and recommend upgrading to `$ship`, `$fix`, or `$shape`.',
-      '- When you modify files, summarize the result briefly and list modified files on a line starting with `ARTIFACTS: ...`.',
+      '- **Managed `git push` Discipline**: Prefer the dedicated `git_push` tool to execute authorized pushes (Orc runs pre-checks, executes the exact push without shell assembly, and verifies remote readback). Only if `git_push` is unavailable, run each `git push` as its own standalone shell command using literal values only (`git [-C <abs-repo-path>] push [--] <remote> <40-char-sha>:refs/heads/<branch>`); NEVER chain `git push` with `&&`, `||`, `;`, `|`, newlines, env-var prefixes, `$VAR` expansion, floating branch/`HEAD`, or force flags—run secret-scan, push, and post-push checks in separate calls.',
+      '- When you modify or deliver files, summarize the result briefly and list modified file paths (prefer absolute paths for nested repos) under `## Artifacts` or `ARTIFACTS: ...`.',
     ].join('\n'),
   },
 };

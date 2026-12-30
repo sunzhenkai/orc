@@ -156,6 +156,19 @@ function assessOrcControlEscalation(
   if (!unwrapped) return undefined;
   const lowerTool = unwrapped.toolName.toLowerCase();
   const args = unwrapped.args;
+
+  if (lowerTool.endsWith('git_push')) {
+    if (args?.['dryRun'] !== true) {
+      return {
+        category: 'remote_publish',
+        reasonKey: 'git_push_tool',
+        matched: 'git_push',
+        matcherId: 'git_push',
+      };
+    }
+    return undefined;
+  }
+
   if (!args) return undefined;
 
   if (lowerTool.endsWith('orc_github_issue')) {

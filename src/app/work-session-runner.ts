@@ -5,8 +5,10 @@ import {
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
 import { sanitizeArtifacts } from '../domain/handoff-content.js';
+import { selectAuthorizedGitPushScopes } from '../domain/git-delivery-scope.js';
 import { formatToolCompletedOutput } from '../domain/tool-error-summary.js';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import {
   inferToolKind,
   type HarnessEvent,
@@ -613,6 +615,7 @@ export class WorkSessionRunner {
     Map<string, MilestoneSwitchRecord>
   >();
   private readonly pendingAutoWrapSessionIds = new Set<string>();
+  private readonly rememberedRepoRootsBySession = new Map<string, Set<string>>();
   private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
@@ -1104,17 +1107,37 @@ export class WorkSessionRunner {
           .listSessionTasks('work_session', session.id)
           .flatMap((t) => t.artifacts),
       );
-      const merged = sanitizeArtifacts([...toolPaths, ...eventPaths, ...taskArtifacts]);
-      if (merged.length === 0 && session.worktree?.status !== 'active') {
+      const merged = sanitizeArtifacts([...toolPaths, ...eventPaths, ...taskArtifacts], {
+        maxItemLength: 320,
+      });
+      const remembered = [...(this.rememberedRepoRootsBySession.get(session.id) ?? [])];
+      const extraRepoRoots = [
+        ...(session.worktree?.status === 'active' ? [session.worktree.worktreePath] : []),
+        ...remembered,
+      ];
+      if (merged.length === 0 && extraRepoRoots.length === 0) {
         return { touchedPaths: merged };
       }
       const gitDelivery = await inspectGitDeliveryState({
         cwd: session.cwd,
         touchedPaths: merged,
-        ...(session.worktree?.status === 'active'
-          ? { extraRepoRoots: [session.worktree.worktreePath] }
-          : {}),
+        ...(extraRepoRoots.length > 0 ? { extraRepoRoots } : {}),
       });
+      // Preserve common repository roots of active linked worktrees before later cleanup removes them
+      if (gitDelivery.repos.length > 0) {
+        let bucket = this.rememberedRepoRootsBySession.get(session.id);
+        if (!bucket) {
+          bucket = new Set<string>();
+          this.rememberedRepoRootsBySession.set(session.id, bucket);
+        }
+        for (const repo of gitDelivery.repos) {
+          if (repo.commonRepoRoot) {
+            bucket.add(repo.commonRepoRoot);
+          } else if (repo.touchedInRepo.length > 0) {
+            bucket.add(repo.repoRoot);
+          }
+        }
+      }
       return { gitDelivery, touchedPaths: merged };
     } catch {
       return { touchedPaths: [] };
@@ -1493,18 +1516,49 @@ export class WorkSessionRunner {
               g.allowedMatchers.includes('git_push'),
             );
             const verifiedGitPushScopes: GitPushScopeBinding[] = [];
+            let gitPushScopeResolutionError: string | undefined;
             if (needsGitPushScope) {
               const effectiveRepoRoot =
                 currentSession.worktree?.status === 'active'
                   ? currentSession.worktree.worktreePath
                   : currentSession.cwd;
+              const resolvedEffectiveRepoRoot = effectiveRepoRoot
+                ? path.resolve(effectiveRepoRoot)
+                : undefined;
               const sessionTaskArtifacts = this.store
                 .listSessionTasks('work_session', currentSession.id)
                 .flatMap((t) => t.artifacts);
+              const latestHandoffArtifacts =
+                this.handoffs.getLatestForSession(currentSession.id)?.artifacts ?? [];
+              const priorRuns = this.store
+                .listRuns({ workSessionId: currentSession.id })
+                .slice(-20);
+              const priorRunEventPaths = priorRuns.flatMap((r) =>
+                extractTouchedPathsFromRunEvents(
+                  this.store.listRunEvents(r.id),
+                  currentSession.cwd,
+                ),
+              );
+              const mergedTouchedPaths = [
+                ...new Set([
+                  ...sessionTaskArtifacts,
+                  ...latestHandoffArtifacts,
+                  ...priorRunEventPaths,
+                ]),
+              ];
+              const rememberedRoots = [
+                ...(this.rememberedRepoRootsBySession.get(currentSession.id) ?? []),
+              ];
+              const extraRepoRoots = [
+                ...new Set([
+                  ...(effectiveRepoRoot ? [effectiveRepoRoot] : []),
+                  ...rememberedRoots,
+                ]),
+              ];
               const deliverySnap = await inspectGitDeliveryState({
-                touchedPaths: sessionTaskArtifacts,
+                touchedPaths: mergedTouchedPaths,
                 cwd: currentSession.cwd,
-                ...(effectiveRepoRoot ? { extraRepoRoots: [effectiveRepoRoot] } : {}),
+                ...(extraRepoRoots.length > 0 ? { extraRepoRoots } : {}),
               }).catch(() => undefined);
               const eligibleRepos = (deliverySnap?.repos ?? []).filter(
                 (r) => r.worktreeMatchesCandidate && !r.hasConflicts && Boolean(r.deliveryScope),
@@ -1512,21 +1566,54 @@ export class WorkSessionRunner {
               const basis =
                 currentSession.verificationSummary?.trim() ||
                 confirmMeta?.selectedActionLabel?.trim();
-              for (const repo of eligibleRepos) {
-                if (!repo.deliveryScope) continue;
-                verifiedGitPushScopes.push({
-                  ...repo.deliveryScope,
-                  ...(basis ? { verificationBasis: basis } : {}),
-                });
+              const selection = selectAuthorizedGitPushScopes({
+                candidates: eligibleRepos.map((repo) => ({
+                  scope: {
+                    ...repo.deliveryScope!,
+                    ...(basis ? { verificationBasis: basis } : {}),
+                  },
+                  displayRoot: repo.displayRoot,
+                  aheadCount: repo.aheadCount,
+                  isSessionWorktreeOnly: Boolean(
+                    resolvedEffectiveRepoRoot &&
+                      path.resolve(repo.repoRoot) === resolvedEffectiveRepoRoot &&
+                      repo.touchedInRepo.length === 0 &&
+                      repo.aheadCount === 0,
+                  ),
+                })),
+                confirmationTexts: [
+                  confirmMeta?.selectedActionLabel,
+                  confirmMeta?.selectedActionPrompt,
+                  confirmUserMessage,
+                ],
+              });
+              if (selection.ok) {
+                verifiedGitPushScopes.push(...selection.scopes);
+                boundTurnGitPushScopes = [...verifiedGitPushScopes];
+              } else {
+                gitPushScopeResolutionError = selection.reason;
               }
-              boundTurnGitPushScopes = [...verifiedGitPushScopes];
             }
-            const scopedGrants = inferredGrants.flatMap((g) =>
-              verifiedGitPushScopes.length > 0 && g.allowedMatchers.includes('git_push')
-                ? verifiedGitPushScopes.map((scope) => ({ ...g, gitPushScope: scope }))
-                : [g],
-            );
+            const scopedGrants = inferredGrants.flatMap((g) => {
+              if (!g.allowedMatchers.includes('git_push')) {
+                return [g];
+              }
+              if (verifiedGitPushScopes.length > 0) {
+                return verifiedGitPushScopes.map((scope) => ({ ...g, gitPushScope: scope }));
+              }
+              // Never fall back to an unscoped git_push grant when target resolution failed
+              const nonGitPushMatchers = g.allowedMatchers.filter((m) => m !== 'git_push');
+              return nonGitPushMatchers.length > 0
+                ? [{ ...g, allowedMatchers: nonGitPushMatchers }]
+                : [];
+            });
             this.turnDangerGrants.grantForTurn(currentSession.id, scopedGrants);
+            if (gitPushScopeResolutionError) {
+              this.turnDangerGrants.setGitPushScopeError(
+                currentSession.id,
+                gitPushScopeResolutionError,
+              );
+            }
           }
           if (confirmMeta?.autoWrapAfterComplete === false) {
             this.pendingAutoWrapSessionIds.delete(currentSession.id);

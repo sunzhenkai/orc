@@ -43,6 +43,8 @@ export interface GitRepoDeliveryStatus {
   readonly branch: string;
   readonly defaultBranch?: string;
   readonly isWorktree: boolean;
+  /** Main/common repository root when `isWorktree` is true (preserved before worktree cleanup). */
+  readonly commonRepoRoot?: string;
   readonly dirtyCount: number;
   readonly untrackedCount: number;
   readonly aheadCount: number;
@@ -135,21 +137,119 @@ export function isFileMutatingToolName(rawName?: string): boolean {
   return base.length > 0 && FILE_MUTATING_TOOL_BASES.has(base);
 }
 
-function expandHomeAndResolve(rawPath: string, cwd: string): string | undefined {
-  const cleaned = rawPath.trim().replace(/^['"`]|['"`]$/gu, '');
-  if (!cleaned || cleaned.includes('\n') || cleaned.includes('\0')) return undefined;
-  if (/^[a-z]+:\/\//iu.test(cleaned)) {
-    if (cleaned.toLowerCase().startsWith('file://')) {
-      const stripped = cleaned.slice(7).split('#')[0] ?? '';
-      return stripped ? path.resolve(stripped) : undefined;
-    }
+const TRAILING_ANNOTATION_STATUS_RE =
+  /\s+\((?:updated|modified|added|created|deleted|removed|edited|changed|new|fixed|renamed|refactored|tested|verified|passed|clean|untracked|staged)\)$/iu;
+const MARKDOWN_LINK_RE = /^\[[^\]]+\]\(([^)]+)\)$/u;
+const NON_WINDOWS_SCHEME_RE = /^([a-z][a-z0-9+.-]*):/iu;
+
+function stripWrappingQuotes(value: string): string {
+  let out = value.trim();
+  while (
+    out.length >= 2 &&
+    ((out.startsWith('`') && out.endsWith('`')) ||
+      (out.startsWith('"') && out.endsWith('"')) ||
+      (out.startsWith("'") && out.endsWith("'")) ||
+      (out.startsWith('<') && out.endsWith('>')))
+  ) {
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+function decodeFileUriPath(fileUri: string): string | undefined {
+  let rest = fileUri.slice('file://'.length);
+  if (rest.toLowerCase().startsWith('localhost/')) {
+    rest = rest.slice('localhost'.length);
+  }
+  const withoutFrag = rest.split('#')[0]?.split('?')[0] ?? '';
+  if (!withoutFrag) return undefined;
+  try {
+    return decodeURIComponent(withoutFrag);
+  } catch {
+    return withoutFrag;
+  }
+}
+
+export function expandHomeAndResolve(rawPath: string, cwd: string): string | undefined {
+  if (!rawPath || rawPath.includes('\n') || rawPath.includes('\r') || rawPath.includes('\0')) {
     return undefined;
   }
+
+  let cleaned = stripWrappingQuotes(rawPath);
+  if (!cleaned) return undefined;
+
+  // Strip common trailing prose annotations (` — updated`, `（已修改）`, ` (modified)`)
+  cleaned = cleaned
+    .replace(/\s+(?:—|–)\s+.*$/u, '')
+    .replace(/\s*（[^）]*）$/u, '')
+    .replace(TRAILING_ANNOTATION_STATUS_RE, '')
+    .trim();
+  cleaned = stripWrappingQuotes(cleaned);
+  if (!cleaned) return undefined;
+
+  // Unwrap Markdown link `[label](target)` (e.g. `[mission-strip.ts](file:///abs/path#L10-L20)`)
+  const mdMatch = MARKDOWN_LINK_RE.exec(cleaned);
+  if (mdMatch?.[1]) {
+    cleaned = stripWrappingQuotes(mdMatch[1]);
+    if (!cleaned) return undefined;
+  }
+
+  // Handle URI schemes (`file://...` -> local path; reject `http://`, `https://`, `mailto:`, etc.)
+  const schemeMatch = NON_WINDOWS_SCHEME_RE.exec(cleaned);
+  if (schemeMatch?.[1]) {
+    const scheme = schemeMatch[1].toLowerCase();
+    // Preserve Windows drive letters like `C:\foo` or `C:/foo`
+    const isWindowsDrive = scheme.length === 1 && /^.[\\/]/u.test(cleaned.slice(1));
+    if (!isWindowsDrive) {
+      if (scheme === 'file' && cleaned.toLowerCase().startsWith('file://')) {
+        const decoded = decodeFileUriPath(cleaned);
+        return decoded ? path.resolve(decoded) : undefined;
+      }
+      return undefined;
+    }
+  }
+
+  // Strip line/column anchors (`#L10-L20`, `:42`, `:42:10`, `:42-60`)
+  cleaned = cleaned
+    .replace(/#L\d+(?:-L?\d+)?$/iu, '')
+    .replace(/(?<=[^:/\\]):\d+(?::\d+)?(?:-\d+)?$/u, '')
+    .trim();
+  if (!cleaned) return undefined;
+
   if (cleaned === '~') return os.homedir();
   if (cleaned.startsWith('~/') || cleaned.startsWith(`~${path.sep}`)) {
     return path.resolve(path.join(os.homedir(), cleaned.slice(2)));
   }
   return path.resolve(cwd, cleaned);
+}
+
+/**
+ * Resolves the main/common Git repository root for a path inside an existing repository or
+ * linked worktree (before worktree cleanup deletes the `.git` pointer).
+ */
+export async function resolveGitCommonRepoRoot(
+  targetPath: string,
+  cwd = process.cwd(),
+): Promise<string | undefined> {
+  const absPath = expandHomeAndResolve(targetPath, cwd);
+  if (!absPath) return undefined;
+  const existingDir = await resolveExistingDirForPath(absPath);
+  if (!existingDir) return undefined;
+  const [topLevel, gitCommonDirRaw] = await Promise.all([
+    runGit(existingDir, ['rev-parse', '--show-toplevel']),
+    runGit(existingDir, ['rev-parse', '--git-common-dir']),
+  ]);
+  if (!topLevel) return undefined;
+  const canonicalTop = path.resolve(topLevel);
+  if (crossesDeletedWorktreeContainer(canonicalTop, existingDir, absPath)) {
+    return undefined;
+  }
+  if (!gitCommonDirRaw) return canonicalTop;
+  const gitCommonDir = path.resolve(canonicalTop, gitCommonDirRaw);
+  if (path.basename(gitCommonDir) === '.git') {
+    return path.dirname(gitCommonDir);
+  }
+  return canonicalTop;
 }
 
 function extractPathsFromPatchText(patchText: string, cwd: string): string[] {
@@ -331,6 +431,10 @@ async function inspectSingleRepoDelivery(
   const gitDir = gitDirRaw ? path.resolve(canonicalRoot, gitDirRaw) : undefined;
   const gitCommonDir = gitCommonDirRaw ? path.resolve(canonicalRoot, gitCommonDirRaw) : undefined;
   const isWorktree = Boolean(gitDir && gitCommonDir && gitDir !== gitCommonDir);
+  const commonRepoRoot =
+    isWorktree && gitCommonDir && path.basename(gitCommonDir) === '.git'
+      ? path.dirname(gitCommonDir)
+      : undefined;
   const branch = branchRaw || 'HEAD';
 
   let dirtyCount = 0;
@@ -497,6 +601,7 @@ async function inspectSingleRepoDelivery(
     branch,
     ...(defaultBranch ? { defaultBranch } : {}),
     isWorktree,
+    ...(commonRepoRoot ? { commonRepoRoot } : {}),
     dirtyCount,
     untrackedCount,
     aheadCount,

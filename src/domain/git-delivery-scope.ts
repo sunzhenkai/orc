@@ -498,3 +498,312 @@ export function buildExactGitPushCommand(scope: GitPushScopeBinding): string {
   const safeRemote = sanitizeRemoteDisplayName(scope.remoteName);
   return `git push -- ${safeRemote} ${scope.candidateSha}:${scope.targetFullRef}`;
 }
+
+export interface PushConfirmationTargetHints {
+  readonly shaPrefixes: readonly string[];
+  readonly remoteName?: string;
+  readonly targetBranch?: string;
+  readonly rawText: string;
+}
+
+const CONFIRM_SHA_TOKEN_RE = /\b([0-9a-f]{7,40})\b/giu;
+const CONFIRM_FULL_REF_RE =
+  /\b([A-Za-z0-9][A-Za-z0-9._-]*)\s+(?:[0-9a-f]{7,40}:)?refs\/heads\/([A-Za-z0-9._/-]+)\b/iu;
+const CONFIRM_REMOTE_SLASH_BRANCH_RE =
+  /\b(origin|upstream)\/([A-Za-z0-9._/-]+)\b/iu;
+const MULTI_REPO_CONFIRM_CUE_RE =
+  /(?:所有仓库|全部仓库|各仓库|多仓|批量推送|all\s+repos(?:itories)?|every\s+repo)/iu;
+
+/**
+ * Extracts explicit commit SHA prefixes, remote name, and target branch hints from user
+ * push-confirmation texts (selected action label/prompt + user reply).
+ */
+export function parsePushConfirmationHints(
+  texts: readonly (string | undefined)[],
+): PushConfirmationTargetHints {
+  const rawText = texts
+    .map((t) => (t ?? '').trim())
+    .filter(Boolean)
+    .join('\n');
+
+  const shaSet = new Set<string>();
+  if (rawText) {
+    CONFIRM_SHA_TOKEN_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = CONFIRM_SHA_TOKEN_RE.exec(rawText)) !== null) {
+      const token = m[1]!.toLowerCase();
+      // Avoid plain decimal numbers (e.g. timestamps/issue ids) unless 40 chars; real short SHAs
+      // either contain at least one hex letter or are full 40-char SHAs.
+      if (token.length === 40 || /[a-f]/u.test(token)) {
+        shaSet.add(token);
+      }
+    }
+  }
+
+  let remoteName: string | undefined;
+  let targetBranch: string | undefined;
+  const fullRefMatch = CONFIRM_FULL_REF_RE.exec(rawText);
+  if (fullRefMatch?.[1] && fullRefMatch?.[2]) {
+    remoteName = sanitizeRemoteDisplayName(fullRefMatch[1]);
+    targetBranch = fullRefMatch[2].replace(/[.,;:)）\]」』]+$/u, '');
+  } else {
+    const slashMatch = CONFIRM_REMOTE_SLASH_BRANCH_RE.exec(rawText);
+    if (slashMatch?.[1] && slashMatch?.[2]) {
+      remoteName = sanitizeRemoteDisplayName(slashMatch[1]);
+      targetBranch = slashMatch[2].replace(/[.,;:)）\]」』]+$/u, '');
+    }
+  }
+
+  return {
+    shaPrefixes: [...shaSet],
+    ...(remoteName ? { remoteName } : {}),
+    ...(targetBranch ? { targetBranch } : {}),
+    rawText,
+  };
+}
+
+export interface GitPushScopeCandidate {
+  readonly scope: GitPushScopeBinding;
+  readonly displayRoot?: string;
+  readonly aheadCount: number;
+  readonly isSessionWorktreeOnly?: boolean;
+}
+
+export type GitPushScopeSelectionResult =
+  | {
+      readonly ok: true;
+      readonly scopes: readonly GitPushScopeBinding[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: 'no_matching_repo' | 'ambiguous_repo';
+      readonly reason: string;
+    };
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function candidateMatchesRepoHint(candidate: GitPushScopeCandidate, rawText: string): boolean {
+  if (!rawText) return false;
+  const normRoot = path.resolve(candidate.scope.repoRoot);
+  if (rawText.includes(normRoot)) return true;
+  if (candidate.displayRoot && rawText.includes(candidate.displayRoot)) return true;
+  const name = (candidate.scope.repoName ?? path.basename(normRoot)).trim();
+  if (!name || name.length < 2) return false;
+  const re = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(name)}(?![A-Za-z0-9_-])`, 'iu');
+  return re.test(rawText);
+}
+
+function candidateMatchesShaPrefix(scope: GitPushScopeBinding, prefix: string): boolean {
+  const lower = prefix.toLowerCase();
+  if (scope.candidateSha.toLowerCase().startsWith(lower)) return true;
+  return scope.pendingCommitShas.some((sha) => sha.toLowerCase().startsWith(lower));
+}
+
+/**
+ * Selects authorized `GitPushScopeBinding`(s) strictly matching the user's confirmed
+ * repository, SHA, remote, and target branch.
+ *
+ * Security invariants:
+ * - Never falls back to binding an untouched outer session worktree/repo when no pending
+ *   repository matches the user's confirmed target.
+ * - Fails explicitly (`no_matching_repo` / `ambiguous_repo`) whenever a single-target
+ *   confirmation cannot be matched uniquely.
+ */
+export function selectAuthorizedGitPushScopes(input: {
+  readonly candidates: readonly GitPushScopeCandidate[];
+  readonly confirmationTexts: readonly (string | undefined)[];
+}): GitPushScopeSelectionResult {
+  const hints = parsePushConfirmationHints(input.confirmationTexts);
+  const hasExplicitMultiRepoCue = MULTI_REPO_CONFIRM_CUE_RE.test(hints.rawText);
+
+  const pendingCandidates = input.candidates.filter(
+    (c) => c.scope.pendingCommitShas.length > 0 || c.aheadCount > 0,
+  );
+  // Prefer repositories that actually have unpushed commits; never let a clean outer session
+  // worktree masquerade as an authorized push target when no repo has pending commits.
+  let pool = pendingCandidates;
+  if (pool.length === 0) {
+    const nonSessionOnly = input.candidates.filter((c) => !c.isSessionWorktreeOnly);
+    if (nonSessionOnly.length === 0) {
+      return {
+        ok: false,
+        code: 'no_matching_repo',
+        reason:
+          '未找到包含待推送提交的目标仓库（已禁止回退绑定未改动的会话工作树）。',
+      };
+    }
+    pool = nonSessionOnly;
+  }
+
+  let narrowed = [...pool];
+
+  // 1) Filter by explicit SHA prefix(es) when present in confirmation text
+  if (hints.shaPrefixes.length > 0) {
+    const bySha = narrowed.filter((c) =>
+      hints.shaPrefixes.some((prefix) => candidateMatchesShaPrefix(c.scope, prefix)),
+    );
+    if (bySha.length === 0) {
+      const avail = narrowed
+        .map((c) => `${c.scope.repoName ?? path.basename(c.scope.repoRoot)}@${c.scope.candidateSha.slice(0, 7)}`)
+        .join(', ');
+      return {
+        ok: false,
+        code: 'no_matching_repo',
+        reason: `用户确认的提交 SHA（${hints.shaPrefixes.map((s) => s.slice(0, 12)).join(', ')}）未匹配到任何已验证待推送仓库（候选：${avail || '无'}）；已禁止误绑会话仓库。`,
+      };
+    }
+    narrowed = bySha;
+  }
+
+  // 2) Filter by explicit remote name when present
+  if (hints.remoteName) {
+    const byRemote = narrowed.filter((c) => c.scope.remoteName === hints.remoteName);
+    if (byRemote.length === 0) {
+      return {
+        ok: false,
+        code: 'no_matching_repo',
+        reason: `用户确认的远端 '${hints.remoteName}' 未匹配到任何待推送仓库；已禁止误绑会话仓库。`,
+      };
+    }
+    narrowed = byRemote;
+  }
+
+  // 3) Filter by explicit target branch when present
+  if (hints.targetBranch) {
+    const expectedRef = hints.targetBranch.startsWith('refs/heads/')
+      ? hints.targetBranch
+      : `refs/heads/${hints.targetBranch}`;
+    const byBranch = narrowed.filter((c) => c.scope.targetFullRef === expectedRef);
+    if (byBranch.length === 0) {
+      const avail = narrowed
+        .map((c) => `${c.scope.repoName ?? path.basename(c.scope.repoRoot)}:${c.scope.targetFullRef}`)
+        .join(', ');
+      return {
+        ok: false,
+        code: 'no_matching_repo',
+        reason: `用户确认的目标分支 '${expectedRef}' 未匹配到任何待推送仓库（候选：${avail || '无'}）；已禁止误绑会话仓库。`,
+      };
+    }
+    narrowed = byBranch;
+  }
+
+  // 4) Narrow by explicit repo name/path mentions when present
+  const byRepo = narrowed.filter((c) => candidateMatchesRepoHint(c, hints.rawText));
+  if (byRepo.length > 0) {
+    narrowed = byRepo;
+  }
+
+  if (narrowed.length === 0) {
+    return {
+      ok: false,
+      code: 'no_matching_repo',
+      reason: '未能将用户确认的推送目标匹配到已验证仓库；已禁止误绑会话所在仓库。',
+    };
+  }
+
+  // If multiple candidates remain and the user did NOT explicitly authorize a multi-repo push
+  // (or did not name each remaining repo), refuse ambiguous binding.
+  if (narrowed.length > 1 && !hasExplicitMultiRepoCue && byRepo.length !== narrowed.length) {
+    const avail = narrowed
+      .map(
+        (c) =>
+          `${c.scope.repoName ?? path.basename(c.scope.repoRoot)} (${c.scope.remoteName} ${c.scope.targetFullRef} @ ${c.scope.candidateSha.slice(0, 7)})`,
+      )
+      .join('；');
+    return {
+      ok: false,
+      code: 'ambiguous_repo',
+      reason: `存在多个待推送仓库，无法唯一匹配推送授权：${avail}。请明确指定仓库名或提交 SHA。`,
+    };
+  }
+
+  return {
+    ok: true,
+    scopes: narrowed.map((c) => c.scope),
+  };
+}
+
+export interface GitPushToolFilterArgs {
+  readonly repo?: string;
+  readonly repoRoot?: string;
+  readonly sha?: string;
+  readonly remote?: string;
+  readonly branch?: string;
+  readonly targetRef?: string;
+}
+
+/**
+ * Matches a single authorized `GitPushScopeBinding` for the dedicated `git_push` tool.
+ */
+export function selectMatchingGitPushScopeForToolArgs(
+  scopes: readonly GitPushScopeBinding[],
+  args?: GitPushToolFilterArgs,
+):
+  | { readonly ok: true; readonly scope: GitPushScopeBinding }
+  | { readonly ok: false; readonly reason: string } {
+  if (scopes.length === 0) {
+    return {
+      ok: false,
+      reason: '当前回合没有已授权的推送范围（gitPushScope）。请先经用户明确确认推送目标。',
+    };
+  }
+
+  let matched = [...scopes];
+  const repoFilter = (args?.repoRoot ?? args?.repo ?? '').trim();
+  if (repoFilter) {
+    const resolvedFilter = path.isAbsolute(repoFilter) ? path.resolve(repoFilter) : undefined;
+    const lowerFilter = repoFilter.toLowerCase();
+    matched = matched.filter((s) => {
+      const normRoot = path.resolve(s.repoRoot);
+      if (resolvedFilter && normRoot === resolvedFilter) return true;
+      if ((s.repoName ?? path.basename(normRoot)).toLowerCase() === lowerFilter) return true;
+      if (normRoot.toLowerCase().endsWith(`/${lowerFilter}`)) return true;
+      return false;
+    });
+  }
+
+  const shaFilter = (args?.sha ?? '').trim().toLowerCase();
+  if (shaFilter) {
+    matched = matched.filter((s) => s.candidateSha.toLowerCase().startsWith(shaFilter));
+  }
+
+  const remoteFilter = (args?.remote ?? '').trim();
+  if (remoteFilter) {
+    matched = matched.filter((s) => s.remoteName === remoteFilter);
+  }
+
+  const branchRaw = (args?.targetRef ?? args?.branch ?? '').trim();
+  if (branchRaw) {
+    const expectedRef = branchRaw.startsWith('refs/heads/')
+      ? branchRaw
+      : `refs/heads/${branchRaw}`;
+    matched = matched.filter((s) => s.targetFullRef === expectedRef);
+  }
+
+  if (matched.length === 0) {
+    const avail = scopes
+      .map(
+        (s) =>
+          `${s.repoName ?? path.basename(s.repoRoot)} (${s.remoteName} ${s.targetFullRef} @ ${s.candidateSha.slice(0, 12)})`,
+      )
+      .join('；');
+    return {
+      ok: false,
+      reason: `git_push 参数未匹配到当前已授权的推送范围（已授权：${avail}）。`,
+    };
+  }
+
+  if (matched.length > 1) {
+    const avail = matched
+      .map((s) => `${s.repoName ?? path.basename(s.repoRoot)} (${s.repoRoot})`)
+      .join('；');
+    return {
+      ok: false,
+      reason: `当前存在多个已授权的推送仓库，请通过 repo/sha 参数唯一指定目标：${avail}。`,
+    };
+  }
+
+  return { ok: true, scope: matched[0]! };
+}
