@@ -981,6 +981,9 @@ export class ChatService {
         trimmedReplyText.length === 0 &&
         deniedPermissions.length > 0;
 
+      const finalUsage =
+        mergeLiveHarnessUsage(latestStreamUsage, response.result.usage) ?? response.result.usage;
+
       const reply: StoredMessage = suppressEmptyReplyPersist
         ? {
             id: `ephemeral_${run.id}`,
@@ -988,7 +991,7 @@ export class ChatService {
             role: 'assistant',
             content: '',
             ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
-            usage: response.result.usage,
+            usage: finalUsage,
             createdAt: new Date().toISOString(),
           }
         : this.store.appendMessage({
@@ -996,7 +999,7 @@ export class ChatService {
             role: 'assistant',
             content: response.result.text,
             ...(response.result.thinking ? { thinking: response.result.thinking } : {}),
-            usage: response.result.usage,
+            usage: finalUsage,
           });
 
       const finalStatus =
@@ -1007,7 +1010,7 @@ export class ChatService {
             : 'completed';
       this.store.finishRun(run.id, {
         status: finalStatus,
-        usage: response.result.usage,
+        usage: finalUsage,
       });
 
       const postWarnings = [...preWarnings, ...response.warnings];
@@ -1027,7 +1030,7 @@ export class ChatService {
         runId: run.id,
         agentRef: resolved.agentRef,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        usage: response.result.usage,
+        usage: finalUsage,
         warnings: postWarnings,
         activatedSkills,
         ...(deniedPermissions.length > 0 ? { deniedPermissions } : {}),

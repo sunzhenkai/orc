@@ -5217,7 +5217,7 @@ export class SqliteStore {
   getMainSessionTokenUsage(sessionId: string): TokenUsageStats {
     const runRows = this.db
       .prepare(
-        'SELECT usage_json FROM runs WHERE session_id = ? AND work_session_id IS NULL AND usage_json IS NOT NULL',
+        'SELECT agent_ref, usage_json FROM runs WHERE session_id = ? AND work_session_id IS NULL AND usage_json IS NOT NULL',
       )
       .all(sessionId) as Array<Record<string, unknown>>;
 
@@ -5225,11 +5225,14 @@ export class SqliteStore {
     for (const row of runRows) {
       const usage = parseStoredUsage(row['usage_json']);
       if (!usage) continue;
+      const agentRef = asString(row['agent_ref']);
+      if (usage.externalContext === true || agentRef.startsWith('council:')) continue;
       const normalized = normalizeUsageRecord(usage);
       if (normalized.runCount > 0) runUsages.push(normalized);
     }
-    if (runUsages.length > 0) {
-      return aggregateTokenUsage(runUsages);
+    const runAgg = runUsages.length > 0 ? aggregateTokenUsage(runUsages) : EMPTY_TOKEN_USAGE_STATS;
+    if (runAgg.totalTokens > 0) {
+      return runAgg;
     }
 
     const msgRows = this.db
@@ -5238,11 +5241,18 @@ export class SqliteStore {
     const msgUsages: TokenUsageStats[] = [];
     for (const row of msgRows) {
       const usage = parseStoredUsage(row['usage_json']);
-      if (!usage) continue;
+      if (!usage || usage.externalContext === true) continue;
       const normalized = normalizeUsageRecord(usage);
       if (normalized.runCount > 0) msgUsages.push(normalized);
     }
-    return msgUsages.length > 0 ? aggregateTokenUsage(msgUsages) : EMPTY_TOKEN_USAGE_STATS;
+    const msgAgg = msgUsages.length > 0 ? aggregateTokenUsage(msgUsages) : EMPTY_TOKEN_USAGE_STATS;
+    if (msgAgg.totalTokens > 0) {
+      return msgAgg;
+    }
+    if (runUsages.length > 0) {
+      return runAgg;
+    }
+    return msgUsages.length > 0 ? msgAgg : EMPTY_TOKEN_USAGE_STATS;
   }
 
   listRunEvents(runId: string): RunEventRecord[] {
