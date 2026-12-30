@@ -1,0 +1,25 @@
+services:
+  orc-sync:
+    build:
+      context: ../..
+      dockerfile: deploy/sync-server/Dockerfile
+    image: orc-sync:latest
+    container_name: orc-sync
+    restart: unless-stopped
+    environment:
+      # Generate with: openssl rand -hex 32
+      ORC_SYNC_BOOTSTRAP_TOKEN: ${ORC_SYNC_BOOTSTRAP_TOKEN:?Set ORC_SYNC_BOOTSTRAP_TOKEN before starting}
+      ORC_SYNC_DATA_DIR: /data
+    # Bind to loopback by default and terminate TLS with a reverse proxy (Caddy/Nginx/Traefik).
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - orc_sync_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  orc_sync_data:

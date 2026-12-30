@@ -618,7 +618,7 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
 
     const term = new SpyTerminal(126, 32);
     const ctrl = new OrcTuiController(app, {
-      domainSlug: 'personal',
+      domainSlug: 'default',
       cwd: workDir,
       terminal: term,
       autoSummaryOnFinish: false,
@@ -644,7 +644,7 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
       ctrl.tui.start();
 
       const handle = app.workSessionRunner.dispatchTurn({
-        domainSlug: 'personal',
+        domainSlug: 'default',
         title: 'S-31 鼠标点击与链接交互测试',
         goal: '创建 MR 并验证交互',
         input: '创建 MR 并验证交互',

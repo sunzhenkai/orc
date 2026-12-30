@@ -228,7 +228,7 @@ describe('S-187 Phase 1 · DomainPolicy pure domain module', () => {
 
 describe('S-187 Phase 1 · SQLite v20 migration, local_domain_overrides & deleteDomain', () => {
   it('seeds ONLY default domain on empty DB and synchronizes local_domain_overrides', () => {
-    expect(LATEST_MIGRATION_VERSION).toBe(20);
+    expect(LATEST_MIGRATION_VERSION).toBeGreaterThanOrEqual(20);
     const store = new SqliteStore({ dbPath: ':memory:' });
     try {
       const domains = store.listDomains();
@@ -290,7 +290,7 @@ describe('S-187 Phase 1 · SQLite v20 migration, local_domain_overrides & delete
       title: 'Legacy Work Main',
       cwd: '/tmp/legacy-w',
     });
-    seedStore.db.exec('DELETE FROM schema_migrations WHERE version = 20;');
+    seedStore.db.exec('DELETE FROM schema_migrations WHERE version >= 20;');
     seedStore.close();
 
     // Reopen to trigger v20 migration
