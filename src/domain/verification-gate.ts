@@ -194,10 +194,12 @@ const CODE_MUTATION_INTENT_RE =
  */
 function isPurePostVerifyDeliveryTask(task: SessionTask): boolean {
   if (task.status !== 'done') return false;
-  if (task.roleId !== 'helper') return false;
   if (task.taskKind === 'remediation' || task.taskKind === 'proposal') return false;
   const specKind = task.acceptanceSpec?.kind;
   if (specKind === 'implementation' || specKind === 'remediation') return false;
+  // Explicit taskKind === 'delivery' takes precedence without sniffing title strings
+  if (task.taskKind === 'delivery') return true;
+  if (task.roleId !== 'helper') return false;
   const label = `${task.key ?? ''} ${task.title}`.trim();
   if (!label || !PURE_DELIVERY_TASK_RE.test(label)) return false;
   if (CODE_MUTATION_INTENT_RE.test(label)) return false;

@@ -4,8 +4,14 @@ import type { ReviewFindingRecord, SessionTask } from './types.js';
 const DESIGN_REVIEW_KEY_RE = /(?:^|[-_])DESIGN[-_]?REVIEW(?:[-_]|$)/iu;
 const DESIGN_REVIEW_TITLE_RE = /(?:design\s+review|设计评审|架构评审)/iu;
 
-export function isDesignReviewTask(task: Pick<SessionTask, 'key' | 'title' | 'roleId' | 'acceptanceSpec'>): boolean {
-  if (task.acceptanceSpec?.kind === 'design_review') return true;
+export function isDesignReviewTask(
+  task: Pick<SessionTask, 'key' | 'title' | 'roleId' | 'acceptanceSpec'> & {
+    readonly taskKind?: SessionTask['taskKind'];
+  },
+): boolean {
+  if (task.taskKind === 'design_review' || task.acceptanceSpec?.kind === 'design_review') {
+    return true;
+  }
   if (task.roleId !== 'reviewer') return false;
   return Boolean(
     (task.key && DESIGN_REVIEW_KEY_RE.test(task.key.trim())) ||

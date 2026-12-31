@@ -69,10 +69,10 @@ export function detectPrematureProgressReply(
   // Never flag structured technical outputs (fenced code blocks, structured quick-action comments,
   // markdown tables, or substantial multi-item lists)
   const hasCodeFence = /```/u.test(trimmed);
-  const hasStructuredQuickActions = /<!--\s*orc-quick-actions:/iu.test(trimmed);
+  const hasStructuredBlockComment = /<!--\s*orc-(?:quick-actions|review-result):/iu.test(trimmed);
   const hasTable = /(?:^|\n)\s*\|[^\n]+\|\s*\n\s*\|[\s:|-]+\|/u.test(trimmed);
   const bulletCount = trimmed.match(/^\s*(?:[-*•]|\d+[.)、])\s+/gmu)?.length ?? 0;
-  if (hasCodeFence || hasStructuredQuickActions || hasTable || (bulletCount >= 3 && trimmed.length >= 260)) {
+  if (hasCodeFence || hasStructuredBlockComment || hasTable || (bulletCount >= 3 && trimmed.length >= 260)) {
     return { isPremature: false };
   }
 

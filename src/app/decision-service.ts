@@ -244,7 +244,7 @@ const EXPLICIT_ALIGN_CUE_RE =
   /(?:先对齐|先梳理|一起讨论|方案设计|架构设计|方案确认|方案取舍|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|探讨.*(?:方案|设计|取舍)|权衡.*(?:方案|设计)|design\s+(?:a|the)\s+(?:new\s+)?(?:system|architecture|workflow|flow|protocol|schema)|architect(?:ure)?\s+(?:design|proposal)|proposal|\brfc\b|trade-?off|brainstorm|confirm(?:ation)?\s+flow)/iu;
 
 const SHAPE_OR_DESIGN_CUE_RE =
-  /(?:先对齐|先梳理|一起讨论|方案设计|架构设计|方案确认|方案取舍|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|探讨|梳理.*(?:方案|流程|交互)|(?:缺少|缺乏|补齐|引入|建立).{0,14}(?:确认流程|审批流程|工作流|交互流程|流程|机制)|(?:新增|增加|添加|实现).{0,16}(?:审批(?:工作流|流程|功能)?|工作流|确认流程|权限管理|交互流程|系统|平台|架构)|design\s+(?:a|the)\s+(?:new\s+)?(?:system|architecture|workflow|flow|protocol|schema)|architect(?:ure)?\s+(?:design|proposal)|proposal|\brfc\b|trade-?off|brainstorm|confirm(?:ation)?\s+flow)/iu;
+  /(?:先对齐|先梳理|一起讨论|方案设计|架构设计|方案确认|方案取舍|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|(?:缺少|缺乏|补齐|引入|建立).{0,14}(?:确认流程|审批流程|工作流|交互流程|流程|机制)|(?:新增|增加|添加|实现).{0,16}(?:审批(?:工作流|流程|功能)?|工作流|确认流程|权限管理|交互流程|系统|平台|架构)|design\s+(?:a|the)\s+(?:new\s+)?(?:system|architecture|workflow|flow|protocol|schema)|architect(?:ure)?\s+(?:design|proposal)|proposal|\brfc\b|trade-?off|brainstorm|confirm(?:ation)?\s+flow)/iu;
 
 const CONCRETE_SCOPED_EDIT_CUE_RE =
   /(?:(?:^|[\s`'"])(?:src|tests|packages|apps|scripts|docs)\/[\w./-]+|\b[\w-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|json|ya?ml|md|sql|sh)\b|\b[a-z_][a-zA-Z0-9_]*\(\)|(?:^|\s)--[a-z][a-z0-9-]*\b|(?:^|\n)\s*1[.、)]\s*.+(?:\n|\s+；?\s*)2[.、)])/iu;
@@ -267,13 +267,10 @@ const EXPLICIT_READONLY_RESEARCH_CUE_RE =
 const FOLLOWUP_MUTATION_AFTER_READONLY_RE =
   /(?:然后|接着|之后|再|并)(?:去|直接)?(?:修改|重构|修复|实现|改写|删除|提交)/iu;
 
-const EXPLICIT_SHAPE_FASTPATH_RE =
-  /(?:先对齐|先梳理|一起讨论|方案设计|架构设计|方案确认|方案取舍|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|(?:缺少|缺乏|补齐|引入|建立).{0,14}(?:确认流程|审批流程|工作流|交互流程|流程|机制)|(?:新增|增加|添加|实现).{0,16}(?:审批(?:工作流|流程|功能)?|工作流|确认流程|权限管理|交互流程|系统|平台|架构)|design\s+(?:a|the)\s+(?:new\s+)?(?:system|architecture|workflow|flow|protocol|schema)|architect(?:ure)?\s+(?:design|proposal)|proposal|\brfc\b|trade-?off|brainstorm|confirm(?:ation)?\s+flow)/iu;
-
 function shouldFastPathShape(text: string): boolean {
   if (EXPLICIT_ALIGN_CUE_RE.test(text)) return true;
   if (CONCRETE_SCOPED_EDIT_CUE_RE.test(text)) return false;
-  return EXPLICIT_SHAPE_FASTPATH_RE.test(text);
+  return SHAPE_OR_DESIGN_CUE_RE.test(text);
 }
 
 const SESSION_FOLLOWUP_CUE_RE =

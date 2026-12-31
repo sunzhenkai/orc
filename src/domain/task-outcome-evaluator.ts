@@ -6,6 +6,7 @@ import {
   detectPrematureProgressReply,
   type DeliveryPreflightCheckResult,
 } from './delivery-preflight.js';
+import { classifyReviewPriority } from './review.js';
 import { isReadOnlyRole } from './roles.js';
 import { tokenizeQuotedArgs } from './shell-lexer.js';
 import { detectExternalSideEffect } from './tool-error-summary.js';
@@ -360,7 +361,98 @@ function stripFencedCodeBlocks(text: string): string {
 function inferFindingSeverity(text: string): ReviewFindingSeverity {
   if (/(?:\bP0(?:-\d+)?\b|\bBLOCKER\b|\bCRITICAL\b|阻断)/iu.test(text)) return 'P0';
   if (/(?:\bP2(?:-\d+)?\b)/iu.test(text)) return 'P2';
+  const classified = classifyReviewPriority(text);
+  if (classified === 'P0') return 'P0';
+  if (classified === 'P2') return 'P2';
   return 'P1';
+}
+
+const STRUCTURED_REVIEW_RESULT_FENCE_RE = /```orc-review-result\s*\n([\s\S]*?)```/giu;
+const STRUCTURED_REVIEW_RESULT_COMMENT_RE = /<!--\s*orc-review-result:\s*(\{[\s\S]*?\})\s*-->/giu;
+
+/**
+ * Parses an explicit machine-readable Reviewer verdict & findings payload from either
+ * a fenced ```` ```orc-review-result ```` JSON block or an HTML comment
+ * `<!-- orc-review-result: {...} -->`. Preferred over Markdown prose regex scraping.
+ */
+export function extractStructuredReviewResultBlock(replyText?: string):
+  | {
+      readonly reviewVerdict?: ReviewVerdict;
+      readonly blockingFindings: readonly string[];
+      readonly structuredFindings: readonly ParsedReviewFinding[];
+    }
+  | undefined {
+  if (!replyText || !replyText.trim()) return undefined;
+  const payloads: string[] = [];
+  for (const re of [STRUCTURED_REVIEW_RESULT_FENCE_RE, STRUCTURED_REVIEW_RESULT_COMMENT_RE]) {
+    re.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(replyText)) !== null) {
+      if (match[1]?.trim()) payloads.push(match[1].trim());
+    }
+  }
+  for (let i = payloads.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(payloads[i]!) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const rec = parsed as Record<string, unknown>;
+      const rawVerdict =
+        typeof rec['verdict'] === 'string' ? rec['verdict'].trim().toUpperCase() : '';
+      const reviewVerdict: ReviewVerdict | undefined =
+        rawVerdict === 'PASS' || rawVerdict === 'FAIL' || rawVerdict === 'WARN'
+          ? rawVerdict
+          : undefined;
+      const rawFindings = Array.isArray(rec['findings']) ? rec['findings'] : [];
+      const blockingFindings: string[] = [];
+      const structuredFindings: ParsedReviewFinding[] = [];
+      let seq = 0;
+      for (const item of rawFindings) {
+        if (structuredFindings.length >= MAX_REVIEW_FINDINGS_PER_REVIEW) break;
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const f = item as Record<string, unknown>;
+        const summary =
+          typeof f['summary'] === 'string' ? f['summary'].trim().replace(/\s+/gu, ' ').slice(0, 240) : '';
+        if (!summary) continue;
+        seq += 1;
+        const rawSev =
+          typeof f['severity'] === 'string' ? f['severity'].trim().toUpperCase() : '';
+        const severity: ReviewFindingSeverity =
+          rawSev === 'P0' || rawSev === 'P1' || rawSev === 'P2'
+            ? rawSev
+            : rawSev === 'BLOCKER' || rawSev === 'CRITICAL'
+              ? 'P0'
+              : rawSev === 'P3' || rawSev === 'LOW' || rawSev === 'MINOR'
+                ? 'P2'
+                : inferFindingSeverity(summary);
+        const rawId = typeof f['id'] === 'string' && f['id'].trim() ? f['id'].trim() : `F-${seq}`;
+        const targetKeys = Array.isArray(f['targetKeys'])
+          ? f['targetKeys']
+              .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+              .map((k) => k.trim().toUpperCase())
+              .slice(0, 32)
+          : [];
+        structuredFindings.push({
+          localId: rawId,
+          severity,
+          summary,
+          ...(targetKeys.length > 0 ? { targetKeys } : {}),
+        });
+        if (severity === 'P0' || severity === 'P1') {
+          blockingFindings.push(summary);
+        }
+      }
+      if (reviewVerdict || structuredFindings.length > 0) {
+        return {
+          ...(reviewVerdict ? { reviewVerdict } : {}),
+          blockingFindings,
+          structuredFindings,
+        };
+      }
+    } catch {
+      // Ignore malformed JSON blocks and continue
+    }
+  }
+  return undefined;
 }
 
 function extractTargetKeysFromFinding(text: string): string[] {
@@ -397,6 +489,13 @@ export function extractReviewVerdictAndFindings(replyText: string): {
 } {
   const normalized = (replyText ?? '').replace(/\r\n/gu, '\n').trim();
   if (!normalized) return { blockingFindings: [], structuredFindings: [] };
+
+  // Prefer explicit structured ```orc-review-result / <!-- orc-review-result: {...} --> payloads
+  // over prose regex scraping so code examples or prose discussions never cause verdict conflicts.
+  const structuredBlock = extractStructuredReviewResultBlock(normalized);
+  if (structuredBlock) {
+    return structuredBlock;
+  }
 
   const unscopedText = stripFencedCodeBlocks(normalized);
   const hasFail =

@@ -526,13 +526,19 @@ function findFirstPositiveMatch(
  *   are mapped to required check families so text-only "已通过" replies with zero tool calls cannot pass.
  */
 export function resolveTaskAcceptanceRequirements(input: {
-  readonly task: Pick<SessionTask, 'title' | 'objective' | 'acceptance' | 'acceptanceSpec' | 'roleId' | 'stepId'>;
+  readonly task: Pick<
+    SessionTask,
+    'title' | 'objective' | 'acceptance' | 'acceptanceSpec' | 'roleId' | 'stepId'
+  > & { readonly taskKind?: SessionTask['taskKind'] };
   readonly replyText?: string;
 }): TaskAcceptanceRequirements {
   const { task } = input;
   const spec = task.acceptanceSpec;
 
-  if (task.roleId && isReadOnlyRole(task.roleId) && (!spec?.checks || spec.checks.length === 0)) {
+  if (
+    ((task.roleId && isReadOnlyRole(task.roleId)) || task.taskKind === 'design_review') &&
+    (!spec?.checks || spec.checks.length === 0)
+  ) {
     return {
       hasMachineCheckRequirement: false,
       structuredChecks: [],

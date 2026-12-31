@@ -339,6 +339,12 @@ export function inferDefaultSpecialistRole(input: {
   if (kind === 'remediation') {
     return 'fixer';
   }
+  if (kind === 'delivery') {
+    return 'helper';
+  }
+  if (kind === 'design_review' || kind === 'verification') {
+    return 'reviewer';
+  }
 
   const hasUiIntent =
     /\b(ui|ux|tui|css|scss|tailwind|layout|sidebar|component|theme|visual|styling|frontend|responsive|animation|modal|overlay|panel)\b|界面|侧边栏|视觉|样式|交互|布局|前端组件|弹窗|面板|美化/u.test(

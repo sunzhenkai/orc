@@ -1063,6 +1063,8 @@ export const SESSION_TASK_KINDS = [
   'remediation',
   'verification',
   'proposal',
+  'delivery',
+  'design_review',
 ] as const;
 export type SessionTaskKind = (typeof SESSION_TASK_KINDS)[number];
 
