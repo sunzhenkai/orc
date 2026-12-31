@@ -757,12 +757,16 @@ describe('S-123: IPC cold-start MCP bridge, orchestration-only deadlock guard & 
       'MCP已修，加AI研判按钮',
     ]);
 
-    // Also via deterministic text extraction
+    // Also via structured orc-quick-actions block extraction
     const extractedS121 = extractReplyQuickActionsFromText(
       [
         '请确认下一步：',
-        '- [1] (Recommended) MCP已修，按方案落地',
-        '- [2] MCP已修，加AI研判按钮',
+        '```orc-quick-actions',
+        JSON.stringify([
+          { label: 'MCP已修，按方案落地', prompt: '选 1：MCP已修，按方案落地', recommended: true },
+          { label: 'MCP已修，加AI研判按钮', prompt: '选 2：MCP已修，加AI研判按钮' },
+        ]),
+        '```',
       ].join('\n'),
     );
     expect(extractedS121.map((a) => a.label)).toEqual([

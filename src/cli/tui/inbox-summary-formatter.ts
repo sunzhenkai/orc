@@ -14,7 +14,9 @@ import {
 import type {
   HandoffDistillDeliverable,
   SessionHandoffOutcome,
+  SessionHandoffSummarySource,
   SessionQuickAction,
+  StructuredHandoffSummary,
   WorkSessionStatus,
 } from '../../domain/types.js';
 import { normalizeMarkdownForTerminal } from './markdown-utils.js';
@@ -44,7 +46,7 @@ export interface ParsedDispositionCard {
 }
 
 const SECTION_HEADER_RE =
-  /^\s*(?:\*\*(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]?|#{1,4}\s+(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：]?|(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：])\s*(.*)$/iu;
+  /^\s*(?:\*\*(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\*\*\s*[:：]\s*(.*)|#{1,4}\s+(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：]?\s*$|(结论|交付产物|交付物|处置方案|关键产出|Usage|使用方式|使用方法|使用说明|用法|需关注与下一步|产物|Conclusion|Deliverables?|Dispositions?|Key Outputs?|Next(?: Steps?)?|Pending Confirmation|Artifacts?)\s*[:：]\s*(.*))$/iu;
 
 const BULLET_LINE_RE = /^\s*[-*•]\s+(.+)$/u;
 
@@ -320,8 +322,8 @@ function parseSummarySections(markdown: string): {
     if (!activeFenceChar) {
       const headerMatch = SECTION_HEADER_RE.exec(line);
       if (headerMatch) {
-        const rawName = (headerMatch[1] ?? headerMatch[2] ?? headerMatch[3] ?? '').trim();
-        const inlineRest = (headerMatch[4] ?? '').trim();
+        const rawName = (headerMatch[1] ?? headerMatch[3] ?? headerMatch[4] ?? '').trim();
+        const inlineRest = (headerMatch[2] ?? headerMatch[5] ?? '').trim();
         const kind = mapSectionName(rawName);
         current = { kind, lines: inlineRest ? [inlineRest] : [] };
         sections.push(current);
@@ -801,6 +803,9 @@ function sanitizeArtifactsSectionLines(lines: readonly string[]): string {
  */
 export function renderInboxSummaryLines(options: {
   readonly summaryMarkdown: string;
+  readonly structuredSummary?: StructuredHandoffSummary;
+  readonly summarySource?: SessionHandoffSummarySource;
+  readonly distillFailureReason?: string;
   readonly artifacts?: readonly string[];
   readonly fallbackReplyText?: string;
   readonly quickActions?: readonly SessionQuickAction[];
@@ -815,6 +820,205 @@ export function renderInboxSummaryLines(options: {
   const mdTheme = options.markdownTheme ?? buildInboxMarkdownTheme();
   const replyActions = (options.quickActions ?? []).filter((a) => a.kind === 'reply');
   const isExplicitlyDone = options.outcome === 'done' || options.workSessionStatus === 'done';
+
+  // Direct structured summary path: render typed JSON fields directly without regex re-parsing Markdown
+  if (options.structuredSummary) {
+    const s = options.structuredSummary;
+    const blocks: string[][] = [];
+
+    const conclusionText = s.conclusion.trim();
+    const normConclusion = normalizeForDuplicateCheck(conclusionText);
+    if (conclusionText && !isPlaceholderSummaryText(conclusionText)) {
+      blocks.push([
+        renderSectionHeader(t('tui.inboxFmt.secConclusion'), palette.chat),
+        ...renderMarkdownBlock(conclusionText, width, 2, mdTheme),
+      ]);
+    }
+
+    const deliverables = (s.deliverables ?? []).filter((d) => d.url.trim().length > 0);
+    if (deliverables.length > 0) {
+      const delivBlock: string[] = [
+        renderSectionHeader(
+          t('tui.inboxFmt.secDeliverables'),
+          palette.info,
+          deliverables.length > 1
+            ? t('tui.inboxFmt.countItems', { count: deliverables.length })
+            : undefined,
+        ),
+      ];
+      for (const item of deliverables) {
+        delivBlock.push(
+          ...renderDeliverableItemLines(
+            {
+              label: item.label,
+              url: item.url,
+              kind: item.kind ?? 'link',
+              ...(item.detail ? { detail: item.detail } : {}),
+            },
+            width,
+          ),
+        );
+      }
+      blocks.push(delivBlock);
+    }
+
+    const dispositions = (s.dispositions ?? []).filter(
+      (d) => d.action.trim().length > 0 && !isPlaceholderSummaryText(d.action),
+    );
+    if (dispositions.length > 0) {
+      const dispBlock: string[] = [
+        renderSectionHeader(
+          t('tui.inboxFmt.secDispositions'),
+          palette.task,
+          dispositions.length > 1
+            ? t('tui.inboxFmt.countItems', { count: dispositions.length })
+            : undefined,
+        ),
+      ];
+      for (const d of dispositions) {
+        const targetInfo = d.target ? splitTargetAndMeta(d.target) : undefined;
+        dispBlock.push(
+          ...renderDispositionCardLines(
+            {
+              ...(targetInfo?.targetName ? { targetName: targetInfo.targetName } : {}),
+              ...(targetInfo?.targetMeta ? { targetMeta: targetInfo.targetMeta } : {}),
+              ...(d.tag ? { tag: d.tag } : {}),
+              action: d.action,
+              ...(d.reason ? { reason: d.reason } : {}),
+            },
+            width,
+          ),
+        );
+      }
+      blocks.push(dispBlock);
+    }
+
+    if (replyActions.length > 0) {
+      blocks.push(renderContextualQuickActionsSection(replyActions, width));
+    }
+
+    const nextStepText = s.nextStep?.trim() ?? '';
+    const normNextStep = normalizeForDuplicateCheck(nextStepText);
+    const hideNextStepForDone = isExplicitlyDone && replyActions.length === 0;
+    const isDuplicateNextStep =
+      Boolean(normNextStep) && Boolean(normConclusion) && normConclusion.includes(normNextStep);
+    if (
+      nextStepText &&
+      !isPlaceholderSummaryText(nextStepText) &&
+      !hideNextStepForDone &&
+      !isGenericFollowUpBoilerplate(nextStepText) &&
+      !isDuplicateNextStep
+    ) {
+      const hasBlockMd = /(?:^|\n)\s*(?:[-*•]|\d+[.)]|```)/u.test(nextStepText);
+      const bodyLines = hasBlockMd
+        ? renderMarkdownBlock(nextStepText, width, 2, mdTheme)
+        : wrapPrefixedLines(
+            '  ',
+            '  ',
+            styleInlineFormattedText(nextStepText, palette.brightInk, { highlightChoices: true }),
+            width,
+          );
+      blocks.push([renderSectionHeader(t('tui.inboxFmt.secNextStep'), palette.stuck), ...bodyLines]);
+    }
+
+    const usageItems = (s.usage ?? []).filter((u) => u.trim() && !isPlaceholderSummaryText(u));
+    if (usageItems.length > 0) {
+      const usageMd =
+        usageItems.length === 1 && usageItems[0]!.includes('\n')
+          ? usageItems[0]!
+          : usageItems.map((u) => `- ${u}`).join('\n');
+      blocks.push([
+        renderSectionHeader(t('tui.inboxFmt.secUsage'), palette.ok),
+        ...renderMarkdownBlock(usageMd, width, 2, mdTheme),
+      ]);
+    }
+
+    const outputItems = (s.outputs ?? []).filter((o) => o.trim() && !isPlaceholderSummaryText(o));
+    const outputMd = outputItems.map((o) => `- ${o}`).join('\n');
+    const normOutputs = normalizeForDuplicateCheck(outputMd);
+    const hasVisibleOutputs = Boolean(
+      outputItems.length > 0 && !(normConclusion && normConclusion.includes(normOutputs)),
+    );
+    const unmentionedArtifacts = filterUnmentionedArtifacts(
+      options.artifacts,
+      options.summaryMarkdown,
+    );
+    const hasVisibleArtifacts = unmentionedArtifacts.length > 0;
+
+    if (options.collapseSecondary && (hasVisibleOutputs || hasVisibleArtifacts)) {
+      const collapsedParts: string[] = [];
+      if (hasVisibleOutputs) {
+        collapsedParts.push(
+          t('tui.inboxFmt.collapsedOutputsCount', { count: outputItems.length }),
+        );
+      }
+      if (hasVisibleArtifacts) {
+        collapsedParts.push(
+          t('tui.inboxFmt.collapsedArtifactsCount', { count: unmentionedArtifacts.length }),
+        );
+      }
+      blocks.push([
+        `${palette.muted('▸')} ${palette.bold(palette.muted(collapsedParts.join(' · ')))} ${palette.subtle(t('tui.inboxFmt.secondaryExpandHint'))}`,
+      ]);
+    } else {
+      const collapseHintMeta = options.showCollapseHint
+        ? t('tui.inboxFmt.secondaryCollapseHint')
+        : undefined;
+      if (hasVisibleOutputs) {
+        blocks.push([
+          renderSectionHeader(t('tui.inboxFmt.secOutputs'), palette.info, collapseHintMeta),
+          ...renderMarkdownBlock(outputMd, width, 2, mdTheme),
+        ]);
+      }
+      if (hasVisibleArtifacts) {
+        const artifactLinks = unmentionedArtifacts
+          .slice(0, 8)
+          .map((a) => `\`${a}\``)
+          .join(', ');
+        blocks.push([
+          renderSectionHeader(
+            t('tui.inboxFmt.secArtifacts'),
+            palette.muted,
+            !hasVisibleOutputs ? collapseHintMeta : undefined,
+          ),
+          ...renderMarkdownBlock(artifactLinks, width, 2, mdTheme),
+        ]);
+      }
+    }
+
+    const out: string[] = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      if (i > 0) out.push('');
+      out.push(...blocks[i]!);
+    }
+    return out;
+  }
+
+  // Raw / timeout fallback path: display the full session output directly without regex section splitting
+  if (
+    options.distillFailureReason ||
+    (options.summarySource === 'heuristic' &&
+      !SECTION_HEADER_RE.test(options.summaryMarkdown.split('\n', 1)[0] ?? ''))
+  ) {
+    const rawBody = (options.fallbackReplyText?.trim() || options.summaryMarkdown).trim();
+    const lines: string[] = [];
+    if (options.distillFailureReason) {
+      const noticeText =
+        options.distillFailureReason === 'timeout'
+          ? '⚠ 摘要提炼超时，当前显示本轮原始回复，请直接在下方输入框回复处理'
+          : '⚠ 摘要提炼未完成，当前显示本轮原始回复，请直接在下方输入框回复处理';
+      lines.push(...wrapPrefixedLines('', '', palette.warn(noticeText), width));
+      if (rawBody) lines.push('');
+    }
+    if (rawBody) {
+      lines.push(...renderMarkdownBlock(rawBody, width, 0, mdTheme));
+    }
+    if (replyActions.length > 0) {
+      if (lines.length > 0) lines.push('');
+      lines.push(...renderContextualQuickActionsSection(replyActions, width));
+    }
+    return lines;
+  }
 
   const { preamble, sections } = parseSummarySections(options.summaryMarkdown);
 

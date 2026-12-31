@@ -174,11 +174,15 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
       expect(isPlaceholderQuickReplyAction(sample), `Expected genuine action: ${sample.label} => ${sample.prompt}`).toBe(false);
     }
 
-    // Deterministic text extraction drops placeholder [2] while preserving real [1] and supports up to 5 options
+    // Structured quick-actions extraction drops placeholder [2] while preserving real [1] and supports up to 5 options
     const pushChoiceReply = [
       '本地 main 含提交 4907745，是否连带推送？',
-      '- [1] (Recommended) 连带推送 main 到 origin/main',
-      '- [2] 暂不推送，仅保留本地 main',
+      '```orc-quick-actions',
+      JSON.stringify([
+        { label: '连带推送 main 到 origin/main', prompt: '连带推送 main 到 origin/main', recommended: true },
+        { label: '暂不推送，仅保留本地 main', prompt: '暂不推送，仅保留本地 main' },
+      ]),
+      '```',
     ].join('\n');
     const extractedPush = extractReplyQuickActionsFromText(pushChoiceReply);
     expect(extractedPush).toHaveLength(1);
@@ -187,12 +191,16 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
 
     const multiChoiceReply = [
       '请选择需要一并执行的模块：',
-      '- [1] (Recommended) 官网 site 双语',
-      '- [2] 保持现状',
-      '- [3] 补齐 README.zh-CN.md',
-      '- [4] CLI/TUI i18n 内核',
-      '- [5] 补充双语测试基线',
-      '- [6] 更新部署脚本',
+      '```orc-quick-actions',
+      JSON.stringify([
+        { label: '官网 site 双语', prompt: '落地官网 site 双语', recommended: true },
+        { label: '保持现状', prompt: '保持现状' },
+        { label: '补齐 README.zh-CN.md', prompt: '补齐 README.zh-CN.md' },
+        { label: 'CLI/TUI i18n 内核', prompt: '落地 CLI/TUI i18n 内核' },
+        { label: '补充双语测试基线', prompt: '补充双语测试基线' },
+        { label: '更新部署脚本', prompt: '更新部署脚本' },
+      ]),
+      '```',
     ].join('\n');
     const extractedMulti = extractReplyQuickActionsFromText(multiChoiceReply);
     expect(extractedMulti.map((a) => a.id)).toEqual(['1', '2', '3', '4', '5']);

@@ -81,6 +81,7 @@ import {
   type SessionPlanStatus,
   type SessionQuickAction,
   type SessionQuickActionKind,
+  type StructuredHandoffSummary,
   type SessionTask,
   type SessionTaskKind,
   type SessionTaskOrigin,
@@ -5052,6 +5053,12 @@ export class SqliteStore {
     const dispositionDetail = asOptString(row['disposition_detail']);
     const disposedAt = asOptString(row['disposed_at']);
     const quickActions = this.parseQuickActions(row['quick_actions_json']);
+    const rawStructured = parseJson<StructuredHandoffSummary>(row['structured_summary_json']);
+    const structuredSummary =
+      rawStructured && typeof rawStructured === 'object' && typeof rawStructured.conclusion === 'string'
+        ? rawStructured
+        : undefined;
+    const distillFailureReason = asOptString(row['distill_failure_reason']);
     const activePlanVersion =
       typeof row['active_plan_version'] === 'number' ? row['active_plan_version'] : undefined;
     const rawPlanStatus = asOptString(row['active_plan_status']);
@@ -5072,6 +5079,8 @@ export class SqliteStore {
       outcome: asString(row['outcome']) as SessionHandoffOutcome,
       headline: asString(row['headline']),
       summaryMarkdown: asString(row['summary_markdown']),
+      ...(structuredSummary !== undefined ? { structuredSummary } : {}),
+      ...(distillFailureReason !== undefined ? { distillFailureReason } : {}),
       artifacts: parseJson<string[]>(row['artifacts_json']) ?? [],
       ...(followUpHint !== undefined ? { followUpHint } : {}),
       quickActions,
@@ -5107,6 +5116,8 @@ export class SqliteStore {
     readonly outcome: SessionHandoffOutcome;
     readonly headline: string;
     readonly summaryMarkdown: string;
+    readonly structuredSummary?: StructuredHandoffSummary;
+    readonly distillFailureReason?: string;
     readonly artifacts?: readonly string[];
     readonly followUpHint?: string;
     readonly quickActions?: readonly SessionQuickAction[];
@@ -5130,9 +5141,10 @@ export class SqliteStore {
         .prepare(`
           INSERT INTO session_handoffs (
             id, domain_id, work_session_id, origin_session_id, work_session_status, outcome,
-            headline, summary_markdown, artifacts_json, follow_up_hint, quick_actions_json,
+            headline, summary_markdown, structured_summary_json, distill_failure_reason,
+            artifacts_json, follow_up_hint, quick_actions_json,
             summary_source, delivery_state, duration_ms, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           id,
@@ -5143,6 +5155,8 @@ export class SqliteStore {
           input.outcome,
           input.headline,
           input.summaryMarkdown,
+          input.structuredSummary ? JSON.stringify(input.structuredSummary) : null,
+          input.distillFailureReason ?? null,
           JSON.stringify(input.artifacts ?? []),
           input.followUpHint ?? null,
           JSON.stringify(input.quickActions ?? []),
@@ -5304,6 +5318,7 @@ export class SqliteStore {
     patch: {
       readonly headline: string;
       readonly summaryMarkdown: string;
+      readonly structuredSummary?: StructuredHandoffSummary;
       readonly followUpHint?: string;
       readonly summarySource: SessionHandoffSummarySource;
     },
@@ -5314,6 +5329,8 @@ export class SqliteStore {
         UPDATE session_handoffs
         SET headline = ?,
             summary_markdown = ?,
+            structured_summary_json = COALESCE(?, structured_summary_json),
+            distill_failure_reason = NULL,
             follow_up_hint = COALESCE(?, follow_up_hint),
             summary_source = ?,
             updated_at = ?
@@ -5322,11 +5339,27 @@ export class SqliteStore {
       .run(
         patch.headline,
         patch.summaryMarkdown,
+        patch.structuredSummary ? JSON.stringify(patch.structuredSummary) : null,
         patch.followUpHint ?? null,
         patch.summarySource,
         now,
         id,
       );
+    if (Number(res.changes) === 0) return undefined;
+    return this.getSessionHandoffById(id);
+  }
+
+  markSessionHandoffDistillFailed(id: string, reason: string): SessionHandoffView | undefined {
+    const now = nowIso();
+    const cleanReason = reason.trim() || 'failed';
+    const res = this.db
+      .prepare(`
+        UPDATE session_handoffs
+        SET distill_failure_reason = ?,
+            updated_at = ?
+        WHERE id = ? AND delivery_state = 'pending' AND summary_source != 'llm'
+      `)
+      .run(cleanReason, now, id);
     if (Number(res.changes) === 0) return undefined;
     return this.getSessionHandoffById(id);
   }

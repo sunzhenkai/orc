@@ -255,23 +255,14 @@ describe('S-159: Default selection of recommended dispositions (including multi-
     }
   });
 
-  it('extractReplyQuickActionsFromText preserves multiple recommended markers across bracketed and inline lists', () => {
+  it('extractReplyQuickActionsFromText preserves multiple recommended markers in structured blocks and ignores free-text lists', () => {
     const bracketedText = [
       '建议同时执行以下两项改动：',
       '- [1] (Recommended) 更新 API 参数校验',
       '- [2] 同步清理历史日志',
       '- [3] (推荐) 补充回归单元测试',
     ].join('\n');
-    const bracketed = extractReplyQuickActionsFromText(bracketedText);
-    expect(bracketed.map((a) => ({ id: a.id, recommended: Boolean(a.recommended) }))).toEqual([
-      { id: '1', recommended: true },
-      { id: '2', recommended: false },
-      { id: '3', recommended: true },
-    ]);
-    expect(resolveDefaultRecommendedSelection(bracketed)).toEqual({
-      focusIndex: 0,
-      checkedActionIds: ['1', '3'],
-    });
+    expect(extractReplyQuickActionsFromText(bracketedText)).toEqual([]);
 
     const structuredText = [
       '请确认以下修复项：',

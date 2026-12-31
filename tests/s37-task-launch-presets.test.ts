@@ -369,8 +369,12 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
         return {
           text: [
             '已只读核实配置入口。请拍板方案：',
-            '- [1] (推荐) 配置文件 + 内存热重载',
-            '- [2] 走数据库动态开关表',
+            '```orc-quick-actions',
+            JSON.stringify([
+              { label: '配置文件 + 内存热重载', prompt: '选 1：配置文件 + 内存热重载', recommended: true },
+              { label: '走数据库动态开关表', prompt: '选 2：走数据库动态开关表' },
+            ]),
+            '```',
           ].join('\n'),
         };
       }

@@ -3533,12 +3533,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const noColorKey = Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb' ? '1' : '0';
       const foldKey = this.secondaryCollapsed ? '1' : '0';
       const fallbackLenKey = fullReplyText ? String(fullReplyText.length) : '0';
-      const summaryCacheKey = `${selected.id}:${selected.outcome}:${selected.currentSessionStatus}:${innerWidth}:${noColorKey}:${foldKey}:${fallbackLenKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
+      const structKey = selected.structuredSummary ? '1' : '0';
+      const failKey = selected.distillFailureReason ?? '';
+      const summaryCacheKey = `${selected.id}:${selected.outcome}:${selected.currentSessionStatus}:${selected.summarySource}:${structKey}:${failKey}:${innerWidth}:${noColorKey}:${foldKey}:${fallbackLenKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
       if (this.summaryLinesCache && this.summaryLinesCache.key === summaryCacheKey) {
         renderedDetailLines = [...this.summaryLinesCache.lines];
       } else {
         renderedDetailLines = renderInboxSummaryLines({
           summaryMarkdown: selected.summaryMarkdown,
+          ...(selected.structuredSummary
+            ? { structuredSummary: selected.structuredSummary }
+            : {}),
+          summarySource: selected.summarySource,
+          ...(selected.distillFailureReason
+            ? { distillFailureReason: selected.distillFailureReason }
+            : {}),
           artifacts: selected.artifacts,
           ...(fullReplyText ? { fallbackReplyText: fullReplyText } : {}),
           quickActions,

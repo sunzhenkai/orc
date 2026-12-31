@@ -120,9 +120,9 @@ describe('Disposition selection results visibility in Main Session and Task Wind
               quickActions: [
                 {
                   id: '1',
-                  label: '推送到远端',
+                  label: '确认推送到 origin/main',
                   kind: 'reply',
-                  prompt: '确认推送到 origin/main',
+                  prompt: '选 1：确认推送到 origin/main',
                   recommended: true,
                 },
                 {
@@ -153,9 +153,19 @@ describe('Disposition selection results visibility in Main Session and Task Wind
                   '## 本地提交与检查完成',
                   '',
                   '本次发版改动已在本地 main 分支完成提交并通过密钥扫描，当前等待确认推送到远端。',
-                  '请选择处置方式：',
-                  '- [1] (Recommended) 确认推送到 origin/main',
-                  '- [2] 暂不推送，仅保留本地分支',
+                  '```orc-quick-actions',
+                  JSON.stringify([
+                    {
+                      label: '确认推送到 origin/main',
+                      prompt: '选 1：确认推送到 origin/main',
+                      recommended: true,
+                    },
+                    {
+                      label: '暂不推送，仅保留本地分支',
+                      prompt: '暂不推送，仅保留本地分支',
+                    },
+                  ]),
+                  '```',
                 ].join('\n')
               : '已推送到 origin/main。',
         };
@@ -297,9 +307,9 @@ describe('Disposition selection results visibility in Main Session and Task Wind
             quickActions: [
               {
                 id: '1',
-                label: '立即修复',
+                label: '按方案 1 立即修复并跑测试',
                 kind: 'reply',
-                prompt: '按方案 1 立即修复并跑测试',
+                prompt: '选 1：按方案 1 立即修复并跑测试',
                 recommended: true,
               },
             ],
@@ -318,15 +328,37 @@ describe('Disposition selection results visibility in Main Session and Task Wind
                   '## 告警根因定位完成',
                   '',
                   '已定位到超时根因并准备好最小修复方案，当前等待你选择处置方式：',
-                  '- [1] (Recommended) 按方案 1 立即修复并跑测试',
-                  '- [2] 先仅输出诊断报告暂不修改代码',
+                  '```orc-quick-actions',
+                  JSON.stringify([
+                    {
+                      label: '按方案 1 立即修复并跑测试',
+                      prompt: '选 1：按方案 1 立即修复并跑测试',
+                      recommended: true,
+                    },
+                    {
+                      label: '先仅输出诊断报告暂不修改代码',
+                      prompt: '选 2：先仅输出诊断报告暂不修改代码',
+                    },
+                  ]),
+                  '```',
                 ].join('\n')
               : [
                   '## 第一轮修复已验证',
                   '',
                   '已按方案 1 修复并通过单元测试，是否继续补齐压测验证：',
-                  '- [1] (Recommended) 按方案 1 立即修复并跑测试',
-                  '- [2] 暂不补压测，直接验收完成',
+                  '```orc-quick-actions',
+                  JSON.stringify([
+                    {
+                      label: '按方案 1 立即修复并跑测试',
+                      prompt: '选 1：按方案 1 立即修复并跑测试',
+                      recommended: true,
+                    },
+                    {
+                      label: '暂不补压测，直接验收完成',
+                      prompt: '选 2：暂不补压测，直接验收完成',
+                    },
+                  ]),
+                  '```',
                 ].join('\n'),
         };
       }
@@ -417,7 +449,7 @@ describe('Disposition selection results visibility in Main Session and Task Wind
               quickActions: [
                 {
                   id: '1',
-                  label: '继续执行',
+                  label: '确认按方案 1 继续执行',
                   kind: 'reply',
                   prompt: '确认按方案 1 继续执行',
                   recommended: true,
@@ -449,8 +481,16 @@ describe('Disposition selection results visibility in Main Session and Task Wind
               ? [
                   '## 等待方案确认',
                   '',
-                  '- [1] (Recommended) 确认按方案 1 继续执行',
-                  '- [2] 暂缓处理',
+                  '```orc-quick-actions',
+                  JSON.stringify([
+                    {
+                      label: '确认按方案 1 继续执行',
+                      prompt: '确认按方案 1 继续执行',
+                      recommended: true,
+                    },
+                    { label: '暂缓处理', prompt: '暂缓处理' },
+                  ]),
+                  '```',
                 ].join('\n')
               : 'S-3 已按方案 1 执行完成。',
         };

@@ -460,7 +460,17 @@ describe('Slice 54: Default WorkSession Style (Sage vs Orchestrator), Multi-Work
       // Position 1: User is INSIDE S-1 itself when S-1 finishes -> StatusLine & Inbox MUST still show S-1
       await ctrl.handleSubmit('$session use S-1');
       expect(ctrl.getActiveWorkSession()?.code).toBe('S-1');
-      s1Gate.resolve('巡检完成：发现 18GB 过期缓存。\n- [1] (推荐) 立即清理缓存\n- [2] 暂不处理');
+      s1Gate.resolve(
+        [
+          '巡检完成：发现 18GB 过期缓存。',
+          '```orc-quick-actions',
+          JSON.stringify([
+            { label: '立即清理缓存', prompt: '立即清理缓存', recommended: true },
+            { label: '暂不处理', prompt: '暂不处理' },
+          ]),
+          '```',
+        ].join('\n'),
+      );
       await app.workSessionRunner.waitForSessions(['S-1']);
       await waitFor(() => ctrl!.getPendingHandoffCount() === 1);
 

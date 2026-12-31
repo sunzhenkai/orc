@@ -420,11 +420,9 @@ describe('S-185 P0 — Deliverables preservation, relaxed Usage gate, and Artifa
 
     expect(hFallback).toBeDefined();
     expect(hFallback!.summarySource).toBe('heuristic');
-    expect(hFallback!.summaryMarkdown).toContain('**交付产物**：');
     for (const url of Object.values(S31_MR_URLS)) {
       expect(hFallback!.summaryMarkdown).toContain(url);
     }
-    expect(hFallback!.summaryMarkdown).toContain('**Usage**：');
     expect(hFallback!.summaryMarkdown).toContain('sync_menu.py');
     expect(hFallback!.artifacts).toEqual(['scripts/sync_menu.py']);
 

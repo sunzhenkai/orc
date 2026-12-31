@@ -1102,20 +1102,31 @@ export class WorkSessionRunner {
       const eventPaths = runId
         ? extractTouchedPathsFromRunEvents(this.store.listRunEvents(runId), session.cwd)
         : [];
-      const taskArtifacts = sanitizeArtifacts(
-        this.store
-          .listSessionTasks('work_session', session.id)
-          .flatMap((t) => t.artifacts),
-      );
-      const merged = sanitizeArtifacts([...toolPaths, ...eventPaths, ...taskArtifacts], {
+      const turnMutatedPaths = sanitizeArtifacts([...toolPaths, ...eventPaths], {
         maxItemLength: 512,
       });
-      const remembered = [...(this.rememberedRepoRootsBySession.get(session.id) ?? [])];
-      const extraRepoRoots = [
-        ...(session.worktree?.status === 'active' ? [session.worktree.worktreePath] : []),
-        ...(session.worktree?.repoRoot ? [session.worktree.repoRoot] : []),
-        ...remembered,
-      ];
+      const includeHistoricalRepos =
+        session.status === 'done' || turnMutatedPaths.length > 0;
+      const taskArtifacts = includeHistoricalRepos
+        ? sanitizeArtifacts(
+            this.store
+              .listSessionTasks('work_session', session.id)
+              .flatMap((t) => t.artifacts),
+          )
+        : [];
+      const merged = sanitizeArtifacts([...turnMutatedPaths, ...taskArtifacts], {
+        maxItemLength: 512,
+      });
+      const remembered = includeHistoricalRepos
+        ? [...(this.rememberedRepoRootsBySession.get(session.id) ?? [])]
+        : [];
+      const extraRepoRoots = includeHistoricalRepos
+        ? [
+            ...(session.worktree?.status === 'active' ? [session.worktree.worktreePath] : []),
+            ...(session.worktree?.repoRoot ? [session.worktree.repoRoot] : []),
+            ...remembered,
+          ]
+        : [];
       if (merged.length === 0 && extraRepoRoots.length === 0) {
         return { touchedPaths: merged };
       }

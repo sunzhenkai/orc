@@ -301,13 +301,12 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     try {
       expect(app.store.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 
-      // Legacy row has empty persisted quickActions -> resolveEffectiveQuickActions derives contextual + base actions
+      // Legacy row has empty persisted quickActions -> resolveEffectiveQuickActions does NOT regex-guess free-text options
       const legacy = app.store.getSessionHandoffById('hof_legacy_v6')!;
       expect(legacy.quickActions).toEqual([]);
       expect(legacy.workSessionStatus).toBe('waiting');
       const resolved = resolveEffectiveQuickActions(legacy);
-      expect(resolved.filter((a) => a.kind === 'reply').map((a) => a.id)).toEqual(['1', '2']);
-      expect(resolved[0]!.recommended).toBe(true);
+      expect(resolved.filter((a) => a.kind === 'reply')).toEqual([]);
       expect(resolved.some((a) => a.id === 'done' && a.kind === 'complete')).toBe(true);
 
       // Corrupt JSON in quick_actions_json never throws and degrades cleanly
@@ -342,12 +341,23 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     }
   });
 
-  it('extracts contextual [1]/[2] choices accurately without false positives on plain numbered steps and adapts actions by work session state', () => {
-    // 1. Real screenshot reply with [1] (Recommended) and [2]
+  it('extracts contextual choices from structured orc-quick-actions blocks without false positives on free-text lists and adapts actions by work session state', () => {
+    // 1. Structured orc-quick-actions block preserves recommended flag & prompt
     const s2Reply = [
       '本地 main 含非本轮提交 4907745，是否连带推送到 origin/main？',
-      '- [1] (Recommended) 经 grepom push 连带推送 main 到 origin/main（含 4907745 与 7f55eda）',
-      '- [2] 先展示两笔提交的 diff 摘要供复核',
+      '```orc-quick-actions',
+      JSON.stringify([
+        {
+          label: '连带推送 main',
+          prompt: '经 grepom push 连带推送 main 到 origin/main（含 4907745 与 7f55eda）',
+          recommended: true,
+        },
+        {
+          label: '先展示 diff 摘要',
+          prompt: '先展示两笔提交的 diff 摘要供复核',
+        },
+      ]),
+      '```',
     ].join('\n');
     const extracted = extractReplyQuickActionsFromText(s2Reply);
     expect(extracted).toHaveLength(2);
@@ -593,8 +603,12 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         return {
           text: [
             '本地 main 含提交 4907745，是否连带推送？',
-            '- [1] (Recommended) 连带推送 main',
-            '- [2] 先展示 diff 摘要',
+            '```orc-quick-actions',
+            JSON.stringify([
+              { label: '连带推送 main', prompt: '连带推送 main', recommended: true },
+              { label: '先展示 diff 摘要', prompt: '先展示 diff 摘要' },
+            ]),
+            '```',
           ].join('\n'),
         };
       }
@@ -896,22 +910,13 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     expect(donePlain.map((a) => a.id)).toEqual(['ack', 'archive', 'open', 'wrap']);
     expect(donePlain[0]!.recommended).toBe(true);
 
-    // 2. Standalone bracketed choices inside `需关注与下一步`
+    // 2. Free-text bracketed choices are NOT regex-guessed without structured blocks
     const s1NextStep = [
       '有两项待你拍板：',
       '- [1] 批量清理「已合入且干净」的分支与空壳目录',
       '- [2] 先联网 fetch 刷新远端同步状态',
     ].join('\n');
-    const s1Inline = extractReplyQuickActionsFromText(s1NextStep);
-    expect(s1Inline).toHaveLength(2);
-    expect(s1Inline[0]).toMatchObject({ id: '1', kind: 'reply' });
-    expect(s1Inline[0]!.label).toContain('批量清理');
-    expect(s1Inline[0]!.label).not.toMatch(/^是否/u);
-    expect(s1Inline[0]!.prompt).toContain('批量清理');
-    expect(s1Inline[1]).toMatchObject({ id: '2', kind: 'reply' });
-    expect(s1Inline[1]!.label).toContain('fetch');
-    expect(s1Inline[1]!.prompt).toContain('fetch');
-    expect(s1Inline[1]!.prompt).not.toContain('另外 2 条未合入远端分支');
+    expect(extractReplyQuickActionsFromText(s1NextStep)).toEqual([]);
 
     // Structured orc-quick-actions block
     const parenInline = extractReplyQuickActionsFromText(
@@ -948,7 +953,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       '当前无需处置；若要彻底消除公网 22 端口的扫描噪声，可考虑将 SSH 迁移至内网隧道或改用非标端口（需你决定是否推进）。';
     expect(extractReplyQuickActionsFromText(s3NoAction)).toEqual([]);
 
-    // 4. resolveEffectiveQuickActions recovers already-persisted done handoffs (like live S-1) without affecting S-3
+    // 4. resolveEffectiveQuickActions recovers already-persisted done handoffs from structuredSummary.dispositions without affecting S-3
     const persistedS1Like: SessionHandoffView = {
       id: 'hof_s1_persisted',
       domainId: 'dom_1',
@@ -960,6 +965,21 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
       outcome: 'done',
       headline: '已完成 121 个仓库分支盘点',
       summaryMarkdown: `**结论**：扫描 121 个仓库。\n\n**需关注与下一步**：${s1NextStep}`,
+      structuredSummary: {
+        conclusion: '扫描 121 个仓库。',
+        dispositions: [
+          {
+            target: '批量清理分支',
+            tag: '推荐',
+            action: '批量清理「已合入且干净」的分支与空壳目录',
+          },
+          {
+            target: '联网 fetch',
+            tag: '可选',
+            action: '先联网 fetch 刷新远端同步状态',
+          },
+        ],
+      },
       artifacts: [],
       followUpHint: s1NextStep,
       quickActions: [
@@ -985,6 +1005,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
 
     const persistedS3Like: SessionHandoffView = {
       ...persistedS1Like,
+      structuredSummary: undefined,
       id: 'hof_s3_persisted',
       sessionCode: 'S-3',
       sessionTitle: '看下 edge-host 被爆破情况',
@@ -1079,8 +1100,19 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
               headline: '盘点 17 个 worktree：8 项可删，9 项需保留或待确认',
               conclusion: '共盘点 17 项，8 项可直接删除。',
               outputs: ['5 个 app-media 已合入 worktree', '3 个残留空壳目录'],
-              nextStep:
-                '待你拍板：\n- [1] 先清理第 1 组 8 项 worktree 与空壳目录\n- [2] 连同清理对应的 5 个已合入本地分支',
+              dispositions: [
+                {
+                  target: '清理 8 项 worktree',
+                  tag: '推荐',
+                  action: '先清理第 1 组 8 项 worktree 与空壳目录',
+                },
+                {
+                  target: '连同清理 5 个分支',
+                  tag: '可选',
+                  action: '连同清理对应的 5 个已合入本地分支',
+                },
+              ],
+              nextStep: '待你拍板是否清理。',
               quickActions: [],
             }),
           };

@@ -30,7 +30,7 @@ describe('S-377 Phase 2: structured handoff quick-actions contract', () => {
     expect(detectPrematureProgressReply(commentReply).isPremature).toBe(false);
   });
 
-  it('ignores malformed structured JSON blocks and falls back cleanly to standalone [1]/[2]', () => {
+  it('ignores malformed structured JSON blocks and never guesses from free-text [1]/[2]', () => {
     const reply = [
       '```orc-quick-actions',
       '{not-valid-json',
@@ -41,8 +41,7 @@ describe('S-377 Phase 2: structured handoff quick-actions contract', () => {
     ].join('\n');
 
     const actions = extractReplyQuickActionsFromText(reply);
-    expect(actions.map((a) => a.label)).toEqual(['执行单元测试', '查看改动摘要']);
-    expect(actions[0]?.recommended).toBe(true);
+    expect(actions).toEqual([]);
   });
 
   it('filters placeholder/no-op options while preserving actionable negation clauses', () => {

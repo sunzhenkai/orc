@@ -1107,7 +1107,7 @@ describe('S-376 P2 S2 / F2 / S7 / F4: review parser hardening & permission denia
 
 describe('S-376 P2 SQLite v23 migration, CAS, idempotency, non-cascade deletion & AcceptanceSpec validation', () => {
   it('verifies v23 schema, idempotent vs conflicting result writes, row_version CAS, non-cascade finding preservation, legacy v22 upgrade, and AcceptanceSpec bounds', async () => {
-    expect(LATEST_MIGRATION_VERSION).toBe(23);
+    expect(LATEST_MIGRATION_VERSION).toBeGreaterThanOrEqual(23);
 
     // 1) AcceptanceSpec validation bounds (<=16 checks, unique IDs, valid templates, safe paths, enforced missing_check_spec)
     const tooManyChecks = Array.from({ length: MAX_ACCEPTANCE_CHECKS_PER_TASK + 1 }, (_, i) => ({

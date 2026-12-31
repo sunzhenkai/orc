@@ -261,7 +261,7 @@ describe('S33: You header work session id + title badge', () => {
                   id: '1',
                   label: '推送到 origin/main',
                   kind: 'reply',
-                  prompt: '确认执行：grepom push -- -u origin HEAD，将当前 main 分支（bbfa8aa）推送到 origin/main',
+                  prompt: '选 1：确认执行：grepom push -- -u origin HEAD，将当前 main 分支（bbfa8aa）推送到 origin/main',
                   recommended: true,
                 },
               ],
@@ -331,8 +331,19 @@ describe('S33: You header work session id + title badge', () => {
             '',
             '归档 transit-delete-expiry-https 与同步 INDEX 的改动已在本地 main 分支提交（bbfa8aa）并通过密钥扫描，当前停在推送前待确认。',
             '请确认是否推送到 origin/main：',
-            '- [1] (Recommended) 确认执行：grepom push -- -u origin HEAD，将当前 main 分支（bbfa8aa）推送到 origin/main',
-            '- [2] 暂不推送，仅保留本地 main',
+            '```orc-quick-actions',
+            JSON.stringify([
+              {
+                label: '确认推送到 origin/main',
+                prompt: '选 1：确认执行：grepom push -- -u origin HEAD，将当前 main 分支（bbfa8aa）推送到 origin/main',
+                recommended: true,
+              },
+              {
+                label: '暂不推送，仅保留本地 main',
+                prompt: '暂不推送，仅保留本地 main',
+              },
+            ]),
+            '```',
           ].join('\n'),
         );
         await app.workSessionRunner.waitForSessions(['S-1']);

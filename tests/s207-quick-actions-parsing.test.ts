@@ -30,38 +30,24 @@ describe('S-207 (simplified under S-377 Phase 2): structured-first quick actions
     expect(extractStructuredQuickActionsBlock(reply)).toHaveLength(2);
   });
 
-  it('extracts standalone [1]/[2] choices without letting an earlier numbered plan override them', () => {
-    const reply = [
+  it('does not regex-guess free-text [1]/[2] or plain numbered lists when no structured block is present', () => {
+    const bracketedReply = [
       '## 执行计划',
       '1. 清理冗余正则',
       '2. 迁移到结构化块',
-      '3. 补齐单测',
       '',
       '请拍板：',
       '- [1] (Recommended) 批准开工',
       '- [2] 调整方案细节',
     ].join('\n');
+    expect(extractReplyQuickActionsFromText(bracketedReply)).toEqual([]);
 
-    const extracted = extractReplyQuickActionsFromText(reply);
-    expect(extracted.map((a) => a.label)).toEqual(['批准开工', '调整方案细节']);
-    expect(extracted[0]?.recommended).toBe(true);
-  });
-
-  it('extracts plain numbered choices only with immediate choice cue or recommendation marker', () => {
     const recommendedPlain = [
       '处理方式：',
       '1. (推荐) 立即应用热修复',
       '2. 先在测试环境验证后再合并',
     ].join('\n');
-    expect(
-      extractReplyQuickActionsFromText(recommendedPlain).map((a) => ({
-        label: a.label,
-        recommended: Boolean(a.recommended),
-      })),
-    ).toEqual([
-      { label: '立即应用热修复', recommended: true },
-      { label: '先在测试环境验证后再合并', recommended: false },
-    ]);
+    expect(extractReplyQuickActionsFromText(recommendedPlain)).toEqual([]);
 
     const ordinarySteps = [
       '已完成以下更改：',
@@ -71,7 +57,7 @@ describe('S-207 (simplified under S-377 Phase 2): structured-first quick actions
     expect(extractReplyQuickActionsFromText(ordinarySteps)).toEqual([]);
   });
 
-  it('extracts structured dispositions and **处置方案** section bullets cleanly', () => {
+  it('extracts structured dispositions array cleanly and does not regex-parse markdown **处置方案** text', () => {
     const fromArray = extractReplyQuickActionsFromDispositions([
       { target: '热修复', tag: '推荐', action: '立即合入并发布' },
       { target: '回滚', tag: '可选', action: '先回退到上一稳定版本' },
@@ -88,9 +74,6 @@ describe('S-207 (simplified under S-377 Phase 2): structured-first quick actions
       '- [推荐] 立即修复：按最小方案提交补丁',
       '- [可选] 先出影响清单：列出波及模块后再改',
     ].join('\n');
-    expect(extractReplyQuickActionsFromDispositionSection(rendered).map((a) => a.label)).toEqual([
-      '立即修复：按最小方案提交补丁',
-      '先出影响清单：列出波及模块后再改',
-    ]);
+    expect(extractReplyQuickActionsFromDispositionSection(rendered)).toEqual([]);
   });
 });

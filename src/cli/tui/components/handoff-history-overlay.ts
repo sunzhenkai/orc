@@ -573,7 +573,9 @@ export class HandoffHistoryOverlayComponent implements Component, HeightAwareOve
       .filter((a) => a.kind === 'reply')
       .map((a) => `${a.id}:${a.label}:${a.description ?? ''}:${a.recommended ? '1' : '0'}`)
       .join('|');
-    const cacheKey = `${getActiveLocale()}:${selected.id}:${selected.outcome}:${selected.workSessionStatus}:${selected.deliveryState}:${innerWidth}:${noColorKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
+    const structKey = selected.structuredSummary ? '1' : '0';
+    const failKey = selected.distillFailureReason ?? '';
+    const cacheKey = `${getActiveLocale()}:${selected.id}:${selected.outcome}:${selected.workSessionStatus}:${selected.deliveryState}:${selected.summarySource}:${structKey}:${failKey}:${innerWidth}:${noColorKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
 
     let renderedDetailLines: string[];
     if (this.summaryLinesCache && this.summaryLinesCache.key === cacheKey) {
@@ -581,6 +583,13 @@ export class HandoffHistoryOverlayComponent implements Component, HeightAwareOve
     } else {
       renderedDetailLines = renderInboxSummaryLines({
         summaryMarkdown: selected.summaryMarkdown,
+        ...(selected.structuredSummary
+          ? { structuredSummary: selected.structuredSummary }
+          : {}),
+        summarySource: selected.summarySource,
+        ...(selected.distillFailureReason
+          ? { distillFailureReason: selected.distillFailureReason }
+          : {}),
         artifacts: selected.artifacts,
         ...(quickActions ? { quickActions } : {}),
         outcome: selected.outcome,

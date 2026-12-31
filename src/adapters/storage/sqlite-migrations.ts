@@ -1336,6 +1336,14 @@ export const MIGRATIONS: readonly {
         ON review_findings (source_task_id, source_attempt);
     `,
   },
+  {
+    version: 24,
+    ensureColumns: [
+      { table: 'session_handoffs', column: 'structured_summary_json', definition: 'TEXT' },
+      { table: 'session_handoffs', column: 'distill_failure_reason', definition: 'TEXT' },
+    ],
+    sql: '',
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

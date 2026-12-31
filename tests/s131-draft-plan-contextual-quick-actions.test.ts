@@ -562,9 +562,13 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
       turnOutcome: 'completed',
       replyText: [
         '已完成复核，请选择下一步：',
-        '- [1] (推荐) 同步推送远端',
-        '- [2] 仅本地合入 main',
-        '- [3] 先运行完整压测再合入',
+        '```orc-quick-actions',
+        JSON.stringify([
+          { label: '同步推送远端', prompt: '选 1：同步推送远端', recommended: true },
+          { label: '仅本地合入 main', prompt: '选 2：仅本地合入 main' },
+          { label: '先运行完整压测再合入', prompt: '选 3：先运行完整压测再合入' },
+        ]),
+        '```',
       ].join('\n'),
       durationMs: 500,
     });
@@ -716,8 +720,12 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
       turnOutcome: 'completed',
       replyText: [
         '请先拍板口径：',
-        '- [1] (推荐) 方案一全量落地',
-        '- [2] 方案二仅改确定项',
+        '```orc-quick-actions',
+        JSON.stringify([
+          { label: '方案一全量落地', prompt: '选 1：方案一全量落地', recommended: true },
+          { label: '方案二仅改确定项', prompt: '选 2：方案二仅改确定项' },
+        ]),
+        '```',
       ].join('\n'),
       durationMs: 200,
     });

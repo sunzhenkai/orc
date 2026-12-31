@@ -43,6 +43,7 @@ import {
   type SessionHandoffView,
   type SessionPlanStatus,
   type SessionQuickAction,
+  type StructuredHandoffSummary,
   type SessionTask,
   type WorkSession,
   type WorkSessionPhaseGate,
@@ -206,20 +207,22 @@ export interface RecordBackgroundFinishInput {
 interface StructuredSummaryResult {
   readonly headline: string;
   readonly summaryMarkdown: string;
+  readonly structuredSummary?: StructuredHandoffSummary;
   readonly artifacts: readonly string[];
   readonly followUpHint: string;
   readonly quickActions: readonly SessionQuickAction[];
   readonly summarySource: SessionHandoffSummarySource;
 }
 
+interface DistillAttemptResult {
+  readonly result: StructuredSummaryResult | null;
+  readonly failureReason?: 'timeout' | 'failed';
+}
+
 const MAX_CONTEXTUAL_REPLY_ACTIONS = 5;
 const MAX_RAW_LLM_QUICK_ACTIONS = 8;
 const QUICK_ACTION_LABEL_MAX_LEN = 22;
 
-const PLAIN_NUMBERED_CHOICE_CUE_RE =
-  /(?:请选择|二选一|三选一|选哪个|选哪项|请确认选择|请拍板|请回复|回复编号|选项|可选|choose\s+(?:an?\s+)?option|select\s+(?:an?\s+)?option|which\s+one|\boptions?\b)/iu;
-const PURE_URL_RE = /^https?:\/\/\S+$/iu;
-const MARKDOWN_REF_LINK_DEF_RE = /^\[\d\]:\s*<?https?:\/\/\S+/iu;
 const RECOMMENDED_MARKER_RE =
   /(?:^\s*[\[(（]?\s*(?:recommended|推荐)\s*[\])）]?\s*[:：-]?\s*|\s*[\[(（]\s*(?:recommended|推荐)\s*[\])）]\s*$)/iu;
 const GENERIC_PLACEHOLDER_LABEL_RE =
@@ -460,120 +463,12 @@ export function extractStructuredQuickActionsBlock(rawText?: string): SessionQui
 }
 
 /**
- * Extracts user-selectable reply options:
- * 1) Structured ```` ```orc-quick-actions ```` / `<!-- orc-quick-actions: [...] -->` JSON block (primary)
- * 2) Clean standalone `[1] ...` / `[2] ...` lines (unconditional lightweight fallback)
- * 3) Clean standalone `1. ...` / `2. ...` lines only when preceded by an explicit choice cue
+ * Extracts explicit structured reply quick actions ONLY from a machine-readable
+ * ```` ```orc-quick-actions ```` JSON fence or `<!-- orc-quick-actions: [...] -->` comment.
+ * Never guesses options from free-text Markdown lists (e.g. `[1]`, `` `[1]` ``, `1.`).
  */
 export function extractReplyQuickActionsFromText(rawText?: string): SessionQuickAction[] {
-  if (!rawText || !rawText.trim()) return [];
-
-  const fromStructured = extractStructuredQuickActionsBlock(rawText);
-  if (fromStructured.length > 0) return fromStructured;
-
-  const withoutCode = rawText.replace(/\r\n/gu, '\n').slice(0, 6000).replace(/```[\s\S]*?```/gu, '\n');
-  const lines = withoutCode.split('\n');
-
-  interface CandidateOption {
-    readonly num: number;
-    readonly text: string;
-    readonly recommended: boolean;
-    readonly lineIdx: number;
-  }
-
-  const pickTrailingContiguous = (
-    items: readonly CandidateOption[],
-    requireCue: boolean,
-  ): CandidateOption[] => {
-    const groups: CandidateOption[][] = [];
-    let current: CandidateOption[] = [];
-    for (const item of items) {
-      const prev = current[current.length - 1];
-      if (prev && item.num === prev.num + 1 && item.lineIdx - prev.lineIdx <= 3) {
-        current.push(item);
-      } else {
-        if (current.length >= 2) groups.push(current);
-        current = item.num === 1 ? [item] : [];
-      }
-    }
-    if (current.length >= 2) groups.push(current);
-
-    for (let i = groups.length - 1; i >= 0; i -= 1) {
-      const seq = groups[i]!;
-      if (!requireCue) return seq;
-      if (seq.some((item) => item.recommended)) return seq;
-      const startLine = seq[0]!.lineIdx;
-      const contextAbove = lines.slice(Math.max(0, startLine - 3), startLine).join('\n');
-      if (PLAIN_NUMBERED_CHOICE_CUE_RE.test(contextAbove)) {
-        return seq;
-      }
-    }
-    return [];
-  };
-
-  const bracketed: CandidateOption[] = [];
-  const plain: CandidateOption[] = [];
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i]!.replace(/^\s*(?:[-*•]\s+)?/u, '').trim();
-    if (!trimmed || MARKDOWN_REF_LINK_DEF_RE.test(trimmed)) continue;
-
-    const bm = /^\[(\d)\]\s*(?:[:：、]\s*)?(.+?)\s*$/u.exec(trimmed);
-    if (bm?.[1] && bm[2]) {
-      const num = Number.parseInt(bm[1], 10);
-      const body = bm[2].trim();
-      if (
-        num >= 1 &&
-        num <= 9 &&
-        body.length >= 2 &&
-        !/^\((?:https?:\/\/|\/|#)/iu.test(body) &&
-        !PURE_URL_RE.test(body)
-      ) {
-        bracketed.push({
-          num,
-          text: body,
-          recommended: RECOMMENDED_MARKER_RE.test(body),
-          lineIdx: i,
-        });
-      }
-      continue;
-    }
-
-    const pm = /^(?:选项|方案|Option\s*)?(\d)[.)、:：]\s+(.+?)\s*$/iu.exec(trimmed);
-    if (pm?.[1] && pm[2]) {
-      const num = Number.parseInt(pm[1], 10);
-      const body = pm[2].trim();
-      if (num >= 1 && num <= 9 && body.length >= 2 && !PURE_URL_RE.test(body)) {
-        plain.push({
-          num,
-          text: body,
-          recommended: RECOMMENDED_MARKER_RE.test(body),
-          lineIdx: i,
-        });
-      }
-    }
-  }
-
-  const chosen =
-    pickTrailingContiguous(bracketed, false).length > 0
-      ? pickTrailingContiguous(bracketed, false)
-      : pickTrailingContiguous(plain, true);
-
-  const rawExtracted: SessionQuickAction[] = [];
-  for (const opt of chosen) {
-    const cleanFull = stripMarkdownNoise(opt.text).replace(RECOMMENDED_MARKER_RE, '').trim();
-    const label = cleanQuickActionLabelText(cleanFull);
-    if (!label || PURE_URL_RE.test(label) || PURE_URL_RE.test(cleanFull)) continue;
-    rawExtracted.push({
-      id: String(opt.num),
-      label,
-      kind: 'reply',
-      prompt: `选 ${opt.num}：${cleanFull || label}`,
-      description: clipText(cleanFull || label, 88),
-      ...(opt.recommended ? { recommended: true } : {}),
-    });
-  }
-  return sanitizeContextualReplyActions(rawExtracted, MAX_CONTEXTUAL_REPLY_ACTIONS);
+  return extractStructuredQuickActionsBlock(rawText);
 }
 
 const GIT_DELIVERY_MENTION_RE =
@@ -590,8 +485,6 @@ const STRUCTURED_SECTION_HEADER_RE =
 const DISPOSITION_RECOMMENDED_TAG_RE = /(?:推荐|recommended)/iu;
 const DISPOSITION_CHOICE_TAG_RE =
   /(?:推荐|recommended|可选|optional|备选|建议|二选一|三选一|选一|优先|待拍板|待选择|待确认|待决定)/iu;
-const DISPOSITION_SECTION_HEADER_RE =
-  /^\s*\*\*(?:处置方案|Dispositions?)\*\*\s*[：:]\s*(.*)$/iu;
 const GENERIC_DISPOSITION_TARGET_RE =
   /^(?:修复方向|修复方案|处理方向|处理方案|处置方向|处置方案|方案|选项|建议|下一步|option|choice|approach|plan)(?:\s*(?:\[\d+\]|\d+))?$/iu;
 
@@ -654,59 +547,13 @@ export function extractReplyQuickActionsFromDispositions(
 }
 
 /**
- * Extracts selectable `reply` quick actions strictly from the `**处置方案**：` / `**Dispositions**：`
- * section of a structured summary.
+ * Legacy export retained for API compatibility: no longer regex-parses free-text Markdown
+ * `**处置方案**：` bullets. Only returns explicit structured `orc-quick-actions` blocks if present.
  */
 export function extractReplyQuickActionsFromDispositionSection(
   summaryMarkdown?: string,
 ): SessionQuickAction[] {
-  if (!summaryMarkdown || !summaryMarkdown.trim()) return [];
-  const lines = summaryMarkdown.replace(/\r\n/gu, '\n').split('\n');
-  const sectionLines: string[] = [];
-  let inSection = false;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!inSection) {
-      const startMatch = DISPOSITION_SECTION_HEADER_RE.exec(line);
-      if (startMatch) {
-        inSection = true;
-        if (startMatch[1]?.trim()) sectionLines.push(startMatch[1].trim());
-      }
-      continue;
-    }
-    if (STRUCTURED_SECTION_HEADER_RE.test(trimmed) || /^#{1,4}\s+/u.test(trimmed)) {
-      break;
-    }
-    sectionLines.push(line);
-  }
-  if (sectionLines.length === 0) return [];
-
-  const parsed: HandoffDispositionItem[] = [];
-  for (const line of sectionLines) {
-    const bm = /^\s*[-*•]\s+(.+)$/u.exec(line);
-    if (!bm?.[1]) continue;
-    const raw = bm[1].trim();
-    const tagMatch = /^(?:\[([^\]]{1,20})\]|【([^】]{1,20})】)\s*[:：]?\s*(.+)$/u.exec(raw);
-    if (tagMatch?.[3]) {
-      parsed.push({ tag: (tagMatch[1] ?? tagMatch[2])!.trim(), action: tagMatch[3].trim() });
-      continue;
-    }
-    const targetTagMatch = /^([^:：]{1,48})\s*(?:\[([^\]]{1,20})\]|【([^】]{1,20})】)\s*[:：]\s*(.+)$/u.exec(raw);
-    if (targetTagMatch?.[1] && targetTagMatch[4]) {
-      parsed.push({
-        target: targetTagMatch[1].trim(),
-        tag: (targetTagMatch[2] ?? targetTagMatch[3])!.trim(),
-        action: targetTagMatch[4].trim(),
-      });
-      continue;
-    }
-    parsed.push({ action: raw });
-  }
-
-  const fromDispositions = extractReplyQuickActionsFromDispositions(parsed);
-  if (fromDispositions.length > 0) return fromDispositions;
-  return extractReplyQuickActionsFromText(sectionLines.join('\n'));
+  return extractStructuredQuickActionsBlock(summaryMarkdown);
 }
 
 
@@ -1242,17 +1089,14 @@ export function resolveEffectiveQuickActions(
   options?: { readonly includeDonePostCompletionActions?: boolean },
 ): readonly SessionQuickAction[] {
   const includeDonePost = options?.includeDonePostCompletionActions !== false;
-  const recoverFromSummary = (preferFollowUpOnly: boolean): SessionQuickAction[] => {
-    if (handoff.followUpHint?.trim()) {
-      const fromHint = extractReplyQuickActionsFromText(handoff.followUpHint);
-      if (fromHint.length > 0) return fromHint;
+  const recoverFromStructuredOnly = (): SessionQuickAction[] => {
+    if (handoff.structuredSummary?.dispositions?.length) {
+      const fromStructuredDisp = extractReplyQuickActionsFromDispositions(
+        handoff.structuredSummary.dispositions,
+      );
+      if (fromStructuredDisp.length > 0) return fromStructuredDisp;
     }
-    const fromDispositions = extractReplyQuickActionsFromDispositionSection(
-      handoff.summaryMarkdown,
-    );
-    if (fromDispositions.length > 0) return fromDispositions;
-    if (preferFollowUpOnly) return [];
-    return extractReplyQuickActionsFromText(handoff.summaryMarkdown);
+    return extractStructuredQuickActionsBlock(handoff.summaryMarkdown);
   };
 
   const hasPendingDraftPlan = isHandoffDraftPlanPending(handoff);
@@ -1290,13 +1134,8 @@ export function resolveEffectiveQuickActions(
       );
     const isDone = handoff.outcome === 'done' || handoff.currentSessionStatus === 'done';
     if (effectiveReplies.length === 0) {
-      if (isDone) {
-        const recoveredReplies = recoverFromSummary(true);
-        if (recoveredReplies.length > 0) {
-          return buildLiveActions(recoveredReplies);
-        }
-      } else if (!hasPendingDraftPlan && handoff.currentSessionStatus !== 'cancelled') {
-        const recoveredReplies = recoverFromSummary(true);
+      if (isDone || (!hasPendingDraftPlan && handoff.currentSessionStatus !== 'cancelled')) {
+        const recoveredReplies = recoverFromStructuredOnly();
         if (recoveredReplies.length > 0) {
           return buildLiveActions(recoveredReplies);
         }
@@ -1336,7 +1175,7 @@ export function resolveEffectiveQuickActions(
     return handoff.quickActions;
   }
 
-  return buildLiveActions(recoverFromSummary(false));
+  return buildLiveActions(recoverFromStructuredOnly());
 }
 
 export function resolveQuickActionToken(
@@ -1817,15 +1656,6 @@ function extractArtifactsFromText(text?: string): string[] {
     }
   }
   return sanitizeArtifacts(raw);
-}
-
-function extractSummarySection(text?: string): string | undefined {
-  if (!text) return undefined;
-  const m =
-    /(?:^|\n)##?\s*(?:总结|摘要|结论|Summary|Result|Conclusion)\s*\n+([\s\S]{8,2200}?)(?:\n##?\s|$)/iu.exec(
-      text,
-    );
-  return m?.[1]?.trim() || undefined;
 }
 
 function classifyHandoffOutcome(
@@ -2661,21 +2491,21 @@ export class SessionHandoffService {
       ...artifactList,
     ]);
     const extractedReplies = (() => {
-      const fromReplyText = extractReplyQuickActionsFromText(input.replyText);
+      const fromReplyText = extractStructuredQuickActionsBlock(input.replyText);
       if (fromReplyText.length > 0) return fromReplyText;
-      const fromReplyDispositions = extractReplyQuickActionsFromDispositionSection(input.replyText);
-      if (fromReplyDispositions.length > 0) return fromReplyDispositions;
-      const fromDirectText = extractReplyQuickActionsFromText(input.directSummary);
-      if (fromDirectText.length > 0) return fromDirectText;
-      return extractReplyQuickActionsFromDispositionSection(input.directSummary);
+      return extractStructuredQuickActionsBlock(input.directSummary);
     })();
+    const isDoneTurn = outcome === 'done' || session.status === 'done';
+    const isShipPreset = session.policy.preset === 'ship';
     const isAwaitingDraftPlanApproval =
       session.status === 'waiting' &&
       confirmCtx.hasPendingDraftPlan &&
       !confirmCtx.hasApprovedPlan;
-    const contextualReplies = isAwaitingDraftPlanApproval
-      ? sanitizeContextualReplyActions(extractedReplies, MAX_CONTEXTUAL_REPLY_ACTIONS)
-      : mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery);
+    const allowGitDeliveryActions =
+      (isDoneTurn || isShipPreset) && !isAwaitingDraftPlanApproval;
+    const contextualReplies = allowGitDeliveryActions
+      ? mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery)
+      : sanitizeContextualReplyActions(extractedReplies, MAX_CONTEXTUAL_REPLY_ACTIONS);
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
       outcome,
@@ -2792,6 +2622,29 @@ export class SessionHandoffService {
       };
     }
 
+    const directRawReply = input.replyText?.trim() || input.directSummary?.trim();
+    if (directRawReply) {
+      const headlineBase =
+        stripMarkdownNoise(directRawReply) || `${session.code} 本轮执行已完成。`;
+      const hasActionableGitDelivery =
+        allowGitDeliveryActions && Boolean(input.gitDelivery?.hasPendingDelivery);
+      const deliveryNote =
+        hasActionableGitDelivery && input.gitDelivery?.summaryLine
+          ? `\n\nGit 交付状态（实测）：${input.gitDelivery.summaryLine}`
+          : '';
+      const deliveryNextStep = hasActionableGitDelivery
+        ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
+        : undefined;
+      return {
+        headline: clipText(headlineBase, 110),
+        summaryMarkdown: `${directRawReply}${deliveryNote}`,
+        artifacts: artifactList,
+        followUpHint: deliveryNextStep ?? followUpHint,
+        quickActions,
+        summarySource: 'heuristic',
+      };
+    }
+
     const outputs: string[] = [];
     if (keyedTasks.length > 0) {
       const taskTree = buildSessionTaskTree(tasks);
@@ -2808,51 +2661,32 @@ export class SessionHandoffService {
             : item.status;
         outputs.push(`[${item.key}] ${item.title} (${item.status})：${desc}`);
       }
-      if (input.gitDelivery?.hasPendingDelivery && input.gitDelivery.summaryLine) {
+      if (isDoneTurn && input.gitDelivery?.hasPendingDelivery && input.gitDelivery.summaryLine) {
         outputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
       }
       if (artifactList.length > 0) {
         outputs.push(`涉及文件：${artifactList.slice(0, 10).join(', ')}`);
       }
-      const rawReplySource =
-        extractSummarySection(input.replyText) ||
-        input.directSummary?.trim() ||
-        input.replyText?.trim();
       const conclusionSource =
-        rawReplySource ||
         session.verificationSummary?.trim() ||
         `已完成 ${taskSummary.done}/${taskSummary.total} 个子任务${taskSummary.skipped > 0 ? `（跳过 ${taskSummary.skipped} 个）` : ''}（当前状态：${session.status}）。`;
-      const allowHeuristicUsage = outcome === 'done' || outcome === 'awaiting_action';
-      const extractedUsage = allowHeuristicUsage
-        ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? conclusionSource)
-            .items
-        : [];
-      const conclusionWithoutUsage =
-        allowHeuristicUsage && extractedUsage.length > 0
-          ? extractUsageSectionFromText(conclusionSource).textWithoutUsage.trim()
-          : '';
-      const conclusionForBody = conclusionWithoutUsage || conclusionSource;
-      const cleanConclusion = prepareStructuredMarkdownBody(
-        conclusionForBody,
-        rawReplySource ? HEURISTIC_MARKDOWN_MAX_CHARS : 1200,
-      );
-      const nextStep = input.gitDelivery?.hasPendingDelivery
-        ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
-        : checkpoint?.nextAction && outcome !== 'done' && outcome !== 'awaiting_action'
-          ? clipText(checkpoint.nextAction, 320)
-          : this.efficiencyFlags.handoffSimpleWaitRule &&
-              outcome === 'awaiting_action' &&
-              session.status === 'waiting'
-            ? (checkpoint?.nextAction?.trim()
-                ? clipText(checkpoint.nextAction.trim(), 320)
-                : followUpHint)
-            : undefined;
+      const nextStep =
+        isDoneTurn && input.gitDelivery?.hasPendingDelivery
+          ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
+          : checkpoint?.nextAction && outcome !== 'done' && outcome !== 'awaiting_action'
+            ? clipText(checkpoint.nextAction, 320)
+            : this.efficiencyFlags.handoffSimpleWaitRule &&
+                outcome === 'awaiting_action' &&
+                session.status === 'waiting'
+              ? (checkpoint?.nextAction?.trim()
+                  ? clipText(checkpoint.nextAction.trim(), 320)
+                  : followUpHint)
+              : undefined;
       return {
-        headline: clipText(stripMarkdownNoise(conclusionForBody) || stripMarkdownNoise(conclusionSource), 110),
+        headline: clipText(stripMarkdownNoise(conclusionSource), 110),
         summaryMarkdown: formatStructuredMarkdown({
-          conclusion: cleanConclusion,
+          conclusion: conclusionSource,
           ...(heuristicDeliverables.length > 0 ? { deliverables: heuristicDeliverables } : {}),
-          ...(extractedUsage.length > 0 ? { usage: extractedUsage } : {}),
           outputs,
           ...(nextStep ? { nextStep } : {}),
         }),
@@ -2869,50 +2703,21 @@ export class SessionHandoffService {
         ? checkpoint.contextSummary.trim()
         : undefined;
 
-    const rawSourceFull =
+    const rawSource =
       input.interruptedReason?.trim() ||
-      extractSummarySection(input.replyText) ||
-      input.directSummary?.trim() ||
-      input.replyText?.trim() ||
       session.verificationSummary?.trim() ||
       usableCheckpointSummary ||
       `${session.code} 本轮执行已结束（当前状态：${session.status}）。`;
 
-    const allowHeuristicUsage = outcome === 'done' || outcome === 'awaiting_action';
-    const extractedUsageInfo = allowHeuristicUsage
-      ? extractUsageSectionFromText(input.replyText ?? input.directSummary ?? rawSourceFull)
-      : { items: [] as readonly string[], textWithoutUsage: rawSourceFull };
-    const rawSource =
-      allowHeuristicUsage &&
-      extractedUsageInfo.items.length > 0 &&
-      extractUsageSectionFromText(rawSourceFull).textWithoutUsage.trim()
-        ? extractUsageSectionFromText(rawSourceFull).textWithoutUsage
-        : rawSourceFull;
-
-    const structuredConclusion = prepareStructuredMarkdownBody(rawSource, HEURISTIC_MARKDOWN_MAX_CHARS);
     const headlineBase = stripMarkdownNoise(rawSource) || `${session.code} 本轮执行已完成。`;
-    if (input.gitDelivery?.hasPendingDelivery && input.gitDelivery.summaryLine) {
-      outputs.push(`Git 交付状态（实测）：${input.gitDelivery.summaryLine}`);
-    }
-    const unmentionedArtifacts = artifactList.filter(
-      (a) => !isArtifactAlreadyMentioned(rawSource, a),
-    );
-    if (unmentionedArtifacts.length > 0 && outputs.length > 0) {
-      outputs.push(`涉及文件/产物：${unmentionedArtifacts.slice(0, 10).join(', ')}`);
-    }
-    const deliveryNextStep = input.gitDelivery?.hasPendingDelivery
-      ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
-      : undefined;
+    const deliveryNextStep =
+      isDoneTurn && input.gitDelivery?.hasPendingDelivery
+        ? '目标仓库仍有未提交/未合入/未推送改动，请先确认提交、合入或推送方式。'
+        : undefined;
 
     return {
       headline: clipText(headlineBase, 110),
-      summaryMarkdown: formatStructuredMarkdown({
-        conclusion: structuredConclusion,
-        ...(heuristicDeliverables.length > 0 ? { deliverables: heuristicDeliverables } : {}),
-        ...(extractedUsageInfo.items.length > 0 ? { usage: extractedUsageInfo.items } : {}),
-        ...(outputs.length > 0 ? { outputs } : {}),
-        ...(deliveryNextStep ? { nextStep: deliveryNextStep } : {}),
-      }),
+      summaryMarkdown: rawSource,
       artifacts: artifactList,
       followUpHint: deliveryNextStep ?? followUpHint,
       quickActions,
@@ -2972,7 +2777,7 @@ export class SessionHandoffService {
     heuristic: StructuredSummaryResult,
     priorAssistantContext?: string,
     enrichmentSignal?: AbortSignal,
-  ): Promise<StructuredSummaryResult | null> {
+  ): Promise<DistillAttemptResult> {
     const confirmCtx = this.inspectSessionConfirmationContext(session);
     const rawReply = input.replyText?.trim() || input.directSummary?.trim();
     const keyedTasks = tasks.filter((t) => Boolean(t.key));
@@ -2985,7 +2790,7 @@ export class SessionHandoffService {
       !(input.gitDelivery && input.gitDelivery.repos.length > 0) &&
       !priorAssistantContext
     ) {
-      return null;
+      return { result: null };
     }
 
     const dedupFingerprint = crypto
@@ -3013,7 +2818,7 @@ export class SessionHandoffService {
       cachedDistill.fingerprint === dedupFingerprint &&
       Date.now() < cachedDistill.expiresAt
     ) {
-      return cachedDistill.result;
+      return { result: cachedDistill.result };
     }
 
     const sourceBlocks: string[] = [
@@ -3087,6 +2892,7 @@ export class SessionHandoffService {
     ].join('\n');
 
     let parsed: ReturnType<typeof parseLlmDistillationResponse> = null;
+    let failureReason: 'timeout' | 'failed' = 'failed';
 
     if (this.decisions) {
       const transcript = this.store.getSession(session.transcriptSessionId);
@@ -3113,6 +2919,11 @@ export class SessionHandoffService {
         },
       );
       parsed = decisionOutcome.result;
+      if (!parsed) {
+        failureReason = /timeout/iu.test(decisionOutcome.fallbackReason ?? '')
+          ? 'timeout'
+          : 'failed';
+      }
     } else {
       const domain = this.store.getDomainById(session.domainId) ?? this.domains.resolve();
       const activeProvider = this.agents.getActiveProvider();
@@ -3139,18 +2950,22 @@ export class SessionHandoffService {
           });
         }
       } catch {
-        return null;
+        return { result: null, failureReason: 'failed' };
       }
 
       if (enrichmentSignal?.aborted) {
-        return null;
+        return { result: null };
       }
 
       const ephemeralSessionId = `handoff_sum_${session.id}_${Date.now()}`;
       const controller = new AbortController();
+      let timedOut = false;
       const onExternalAbort = (): void => controller.abort(enrichmentSignal?.reason);
       enrichmentSignal?.addEventListener('abort', onExternalAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(), Math.max(200, this.distillTimeoutMs));
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, Math.max(200, this.distillTimeoutMs));
       timer.unref?.();
 
       try {
@@ -3171,7 +2986,7 @@ export class SessionHandoffService {
         });
         parsed = parseLlmDistillationResponse(response.result.text);
       } catch {
-        return null;
+        return { result: null, failureReason: timedOut ? 'timeout' : 'failed' };
       } finally {
         clearTimeout(timer);
         enrichmentSignal?.removeEventListener('abort', onExternalAbort);
@@ -3179,9 +2994,12 @@ export class SessionHandoffService {
           await this.bridge.closeSession(ephemeralSessionId).catch(() => {});
         }
       }
+      if (!parsed && timedOut) {
+        failureReason = 'timeout';
+      }
     }
 
-    if (!parsed) return null;
+    if (!parsed) return { result: null, failureReason };
 
     const cleanArtifacts = sanitizeArtifacts(heuristic.artifacts, { maxItems: 12 });
     const mergedDeliverables = mergeDeliverables(parsed.deliverables, [
@@ -3228,19 +3046,21 @@ export class SessionHandoffService {
       llmReplies.length > 0
         ? llmReplies
         : (() => {
-            const fromNextStep = extractReplyQuickActionsFromText(parsed.nextStep);
-            if (fromNextStep.length > 0) return fromNextStep;
-            const fromDispositions = extractReplyQuickActionsFromDispositions(cleanDispositions);
-            if (fromDispositions.length > 0) return fromDispositions;
-            return extractReplyQuickActionsFromText(rawReply);
+            const fromStructuredBlock = extractStructuredQuickActionsBlock(rawReply);
+            if (fromStructuredBlock.length > 0) return fromStructuredBlock;
+            return extractReplyQuickActionsFromDispositions(cleanDispositions);
           })();
+    const isDoneTurn = outcome === 'done' || session.status === 'done';
+    const isShipPreset = session.policy.preset === 'ship';
     const isAwaitingDraftPlanApproval =
       session.status === 'waiting' &&
       confirmCtx.hasPendingDraftPlan &&
       !confirmCtx.hasApprovedPlan;
-    const contextualReplies = isAwaitingDraftPlanApproval
-      ? sanitizeContextualReplyActions(rawContextualReplies, MAX_CONTEXTUAL_REPLY_ACTIONS)
-      : mergeGitDeliveryQuickActions(rawContextualReplies, input.gitDelivery);
+    const allowGitDeliveryActions =
+      (isDoneTurn || isShipPreset) && !isAwaitingDraftPlanApproval;
+    const contextualReplies = allowGitDeliveryActions
+      ? mergeGitDeliveryQuickActions(rawContextualReplies, input.gitDelivery)
+      : sanitizeContextualReplyActions(rawContextualReplies, MAX_CONTEXTUAL_REPLY_ACTIONS);
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
       outcome,
@@ -3278,16 +3098,18 @@ export class SessionHandoffService {
           })
         : heuristic.followUpHint;
 
+    const structuredSummary: StructuredHandoffSummary = {
+      conclusion: parsed.conclusion,
+      ...(mergedDeliverables.length > 0 ? { deliverables: mergedDeliverables } : {}),
+      ...(cleanDispositions.length > 0 ? { dispositions: cleanDispositions } : {}),
+      ...(effectiveUsage.length > 0 ? { usage: effectiveUsage } : {}),
+      ...(outputs ? { outputs } : {}),
+      ...(nextStep ? { nextStep } : {}),
+    };
     const distilledResult: StructuredSummaryResult = {
       headline: parsed.headline,
-      summaryMarkdown: formatStructuredMarkdown({
-        conclusion: parsed.conclusion,
-        ...(mergedDeliverables.length > 0 ? { deliverables: mergedDeliverables } : {}),
-        ...(cleanDispositions.length > 0 ? { dispositions: cleanDispositions } : {}),
-        ...(effectiveUsage.length > 0 ? { usage: effectiveUsage } : {}),
-        ...(outputs ? { outputs } : {}),
-        ...(nextStep ? { nextStep } : {}),
-      }),
+      summaryMarkdown: formatStructuredMarkdown(structuredSummary),
+      structuredSummary,
       artifacts: cleanArtifacts,
       followUpHint: nextStep ?? fallbackFollowUpHint,
       quickActions,
@@ -3305,7 +3127,7 @@ export class SessionHandoffService {
       result: distilledResult,
       expiresAt: Date.now() + HANDOFF_DISTILL_DEDUP_TTL_MS,
     });
-    return distilledResult;
+    return { result: distilledResult };
   }
 
   async recordFromBackgroundFinish(
@@ -3375,7 +3197,7 @@ export class SessionHandoffService {
     if (!this.isImmediateHandoffEnabled()) {
       input.onDistillingStart?.();
       let chosen = heuristic;
-      const distilled = await this.tryDistillWithLlm(
+      const attempt = await this.tryDistillWithLlm(
         session,
         outcome,
         input,
@@ -3385,7 +3207,7 @@ export class SessionHandoffService {
         priorAssistantContext,
         undefined,
       );
-      if (distilled) chosen = distilled;
+      if (attempt.result) chosen = attempt.result;
 
       const freshSession = this.store.getWorkSessionById(session.id);
       if (!freshSession || freshSession.archivedAt) return undefined;
@@ -3400,6 +3222,10 @@ export class SessionHandoffService {
         outcome,
         headline: chosen.headline,
         summaryMarkdown: chosen.summaryMarkdown,
+        ...(chosen.structuredSummary ? { structuredSummary: chosen.structuredSummary } : {}),
+        ...(!attempt.result && attempt.failureReason
+          ? { distillFailureReason: attempt.failureReason }
+          : {}),
         artifacts: chosen.artifacts,
         followUpHint: chosen.followUpHint,
         quickActions: chosen.quickActions,
@@ -3423,9 +3249,9 @@ export class SessionHandoffService {
       heuristic,
       priorAssistantContext,
       enrichmentController.signal,
-    ).catch(() => null);
+    ).catch((): DistillAttemptResult => ({ result: null, failureReason: 'failed' }));
 
-    let fastDistilled: StructuredSummaryResult | null | undefined;
+    let fastAttempt: DistillAttemptResult | undefined;
     if (this.immediateHandoffGraceMs > 0) {
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
       const raced = await Promise.race([
@@ -3440,7 +3266,7 @@ export class SessionHandoffService {
       ]);
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       if (raced.kind === 'done') {
-        fastDistilled = raced.res;
+        fastAttempt = raced.res;
       }
     }
 
@@ -3450,9 +3276,13 @@ export class SessionHandoffService {
       return undefined;
     }
 
-    const initialChosen = fastDistilled ?? heuristic;
+    const initialChosen = fastAttempt?.result ?? heuristic;
+    const hasAuthoritativeApprovePlan = heuristic.quickActions.some(
+      (a) => a.kind === 'approve_plan',
+    );
+    const hasInitialStructuredReplies = heuristic.quickActions.some((a) => a.kind === 'reply');
     // Preserve authoritative plan-approval quickActions consistently across fast-grace (<50ms) and async (>50ms) paths.
-    const initialQuickActions = heuristic.quickActions.some((a) => a.kind === 'approve_plan')
+    const initialQuickActions = hasAuthoritativeApprovePlan
       ? heuristic.quickActions
       : initialChosen.quickActions;
     const created = this.store.createSessionHandoff({
@@ -3465,6 +3295,12 @@ export class SessionHandoffService {
       outcome,
       headline: initialChosen.headline,
       summaryMarkdown: initialChosen.summaryMarkdown,
+      ...(initialChosen.structuredSummary
+        ? { structuredSummary: initialChosen.structuredSummary }
+        : {}),
+      ...(fastAttempt && !fastAttempt.result && fastAttempt.failureReason
+        ? { distillFailureReason: fastAttempt.failureReason }
+        : {}),
       artifacts: initialChosen.artifacts,
       followUpHint: initialChosen.followUpHint,
       quickActions: initialQuickActions,
@@ -3476,14 +3312,13 @@ export class SessionHandoffService {
     this.emit({ kind: 'created', handoff: created });
 
     // If distillation already finished within the fast grace window, no background enrichment is needed.
-    if (fastDistilled !== undefined) {
+    if (fastAttempt !== undefined) {
       return created;
     }
 
     const expectedStatus = freshSession.status;
     const enrichmentPromise = distillPromise
-      .then((distilled) => {
-        if (!distilled) return;
+      .then((attempt) => {
         const isStaleVersion =
           this.closed ||
           enrichmentController.signal.aborted ||
@@ -3510,10 +3345,33 @@ export class SessionHandoffService {
           this.discardedLateSummaries += 1;
           return;
         }
-        // Only enrich summary text fields; never mutate authoritative status, outcome, or approval actions.
+        const distilled = attempt.result;
+        if (!distilled) {
+          if (attempt.failureReason) {
+            const failedUpdated = this.store.markSessionHandoffDistillFailed(
+              created.id,
+              attempt.failureReason,
+            );
+            if (failedUpdated) {
+              this.emit({
+                kind: 'enriched',
+                domainId: failedUpdated.domainId,
+                workSessionId: failedUpdated.workSessionId,
+                handoffId: failedUpdated.id,
+                handoffVersion,
+                handoff: failedUpdated,
+              });
+            }
+          }
+          return;
+        }
+        // Only enrich summary & structured presentation fields; never mutate authoritative status, outcome, or quickActions.
         const updated = this.store.updateSessionHandoffSummaryEnrichment(created.id, {
           headline: distilled.headline,
           summaryMarkdown: distilled.summaryMarkdown,
+          ...(distilled.structuredSummary
+            ? { structuredSummary: distilled.structuredSummary }
+            : {}),
           followUpHint: distilled.followUpHint,
           summarySource: 'llm',
         });

@@ -364,7 +364,6 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       expect(shortHof.summarySource).toBe('heuristic');
       expect(shortHof.outcome).toBe('awaiting_action');
       expect(shortHof.deliveryState).toBe('pending');
-      expect(shortHof.summaryMarkdown).toContain('**结论**：');
       expect(shortHof.summaryMarkdown).toContain('nginx 配置');
 
       // 2. Verbose/code reply -> lightweight LLM distillation produces clean 3-section human summary
@@ -1069,7 +1068,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       expect(hFast?.summarySource).toBe('heuristic');
       expect(distillCalls).toBe(0);
       expect(hFast?.followUpHint).toBeTruthy();
-      expect(hFast?.summaryMarkdown).toContain('**需关注与下一步**');
+      expect(hFast?.summaryMarkdown).toContain('已完成第一批任务整理');
       expect(hFast?.quickActions.length).toBeGreaterThan(0);
 
       // Disqualifier A: code fence -> routes to LLM

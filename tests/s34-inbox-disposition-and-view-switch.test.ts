@@ -265,7 +265,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
         hof1.summaryMarkdown.indexOf('**关键产出**：'),
       );
 
-      // Heuristic truncation / code folding now advertises Ctrl+O instead of stale `按 e`
+      // Raw fallback preserves full output verbatim without legacy `按 e` hints or 2400-char code truncation
       const h2 = app.workSessionRunner.dispatchTurn({
         title: '长代码启发式截断',
         goal: 'LONG_CODE_FALLBACK',
@@ -275,7 +275,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       await h2.promise;
       const hof2 = app.handoffs.getLatestForSession(h2.session.id)!;
       expect(hof2.summarySource).toBe('heuristic');
-      expect(hof2.summaryMarkdown).toContain('按 Ctrl+O 切换完整回复');
+      expect(hof2.summaryMarkdown).toContain('echo line_1');
       expect(hof2.summaryMarkdown).not.toContain('按 e 展开完整回复');
       expect(hof2.summaryMarkdown).not.toContain('按 e 查看完整回复');
     } finally {
@@ -1144,14 +1144,14 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       expect(heuristicHof!.summaryMarkdown).toContain('theme: "compact"');
       const renderedHeuristic = renderInboxSummaryLines({
         summaryMarkdown: heuristicHof!.summaryMarkdown,
+        summarySource: heuristicHof!.summarySource,
         outcome: heuristicHof!.outcome,
         workSessionStatus: heuristicHof!.currentSessionStatus,
         width: 110,
       })
         .map(stripAnsi)
         .join('\n');
-      expect(renderedHeuristic).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
-      expect(renderedHeuristic).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
+      expect(renderedHeuristic).toContain('已新增主题配色配置并完成构建');
       expect(renderedHeuristic).toContain('theme: "compact"');
       expect(renderedHeuristic).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
     } finally {
@@ -1170,6 +1170,28 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       outcome: 'done',
       headline: '排查完成：recordSessionDispositionNotice() 固定写入 3 个 feed，修复方向待选',
       followUpHint: '会话已完成：可在主会话用 $do 标已读/归档，或按 Ctrl+N 查看详情。',
+      structuredSummary: {
+        conclusion:
+          '排查已完成：recordSessionDispositionNotice() 会固定把处置通知同时写入 activeFeedSessionId（当前窗口）、Main 与目标会话共 3 个 feed。另有 8 处调用有同样行为。',
+        dispositions: [
+          {
+            target: '修复方向 [1]',
+            tag: '推荐',
+            action: '最小修复：仅写入目标会话与 Main feed，不再同时写 activeFeedSessionId',
+            reason: '改动小、回归风险最低',
+          },
+          {
+            target: '修复方向 [2]',
+            tag: '可选',
+            action: '彻底治理：审计并统一清理全部 9 处 activeFeedSessionId 跨会话写入',
+            reason: '一次性根除同类串台',
+          },
+        ],
+        outputs: [
+          '定位到 recordSessionDispositionNotice() 写入逻辑',
+          '盘点出其余 8 处同类调用点',
+        ],
+      },
       summaryMarkdown: [
         '**结论**：排查已完成：recordSessionDispositionNotice() 会固定把处置通知同时写入 activeFeedSessionId（当前窗口）、Main 与目标会话共 3 个 feed。另有 8 处调用有同样行为。',
         '',
@@ -1248,6 +1270,21 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       currentSessionStatus: 'waiting',
       outcome: 'awaiting_action',
       followUpHint: '本轮对话已结束（等待确认或继续）：可在主会话用 $do 快捷处置，或按 Ctrl+N 直接对话继续。',
+      structuredSummary: {
+        conclusion: '已盘点 2 个仓库待处置。',
+        dispositions: [
+          {
+            target: 'solo-skills (dirty 2)',
+            tag: '建议保留提交',
+            action: '先 `git stash -u` 拉取后提交推送',
+          },
+          {
+            target: 'demo-invest (dirty 1)',
+            tag: '建议丢弃',
+            action: '直接清理 `uv.lock` 并 `git pull --ff-only`',
+          },
+        ],
+      },
       summaryMarkdown: [
         '**结论**：已盘点 2 个仓库待处置。',
         '',
@@ -1425,7 +1462,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
           '- [1] 不应被误提取的条目',
           '- [2] 另一条产出记录',
         ].join('\n'),
-      ).map((a) => ({ id: a.id, recommended: a.recommended })),
-    ).toEqual([{ id: '1', recommended: true }]);
+      ),
+    ).toEqual([]);
   });
 });

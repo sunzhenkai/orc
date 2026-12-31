@@ -484,22 +484,18 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     );
     expect(capturedSystemPrompt).toContain('本轮最新回复原文');
 
-    // Heuristic summary MUST reflect latest replyText, NOT old verificationSummary or "已完成 2/2 个子任务"
+    // Raw fallback summary MUST preserve latest replyText directly without dumping stale historical tasks
     expect(hof!.headline).toContain('连接池泄漏根因');
     expect(hof!.headline).not.toContain('旧验收结论');
     expect(hof!.headline).not.toContain('已完成 2/2 个子任务');
     expect(hof!.summaryMarkdown).toContain('releaseIdle()');
     expect(hof!.summaryMarkdown).not.toContain('旧验收结论');
     expect(hof!.summaryMarkdown).not.toContain('已完成 2/2 个子任务');
-    // Historical keyedTasks remain in outputs as supplement
-    expect(hof!.summaryMarkdown).toContain('[T1] 历史步骤一：扫描依赖');
-    expect(hof!.summaryMarkdown).toContain('[T2] 历史步骤二：生成旧报告');
-    // Quick actions extracted from latest replyText
-    const replyLabels = hof!.quickActions.filter((a) => a.kind === 'reply').map((a) => a.label);
-    expect(replyLabels.some((l) => l.includes('releaseIdle'))).toBe(true);
-    expect(replyLabels.some((l) => l.includes('连接池指标'))).toBe(true);
+    expect(hof!.summaryMarkdown).not.toContain('[T1] 历史步骤一：扫描依赖');
+    // Free-text [1]/[2] choices are NOT regex-guessed into quickActions on fallback
+    expect(hof!.quickActions.filter((a) => a.kind === 'reply')).toEqual([]);
 
-    // Also verify outcome === 'done' with keyedTasks strips Usage from **结论** to avoid duplication
+    // Also verify outcome === 'done' raw fallback preserves full latest reply including Usage verbatim
     app.workSessions.transitionWorkSession(ws.id, 'done', {
       verificationSummary: '第二轮修复已验证通过',
       actor: 'agent',
@@ -521,13 +517,10 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     });
     expect(doneHof).toBeDefined();
     expect(doneHof!.summarySource).toBe('heuristic');
-    expect(doneHof!.summaryMarkdown).toContain('**Usage**：');
-    const conclusionPart = doneHof!.summaryMarkdown.split('**Usage**：')[0]!;
-    const usagePart = doneHof!.summaryMarkdown.split('**Usage**：')[1]!;
-    expect(conclusionPart).toContain('releaseIdle()');
-    expect(conclusionPart).not.toContain('ORC_POOL_DEBUG=1');
-    expect(usagePart).toContain('ORC_POOL_DEBUG=1');
-    expect(usagePart).toContain('orc doctor --pool');
+    expect(doneHof!.summaryMarkdown).toContain('## Usage');
+    expect(doneHof!.summaryMarkdown).toContain('ORC_POOL_DEBUG=1');
+    expect(doneHof!.summaryMarkdown).toContain('orc doctor --pool');
+    expect(doneHof!.summaryMarkdown).toContain('releaseIdle()');
   });
 
   it('resets detail scroll, viewMode, multiselect replies, feedback & recommended action and fires onSelectionChanged while preserving draft when updateData replaces handoff.id for the same session', () => {

@@ -1381,6 +1381,29 @@ export interface SessionQuickAction {
   readonly recommended?: boolean;
 }
 
+export interface StructuredHandoffDeliverable {
+  readonly label: string;
+  readonly url: string;
+  readonly kind?: 'mr' | 'pr' | 'issue' | 'preview' | 'doc' | 'link';
+  readonly detail?: string;
+}
+
+export interface StructuredHandoffDisposition {
+  readonly target?: string;
+  readonly tag?: string;
+  readonly action: string;
+  readonly reason?: string;
+}
+
+export interface StructuredHandoffSummary {
+  readonly conclusion: string;
+  readonly deliverables?: readonly StructuredHandoffDeliverable[];
+  readonly dispositions?: readonly StructuredHandoffDisposition[];
+  readonly usage?: readonly string[];
+  readonly outputs?: readonly string[];
+  readonly nextStep?: string;
+}
+
 export interface SessionHandoff {
   readonly id: string;
   readonly domainId: string;
@@ -1390,6 +1413,8 @@ export interface SessionHandoff {
   readonly outcome: SessionHandoffOutcome;
   readonly headline: string;
   readonly summaryMarkdown: string;
+  readonly structuredSummary?: StructuredHandoffSummary;
+  readonly distillFailureReason?: string;
   readonly artifacts: readonly string[];
   readonly followUpHint?: string;
   readonly quickActions?: readonly SessionQuickAction[];
