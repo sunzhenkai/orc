@@ -9428,6 +9428,7 @@ export class SessionTaskService {
         decision: outcomeDecision,
         runRef: terminalRunRef,
         workspaceSnapshot: terminalSnapToken,
+        rawOutput: finalOutput,
         ...(preReviewSnapToken ? { preReviewSnapToken } : {}),
       });
       if (this.isArtifactHandoffEnabled()) {
@@ -14239,6 +14240,7 @@ export class SessionTaskService {
     readonly decision: WorkerOutcomeDecision;
     readonly runRef: string;
     readonly workspaceSnapshot: string;
+    readonly rawOutput?: string;
     readonly preReviewSnapToken?: string;
   }): void {
     const { session, completedTask, decision, runRef, workspaceSnapshot } = params;
@@ -14336,7 +14338,11 @@ export class SessionTaskService {
     }
 
     // 2) Re-review task completed done with verdict=PASS on current workspace snapshot -> verify covered findings
-    if (isReviewerTask && decision.reviewVerdict === 'PASS') {
+    if (
+      isReviewerTask &&
+      decision.reviewVerdict === 'PASS' &&
+      !(decision.blockingFindings && decision.blockingFindings.length > 0)
+    ) {
       if (workspaceSnapshot.startsWith('proof_incomplete:')) return;
       if (
         params.preReviewSnapToken &&
@@ -14369,12 +14375,60 @@ export class SessionTaskService {
         );
       });
 
+      const taskTimestampMs = (
+        t: Pick<SessionTask, 'finishedAt' | 'updatedAt' | 'createdAt'>,
+      ): number => {
+        const raw = t.finishedAt ?? t.updatedAt ?? t.createdAt;
+        const ms = Date.parse(raw);
+        return Number.isFinite(ms) ? ms : 0;
+      };
+      const passTsMs = taskTimestampMs(completedTask);
+      const doneMutatingTasks = allTasks.filter(
+        (t) =>
+          t.status === 'done' &&
+          t.id !== completedTask.id &&
+          !(t.roleId && isReadOnlyRole(t.roleId)) &&
+          !isDesignReviewTask(t),
+      );
+      const hasInterveningDoneFixForSource = (src: SessionTask | undefined): boolean => {
+        if (!src) return false;
+        const srcTsMs = taskTimestampMs(src);
+        return doneMutatingTasks.some((t) => {
+          if (t.id === src.id) return false;
+          const tMs = taskTimestampMs(t);
+          return tMs >= srcTsMs && tMs <= passTsMs;
+        });
+      };
+
+      const reReviewHaystack = [
+        completedTask.title,
+        completedTask.objective,
+        completedTask.note ?? '',
+        completedTask.summary ?? '',
+        params.rawOutput ?? '',
+      ].join('\n');
+      const mentionsToken = (token: string | undefined): boolean => {
+        const cleaned = token?.trim();
+        if (!cleaned) return false;
+        const escaped = cleaned.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+        return new RegExp(`(?:^|[^A-Za-z0-9_-])${escaped}(?=$|[^A-Za-z0-9_-])`, 'iu').test(
+          reReviewHaystack,
+        );
+      };
+
       if (explicitVerRefs.length > 0) {
         for (const f of freshFindings) {
           if (f.status === 'verified' || f.status === 'waived') continue;
           if (!explicitVerRefs.some((ref) => findingMatchesRef(f, ref))) continue;
-          // Require remediation completed first (fixed_pending_review or completed non-reviewer dep in lineage)
-          if (f.status !== 'fixed_pending_review' && !hasCompletedRemInLineage) continue;
+          const src = byId.get(f.sourceTaskId);
+          // Require remediation completed first (fixed_pending_review, completed non-reviewer dep in lineage, or intervening done fix)
+          if (
+            f.status !== 'fixed_pending_review' &&
+            !hasCompletedRemInLineage &&
+            !hasInterveningDoneFixForSource(src)
+          ) {
+            continue;
+          }
           this.store.updateReviewFindingCas({
             workSessionId: session.id,
             findingId: f.findingId,
@@ -14385,15 +14439,51 @@ export class SessionTaskService {
           });
         }
       } else {
-        // Legacy lineage-scoped re-review (without explicit verifiesFindingIds):
-        // ONLY verify findings from ancestor review tasks that have been remediated (fixed_pending_review or intervening done fix)
+        // Legacy / text-referenced re-review (without explicit verifiesFindingIds):
+        // 1) Ancestor review task in transitive dependency lineage; OR
+        // 2) Finding ID or source review task key explicitly referenced in the re-review task/reply
+        //    with an intervening completed remediation/fix task (mirrors verification-gate.ts).
+        // When a re-review names specific blocking finding IDs for a source task, avoid blindly
+        // clearing other unmentioned P0/P1 findings from the same source task.
+        const explicitlyMentionedBlockingBySource = new Map<string, Set<string>>();
+        for (const f of freshFindings) {
+          if (f.status === 'verified' || f.status === 'waived') continue;
+          if (f.severity !== 'P0' && f.severity !== 'P1') continue;
+          if (mentionsToken(f.findingId)) {
+            const set = explicitlyMentionedBlockingBySource.get(f.sourceTaskId) ?? new Set<string>();
+            set.add(f.findingId);
+            explicitlyMentionedBlockingBySource.set(f.sourceTaskId, set);
+          }
+        }
+
         for (const f of freshFindings) {
           if (f.status === 'verified' || f.status === 'waived') continue;
           if (f.sourceTaskId === completedTask.id) continue;
           const src = byId.get(f.sourceTaskId);
           const srcKey = src?.key?.trim().toUpperCase();
-          if (!srcKey || !transitive.has(srcKey)) continue;
-          if (f.status !== 'fixed_pending_review' && !hasCompletedRemInLineage) continue;
+          const inTransitiveLineage = Boolean(srcKey && transitive.has(srcKey));
+          const mentionsFindingId = mentionsToken(f.findingId);
+          const mentionsSourceKey = Boolean(srcKey && mentionsToken(srcKey));
+          const hasPartialBlockingFocus =
+            !mentionsFindingId &&
+            (f.severity === 'P0' || f.severity === 'P1') &&
+            (explicitlyMentionedBlockingBySource.get(f.sourceTaskId)?.size ?? 0) > 0;
+          const explicitlyReferenced =
+            mentionsFindingId || (mentionsSourceKey && !hasPartialBlockingFocus);
+
+          if (!inTransitiveLineage && !explicitlyReferenced) continue;
+          const hasInterveningFix = hasInterveningDoneFixForSource(src);
+          if (inTransitiveLineage) {
+            if (
+              f.status !== 'fixed_pending_review' &&
+              !hasCompletedRemInLineage &&
+              !hasInterveningFix
+            ) {
+              continue;
+            }
+          } else if (f.status !== 'fixed_pending_review' && !hasInterveningFix) {
+            continue;
+          }
           this.store.updateReviewFindingCas({
             workSessionId: session.id,
             findingId: f.findingId,

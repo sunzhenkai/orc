@@ -260,6 +260,10 @@ const VERDICT_HEADERS_FULL = String.raw`Verdict|Review\s+Verdict|Conclusion|Deci
 const VERDICT_HEADERS_WARN = String.raw`Verdict|Review\s+Verdict|审查结论|评审结论`;
 const VERDICT_WRAP = '(?:(?:\\*\\*)|[`"\'])*';
 const VERDICT_TRAILING_BOUNDARY = '(?=$|[\\s*`"\'（(）)【[\\]】。，、；！？:：·/—-])';
+const STANDALONE_VERDICT_PREFIX = String.raw`(?:^|\n)[ \t]*(?:#{1,4}[ \t]+)?(?:[✅❌⚠️🟢🔴🟡✔✗][ \t]*)?${VERDICT_WRAP}`;
+// Require an explicit clause/line delimiter after standalone uppercase English verdicts so prose
+// like "PASS values into ..." or "FAIL fast when ..." never triggers a false verdict.
+const STANDALONE_EN_TRAILING = String.raw`${VERDICT_WRAP}(?=$|[ \t]*(?:\n|$|[—–:：|]|-[ \t]+|[（(\[【。，、；！？!.,]))`;
 
 function buildReviewVerdictRegex(options: {
   readonly headers: string;
@@ -268,12 +272,23 @@ function buildReviewVerdictRegex(options: {
   readonly allowEqualsToken?: string;
 }): RegExp {
   const tokenAlt = `(?:(?:${options.enTokens})${VERDICT_TRAILING_BOUNDARY}|(?:${options.zhTokens})${VERDICT_TRAILING_BOUNDARY})`;
-  const headerPattern = `${VERDICT_LINE_PREFIX}(?:${options.headers})(?:\\*\\*)?\\s*[:：]\\s*${VERDICT_WRAP}${tokenAlt}${VERDICT_WRAP}`;
+  const headerPattern = `${VERDICT_LINE_PREFIX}(?:${options.headers})(?:\\*\\*)?\\s*(?:[:：]|[—–]|-(?=\\s))\\s*${VERDICT_WRAP}${tokenAlt}${VERDICT_WRAP}`;
   if (!options.allowEqualsToken) {
     return new RegExp(headerPattern, 'iu');
   }
   const eqPattern = `${VERDICT_LINE_PREFIX}verdict\\s*=\\s*\`?${options.allowEqualsToken}\`?(?=$|[\\s*\`"'（(）)])`;
   return new RegExp(`(?:${headerPattern}|${eqPattern})`, 'iu');
+}
+
+function buildStandaloneReviewVerdictRegex(options: {
+  readonly enTokens: string;
+  readonly zhTokens: string;
+}): RegExp {
+  // Case-sensitive for English standalone verdicts (must be ALL-CAPS like `**PASS / LGTM** — ...`,
+  // `**FAIL**`, `APPROVED`, `REQUEST CHANGES`) to prevent matching ordinary sentence openers.
+  const enPattern = `${STANDALONE_VERDICT_PREFIX}(?:${options.enTokens})${STANDALONE_EN_TRAILING}`;
+  const zhPattern = `${STANDALONE_VERDICT_PREFIX}(?:${options.zhTokens})${VERDICT_WRAP}${VERDICT_TRAILING_BOUNDARY}`;
+  return new RegExp(`(?:${enPattern}|${zhPattern})`, 'u');
 }
 
 const REVIEW_FAIL_VERDICT_RE = buildReviewVerdictRegex({
@@ -283,11 +298,21 @@ const REVIEW_FAIL_VERDICT_RE = buildReviewVerdictRegex({
   allowEqualsToken: 'fail',
 });
 
+const REVIEW_FAIL_STANDALONE_VERDICT_RE = buildStandaloneReviewVerdictRegex({
+  enTokens: String.raw`FAIL(?:ED)?|NO[- ]?GO|REJECT(?:ED)?|REQUEST[- ]?CHANGES`,
+  zhTokens: String.raw`审查不通过|评审不通过|复核不通过|复审不通过|拒绝放行`,
+});
+
 const REVIEW_PASS_VERDICT_RE = buildReviewVerdictRegex({
   headers: VERDICT_HEADERS_FULL,
-  enTokens: String.raw`PASS(?:ED)?|APPROVE(?:D)?|GO|LGTM`,
-  zhTokens: String.raw`审查通过|建议放行|可以放行|通过`,
+  enTokens: String.raw`PASS(?:\s*\/\s*LGTM)?(?!\s+WITH\s+WARNINGS\b)|PASSED|APPROVE(?:D)?|GO|LGTM`,
+  zhTokens: String.raw`审查通过|评审通过|复核通过|复审通过|建议放行|可以放行|通过`,
   allowEqualsToken: 'pass',
+});
+
+const REVIEW_PASS_STANDALONE_VERDICT_RE = buildStandaloneReviewVerdictRegex({
+  enTokens: String.raw`PASS(?:\s*\/\s*LGTM)?(?!\s+WITH\s+WARNINGS\b)|PASSED|LGTM|APPROVE(?:D)?`,
+  zhTokens: String.raw`审查通过|评审通过|复核通过|复审通过|建议放行|可以放行`,
 });
 
 const REVIEW_WARN_VERDICT_RE = buildReviewVerdictRegex({
@@ -296,14 +321,22 @@ const REVIEW_WARN_VERDICT_RE = buildReviewVerdictRegex({
   zhTokens: String.raw`有条件通过`,
 });
 
+const REVIEW_WARN_STANDALONE_VERDICT_RE = buildStandaloneReviewVerdictRegex({
+  enTokens: String.raw`PASS\s+WITH\s+WARNINGS|WARN(?:ING)?`,
+  zhTokens: String.raw`有条件通过`,
+});
+
 const BLOCKING_FINDING_LINE_RE =
-  /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?\*\*|\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?)[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
+  /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?\*\*|\[(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]|(?:P[01](?:-\d+)?(?![\d-])|BLOCKER|CRITICAL|FAIL|阻断|严重)(?!\s*[、,，/]\s*P[0-3](?:-\d+)?\b))[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
 
 const P2_FINDING_LINE_RE =
-  /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?P2(?:-\d+)?\]?\*\*|\[?P2(?:-\d+)?\]?)[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?P2(?:-\d+)?\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
+  /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?P2(?:-\d+)?\]?\*\*|\[P2(?:-\d+)?\]|P2(?:-\d+)?(?![\d-])(?!\s*[、,，/]\s*P[0-3](?:-\d+)?\b))[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?P2(?:-\d+)?\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
 
 const FINDINGS_SECTION_HEADER_RE =
   /^#{1,4}\s*(?:Blocking\s+Findings|Findings|Issues|Defects|Review\s+Findings|阻塞发现|问题清单|审查发现)\b/iu;
+
+const NON_FINDINGS_SECTION_HEADER_RE =
+  /^#{1,4}\s*(?:Summary|Artifacts|Changed\s+Files|Resolved(?:\s+Findings)?|Fixed(?:\s+Findings)?|Verified(?:\s+Findings)?|Closed\s+Findings|Remediated|总结|摘要|产物|制品|变更文件|已修复(?:项|清单|问题)?|已解决(?:项|清单|问题)?|已闭环(?:项|清单|问题)?|复核通过(?:项|清单)?|复核清单|复核明细)\b/iu;
 
 const NESTED_METADATA_BULLET_RE =
   /^(?:\*\*)?(?:位置|文件|行号|根因|原因|影响|证据|建议|修复建议|整改建议|复现|说明|location|file|line|root\s*cause|cause|impact|evidence|suggestion|recommendation|fix|repro)(?:\*\*)?\s*[:：]/iu;
@@ -366,9 +399,15 @@ export function extractReviewVerdictAndFindings(replyText: string): {
   if (!normalized) return { blockingFindings: [], structuredFindings: [] };
 
   const unscopedText = stripFencedCodeBlocks(normalized);
-  const hasFail = REVIEW_FAIL_VERDICT_RE.test(unscopedText);
-  const hasPass = REVIEW_PASS_VERDICT_RE.test(unscopedText);
-  const hasWarn = REVIEW_WARN_VERDICT_RE.test(unscopedText);
+  const hasFail =
+    REVIEW_FAIL_VERDICT_RE.test(unscopedText) ||
+    REVIEW_FAIL_STANDALONE_VERDICT_RE.test(unscopedText);
+  const hasPass =
+    REVIEW_PASS_VERDICT_RE.test(unscopedText) ||
+    REVIEW_PASS_STANDALONE_VERDICT_RE.test(unscopedText);
+  const hasWarn =
+    REVIEW_WARN_VERDICT_RE.test(unscopedText) ||
+    REVIEW_WARN_STANDALONE_VERDICT_RE.test(unscopedText);
 
   let reviewVerdict: ReviewVerdict | undefined;
   let verdictConflict = false;
@@ -419,7 +458,8 @@ export function extractReviewVerdictAndFindings(replyText: string): {
   }
 
   const lines = unscopedText.split('\n');
-  let inFindingsSection = false;
+  let sectionKind: 'neutral' | 'findings' | 'non_findings' = 'neutral';
+  const isCleanPassReport = reviewVerdict === 'PASS' && !verdictConflict;
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -433,6 +473,29 @@ export function extractReviewVerdictAndFindings(replyText: string): {
     if (isNestedSubBullet) continue;
 
     const blockingMatch = BLOCKING_FINDING_LINE_RE.exec(line);
+    const p2Match = !blockingMatch ? P2_FINDING_LINE_RE.exec(line) : null;
+
+    // Track Markdown section headers first unless the heading itself is a severity-tagged finding
+    // (e.g. `### [P1] Missing guard`) outside non-finding sections.
+    if (/^#{1,4}\s+/u.test(trimmed) && !blockingMatch && !p2Match) {
+      if (FINDINGS_SECTION_HEADER_RE.test(trimmed)) {
+        sectionKind = 'findings';
+      } else if (NON_FINDINGS_SECTION_HEADER_RE.test(trimmed)) {
+        sectionKind = 'non_findings';
+      } else {
+        sectionKind = 'neutral';
+      }
+      continue;
+    }
+
+    // Never scrape new open findings from Summary / Artifacts / Resolved sections.
+    if (sectionKind === 'non_findings') continue;
+
+    // In an unambiguous PASS re-review report, numbered/bulleted itemizations outside an explicit
+    // Findings section recap previously remediated IDs (e.g. `1. **[P1-1]** ...`, `2. **[P1-2]** ...`)
+    // rather than reporting new blocking defects.
+    if (isCleanPassReport && sectionKind !== 'findings') continue;
+
     if (blockingMatch) {
       const cleaned = trimmed
         .replace(/^(?:[-*•]|\d+[.)、]|#{2,5})\s*/u, '')
@@ -442,7 +505,6 @@ export function extractReviewVerdictAndFindings(replyText: string): {
       continue;
     }
 
-    const p2Match = P2_FINDING_LINE_RE.exec(line);
     if (p2Match) {
       const cleaned = trimmed
         .replace(/^(?:[-*•]|\d+[.)、]|#{2,5})\s*/u, '')
@@ -452,12 +514,7 @@ export function extractReviewVerdictAndFindings(replyText: string): {
       continue;
     }
 
-    if (/^#{1,4}\s+/u.test(trimmed)) {
-      inFindingsSection = FINDINGS_SECTION_HEADER_RE.test(trimmed);
-      continue;
-    }
-
-    if (inFindingsSection && reviewVerdict === 'FAIL') {
+    if (sectionKind === 'findings' && reviewVerdict === 'FAIL') {
       const bullet = /^(?:[-*•]|\d+[.)、])\s+(.+)$/u.exec(trimmed);
       if (
         bullet?.[1] &&
