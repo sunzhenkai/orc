@@ -51,6 +51,13 @@ export type WorkspaceSnapshotResult =
       readonly headSha: string;
       readonly treeSha?: string;
       readonly snapshotDigest: string;
+      /**
+       * Content-only SHA-256 digest of workspace entries (paths, kinds, modes, sizes, contents),
+       * intentionally independent of `repoRealRoot`, `headSha`, `treeSha`, and Git index stage tags.
+       * Identical across pure `git add` / `git commit` / clean `ff-merge` of the exact same tree,
+       * while changing immediately on any 1-byte file edit, mode/symlink change, addition, or deletion.
+       */
+      readonly contentDigest: string;
       readonly fileCount: number;
       readonly totalBytes: number;
       readonly hasUncommittedOrUntracked: boolean;
@@ -385,6 +392,19 @@ interface EntryHashRecord {
   readonly size: number;
 }
 
+function finalizeContentDigest(records: readonly EntryHashRecord[]): string {
+  const hasher = crypto.createHash('sha256');
+  hashLengthPrefixed(hasher, 'orc-workspace-content-v1');
+  for (const rec of records) {
+    hashLengthPrefixed(hasher, rec.relPath);
+    hashLengthPrefixed(hasher, rec.kind);
+    hashLengthPrefixed(hasher, rec.mode);
+    hashLengthPrefixed(hasher, String(rec.size));
+    hashLengthPrefixed(hasher, rec.digestOrTarget);
+  }
+  return hasher.digest('hex');
+}
+
 function finalizeSnapshotDigest(params: {
   readonly repoRealRoot: string;
   readonly headSha: string;
@@ -498,12 +518,14 @@ export function captureWorkspaceSnapshotSync(
       headSha: 'NOGIT',
       records,
     });
+    const contentDigest = finalizeContentDigest(records);
     return {
       ok: true,
       isGitRepo: false,
       repoRealRoot: realCwd,
       headSha: 'NOGIT',
       snapshotDigest: digest,
+      contentDigest,
       fileCount: records.length,
       totalBytes,
       hasUncommittedOrUntracked: false,
@@ -670,6 +692,7 @@ export function captureWorkspaceSnapshotSync(
     ...(treeSha ? { treeSha } : {}),
     records,
   });
+  const contentDigest = finalizeContentDigest(records);
 
   const versionToken =
     !hasUncommittedOrUntracked && /^[0-9a-f]{40}$/u.test(headSha)
@@ -683,6 +706,7 @@ export function captureWorkspaceSnapshotSync(
     headSha,
     ...(treeSha ? { treeSha } : {}),
     snapshotDigest,
+    contentDigest,
     fileCount: records.length,
     totalBytes,
     hasUncommittedOrUntracked,
@@ -875,12 +899,14 @@ export async function captureWorkspaceSnapshot(
       headSha: 'NOGIT',
       records: scanRes.records,
     });
+    const contentDigest = finalizeContentDigest(scanRes.records);
     return {
       ok: true,
       isGitRepo: false,
       repoRealRoot: realCwd,
       headSha: 'NOGIT',
       snapshotDigest: digest,
+      contentDigest,
       fileCount: scanRes.records.length,
       totalBytes: scanRes.totalBytes,
       hasUncommittedOrUntracked: false,
@@ -1016,6 +1042,7 @@ export async function captureWorkspaceSnapshot(
     ...(treeSha ? { treeSha } : {}),
     records: scanRes.records,
   });
+  const contentDigest = finalizeContentDigest(scanRes.records);
 
   const versionToken =
     !hasUncommittedOrUntracked && /^[0-9a-f]{40}$/u.test(headSha)
@@ -1029,6 +1056,7 @@ export async function captureWorkspaceSnapshot(
     headSha,
     ...(treeSha ? { treeSha } : {}),
     snapshotDigest,
+    contentDigest,
     fileCount: scanRes.records.length,
     totalBytes: scanRes.totalBytes,
     hasUncommittedOrUntracked,

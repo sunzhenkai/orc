@@ -193,12 +193,23 @@ export class WorkSessionService {
     this.verificationEvidenceProvider = provider;
   }
 
-  private resolveWorkspaceGitHeadSha(ws: WorkSession): string | undefined {
+  private captureEffectiveWorkspaceSnapshot(ws: WorkSession): {
+    readonly gitHeadSha?: string;
+    readonly currentWorkspaceSnapshot?: string;
+    readonly currentWorkspaceContentDigest?: string;
+  } {
+    // Once a session's dedicated worktree has been cleanly merged and removed (`status === 'cleaned'`),
+    // do NOT fall back to scanning the shared main repository (`ws.cwd`): concurrent sessions advance
+    // and modify the main repo independently, which would falsely invalidate this session's verified evidence.
+    if (ws.worktree?.status === 'cleaned') {
+      return {};
+    }
     const primaryCwd =
       ws.worktree?.status === 'active' ? ws.worktree.worktreePath : ws.cwd;
-    if (!primaryCwd?.trim()) return undefined;
+    if (!primaryCwd?.trim()) return {};
     if (this.verificationEvidenceProvider?.resolveGitHeadSha) {
-      return this.verificationEvidenceProvider.resolveGitHeadSha(primaryCwd);
+      const provided = this.verificationEvidenceProvider.resolveGitHeadSha(primaryCwd);
+      return provided ? { gitHeadSha: provided } : {};
     }
     let effectiveCwd = primaryCwd;
     if (!fs.existsSync(effectiveCwd)) {
@@ -210,18 +221,19 @@ export class WorkSessionService {
         effectiveCwd = fallbackCwd;
       } else {
         // Worktree directory has already been cleaned up; do not emit a synthetic proof_incomplete blocker.
-        return undefined;
+        return {};
       }
     }
     const snap = captureWorkspaceSnapshotSync({ cwd: effectiveCwd });
     if (!snap.ok) {
       // Never fall back to bare HEAD when snapshot proof is incomplete!
-      return formatProofIncompleteToken(snap.reasonCode, snap.reason);
+      return { gitHeadSha: formatProofIncompleteToken(snap.reasonCode, snap.reason) };
     }
-    if (!snap.isGitRepo) {
-      return undefined;
-    }
-    return snap.versionToken;
+    return {
+      ...(snap.isGitRepo ? { gitHeadSha: snap.versionToken } : {}),
+      currentWorkspaceSnapshot: snap.snapshotDigest,
+      currentWorkspaceContentDigest: snap.contentDigest,
+    };
   }
 
   evaluateVerificationGate(
@@ -306,15 +318,9 @@ export class WorkSessionService {
       }
     }
 
-    const gitHeadSha = this.resolveWorkspaceGitHeadSha(ws);
+    const wsSnap = this.captureEffectiveWorkspaceSnapshot(ws);
     const reviewFindings = this.store.listReviewFindings(ws.id);
     const taskAcceptanceResults = this.store.listTaskAcceptanceResults({ workSessionId: ws.id });
-    const effectiveWorkspaceRoot =
-      ws.worktree?.status === 'active' ? ws.worktree.worktreePath : ws.cwd;
-    const liveSnap = effectiveWorkspaceRoot
-      ? captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot })
-      : undefined;
-    const currentWorkspaceSnapshot = liveSnap?.ok ? liveSnap.snapshotDigest : undefined;
     return evaluateSessionVerificationGate({
       session: ws,
       targetKind: options.targetKind,
@@ -325,10 +331,15 @@ export class WorkSessionService {
       taskOutcomes,
       reviewFindings,
       taskAcceptanceResults,
-      ...(currentWorkspaceSnapshot ? { currentWorkspaceSnapshot } : {}),
+      ...(wsSnap.currentWorkspaceSnapshot
+        ? { currentWorkspaceSnapshot: wsSnap.currentWorkspaceSnapshot }
+        : {}),
+      ...(wsSnap.currentWorkspaceContentDigest
+        ? { currentWorkspaceContentDigest: wsSnap.currentWorkspaceContentDigest }
+        : {}),
       ...(options.summary !== undefined ? { summary: options.summary } : {}),
       ...(options.evidence !== undefined ? { evidence: options.evidence } : {}),
-      ...(gitHeadSha ? { gitHeadSha } : {}),
+      ...(wsSnap.gitHeadSha ? { gitHeadSha: wsSnap.gitHeadSha } : {}),
       ...(options.expectedSnapshotFingerprint
         ? { expectedSnapshotFingerprint: options.expectedSnapshotFingerprint }
         : {}),
@@ -962,6 +973,9 @@ export class WorkSessionService {
                 ...(verifyReceipt.gitHeadSha
                   ? { verifiedGitHeadSha: verifyReceipt.gitHeadSha }
                   : {}),
+                ...(verifyReceipt.contentDigest
+                  ? { verifiedContentDigest: verifyReceipt.contentDigest }
+                  : {}),
                 verifiedTaskKeys: [...verifyReceipt.taskKeys],
                 verifiedAt: verifyReceipt.verifiedAt,
               }
@@ -1151,6 +1165,9 @@ export class WorkSessionService {
                     verifiedScopeFingerprint: verifyReceipt.fingerprint,
                     ...(verifyReceipt.gitHeadSha
                       ? { verifiedGitHeadSha: verifyReceipt.gitHeadSha }
+                      : {}),
+                    ...(verifyReceipt.contentDigest
+                      ? { verifiedContentDigest: verifyReceipt.contentDigest }
                       : {}),
                     verifiedTaskKeys: [...verifyReceipt.taskKeys],
                     verifiedAt: verifyReceipt.verifiedAt,

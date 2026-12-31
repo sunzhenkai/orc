@@ -41,6 +41,8 @@ export interface WorkflowStep {
   readonly verifiedScopeFingerprint?: string;
   /** Phase 5 Q2: Git HEAD SHA captured when verification passed (omitted in non-Git workspaces). */
   readonly verifiedGitHeadSha?: string;
+  /** Content-only workspace digest captured when verification passed (invariant across pure git commit). */
+  readonly verifiedContentDigest?: string;
   /** Phase 5 Q2: task keys covered by this verification pass. */
   readonly verifiedTaskKeys?: readonly string[];
   /** Phase 5 Q2: ISO timestamp of this verification pass. */
@@ -237,6 +239,9 @@ export function normalizeStoredWorkflowSteps(raw: unknown): WorkflowStep[] | und
         : {}),
       ...(typeof rec['verifiedGitHeadSha'] === 'string' && rec['verifiedGitHeadSha'].trim()
         ? { verifiedGitHeadSha: rec['verifiedGitHeadSha'].trim() }
+        : {}),
+      ...(typeof rec['verifiedContentDigest'] === 'string' && rec['verifiedContentDigest'].trim()
+        ? { verifiedContentDigest: rec['verifiedContentDigest'].trim() }
         : {}),
       ...(Array.isArray(rec['verifiedTaskKeys'])
         ? {

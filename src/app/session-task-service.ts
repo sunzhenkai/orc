@@ -9253,6 +9253,7 @@ export class SessionTaskService {
           decision: outcomeDecision,
           runRef: terminalRunRef,
           workspaceSnapshot: terminalSnapToken,
+          ...(terminalSnap.ok ? { workspaceContentDigest: terminalSnap.contentDigest } : {}),
           standardCheckRows: standardCheckResultRows,
         });
         const failErr = new WorkerOutcomeFailureError({
@@ -9351,6 +9352,7 @@ export class SessionTaskService {
           decision: outcomeDecision,
           runRef: terminalRunRef,
           workspaceSnapshot: terminalSnapToken,
+          ...(terminalSnap.ok ? { workspaceContentDigest: terminalSnap.contentDigest } : {}),
           standardCheckRows: standardCheckResultRows,
         });
         const blockedTask = this.store.commitTaskAttemptTerminalInTx({
@@ -9406,6 +9408,7 @@ export class SessionTaskService {
         decision: outcomeDecision,
         runRef: terminalRunRef,
         workspaceSnapshot: terminalSnapToken,
+        ...(terminalSnap.ok ? { workspaceContentDigest: terminalSnap.contentDigest } : {}),
         standardCheckRows: standardCheckResultRows,
       });
       const completed = this.store.commitTaskAttemptTerminalInTx({
@@ -9648,6 +9651,7 @@ export class SessionTaskService {
                 ? { errorKind: err.errorCategory }
                 : { errorKind: 'runtime_error' }),
               details: {
+                ...(failSnap.ok ? { contentDigest: failSnap.contentDigest } : {}),
                 ...(err instanceof WorkerOutcomeFailureError
                   ? {
                       errorCategory: err.errorCategory,
@@ -13369,6 +13373,7 @@ export class SessionTaskService {
       decision,
       runRef,
       workspaceSnapshot: snapToken,
+      ...(snapAfter.ok ? { workspaceContentDigest: snapAfter.contentDigest } : {}),
       standardCheckRows: ran.resultRows,
     });
 
@@ -13673,6 +13678,7 @@ export class SessionTaskService {
     readonly decision: WorkerOutcomeDecision;
     readonly runRef: string;
     readonly workspaceSnapshot: string;
+    readonly workspaceContentDigest?: string;
     readonly standardCheckRows: readonly {
       readonly resultKind: TaskAcceptanceResultKind;
       readonly checkId: string;
@@ -13706,7 +13712,7 @@ export class SessionTaskService {
       readonly evidenceRef?: string;
     }>;
   } {
-    const { task, decision, runRef, workspaceSnapshot, standardCheckRows } = params;
+    const { task, decision, runRef, workspaceSnapshot, workspaceContentDigest, standardCheckRows } = params;
     const specVersion = task.acceptanceSpec?.specVersion ?? 1;
     const acceptanceResults: Array<{
       readonly resultKind: TaskAcceptanceResultKind;
@@ -13730,6 +13736,7 @@ export class SessionTaskService {
       ...(decision.reviewVerdict ? { verdict: decision.reviewVerdict } : {}),
       ...(decision.errorCategory ? { errorKind: decision.errorCategory } : {}),
       details: {
+        ...(workspaceContentDigest ? { contentDigest: workspaceContentDigest } : {}),
         ...(decision.errorCategory ? { errorCategory: decision.errorCategory } : {}),
         ...(decision.reason ? { reason: decision.reason } : {}),
         ...(decision.missingItems && decision.missingItems.length > 0
@@ -13770,6 +13777,7 @@ export class SessionTaskService {
         status: decision.outcome,
         ...(decision.reviewVerdict ? { verdict: decision.reviewVerdict } : {}),
         details: {
+          ...(workspaceContentDigest ? { contentDigest: workspaceContentDigest } : {}),
           ...(decision.verdictConflict ? { verdictConflict: true } : {}),
           blockingFindings: decision.blockingFindings ?? [],
           findingCount: decision.structuredFindings?.length ?? decision.blockingFindings?.length ?? 0,

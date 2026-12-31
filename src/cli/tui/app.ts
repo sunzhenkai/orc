@@ -552,6 +552,17 @@ export interface ApprovalSourceMeta {
   readonly sessionKind?: SessionKind;
 }
 
+export function formatSessionScopedError(sessionCode: string | undefined, err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const code = sessionCode?.trim();
+  if (!code) return raw;
+  const escaped = code.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  if (new RegExp(`(?:^|[\\s\\[("'\`])${escaped}(?:$|[\\s\\]):："'.,\`])`, 'iu').test(raw)) {
+    return raw;
+  }
+  return `[${code}] ${raw}`;
+}
+
 export class OrcTuiController {
   readonly tui: TUI;
   readonly launchDeck: LaunchDeckComponent;
@@ -7824,7 +7835,7 @@ export class OrcTuiController {
       this.refreshUi();
       return { ok: true, session: approved.session, plan: approved.plan };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = this.formatSessionErrorNotice(sessionRef, err);
       this.feed.addNotice('err', message);
       this.refreshUi();
       return {
@@ -7833,6 +7844,14 @@ export class OrcTuiController {
         ...(err instanceof VerificationGateError ? { gateBlocked: true } : {}),
       };
     }
+  }
+
+  private formatSessionErrorNotice(sessionRef: string, err: unknown): string {
+    const code =
+      (err instanceof VerificationGateError ? err.sessionCode : undefined) ??
+      this.app.workSessions.getWorkSessionOptional(sessionRef)?.code ??
+      (/^S-\d+$/iu.test(sessionRef.trim()) ? sessionRef.trim().toUpperCase() : undefined);
+    return formatSessionScopedError(code, err);
   }
 
   private pendingForceCompleteSessionCode: string | undefined;
@@ -7883,7 +7902,7 @@ export class OrcTuiController {
       this.refreshUi();
       return { ok: true, session: completed };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = this.formatSessionErrorNotice(sessionRef, err);
       this.feed.addNotice('err', message);
       this.refreshUi();
       return {
@@ -7933,7 +7952,7 @@ export class OrcTuiController {
         },
       });
     } catch (err) {
-      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.feed.addNotice('err', this.formatSessionErrorNotice(sessionRef, err));
       this.refreshUi();
     }
   }
@@ -8129,7 +8148,7 @@ export class OrcTuiController {
         disposition: disposition ?? { source: 'reply' },
       });
     } catch (err) {
-      this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+      this.feed.addNotice('err', this.formatSessionErrorNotice(sessionRef, err));
       this.refreshUi();
     }
   }

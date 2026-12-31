@@ -44,6 +44,7 @@ export interface VerificationBlocker {
 export interface VerificationScopeReceipt {
   readonly fingerprint: string;
   readonly gitHeadSha?: string;
+  readonly contentDigest?: string;
   readonly taskKeys: readonly string[];
   readonly taskCount: number;
   readonly verifiedAt: string;
@@ -68,6 +69,7 @@ export interface EvaluateVerificationGateInput {
   readonly reviewFindings?: readonly ReviewFindingRecord[];
   readonly taskAcceptanceResults?: readonly TaskAcceptanceResultRecord[];
   readonly currentWorkspaceSnapshot?: string;
+  readonly currentWorkspaceContentDigest?: string;
   readonly summary?: string;
   readonly evidence?: string;
   readonly gitHeadSha?: string;
@@ -78,6 +80,7 @@ export interface EvaluateVerificationGateInput {
 export interface VerificationGateEvaluation {
   readonly allowed: boolean;
   readonly targetKind: VerificationGateTargetKind;
+  readonly sessionCode?: string;
   readonly blockingKeys: readonly string[];
   readonly blockers: readonly VerificationBlocker[];
   readonly reason?: string;
@@ -89,6 +92,7 @@ export interface VerificationGateEvaluation {
 
 export class VerificationGateError extends Error {
   readonly code = 'VERIFICATION_GATE_BLOCKED';
+  readonly sessionCode?: string;
   readonly evaluation: VerificationGateEvaluation;
   readonly blockingKeys: readonly string[];
   readonly nextAction: string;
@@ -101,6 +105,9 @@ export class VerificationGateError extends Error {
       `Verification gate blocked (${evaluation.targetKind})${keysStr}. ${evaluation.nextAction ?? ''}`.trim();
     super(msg);
     this.name = 'VerificationGateError';
+    if (evaluation.sessionCode) {
+      this.sessionCode = evaluation.sessionCode;
+    }
     this.evaluation = evaluation;
     this.blockingKeys = evaluation.blockingKeys;
     this.nextAction =
@@ -173,6 +180,45 @@ function isVerificationOrReviewTask(task: SessionTask): boolean {
   if (key.includes('verify') || key.includes('review')) return true;
   if (task.summary?.trim().startsWith('[standard-check:')) return true;
   return false;
+}
+
+const PURE_DELIVERY_TASK_RE =
+  /\b(?:commit|merge|ff[- ]?merge|rebase|push|secret[- ]?scan|deliver(?:y)?|ship|publish|cleanup|clean[- ]?worktree|worktree|pr|mr|tag|release)\b|提交|合并|推送|密钥扫描|清理\s*worktree/iu;
+const CODE_MUTATION_INTENT_RE =
+  /\b(?:implement|fix|patch|refactor|rewrite|add\s+feature|modify|edit|remediat(?:e|ion)|update\s+code)\b|实现|修复|重构|整改|修改代码|补丁/iu;
+
+/**
+ * Returns true strictly for completed `@helper` Git-delivery/wrap-up tasks (commit, rebase,
+ * merge, secret-scan, push, worktree cleanup) that carry no code-implementation or remediation
+ * semantics. Used to distinguish legitimate post-verify delivery steps from late code edits.
+ */
+function isPurePostVerifyDeliveryTask(task: SessionTask): boolean {
+  if (task.status !== 'done') return false;
+  if (task.roleId !== 'helper') return false;
+  if (task.taskKind === 'remediation' || task.taskKind === 'proposal') return false;
+  const specKind = task.acceptanceSpec?.kind;
+  if (specKind === 'implementation' || specKind === 'remediation') return false;
+  const label = `${task.key ?? ''} ${task.title}`.trim();
+  if (!label || !PURE_DELIVERY_TASK_RE.test(label)) return false;
+  if (CODE_MUTATION_INTENT_RE.test(label)) return false;
+  return true;
+}
+
+function isPostReviewCodeMutationTask(task: SessionTask): boolean {
+  if (task.taskKind === 'proposal') return false;
+  if (isReviewerTask(task) || isPurePostVerifyDeliveryTask(task)) return false;
+  if (task.roleId === 'explorer' || task.roleId === 'oracle') return false;
+  const specKind = task.acceptanceSpec?.kind;
+  if (specKind === 'review' || specKind === 'design_review') return false;
+  if (task.summary?.trim().startsWith('[standard-check:')) return false;
+  return true;
+}
+
+function readContentDigestFromResult(
+  row: Pick<TaskAcceptanceResultRecord, 'details'> | undefined,
+): string | undefined {
+  const raw = row?.details?.['contentDigest'];
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
 }
 
 function taskTransitivelyDependsOn(
@@ -447,7 +493,11 @@ export function findUnresolvedReviewerFailures(params: {
  */
 export function computeVerificationScopeReceipt(
   tasks: readonly SessionTask[],
-  options?: { readonly gitHeadSha?: string; readonly verifiedAt?: string },
+  options?: {
+    readonly gitHeadSha?: string;
+    readonly contentDigest?: string;
+    readonly verifiedAt?: string;
+  },
 ): VerificationScopeReceipt {
   const containers = getContainerTaskIdSet(tasks);
   const effective = tasks
@@ -490,6 +540,7 @@ export function computeVerificationScopeReceipt(
   return {
     fingerprint: hash.digest('hex').slice(0, 24),
     ...(options?.gitHeadSha?.trim() ? { gitHeadSha: options.gitHeadSha.trim() } : {}),
+    ...(options?.contentDigest?.trim() ? { contentDigest: options.contentDigest.trim() } : {}),
     taskKeys,
     taskCount: effective.length,
     verifiedAt: options?.verifiedAt ?? new Date().toISOString(),
@@ -509,8 +560,12 @@ export function evaluateSessionVerificationGate(
   input: EvaluateVerificationGateInput,
 ): VerificationGateEvaluation {
   const nowIso = input.nowIso ?? new Date().toISOString();
+  const sessionCode = input.session.code;
   const receipt = computeVerificationScopeReceipt(input.tasks, {
     ...(input.gitHeadSha ? { gitHeadSha: input.gitHeadSha } : {}),
+    ...(input.currentWorkspaceContentDigest
+      ? { contentDigest: input.currentWorkspaceContentDigest }
+      : {}),
     verifiedAt: nowIso,
   });
 
@@ -520,6 +575,7 @@ export function evaluateSessionVerificationGate(
       return {
         allowed: true,
         targetKind: input.targetKind,
+        sessionCode,
         blockingKeys: [],
         blockers: [],
         receipt,
@@ -530,6 +586,7 @@ export function evaluateSessionVerificationGate(
       return {
         allowed: true,
         targetKind: input.targetKind,
+        sessionCode,
         blockingKeys: [],
         blockers: [],
         receipt,
@@ -558,6 +615,7 @@ export function evaluateSessionVerificationGate(
       return {
         allowed: false,
         targetKind: input.targetKind,
+        sessionCode,
         blockingKeys: [blocker.key],
         blockers: [blocker],
         reason: blocker.reason,
@@ -568,6 +626,7 @@ export function evaluateSessionVerificationGate(
     return {
       allowed: true,
       targetKind: input.targetKind,
+      sessionCode,
       blockingKeys: [],
       blockers: [],
       receipt,
@@ -694,6 +753,8 @@ export function evaluateSessionVerificationGate(
   // 7) Unresolved reviewer FAIL / blocking findings (D2 persisted finding-level + legacy lineage fallback)
   const persistedFindings = input.reviewFindings ?? [];
   const acceptanceResults = input.taskAcceptanceResults ?? [];
+  const taskById = new Map(input.tasks.map((t) => [t.id, t]));
+  const isWorktreeCleaned = input.session.worktree?.status === 'cleaned';
   const persistedBlockingBySourceTask = new Map<string, ReviewFindingRecord[]>();
   const staleVerifiedFindingIds = new Set<string>();
   const sourceTasksWithPersistedBlocking = new Set<string>();
@@ -706,8 +767,14 @@ export function evaluateSessionVerificationGate(
       persistedBlockingBySourceTask.set(f.sourceTaskId, list);
       continue;
     }
-    // P2-5 (D2/A3): Re-check verified finding's re-review workspace_snapshot against current workspace snapshot
-    if (f.status === 'verified' && input.currentWorkspaceSnapshot && f.reviewTaskId) {
+    // P2-5 (D2/A3): Re-check verified finding's re-review workspace evidence against current state.
+    // - When worktree is still active (or session runs without a worktree): compare content-only digest
+    //   when available (invariant across pure `git add`/`git commit` of the identical tree, still catching
+    //   any 1-byte file mutation), falling back to full `workspaceSnapshot` for legacy DB rows.
+    // - When the session's dedicated worktree has already been cleanly merged & removed (`status === 'cleaned'`):
+    //   do NOT compare against the shared main repo's live snapshot (which advances with concurrent sessions or
+    //   rebase/merge). Instead, fail closed if any post-review code-mutating task updated after the review passed.
+    if (f.status === 'verified' && f.reviewTaskId) {
       const matchingReviews = acceptanceResults.filter(
         (r) =>
           r.taskId === f.reviewTaskId &&
@@ -717,10 +784,31 @@ export function evaluateSessionVerificationGate(
         (f.evidenceRef
           ? matchingReviews.find((r) => r.runRef === f.evidenceRef && r.workspaceSnapshot)
           : undefined) ?? matchingReviews.find((r) => Boolean(r.workspaceSnapshot));
-      if (
+      const reviewContentDigest = readContentDigestFromResult(reviewRow);
+      let isStale = false;
+      if (isWorktreeCleaned) {
+        const reviewTimeMs = Date.parse(reviewRow?.createdAt ?? f.updatedAt);
+        if (Number.isFinite(reviewTimeMs)) {
+          const postReviewMutatingTask = executableTasks.some((t) => {
+            if (t.id === f.reviewTaskId || t.id === f.sourceTaskId) return false;
+            if (!isPostReviewCodeMutationTask(t)) return false;
+            const taskTimeMs = Date.parse(t.finishedAt ?? t.updatedAt);
+            return Number.isFinite(taskTimeMs) && taskTimeMs > reviewTimeMs;
+          });
+          if (postReviewMutatingTask) {
+            isStale = true;
+          }
+        }
+      } else if (reviewContentDigest && input.currentWorkspaceContentDigest) {
+        isStale = reviewContentDigest !== input.currentWorkspaceContentDigest;
+      } else if (
+        input.currentWorkspaceSnapshot &&
         reviewRow?.workspaceSnapshot &&
         reviewRow.workspaceSnapshot !== input.currentWorkspaceSnapshot
       ) {
+        isStale = true;
+      }
+      if (isStale) {
         staleVerifiedFindingIds.add(f.findingId);
         const list = persistedBlockingBySourceTask.get(f.sourceTaskId) ?? [];
         list.push(f);
@@ -728,7 +816,6 @@ export function evaluateSessionVerificationGate(
       }
     }
   }
-  const taskById = new Map(input.tasks.map((t) => [t.id, t]));
   const scopedTaskIds = new Set(scopedTasks.map((t) => t.id));
   for (const [sourceTaskId, openFindings] of persistedBlockingBySourceTask.entries()) {
     const srcTask = taskById.get(sourceTaskId);
@@ -868,12 +955,23 @@ export function evaluateSessionVerificationGate(
           : NaN;
       const verifiedKeySet = new Set(latestVerifyStep.verifiedTaskKeys ?? []);
 
-      // Check Git HEAD drift when Git HEAD was captured at verification time
+      // Check Git HEAD drift when Git HEAD was captured at verification time.
+      // Pure `git add` / `git commit` without modifying any file keeps `contentDigest` identical
+      // and must not falsely invalidate verification evidence; any real file change still blocks.
+      const contentDigestUnchanged = Boolean(
+        latestVerifyStep.verifiedContentDigest &&
+          input.currentWorkspaceContentDigest &&
+          latestVerifyStep.verifiedContentDigest === input.currentWorkspaceContentDigest,
+      );
+      let hasBlockingGitDrift = false;
       if (
+        !isWorktreeCleaned &&
         latestVerifyStep.verifiedGitHeadSha &&
         input.gitHeadSha &&
-        latestVerifyStep.verifiedGitHeadSha !== input.gitHeadSha
+        latestVerifyStep.verifiedGitHeadSha !== input.gitHeadSha &&
+        !contentDigestUnchanged
       ) {
+        hasBlockingGitDrift = true;
         staleTaskKeys.push('git_head_changed');
         blockers.push({
           kind: 'stale_verification_evidence',
@@ -883,11 +981,15 @@ export function evaluateSessionVerificationGate(
         });
       }
 
-      // Check task additions, retries, or updates after verification
+      // Check task additions, retries, or updates after verification.
+      // Ignore pure post-verify `@helper` Git delivery tasks (commit/rebase/merge/push/secret-scan)
+      // when no code-mutating task changed and no blocking Git content drift occurred.
       if (
         latestVerifyStep.verifiedScopeFingerprint &&
         latestVerifyStep.verifiedScopeFingerprint !== receipt.fingerprint
       ) {
+        const currentKeySet = new Set(executableTasks.map((t) => t.key ?? t.id));
+        const missingVerifiedKeys = [...verifiedKeySet].filter((k) => !currentKeySet.has(k));
         const changedTasks = executableTasks.filter((t) => {
           const key = t.key ?? t.id;
           if (!verifiedKeySet.has(key)) return true;
@@ -897,19 +999,35 @@ export function evaluateSessionVerificationGate(
           }
           return false;
         });
-        const keys =
-          changedTasks.length > 0
-            ? changedTasks.map((t) => t.key ?? t.id)
-            : [latestVerifyStep.id];
-        for (const k of keys) {
-          if (!staleTaskKeys.includes(k)) staleTaskKeys.push(k);
+        const nonDeliveryChangedTasks = changedTasks.filter((t) => !isPurePostVerifyDeliveryTask(t));
+        const isBenignDeliveryOnlyDrift =
+          !hasBlockingGitDrift &&
+          missingVerifiedKeys.length === 0 &&
+          nonDeliveryChangedTasks.length === 0 &&
+          (isWorktreeCleaned ||
+            contentDigestUnchanged ||
+            !latestVerifyStep.verifiedGitHeadSha ||
+            !input.gitHeadSha ||
+            latestVerifyStep.verifiedGitHeadSha === input.gitHeadSha);
+        if (!isBenignDeliveryOnlyDrift) {
+          const keys =
+            nonDeliveryChangedTasks.length > 0
+              ? nonDeliveryChangedTasks.map((t) => t.key ?? t.id)
+              : missingVerifiedKeys.length > 0
+                ? missingVerifiedKeys
+                : changedTasks.length > 0
+                  ? changedTasks.map((t) => t.key ?? t.id)
+                  : [latestVerifyStep.id];
+          for (const k of keys) {
+            if (!staleTaskKeys.includes(k)) staleTaskKeys.push(k);
+          }
+          blockers.push({
+            kind: 'stale_verification_evidence',
+            key: keys[0]!,
+            reason: `Verification evidence on '${latestVerifyStep.id}' is stale: task scope or attempts changed after verification (${keys.join(', ')}).`,
+            nextAction: `Re-verify affected task(s) [${keys.join(', ')}] and re-advance '${latestVerifyStep.id}' to refresh evidence before completing.`,
+          });
         }
-        blockers.push({
-          kind: 'stale_verification_evidence',
-          key: keys[0]!,
-          reason: `Verification evidence on '${latestVerifyStep.id}' is stale: task scope or attempts changed after verification (${keys.join(', ')}).`,
-          nextAction: `Re-verify affected task(s) [${keys.join(', ')}] and re-advance '${latestVerifyStep.id}' to refresh evidence before completing.`,
-        });
       }
     }
   }
@@ -918,6 +1036,7 @@ export function evaluateSessionVerificationGate(
     return {
       allowed: true,
       targetKind: input.targetKind,
+      sessionCode,
       blockingKeys: [],
       blockers: [],
       receipt,
@@ -931,6 +1050,7 @@ export function evaluateSessionVerificationGate(
   return {
     allowed: false,
     targetKind: input.targetKind,
+    sessionCode,
     blockingKeys,
     blockers,
     reason: `Verification gate blocked (${input.targetKind}): ${summaryReasons}`,
