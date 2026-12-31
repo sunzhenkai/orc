@@ -640,6 +640,7 @@ export function buildGitDeliveryQuickActions(
           prompt: `将 ${targetDesc} 的未提交改动按范围 commit（排除无关文件），合入 ${defaultBranchLabel}${primary.isWorktree ? '并清理对应 worktree 与临时分支' : ''}，经密钥扫描后推送到远端（禁止 --force）。`,
           description: `一次完成提交、合入 ${defaultBranchLabel} 与推送${primary.isWorktree ? '（并清 worktree）' : ''}`,
           recommended: true,
+          turnGrants: ['git_push'],
         });
         actions.push({
           id: String(actions.length + 1),
@@ -673,6 +674,7 @@ export function buildGitDeliveryQuickActions(
         prompt: `将 ${targetDesc} 当前未提交的改动执行 commit，经密钥扫描后推送到远端（禁止 --force），再汇报最新状态。`,
         description: `提交并推送 ${primary.repoName} 的本地改动`,
         recommended: true,
+        turnGrants: ['git_push'],
       });
       actions.push({
         id: String(actions.length + 1),
@@ -710,6 +712,7 @@ export function buildGitDeliveryQuickActions(
         prompt: `将 ${targetDesc} 的已提交改动合入 ${defaultBranchLabel}${primary.isWorktree ? '并清理对应 worktree 与临时分支' : ''}，经密钥扫描后推送到远端（禁止 --force）。`,
         description: `合入 ${defaultBranchLabel} 并推送远端`,
         recommended: true,
+        turnGrants: ['git_push'],
       });
       actions.push({
         id: String(actions.length + 1),
@@ -739,6 +742,7 @@ export function buildGitDeliveryQuickActions(
       prompt: `将 ${targetDesc} 领先远端的本地提交经密钥扫描后推送到远端（禁止 --force）。`,
       description: `推送 ${primary.repoName} 本地提交至远端`,
       recommended: true,
+      turnGrants: ['git_push'],
     });
   }
 

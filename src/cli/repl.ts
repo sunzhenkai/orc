@@ -3378,9 +3378,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 if (composed) {
                   await ensureReplIpcServer().catch(() => undefined);
                   const isQuickTarget = target.policy.preset === 'quick';
-                  const autoWrap = isAutoWrapRequestedFromReply(
-                    `${composed.actionLabel}\n${composed.prompt}`,
-                  );
+                  const autoWrap =
+                    composed.autoWrap !== undefined
+                      ? composed.autoWrap
+                      : isAutoWrapRequestedFromReply(
+                          `${composed.actionLabel}\n${composed.prompt}`,
+                        );
                   const handle = app.workSessionRunner.dispatchTurn({
                     sessionRef: target.id,
                     domainSlug: domain.slug,
@@ -3394,6 +3397,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
                     onAskPermission: () => onAskPermission,
                     explicitConfirmationMeta: {
+                      ...(composed.turnGrants !== undefined
+                        ? { declaredTurnGrants: composed.turnGrants }
+                        : {}),
                       selectedActionLabel: composed.actionLabel,
                       selectedActionPrompt: composed.prompt,
                       ...(autoWrap ? { autoWrapAfterComplete: true } : {}),
@@ -3434,9 +3440,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   await ensureReplIpcServer().catch(() => undefined);
                   const isQuickTarget = target.policy.preset === 'quick';
                   const selectedPrompt = parsedQuickSpec.action.prompt ?? composed.prompt;
-                  const autoWrap = isAutoWrapRequestedFromReply(
-                    `${parsedQuickSpec.action.label}\n${selectedPrompt}\n${composed.prompt}`,
-                  );
+                  const autoWrap =
+                    composed.autoWrap !== undefined
+                      ? composed.autoWrap
+                      : isAutoWrapRequestedFromReply(
+                          `${parsedQuickSpec.action.label}\n${selectedPrompt}\n${composed.prompt}`,
+                        );
                   const handle = app.workSessionRunner.dispatchTurn({
                     sessionRef: target.id,
                     domainSlug: domain.slug,
@@ -3450,6 +3459,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     ...(!isQuickTarget && bindingOverride ? { overrideBinding: bindingOverride } : {}),
                     onAskPermission: () => onAskPermission,
                     explicitConfirmationMeta: {
+                      ...(composed.turnGrants !== undefined
+                        ? { declaredTurnGrants: composed.turnGrants }
+                        : {}),
                       selectedActionLabel: parsedQuickSpec.action.label,
                       selectedActionPrompt: selectedPrompt,
                       ...(autoWrap ? { autoWrapAfterComplete: true } : {}),

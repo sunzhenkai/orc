@@ -32,6 +32,8 @@ import {
   formatWorkSessionPolicyCompact,
   normalizePostCompletionActions,
   parsePostCompletionActions,
+  QUICK_ACTION_TURN_GRANTS,
+  type QuickActionTurnGrant,
   type HandoffDistillDeliverable,
   type HandoffInterruptLevel,
   type PostCompletionActionKind,
@@ -281,6 +283,8 @@ interface SanitizedReplyCandidate {
   readonly prompt: string;
   readonly description?: string;
   readonly recommended?: boolean;
+  readonly turnGrants?: readonly QuickActionTurnGrant[];
+  readonly autoWrap?: boolean;
 }
 
 function cleanQuickActionLabelText(raw: string): string {
@@ -386,6 +390,8 @@ function sanitizeContextualReplyActions(
       prompt: clipText(rawPrompt, 360),
       ...(item.description?.trim() ? { description: clipText(item.description.trim(), 88) } : {}),
       ...(item.recommended ? { recommended: true } : {}),
+      ...(item.turnGrants && item.turnGrants.length > 0 ? { turnGrants: item.turnGrants } : {}),
+      ...(item.autoWrap !== undefined ? { autoWrap: item.autoWrap } : {}),
     });
   }
 
@@ -398,6 +404,8 @@ function sanitizeContextualReplyActions(
     prompt: entry.prompt,
     ...(entry.description ? { description: entry.description } : {}),
     ...(entry.recommended ? { recommended: true } : {}),
+    ...(entry.turnGrants && entry.turnGrants.length > 0 ? { turnGrants: entry.turnGrants } : {}),
+    ...(entry.autoWrap !== undefined ? { autoWrap: entry.autoWrap } : {}),
   }));
 }
 
@@ -407,6 +415,8 @@ function normalizeContextualReplyActions(
     readonly prompt: string;
     readonly description?: string;
     readonly recommended?: boolean;
+    readonly turnGrants?: readonly QuickActionTurnGrant[];
+    readonly autoWrap?: boolean;
   }[],
 ): SessionQuickAction[] {
   const candidates: SessionQuickAction[] = [];
@@ -421,6 +431,8 @@ function normalizeContextualReplyActions(
       prompt,
       ...(item.description?.trim() ? { description: item.description.trim() } : {}),
       ...(item.recommended ? { recommended: true } : {}),
+      ...(item.turnGrants && item.turnGrants.length > 0 ? { turnGrants: item.turnGrants } : {}),
+      ...(item.autoWrap !== undefined ? { autoWrap: item.autoWrap } : {}),
     });
   }
   return sanitizeContextualReplyActions(candidates, MAX_CONTEXTUAL_REPLY_ACTIONS);
@@ -440,18 +452,28 @@ export function extractStructuredQuickActionsBlock(rawText?: string): SessionQui
       if (match[1]?.trim()) payloads.push(match[1].trim());
     }
   }
+  const validGrants = new Set<string>(QUICK_ACTION_TURN_GRANTS);
   for (let i = payloads.length - 1; i >= 0; i -= 1) {
     try {
       const parsed = JSON.parse(payloads[i]!) as unknown;
       if (!Array.isArray(parsed)) continue;
       const normalized = parsed
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((item) => ({
-          label: typeof item['label'] === 'string' ? item['label'] : '',
-          prompt: typeof item['prompt'] === 'string' ? item['prompt'] : '',
-          ...(typeof item['description'] === 'string' ? { description: item['description'] } : {}),
-          ...(item['recommended'] === true ? { recommended: true } : {}),
-        }))
+        .map((item) => {
+          const turnGrants = Array.isArray(item['turnGrants'])
+            ? item['turnGrants'].filter(
+                (g): g is QuickActionTurnGrant => typeof g === 'string' && validGrants.has(g),
+              )
+            : [];
+          return {
+            label: typeof item['label'] === 'string' ? item['label'] : '',
+            prompt: typeof item['prompt'] === 'string' ? item['prompt'] : '',
+            ...(typeof item['description'] === 'string' ? { description: item['description'] } : {}),
+            ...(item['recommended'] === true ? { recommended: true } : {}),
+            ...(turnGrants.length > 0 ? { turnGrants } : {}),
+            ...(typeof item['autoWrap'] === 'boolean' ? { autoWrap: item['autoWrap'] } : {}),
+          };
+        })
         .filter((item) => item.label.trim() && item.prompt.trim());
       const actions = normalizeContextualReplyActions(normalized);
       if (actions.length > 0) return actions;
@@ -1542,6 +1564,8 @@ export interface ComposedQuickReplySubmission {
   readonly prompt: string;
   readonly actionId: string;
   readonly actionLabel: string;
+  readonly turnGrants?: readonly QuickActionTurnGrant[];
+  readonly autoWrap?: boolean;
 }
 
 /**
@@ -1556,6 +1580,23 @@ export function composeQuickReplySubmission(
   if (replies.length === 0) return undefined;
   const note = extraNote?.trim();
 
+  const declaredGrants = new Set<QuickActionTurnGrant>();
+  let hasExplicitGrants = false;
+  let declaredAutoWrap: boolean | undefined;
+  for (const action of replies) {
+    if (action.turnGrants !== undefined) {
+      hasExplicitGrants = true;
+      for (const g of action.turnGrants) declaredGrants.add(g);
+    }
+    if (action.autoWrap === true) {
+      declaredAutoWrap = true;
+    } else if (action.autoWrap === false && declaredAutoWrap === undefined) {
+      declaredAutoWrap = false;
+    }
+  }
+  const grantMeta = hasExplicitGrants ? { turnGrants: [...declaredGrants] } : {};
+  const wrapMeta = declaredAutoWrap !== undefined ? { autoWrap: declaredAutoWrap } : {};
+
   if (replies.length === 1) {
     const only = replies[0]!;
     const basePrompt = (only.prompt ?? only.label).trim();
@@ -1564,6 +1605,8 @@ export function composeQuickReplySubmission(
       prompt: note ? `${basePrompt}\n补充要求：${note}` : basePrompt,
       actionId: only.id,
       actionLabel: only.label,
+      ...grantMeta,
+      ...wrapMeta,
     };
   }
 
@@ -1581,6 +1624,8 @@ export function composeQuickReplySubmission(
     prompt: lines.join('\n'),
     actionId: replies.map((a) => a.id).join('+'),
     actionLabel: replies.map((a) => a.label).join(' + '),
+    ...grantMeta,
+    ...wrapMeta,
   };
 }
 

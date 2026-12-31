@@ -35,7 +35,12 @@ import {
   type ReadOnlyShellOptions,
 } from './readonly-shell.js';
 import { tokenizeQuotedArgs } from './shell-lexer.js';
-import type { PermissionMode, PluginToolTier, WorkSessionStatus } from './types.js';
+import type {
+  PermissionMode,
+  PluginToolTier,
+  QuickActionTurnGrant,
+  WorkSessionStatus,
+} from './types.js';
 
 export { resolveEffectivePluginToolRequest, type EffectivePluginToolRequest };
 
@@ -70,6 +75,7 @@ export interface TurnDangerGrant {
 }
 
 export interface InferTurnDangerGrantInput {
+  readonly declaredTurnGrants?: readonly QuickActionTurnGrant[];
   readonly selectedActionLabel?: string;
   readonly selectedActionPrompt?: string;
   readonly userMessage: string;
@@ -697,7 +703,38 @@ export function inferTurnDangerGrantsFromUserConfirmation(
   const label = input.selectedActionLabel?.trim() ?? '';
   const prompt = input.selectedActionPrompt?.trim() ?? '';
   const userMessage = input.userMessage.trim();
-  const hasExplicitSelection = Boolean(label || prompt);
+  const hasExplicitSelection = Boolean(label || prompt || input.declaredTurnGrants !== undefined);
+
+  // Fast declarative path: when a selected quick action explicitly declares `turnGrants`,
+  // honor those grants directly (zero regex on label/prompt) while still failing closed on
+  // any explicit negation in the user's own reply/extra note.
+  if (input.declaredTurnGrants !== undefined) {
+    const specs: TurnDangerGrantSpec[] = [];
+    const cleanedUser = userMessage.replace(TURN_FORCE_PUSH_PROHIBITION_RE, ' ');
+    const userNegatedPush =
+      Boolean(cleanedUser) &&
+      (TURN_PUSH_EN_NEGATION_RE.test(cleanedUser) || TURN_PUSH_ZH_NEGATION_RE.test(cleanedUser));
+    if (input.declaredTurnGrants.includes('git_push') && !userNegatedPush) {
+      specs.push({
+        category: 'remote_publish',
+        allowedMatchers: ['git_push', 'grepom_push'],
+        maxUses: DEFAULT_TURN_DANGER_GRANT_MAX_USES,
+        ttlMs: DEFAULT_TURN_DANGER_GRANT_TTL_MS,
+        reason: `declared_action_grant:${label || 'delivery_push'}`,
+      });
+    }
+    const userNegatedIssue = Boolean(userMessage) && TURN_ISSUE_NEGATION_RE.test(userMessage);
+    if (input.declaredTurnGrants.includes('github_issue') && !userNegatedIssue) {
+      specs.push({
+        category: 'remote_publish',
+        allowedMatchers: ['orc_github_issue_create'],
+        maxUses: DEFAULT_TURN_DANGER_GRANT_MAX_USES,
+        ttlMs: DEFAULT_TURN_DANGER_GRANT_TTL_MS,
+        reason: `declared_action_grant:${label || 'github_issue_create'}`,
+      });
+    }
+    return specs;
+  }
 
   const allTexts = [label, prompt, userMessage].filter(Boolean);
   if (allTexts.length === 0) return [];
@@ -706,7 +743,14 @@ export function inferTurnDangerGrantsFromUserConfirmation(
     if (input.sessionStatus !== undefined && input.sessionStatus !== 'waiting') {
       return [];
     }
-    if (TURN_NON_CONFIRM_QUESTION_RE.test(userMessage)) {
+    // Fail closed on long / multi-paragraph / code-fenced free-text prose so incidental mentions
+    // of `git push` or `issue` never silently grant remote publish; runtime Danger Guard will prompt.
+    if (
+      userMessage.length > 220 ||
+      userMessage.includes('```') ||
+      userMessage.includes('\n\n') ||
+      TURN_NON_CONFIRM_QUESTION_RE.test(userMessage)
+    ) {
       return [];
     }
   }

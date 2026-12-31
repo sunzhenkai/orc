@@ -30,6 +30,7 @@ import {
   parsePostCompletionActions,
   type InboxActionableItem,
   type PostCompletionActionKind,
+  type QuickActionTurnGrant,
   type SessionHandoffView,
   type SessionQuickAction,
 } from '../../../domain/types.js';
@@ -156,6 +157,8 @@ export type TaskInboxAction =
       readonly actionId?: string;
       readonly actionLabel?: string;
       readonly actionPrompt?: string;
+      readonly turnGrants?: readonly QuickActionTurnGrant[];
+      readonly autoWrap?: boolean;
     }
   | {
       readonly type: 'resume_session';
@@ -1450,6 +1453,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           actionId: composed.actionId,
           actionLabel: composed.actionLabel,
           actionPrompt: composed.prompt,
+          ...(composed.turnGrants !== undefined ? { turnGrants: composed.turnGrants } : {}),
+          ...(composed.autoWrap !== undefined ? { autoWrap: composed.autoWrap } : {}),
         },
         {
           label,
@@ -1841,6 +1846,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             actionId: composed.actionId,
             actionLabel: composed.actionLabel,
             actionPrompt: action.prompt ?? composed.prompt,
+            ...(composed.turnGrants !== undefined ? { turnGrants: composed.turnGrants } : {}),
+            ...(composed.autoWrap !== undefined ? { autoWrap: composed.autoWrap } : {}),
           },
           {
             label,
@@ -2037,6 +2044,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               actionId: composed.actionId,
               actionLabel: composed.actionLabel,
               actionPrompt: composed.prompt,
+              ...(composed.turnGrants !== undefined ? { turnGrants: composed.turnGrants } : {}),
+              ...(composed.autoWrap !== undefined ? { autoWrap: composed.autoWrap } : {}),
             },
             {
               label,

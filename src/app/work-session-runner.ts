@@ -40,11 +40,13 @@ import {
   formatKnowledgeRetrievalTransitionNote,
   inferTurnDangerGrantsFromUserConfirmation,
   isAbortError,
+  isAutoWrapRequestedFromReply,
   mergeLiveHarnessUsage,
   TurnDangerGrantStore,
   type AgentBinding,
   type OutputMode,
   type PermissionMode,
+  type QuickActionTurnGrant,
   type ReasoningEffort,
   type SessionHandoffView,
   type SessionPlan,
@@ -247,16 +249,11 @@ export interface WorkSessionRunnerOptions {
 }
 
 export interface ExplicitConfirmationMeta {
+  readonly declaredTurnGrants?: readonly QuickActionTurnGrant[];
   readonly selectedActionLabel?: string;
   readonly selectedActionPrompt?: string;
   readonly autoWrapAfterComplete?: boolean;
 }
-
-const AUTO_WRAP_NEGATION_RE =
-  /(?:不收尾|暂不收尾|跳过收尾|无需收尾|不用收尾|\bno\s+wrap\b|\bskip\s+wrap\b|\bwithout\s+wrap\b)/iu;
-
-const AUTO_WRAP_POSITIVE_RE =
-  /(?:(?:自动|顺带|一并|并)(?:启动|执行|跑|做)?统一收尾|交付并(?:自动)?(?:启动|执行)?(?:统一)?收尾|\bauto[\s_-]*wrap\b)/iu;
 
 function inferAutoWrapAfterComplete(
   meta?: ExplicitConfirmationMeta,
@@ -264,12 +261,11 @@ function inferAutoWrapAfterComplete(
 ): boolean {
   if (meta?.autoWrapAfterComplete === true) return true;
   if (meta?.autoWrapAfterComplete === false) return false;
-  const texts = [meta?.selectedActionLabel, meta?.selectedActionPrompt, userMessage]
+  const combined = [meta?.selectedActionLabel, meta?.selectedActionPrompt, userMessage]
     .map((s) => s?.trim() ?? '')
-    .filter(Boolean);
-  if (texts.length === 0) return false;
-  if (texts.some((t) => AUTO_WRAP_NEGATION_RE.test(t))) return false;
-  return texts.some((t) => AUTO_WRAP_POSITIVE_RE.test(t));
+    .filter(Boolean)
+    .join('\n');
+  return isAutoWrapRequestedFromReply(combined);
 }
 
 export interface WorkSessionLiveTool {
@@ -1527,6 +1523,9 @@ export class WorkSessionRunner {
           const confirmMeta = currentOptions.explicitConfirmationMeta;
           const confirmUserMessage = currentOptions.displayInput ?? currentOptions.input;
           const inferredGrants = inferTurnDangerGrantsFromUserConfirmation({
+            ...(confirmMeta?.declaredTurnGrants !== undefined
+              ? { declaredTurnGrants: confirmMeta.declaredTurnGrants }
+              : {}),
             ...(confirmMeta?.selectedActionLabel
               ? { selectedActionLabel: confirmMeta.selectedActionLabel }
               : {}),

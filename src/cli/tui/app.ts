@@ -224,6 +224,7 @@ import {
   type ModelMetadataSummary,
   type OutputMode,
   type PermissionMode,
+  type QuickActionTurnGrant,
   type ReasoningEffort,
   type Session,
   type SessionArchiveFilter,
@@ -7323,6 +7324,8 @@ export class OrcTuiController {
           ...(action.actionId ? { actionId: action.actionId } : {}),
           ...(action.actionLabel ? { actionLabel: action.actionLabel } : {}),
           ...(action.actionPrompt ? { actionPrompt: action.actionPrompt } : {}),
+          ...(action.turnGrants !== undefined ? { turnGrants: action.turnGrants } : {}),
+          ...(action.autoWrap !== undefined ? { autoWrap: action.autoWrap } : {}),
           source: 'inbox',
         });
         this.refreshOrCloseInboxOverlay();
@@ -7505,6 +7508,8 @@ export class OrcTuiController {
       actionId: composed.actionId,
       actionLabel: composed.actionLabel,
       actionPrompt: composed.prompt,
+      ...(composed.turnGrants !== undefined ? { turnGrants: composed.turnGrants } : {}),
+      ...(composed.autoWrap !== undefined ? { autoWrap: composed.autoWrap } : {}),
       source: 'do',
     });
   }
@@ -7522,6 +7527,8 @@ export class OrcTuiController {
           actionId: composed.actionId,
           actionLabel: composed.actionLabel,
           actionPrompt: action.prompt ?? composed.prompt,
+          ...(composed.turnGrants !== undefined ? { turnGrants: composed.turnGrants } : {}),
+          ...(composed.autoWrap !== undefined ? { autoWrap: composed.autoWrap } : {}),
           source: 'do',
         });
         return;
@@ -8162,6 +8169,8 @@ export class OrcTuiController {
       readonly actionId?: string;
       readonly actionLabel?: string;
       readonly actionPrompt?: string;
+      readonly turnGrants?: readonly QuickActionTurnGrant[];
+      readonly autoWrap?: boolean;
       readonly source?: 'inbox' | 'do' | 'reply';
     },
   ): Promise<void> {
@@ -13202,6 +13211,8 @@ export class OrcTuiController {
         readonly actionId?: string;
         readonly actionLabel?: string;
         readonly actionPrompt?: string;
+        readonly turnGrants?: readonly QuickActionTurnGrant[];
+        readonly autoWrap?: boolean;
         readonly source?: 'inbox' | 'do' | 'reply';
       };
     } = {},
@@ -13296,25 +13307,31 @@ export class OrcTuiController {
       .filter(Boolean)
       .join('\n');
     const autoWrapRequested =
-      opts.autoWrapAfterComplete === false
+      opts.autoWrapAfterComplete === false || opts.disposition?.autoWrap === false
         ? false
         : opts.autoWrapAfterComplete === true ||
+          opts.disposition?.autoWrap === true ||
           (Boolean(opts.disposition) &&
             isAutoWrapRequestedFromReply(confirmationTextForAutoWrap));
     const explicitConfirmationMeta =
       opts.autoWrapAfterComplete === false ||
+      opts.disposition?.autoWrap === false ||
       (opts.disposition &&
-        (opts.disposition.actionLabel ||
+        (opts.disposition.turnGrants !== undefined ||
+          opts.disposition.actionLabel ||
           opts.disposition.actionPrompt ||
           autoWrapRequested))
         ? {
+            ...(opts.disposition?.turnGrants !== undefined
+              ? { declaredTurnGrants: opts.disposition.turnGrants }
+              : {}),
             ...(opts.disposition?.actionLabel
               ? { selectedActionLabel: opts.disposition.actionLabel }
               : {}),
             ...(opts.disposition?.actionPrompt
               ? { selectedActionPrompt: opts.disposition.actionPrompt }
               : {}),
-            ...(opts.autoWrapAfterComplete === false
+            ...(opts.autoWrapAfterComplete === false || opts.disposition?.autoWrap === false
               ? { autoWrapAfterComplete: false }
               : autoWrapRequested
                 ? { autoWrapAfterComplete: true }

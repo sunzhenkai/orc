@@ -8,7 +8,9 @@ import { normalizeOutputMode } from '../../domain/output-mode.js';
 import {
   DEFAULT_UI_PREFERENCES,
   DEFAULT_WORK_SESSION_POLICY,
+  QUICK_ACTION_TURN_GRANTS,
   SESSION_QUICK_ACTION_KINDS,
+  type QuickActionTurnGrant,
   WRAPUP_FOLLOWUP_CATEGORIES,
   WRAPUP_FOLLOWUP_PRIORITIES,
   WRAPUP_FOLLOWUP_STATUSES,
@@ -5002,6 +5004,13 @@ export class SqliteStore {
           ? rec['description'].trim()
           : undefined;
       const recommended = rec['recommended'] === true;
+      const validGrants = new Set<string>(QUICK_ACTION_TURN_GRANTS);
+      const rawGrants = Array.isArray(rec['turnGrants'])
+        ? rec['turnGrants'].filter(
+            (g): g is QuickActionTurnGrant => typeof g === 'string' && validGrants.has(g),
+          )
+        : [];
+      const autoWrap = typeof rec['autoWrap'] === 'boolean' ? rec['autoWrap'] : undefined;
       out.push({
         id,
         label,
@@ -5009,6 +5018,8 @@ export class SqliteStore {
         ...(prompt !== undefined ? { prompt } : {}),
         ...(description !== undefined ? { description } : {}),
         ...(recommended ? { recommended: true } : {}),
+        ...(rawGrants.length > 0 ? { turnGrants: rawGrants } : {}),
+        ...(autoWrap !== undefined ? { autoWrap } : {}),
       });
     }
     return out;
