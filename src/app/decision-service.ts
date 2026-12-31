@@ -603,7 +603,7 @@ const HandoffDeliverableSchema = z.union([
 const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unknown> = z
   .object({
     headline: z.string().trim().min(1),
-    conclusion: z.string().trim().min(1),
+    conclusion: z.string().trim().optional(),
     deliverables: z.array(z.unknown()).optional(),
     dispositions: z.array(z.unknown()).optional(),
     outputs: z.union([z.array(z.string()), z.string()]).optional(),
@@ -656,7 +656,7 @@ const HandoffDistillSchema: z.ZodType<HandoffDistillDecision, z.ZodTypeDef, unkn
     const nextStep = v.nextStep?.trim() ? v.nextStep.trim().slice(0, 500) : undefined;
     return {
       headline: v.headline.slice(0, 110),
-      conclusion: v.conclusion.slice(0, 800),
+      conclusion: (v.conclusion ?? '').slice(0, 800),
       ...(deliverables.length > 0 ? { deliverables } : {}),
       ...(dispositions.length > 0 ? { dispositions } : {}),
       ...(outputs.length > 0 ? { outputs } : {}),

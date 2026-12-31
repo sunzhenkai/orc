@@ -251,19 +251,13 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       });
       await h1.promise;
 
-      expect(capturedPrompts[0]).toContain('dispositions');
+      expect(capturedPrompts[0]).toContain('quickActions');
       const hof1 = app.handoffs.getLatestForSession(h1.session.id)!;
       expect(hof1.summarySource).toBe('llm');
-      expect(hof1.summaryMarkdown).toContain('**结论**：');
-      expect(hof1.summaryMarkdown).toContain('**处置方案**：');
-      expect(hof1.summaryMarkdown).toContain('**solo-skills (main behind 5, dirty 11)** [建议保留提交]：');
-      expect(hof1.summaryMarkdown).toContain('— 依据：包含 skill-upgrader 8 处正式改动');
-      expect(hof1.summaryMarkdown).toContain('**demo-app (master behind 16, dirty 1)** [待二选一]：');
-      expect(hof1.summaryMarkdown).toContain('**关键产出**：');
-      expect(hof1.summaryMarkdown).toContain('**需关注与下一步**：');
-      expect(hof1.summaryMarkdown.indexOf('**处置方案**：')).toBeLessThan(
-        hof1.summaryMarkdown.indexOf('**关键产出**：'),
-      );
+      // Raw reply is preserved verbatim in summaryMarkdown while LLM extracts headline & dispositions/quickActions metadata
+      expect(hof1.summaryMarkdown).toContain('DIRTY_SCAN 扫描结果');
+      expect(hof1.structuredSummary?.dispositions).toHaveLength(3);
+      expect(hof1.quickActions?.some((a) => a.kind === 'reply')).toBe(true);
 
       // Raw fallback preserves full output verbatim without legacy `按 e` hints or 2400-char code truncation
       const h2 = app.workSessionRunner.dispatchTurn({
@@ -435,26 +429,21 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
           expect(line).not.toContain(palette.modalBgCode);
         }
         const plain = lines.map(stripAnsi).join('\n');
-        expect(plain).toContain(`[${t('tui.inbox.tabSummary')}]`);
-        expect(plain).toContain(t('tui.inbox.tabFull'));
+        expect(plain).not.toContain(`[${t('tui.inbox.tabSummary')}]`);
+        expect(plain).toContain(`[${t('tui.inbox.tabFull')}]`);
         expect(plain).toContain(t('tui.inbox.tabContext'));
         expect(plain).toContain('Ctrl+O');
-        expect(plain).toContain(`▌ ${t('tui.inboxFmt.secDispositions')}`);
         expect(plain).not.toContain('Ctrl+O 展开上下文');
       }
 
-      // 2. Empty composer ← / → switch views forward and backward cleanly
-      expect(overlay.getViewMode()).toBe('summary');
-      overlay.handleInput('\x1b[C'); // Right -> full
+      // 2. Empty composer ← / → switch views between Reply and Task Context cleanly
       expect(overlay.getViewMode()).toBe('full');
-      expect(overlay.render(118).map(stripAnsi).join('\n')).toContain(`[${t('tui.inbox.tabFull')}]`);
       overlay.handleInput('\x1b[C'); // Right -> context
       expect(overlay.getViewMode()).toBe('context');
       expect(overlay.render(118).map(stripAnsi).join('\n')).toContain(`[${t('tui.inbox.tabContext')}]`);
-      overlay.handleInput('\x1b[D'); // Left -> full
+      overlay.handleInput('\x1b[D'); // Left -> full (Reply)
       expect(overlay.getViewMode()).toBe('full');
-      overlay.handleInput('\x1b[D'); // Left -> summary
-      expect(overlay.getViewMode()).toBe('summary');
+      expect(overlay.render(118).map(stripAnsi).join('\n')).toContain(`[${t('tui.inbox.tabFull')}]`);
 
       // 3. Review Focus: when composer has text, ← / → MUST move cursor inside editor and NEVER switch view!
       overlay.handleInput('ab');
@@ -462,34 +451,37 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       overlay.handleInput('\x1b[D'); // Left moves cursor between 'a' and 'b'
       overlay.handleInput('X');
       expect(overlay.getComposerEditor().getText()).toBe('aXb');
-      expect(overlay.getViewMode()).toBe('summary');
+      expect(overlay.getViewMode()).toBe('full');
 
       // Ctrl+O STILL switches views even while typing (and keeps draft intact!)
       overlay.handleInput('\x0f');
-      expect(overlay.getViewMode()).toBe('full');
+      expect(overlay.getViewMode()).toBe('context');
       expect(overlay.getComposerEditor().getText()).toBe('aXb');
 
       // Clear draft via Ctrl+C
       overlay.handleInput('\x03');
       expect(overlay.getComposerEditor().getText()).toBe('');
 
-      // 4. Composer commands: $summary / $full / $ctx / $context (bare) / $view [mode] / $context list passthrough
+      // 4. Composer commands: $full / $summary (alias -> full) / $ctx / $context (bare) / $view [mode] / $context list passthrough
       const submit = (cmd: string) => {
         for (const ch of cmd) overlay.handleInput(ch);
         overlay.handleInput('\r');
       };
 
       submit('$summary');
-      expect(overlay.getViewMode()).toBe('summary');
-
-      submit('$view full');
       expect(overlay.getViewMode()).toBe('full');
 
       submit('$ctx');
       expect(overlay.getViewMode()).toBe('context');
 
+      submit('$view full');
+      expect(overlay.getViewMode()).toBe('full');
+
       submit('$view');
-      expect(overlay.getViewMode()).toBe('summary');
+      expect(overlay.getViewMode()).toBe('context');
+
+      submit('$view');
+      expect(overlay.getViewMode()).toBe('full');
 
       submit('$context');
       expect(overlay.getViewMode()).toBe('context');
@@ -507,24 +499,23 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       expect(actions).toHaveLength(1);
       expect(actions[0]).toMatchObject({ type: 'run_command', rawInput: '$context list' });
 
-      // 5. Review Focus: `$full` when no distinct full reply exists gives clear inline info without crashing
-      const noFullOverlay = new TaskInboxOverlayComponent(
+      // 5. Review Focus: `$ctx` when no task context exists gives clear inline info without crashing
+      const noContextOverlay = new TaskInboxOverlayComponent(
         {
           domainSlug: 'personal',
           handoffs: [handoff],
           busy: false,
-          contextMarkdownByWorkSessionId: new Map([['wses_s34_1', '### 任务概览\n- S-5']]),
         },
         () => {},
         () => {},
       );
-      for (const ch of '$full') noFullOverlay.handleInput(ch);
-      noFullOverlay.handleInput('\r');
-      expect(noFullOverlay.getViewMode()).toBe('summary');
-      expect(noFullOverlay.getFeedback()?.level).toBe('info');
-      expect(noFullOverlay.getFeedback()?.message).toContain(t('tui.inbox.noDistinctFullReply'));
+      for (const ch of '$ctx') noContextOverlay.handleInput(ch);
+      noContextOverlay.handleInput('\r');
+      expect(noContextOverlay.getViewMode()).toBe('full');
+      expect(noContextOverlay.getFeedback()?.level).toBe('info');
+      expect(noContextOverlay.getFeedback()?.message).toContain(t('tui.inbox.noMoreContext'));
 
-      // 6. Inbox `$` autocomplete surfaces view-switch commands alongside quick actions and converged `$setting`
+      // 6. Inbox `$` autocomplete surfaces view-switch commands (without removed `summary`) alongside quick actions
       const ac = new OrcAutocompleteProvider({
         cwd: process.cwd(),
         scope: 'inbox',
@@ -548,7 +539,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       const values = (allInboxCmds?.items ?? []).map((i) => i.value);
       expect(values).toContain('view');
       expect(values).toContain('full');
-      expect(values).toContain('summary');
+      expect(values).not.toContain('summary');
       expect(values).toContain('ctx');
       expect(values).toContain('setting');
       expect(values).not.toContain('context');
@@ -612,30 +603,30 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
         await app.workSessionRunner.waitForSessions(['S-1']);
         await waitFor(() => ctrl.getPendingHandoffCount() === 1);
 
-        // Open Ctrl+N
+        // Open Ctrl+N -> defaults directly to Reply view (no Summary tab) with raw reply + compact Quick Actions
         term.sendInput('\x0e');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
 
-        const summaryPlain = overlay.render(124).map(stripAnsi).join('\n');
-        expect(summaryPlain).toContain(`▌ ${t('tui.inboxFmt.secDispositions')} ${t('tui.inboxFmt.countItems', { count: 2 })}`);
-        expect(summaryPlain).toContain('▸ transit (dirty 1)');
-        expect(summaryPlain).toContain('建议丢弃');
-        expect(summaryPlain).toContain('待二选一');
-        expect(summaryPlain).toContain(`[${t('tui.inbox.tabSummary')}]`);
-        expect(summaryPlain).toContain('Ctrl+O/←→');
-
-        // Empty-composer Right switches directly to full reply
-        term.sendInput('\x1b[C');
         expect(overlay.getViewMode()).toBe('full');
-        const fullPlain = overlay.render(124).map(stripAnsi).join('\n');
-        expect(fullPlain).toContain(`[${t('tui.inbox.tabFull')}]`);
-        expect(fullPlain).toContain('完整扫描结果');
+        const replyPlain = overlay.render(124).map(stripAnsi).join('\n');
+        expect(replyPlain).toContain(`[${t('tui.inbox.tabFull')}]`);
+        expect(replyPlain).not.toContain(`[${t('tui.inbox.tabSummary')}]`);
+        expect(replyPlain).toContain('完整扫描结果');
+        expect(replyPlain).toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
+        expect(replyPlain).not.toContain(`▌ ${t('tui.inboxFmt.secDispositions')}`);
+        expect(replyPlain).toContain('Ctrl+O/←→');
 
-        // `$summary` switches back cleanly
+        // Empty-composer Right switches directly to Task Context
+        term.sendInput('\x1b[C');
+        expect(overlay.getViewMode()).toBe('context');
+        const ctxPlain = overlay.render(124).map(stripAnsi).join('\n');
+        expect(ctxPlain).toContain(`[${t('tui.inbox.tabContext')}]`);
+
+        // `$full` / `$summary` alias switches back to Reply cleanly
         for (const ch of '$summary') term.sendInput(ch);
         term.sendInput('\r');
-        expect(overlay.getViewMode()).toBe('summary');
+        expect(overlay.getViewMode()).toBe('full');
       } finally {
         ctrl.stop();
       }
@@ -702,7 +693,8 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(rendered).toContain('28.1s');
     expect(rendered).not.toContain('(waiting');
     expect(rendered).not.toContain('Ctrl+O/e');
-    expect(rendered).not.toContain(t('tui.inbox.tabFull'));
+    expect(rendered).toContain(`[${t('tui.inbox.tabFull')}]`);
+    expect(rendered).not.toContain(`[${t('tui.inbox.tabSummary')}]`);
     expect(rendered).toContain(t('tui.inbox.tabContext'));
     expect(rendered).not.toContain('file:///');
     expect(rendered).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
@@ -966,13 +958,11 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     );
     waitingOverlay.setMaxHeightProvider(() => 30);
     const waitingPlain = waitingOverlay.render(118).map(stripAnsi).join('\n');
-    expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
     expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
-    expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
-    expect(waitingPlain).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
     expect(waitingPlain).toContain('orc kb add notes');
+    expect(waitingPlain).not.toContain(`▌ ${t('tui.inboxFmt.secDispositions')}`);
 
-    // Final done hides redundant nextStep (no pending reply actions) and shows Usage right under Conclusion
+    // Final done renders reply directly without Quick Actions or Dispositions clutter
     const doneOverlay = new TaskInboxOverlayComponent(
       {
         domainSlug: 'personal',
@@ -997,8 +987,6 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     );
     doneOverlay.setMaxHeightProvider(() => 30);
     const donePlain = doneOverlay.render(118).map(stripAnsi).join('\n');
-    expect(donePlain).toContain(`▌ ${t('tui.inboxFmt.secConclusion')}`);
-    expect(donePlain).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
     expect(donePlain).toContain('orc kb add notes --kind local-markdown --dir ./notes');
     expect(donePlain).toContain('$kb search <关键词>');
     expect(donePlain).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
@@ -1080,11 +1068,12 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       const waitingHof = app.handoffs.getLatestForSession(hWaiting.session.id)!;
       expect(waitingHof.outcome).toBe('awaiting_action');
       expect(waitingHof.summarySource).toBe('llm');
-      expect(waitingHof.summaryMarkdown).toContain('**Usage**：运行 `$export json` 导出当前会话');
-      expect(waitingHof.summaryMarkdown).not.toContain('**关键产出**');
-      expect(waitingHof.summaryMarkdown).toContain('**需关注与下一步**：请确认是否提交并推送。');
+      expect(waitingHof.summaryMarkdown).toContain('已实现 $export 导出命令与配置项');
+      expect(waitingHof.structuredSummary?.usage).toEqual(['运行 `$export json` 导出当前会话']);
+      expect(waitingHof.structuredSummary?.outputs).toBeUndefined();
+      expect(waitingHof.followUpHint).toBe('请确认是否提交并推送。');
 
-      // 2. Multi-turn final completion: short closing reply still triggers distillation with prior turn context & emits Usage without noisy nextStep
+      // 2. Multi-turn final completion: short closing reply still triggers distillation with prior turn context & extracts Usage metadata without noisy nextStep
       const wsDone = app.workSessions.createWorkSession({
         title: '新增导出命令',
         goal: 'FINAL_DONE_WITH_USAGE',
@@ -1108,11 +1097,12 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       expect(doneHof).toBeDefined();
       expect(doneHof!.outcome).toBe('done');
       expect(doneHof!.summarySource).toBe('llm');
-      expect(doneHof!.summaryMarkdown).toContain('**Usage**：');
-      expect(doneHof!.summaryMarkdown).toContain('$export json');
-      expect(doneHof!.summaryMarkdown).toContain('orc config set export.dir ~/exports');
-      expect(doneHof!.summaryMarkdown).not.toContain('**需关注与下一步**');
-      expect(doneHof!.summaryMarkdown).not.toContain('**关键产出**');
+      expect(doneHof!.summaryMarkdown).toContain('已合入并推送完成');
+      expect(doneHof!.structuredSummary?.usage?.join('\n')).toContain('$export json');
+      expect(doneHof!.structuredSummary?.usage?.join('\n')).toContain(
+        'orc config set export.dir ~/exports',
+      );
+      expect(doneHof!.structuredSummary?.nextStep).toBeUndefined();
       // Prior turn context was supplied to distillation for Usage synthesis
       expect(distillInputs.some((inp) => inp.includes('前期实现与说明节选'))).toBe(true);
 

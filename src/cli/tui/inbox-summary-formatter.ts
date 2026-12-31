@@ -1369,3 +1369,72 @@ export function renderInboxSummaryLines(options: {
   }
   return out;
 }
+
+/**
+ * Renders the direct Task Inbox Reply view:
+ * - Optional compact Deliverables bar (OSC 8 clickable full URLs)
+ * - Untruncated raw reply Markdown (stripping machine-readable `orc-quick-actions` blocks)
+ * - Compact Quick Actions list (`$1/$2/$3`) when contextual reply actions exist
+ */
+export function renderInboxReplyLines(options: {
+  readonly replyMarkdown: string;
+  readonly structuredSummary?: StructuredHandoffSummary;
+  readonly fallbackSummaryMarkdown?: string;
+  readonly artifacts?: readonly string[];
+  readonly quickActions?: readonly SessionQuickAction[];
+  readonly width: number;
+  readonly markdownTheme?: MarkdownTheme;
+}): string[] {
+  const width = Math.max(24, options.width);
+  const mdTheme = options.markdownTheme ?? buildInboxMarkdownTheme();
+  const replyActions = (options.quickActions ?? []).filter((a) => a.kind === 'reply');
+  const rawBody = (options.replyMarkdown.trim() || options.fallbackSummaryMarkdown?.trim() || '')
+    .replace(/```orc-quick-actions\s*\n[\s\S]*?```/giu, '')
+    .replace(/<!--\s*orc-quick-actions:\s*\[[\s\S]*?\]\s*-->/giu, '')
+    .trim();
+
+  const blocks: string[][] = [];
+
+  const structuredDeliverables = (options.structuredSummary?.deliverables ?? [])
+    .filter((d) => d.url.trim().length > 0)
+    .map((d) => ({
+      label: d.label,
+      url: d.url,
+      kind: d.kind ?? 'link',
+      ...(d.detail ? { detail: d.detail } : {}),
+    }));
+  const deliverables =
+    structuredDeliverables.length > 0
+      ? structuredDeliverables
+      : mergeDeliverables(undefined, [rawBody, ...(options.artifacts ?? [])]);
+  if (deliverables.length > 0) {
+    const delivBlock: string[] = [
+      renderSectionHeader(
+        t('tui.inboxFmt.secDeliverables'),
+        palette.info,
+        deliverables.length > 1
+          ? t('tui.inboxFmt.countItems', { count: deliverables.length })
+          : undefined,
+      ),
+    ];
+    for (const item of deliverables) {
+      delivBlock.push(...renderDeliverableItemLines(item, width));
+    }
+    blocks.push(delivBlock);
+  }
+
+  if (rawBody) {
+    blocks.push(renderMarkdownBlock(rawBody, width, 0, mdTheme));
+  }
+
+  if (replyActions.length > 0) {
+    blocks.push(renderContextualQuickActionsSection(replyActions, width));
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    if (i > 0) out.push('');
+    out.push(...blocks[i]!);
+  }
+  return out;
+}

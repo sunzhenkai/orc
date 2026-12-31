@@ -498,7 +498,7 @@ describe('S-213: Inbox highlighted-item Enter & two-stage submit confirmation', 
         expect(overlay.handleOverlayClick(col, row)).toBe(false);
       }
     }
-    expect(overlay.getViewMode()).toBe('summary');
+    expect(overlay.getViewMode()).toBe('full');
     expect(overlay.getPendingSubmitConfirm()?.sessionCode).toBe('S-1');
 
     // Alt+1 (current index 0) cancels confirm and fires onChange()

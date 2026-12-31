@@ -366,7 +366,7 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       expect(shortHof.deliveryState).toBe('pending');
       expect(shortHof.summaryMarkdown).toContain('nginx 配置');
 
-      // 2. Verbose/code reply -> lightweight LLM distillation produces clean 3-section human summary
+      // 2. Verbose/code reply -> lightweight LLM distillation extracts headline/metadata while preserving raw reply verbatim
       const hRich = app.workSessionRunner.dispatchTurn({
         title: 'HOST-A 磁盘清理方案',
         goal: 'VERBOSE_LLM',
@@ -379,9 +379,8 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
       const richHof = app.handoffs.getLatestForSession(hRich.session.id)!;
       expect(richHof.summarySource).toBe('llm');
       expect(richHof.headline).toContain('缓存热点');
-      expect(richHof.summaryMarkdown).toContain('**结论**：');
-      expect(richHof.summaryMarkdown).toContain('**关键产出**：');
-      expect(richHof.summaryMarkdown).toContain('**需关注与下一步**：');
+      expect(richHof.summaryMarkdown).toContain('详细排查过程');
+      expect(richHof.followUpHint).toBeTruthy();
       expect(richHof.artifacts).toContain('docs/host-a-cleanup.md');
 
       // 3. Distillation timeout -> gracefully falls back to heuristic without hanging or failing session

@@ -45,7 +45,7 @@ import {
 } from '../../kb-wrap-commands.js';
 import {
   buildInboxMarkdownTheme,
-  renderInboxSummaryLines,
+  renderInboxReplyLines,
 } from '../inbox-summary-formatter.js';
 import { t } from '../../../i18n/index.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
@@ -95,7 +95,7 @@ interface PendingSubmitAction {
   readonly execute: () => void;
 }
 
-export type TaskInboxDetailView = 'summary' | 'full' | 'context';
+export type TaskInboxDetailView = 'full' | 'context';
 export type TaskInboxFocusArea = 'composer' | 'actions';
 
 export interface TaskInboxData {
@@ -506,7 +506,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private readonly scrollOffsetByKey = new Map<string, number>();
   private lastDetailViewportHeight = 12;
   private lastMaxDetailScrollOffset: number | undefined;
-  private viewMode: TaskInboxDetailView = 'summary';
+  private viewMode: TaskInboxDetailView = 'full';
   private focusArea: TaskInboxFocusArea = 'composer';
   private selectedActionIdx = 0;
   private readonly actionTabVisited = new Set<number>();
@@ -923,7 +923,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.frozenSummaryByHandoffId.delete(raw.id);
     this.pendingEnrichedHandoffIds.delete(raw.id);
     this.detailScrollOffset = 0;
-    this.saveScrollPosition(raw.id, 'summary', 0);
+    this.saveScrollPosition(raw.id, 'full', 0);
     this.summaryLinesCache = undefined;
     this.mdCache = undefined;
     this.lastMaxDetailScrollOffset = undefined;
@@ -1566,7 +1566,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.selectedIdx = 0;
       this.detailScrollOffset = 0;
       this.scrollOffsetByKey.clear();
-      this.viewMode = 'summary';
+      this.viewMode = 'full';
       this.focusArea = 'composer';
       this.linksPanelOpen = false;
       this.clearPendingSubmitConfirm();
@@ -1588,14 +1588,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             this.selectedIdx = next.handoffs.length - 1;
           }
           this.detailScrollOffset = 0;
-          this.viewMode = 'summary';
+          this.viewMode = 'full';
           selectionChanged = true;
         }
       }
     } else if (this.selectedIdx >= next.handoffs.length) {
       this.selectedIdx = next.handoffs.length - 1;
       this.detailScrollOffset = 0;
-      this.viewMode = 'summary';
+      this.viewMode = 'full';
       selectionChanged = true;
     }
 
@@ -1617,7 +1617,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       selectionChanged = true;
     } else if (nextSelected && nextSelected.workSessionId === prevWorkSessionId && handoffReplaced) {
       this.detailScrollOffset = 0;
-      this.viewMode = 'summary';
+      this.viewMode = 'full';
       this.linksPanelOpen = false;
       this.clearPendingSubmitConfirm();
       this.feedback = undefined;
@@ -1664,13 +1664,13 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.pendingEnrichedHandoffIds.delete(prev.id);
     }
     this.selectedIdx = nextIdx;
-    this.viewMode = 'summary';
+    this.viewMode = 'full';
     this.linksPanelOpen = false;
     this.clearPendingSubmitConfirm();
     this.feedback = undefined;
     const next = this.getSelectedHandoff();
     if (next) {
-      this.restoreScrollPosition(next.id, 'summary');
+      this.restoreScrollPosition(next.id, 'full');
     } else {
       this.detailScrollOffset = 0;
       this.lastMaxDetailScrollOffset = undefined;
@@ -1704,8 +1704,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const selected = this.getSelectedHandoff();
     if (!selected) return;
     const resolved = this.resolveDetailMarkdown(selected);
-    const available: TaskInboxDetailView[] = ['summary'];
-    if (resolved.hasDistinctFullReply) available.push('full');
+    const available: TaskInboxDetailView[] = ['full'];
     if (resolved.hasContext) available.push('context');
     if (available.length <= 1) return;
     this.saveScrollPosition(selected.id, resolved.activeMode, this.detailScrollOffset);
@@ -1721,14 +1720,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const selected = this.getSelectedHandoff();
     if (!selected) return;
     const resolved = this.resolveDetailMarkdown(selected);
-    if (target === 'full' && !resolved.hasDistinctFullReply) {
-      this.feedback = {
-        level: 'info',
-        message: t('tui.inbox.noDistinctFullReply'),
-      };
-      this.onChange();
-      return;
-    }
     if (target === 'context' && !resolved.hasContext) {
       this.feedback = {
         level: 'info',
@@ -2190,9 +2181,16 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         const arg = rest.toLowerCase();
         if (!arg || arg === 'next' || arg === 'cycle') {
           this.cycleViewMode(1);
-        } else if (arg === 'summary' || arg === 'brief' || arg === '简报') {
-          this.setViewMode('summary');
-        } else if (arg === 'full' || arg === 'reply' || arg === '完整' || arg === '完整回复') {
+        } else if (
+          arg === 'full' ||
+          arg === 'reply' ||
+          arg === 'summary' ||
+          arg === 'brief' ||
+          arg === '回复' ||
+          arg === '完整' ||
+          arg === '完整回复' ||
+          arg === '简报'
+        ) {
           this.setViewMode('full');
         } else if (arg === 'context' || arg === 'ctx' || arg === '上下文' || arg === '任务上下文') {
           this.setViewMode('context');
@@ -2205,12 +2203,15 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         }
         return;
       }
-      if (cmd === 'summary' || cmd === 'brief' || cmd === '简报') {
-        commitOptions?.onCommitDraft?.();
-        this.setViewMode('summary');
-        return;
-      }
-      if (cmd === 'full' || cmd === 'reply' || cmd === '完整回复') {
+      if (
+        cmd === 'full' ||
+        cmd === 'reply' ||
+        cmd === '回复' ||
+        cmd === '完整回复' ||
+        cmd === 'summary' ||
+        cmd === 'brief' ||
+        cmd === '简报'
+      ) {
         commitOptions?.onCommitDraft?.();
         this.setViewMode('full');
         return;
@@ -2393,34 +2394,23 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   private resolveDetailMarkdown(selected: SessionHandoffView): {
     readonly markdown: string;
-    readonly hasDistinctFullReply: boolean;
+    readonly replyMarkdown: string;
     readonly hasContext: boolean;
     readonly activeMode: TaskInboxDetailView;
   } {
     const fullReply = this.data.fullReplyByWorkSessionId?.get(selected.workSessionId)?.trim();
-    const hasDistinctFullReply = isFullReplyDistinctFromSummary(
-      fullReply,
-      selected.summaryMarkdown,
-    );
+    const replyMarkdown = fullReply || selected.summaryMarkdown;
     const contextMd = this.data.contextMarkdownByWorkSessionId?.get(selected.workSessionId)?.trim();
     const hasContext = Boolean(contextMd);
 
     let activeMode: TaskInboxDetailView = this.viewMode;
-    if (activeMode === 'full' && !hasDistinctFullReply) {
-      activeMode = hasContext ? 'context' : 'summary';
-    }
     if (activeMode === 'context' && !hasContext) {
-      activeMode = 'summary';
+      activeMode = 'full';
     }
 
-    const markdown =
-      activeMode === 'full'
-        ? fullReply!
-        : activeMode === 'context'
-          ? contextMd!
-          : selected.summaryMarkdown;
+    const markdown = activeMode === 'context' ? contextMd! : replyMarkdown;
 
-    return { markdown, hasDistinctFullReply, hasContext, activeMode };
+    return { markdown, replyMarkdown, hasContext, activeMode };
   }
 
   handleInput(data: string): void {
@@ -3528,10 +3518,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       ...composerLines,
     ];
 
-    // Render scrollable detail lines (structured semantic summary view vs Markdown full/context view)
+    // Render scrollable detail lines (direct raw reply + quick actions vs task context)
     let renderedDetailLines: string[];
-    const fullReplyText = this.data.fullReplyByWorkSessionId?.get(selected.workSessionId);
-    if (detail.activeMode === 'summary') {
+    if (detail.activeMode === 'full') {
       const quickActions = resolveEffectiveQuickActions(selected, {
         includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
       });
@@ -3540,30 +3529,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         .map((a) => `${a.id}:${a.label}:${a.description ?? ''}:${a.recommended ? '1' : '0'}`)
         .join('|');
       const noColorKey = Boolean(process.env['NO_COLOR']) || process.env['TERM'] === 'dumb' ? '1' : '0';
-      const foldKey = this.secondaryCollapsed ? '1' : '0';
-      const fallbackLenKey = fullReplyText ? String(fullReplyText.length) : '0';
-      const structKey = selected.structuredSummary ? '1' : '0';
-      const failKey = selected.distillFailureReason ?? '';
-      const summaryCacheKey = `${selected.id}:${selected.outcome}:${selected.currentSessionStatus}:${selected.summarySource}:${structKey}:${failKey}:${innerWidth}:${noColorKey}:${foldKey}:${fallbackLenKey}:${selected.summaryMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
+      const delivKey = (selected.structuredSummary?.deliverables ?? [])
+        .map((d) => `${d.label}:${d.url}`)
+        .join('|');
+      const summaryCacheKey = `${selected.id}:${selected.outcome}:${selected.currentSessionStatus}:${innerWidth}:${noColorKey}:${delivKey}:${detail.replyMarkdown}:${selected.artifacts.join(',')}:${replyKey}`;
       if (this.summaryLinesCache && this.summaryLinesCache.key === summaryCacheKey) {
         renderedDetailLines = [...this.summaryLinesCache.lines];
       } else {
-        renderedDetailLines = renderInboxSummaryLines({
-          summaryMarkdown: selected.summaryMarkdown,
+        renderedDetailLines = renderInboxReplyLines({
+          replyMarkdown: detail.replyMarkdown,
           ...(selected.structuredSummary
             ? { structuredSummary: selected.structuredSummary }
             : {}),
-          summarySource: selected.summarySource,
-          ...(selected.distillFailureReason
-            ? { distillFailureReason: selected.distillFailureReason }
-            : {}),
+          fallbackSummaryMarkdown: selected.summaryMarkdown,
           artifacts: selected.artifacts,
-          ...(fullReplyText ? { fallbackReplyText: fullReplyText } : {}),
           quickActions,
-          outcome: selected.outcome,
-          workSessionStatus: selected.currentSessionStatus,
-          collapseSecondary: this.secondaryCollapsed,
-          showCollapseHint: true,
           width: innerWidth,
           markdownTheme: mdTheme,
         });
@@ -3633,27 +3613,17 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       : '';
     const detailLeft = `${outcomeIcon(selected)} ${palette.bold(palette.task(selected.sessionCode))} ${palette.bold(palette.brightInk(sanitizeInlineText(selected.sessionTitle)))} ${statusBadge}${summarizedBadge}${durTag}`;
 
-    const tabSummary = t('tui.inbox.tabSummary');
     const tabFull = t('tui.inbox.tabFull');
     const tabContext = t('tui.inbox.tabContext');
     const tabEntries: Array<{ readonly mode: TaskInboxDetailView; readonly text: string }> = [
       {
-        mode: 'summary',
-        text:
-          detail.activeMode === 'summary'
-            ? palette.bold(palette.task(`[${tabSummary}]`))
-            : palette.subtle(tabSummary),
-      },
-    ];
-    if (detail.hasDistinctFullReply) {
-      tabEntries.push({
         mode: 'full',
         text:
           detail.activeMode === 'full'
-            ? palette.bold(palette.info(`[${tabFull}]`))
+            ? palette.bold(palette.task(`[${tabFull}]`))
             : palette.subtle(tabFull),
-      });
-    }
+      },
+    ];
     if (detail.hasContext) {
       tabEntries.push({
         mode: 'context',
@@ -3747,8 +3717,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         ),
       );
     }
-    const expandHintText = t('tui.inboxFmt.secondaryExpandHint');
-    const collapseHintText = t('tui.inboxFmt.secondaryCollapseHint');
     for (const l of slice) {
       const panelRow = bodyStartPanelRow + renderedBodyBlock.length;
       const fitted = fitWidth(l, innerWidth);
@@ -3762,13 +3730,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           minCol: contentLeftCol,
           maxCol: contentRightCol,
         });
-      }
-      if (detail.activeMode === 'summary' && this.secondaryToggleRow === undefined) {
-        // eslint-disable-next-line no-control-regex
-        const plainLine = l.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '');
-        if (plainLine.includes(expandHintText) || plainLine.includes(collapseHintText)) {
-          this.secondaryToggleRow = panelRow;
-        }
       }
     }
     if (finalHasBelow) {

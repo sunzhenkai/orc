@@ -539,6 +539,7 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
         busy: false,
         handoffs: [hofV1],
         fullReplyByWorkSessionId: new Map([[hofV1.workSessionId, fullReplyV1]]),
+        contextMarkdownByWorkSessionId: new Map([[hofV1.workSessionId, '### 任务上下文\n- S-1 v1']]),
       },
       (action) => actions.push(action),
       () => {},
@@ -556,9 +557,9 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     // Scroll detail down using PgDn (\x1b[6~)
     overlay.handleInput('\x1b[6~');
     expect(overlay.getDetailScrollOffset()).toBeGreaterThan(0);
-    // Switch viewMode to 'full' using Ctrl+O (\x0f)
+    // Switch viewMode to 'context' using Ctrl+O (\x0f)
     overlay.handleInput('\x0f');
-    expect(overlay.getViewMode()).toBe('full');
+    expect(overlay.getViewMode()).toBe('context');
     // Switch focus to actions via Shift+Tab (\x1b[Z) since composer has draft; recommended option '1' is pre-selected.
     // Move right to index 1 ('2') and check it via Space (' ') so user has custom multi-select state ['1', '2'].
     expect(overlay.getSelectedReplyIds()).toEqual(['1']);
@@ -588,11 +589,12 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
       busy: false,
       handoffs: [hofV2],
       fullReplyByWorkSessionId: new Map([[hofV2.workSessionId, fullReplyV2]]),
+      contextMarkdownByWorkSessionId: new Map([[hofV2.workSessionId, '### 任务上下文\n- S-1 v2']]),
     });
 
     expect(overlay.getSelectedHandoff()?.id).toBe('hof_v2');
     expect(overlay.getDetailScrollOffset()).toBe(0);
-    expect(overlay.getViewMode()).toBe('summary');
+    expect(overlay.getViewMode()).toBe('full');
     expect(overlay.getSelectedReplyIds()).toEqual(['2']);
     expect(overlay.getFeedback()).toBeUndefined();
     expect(overlay.getSelectedActionIndex()).toBe(1);
@@ -603,18 +605,19 @@ describe('S-139: Stale handoff dismissal, fresh multi-turn summary & inbox overl
     // 3. Same handoff.id refreshed (metadata update only) keeps scroll/viewMode & user-edited selectedReplyIds and does not re-trigger onSelectionChanged
     selectionChanges.length = 0;
     overlay.render(120);
-    overlay.handleInput('\x0f'); // switch to full
+    overlay.handleInput('\x0f'); // switch to context
     overlay.handleInput('\x1b[D'); // move left to '1'
     overlay.handleInput(' '); // user toggles '1' on -> ['2', '1']
-    expect(overlay.getViewMode()).toBe('full');
+    expect(overlay.getViewMode()).toBe('context');
     expect(overlay.getSelectedReplyIds()).toEqual(['2', '1']);
     overlay.updateData({
       domainSlug: 'default',
       busy: false,
       handoffs: [{ ...hofV2, digestedSessionId: 'ses_main_1' }],
       fullReplyByWorkSessionId: new Map([[hofV2.workSessionId, fullReplyV2]]),
+      contextMarkdownByWorkSessionId: new Map([[hofV2.workSessionId, '### 任务上下文\n- S-1 v2']]),
     });
-    expect(overlay.getViewMode()).toBe('full');
+    expect(overlay.getViewMode()).toBe('context');
     expect(overlay.getSelectedReplyIds()).toEqual(['2', '1']);
     expect(selectionChanges).toEqual([]);
     expect(actions).toHaveLength(0);

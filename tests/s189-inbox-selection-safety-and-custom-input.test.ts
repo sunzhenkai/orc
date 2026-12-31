@@ -748,12 +748,12 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     for (const [cmd, expectedMode] of [
       ['$full', 'full'],
       ['$ctx', 'context'],
-      ['$summary', 'summary'],
+      ['$summary', 'full'],
       ['$view full', 'full'],
       ['$context', 'context'],
-      ['$brief', 'summary'],
+      ['$brief', 'full'],
       ['$完整回复', 'full'],
-      ['$简报', 'summary'],
+      ['$简报', 'full'],
       ['$任务上下文', 'context'],
     ] as const) {
       for (const ch of cmd) overlay.handleInput(ch);

@@ -327,8 +327,7 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
 
       const overlay = ctrl.getInboxOverlay()!;
-      // Switch to full reply view (35+ lines) so the detail viewport is guaranteed scrollable
-      term.sendInput('\x0f');
+      // Task Inbox opens directly in Reply view (35+ lines) so the detail viewport is immediately scrollable
       expect(overlay.isShowingFullReply()).toBe(true);
       overlay.render(116);
 

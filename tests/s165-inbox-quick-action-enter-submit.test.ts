@@ -346,7 +346,7 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
 
     // Preserved navigation, scroll, view toggle work cleanly without emitting actions
     overlay.handleInput('e');
-    expect(overlay.getViewMode()).toBe('full');
+    expect(overlay.getViewMode()).toBe('context');
     overlay.handleInput('j');
     expect(overlay.getDetailScrollOffset()).toBe(1);
     overlay.handleInput('k');

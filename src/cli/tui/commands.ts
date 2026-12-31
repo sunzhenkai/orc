@@ -908,11 +908,6 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           description: t('cmd.inbox.fullDesc'),
         },
         {
-          value: 'summary',
-          label: t('cmd.inbox.summaryLabel'),
-          description: t('cmd.inbox.summaryDesc'),
-        },
-        {
           value: 'ctx',
           label: t('cmd.inbox.ctxLabel'),
           description: t('cmd.inbox.ctxDesc'),

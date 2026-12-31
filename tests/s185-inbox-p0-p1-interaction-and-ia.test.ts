@@ -440,19 +440,12 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
     expect(initialSummary).toContain(`▌ ${t('tui.inboxFmt.secDeliverables')}`);
     expect(initialSummary).toContain(MR_URLS[0]);
 
-    // 2. Per-Tab independent scroll memory across Summary / Full Reply / Task Context
-    overlay.handleInput('\x1b[<65;40;10M'); // scroll Summary down by 3
-    overlay.handleInput('\x1b[<65;40;10M'); // scroll Summary down by 6
-    const summaryScroll = overlay.getDetailScrollOffset();
-    expect(summaryScroll).toBe(MOUSE_WHEEL_SCROLL_LINES * 2);
-
-    overlay.handleInput('\x0f'); // Ctrl+O -> Full Reply
+    // 2. Per-Tab independent scroll memory across Reply / Task Context
     expect(overlay.getViewMode()).toBe('full');
-    expect(overlay.getDetailScrollOffset()).toBe(0);
-    overlay.render(118);
-    overlay.handleInput('\x1b[<65;40;10M'); // scroll Full Reply down by 3
+    overlay.handleInput('\x1b[<65;40;10M'); // scroll Reply down by 3
+    overlay.handleInput('\x1b[<65;40;10M'); // scroll Reply down by 6
     const fullScroll = overlay.getDetailScrollOffset();
-    expect(fullScroll).toBe(MOUSE_WHEEL_SCROLL_LINES);
+    expect(fullScroll).toBe(MOUSE_WHEEL_SCROLL_LINES * 2);
 
     overlay.handleInput('\x0f'); // Ctrl+O -> Task Context
     expect(overlay.getViewMode()).toBe('context');
@@ -464,11 +457,7 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
     const contextScroll = overlay.getDetailScrollOffset();
     expect(contextScroll).toBe(MOUSE_WHEEL_SCROLL_LINES * 3);
 
-    overlay.handleInput('\x0f'); // Ctrl+O -> back to Summary: restores exact Summary scroll!
-    expect(overlay.getViewMode()).toBe('summary');
-    expect(overlay.getDetailScrollOffset()).toBe(summaryScroll);
-
-    overlay.handleInput('\x0f'); // back to Full Reply: restores exact Full Reply scroll!
+    overlay.handleInput('\x0f'); // Ctrl+O -> back to Reply: restores exact Reply scroll!
     expect(overlay.getViewMode()).toBe('full');
     expect(overlay.getDetailScrollOffset()).toBe(fullScroll);
 
@@ -476,16 +465,13 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
     expect(overlay.getViewMode()).toBe('context');
     expect(overlay.getDetailScrollOffset()).toBe(contextScroll);
 
-    overlay.handleInput('\x0f'); // return to Summary
-    expect(overlay.getViewMode()).toBe('summary');
+    overlay.handleInput('\x0f'); // return to Reply
+    expect(overlay.getViewMode()).toBe('full');
 
-    // 3. Ctrl+E toggles secondary collapse/expand
+    // 3. Ctrl+E toggles secondaryCollapsed flag cleanly without breaking Reply view
     expect(overlay.isSecondaryCollapsed()).toBe(false);
     overlay.handleInput('\x05'); // Ctrl+E
     expect(overlay.isSecondaryCollapsed()).toBe(true);
-    const foldedPlain = stripAnsi(overlay.render(118).join('\n'));
-    expect(foldedPlain).toContain(t('tui.inboxFmt.collapsedOutputsCount', { count: 18 }));
-    expect(foldedPlain).not.toContain('产出明细 1：');
     overlay.handleInput('\x05'); // Ctrl+E expand again
     expect(overlay.isSecondaryCollapsed()).toBe(false);
 
@@ -824,13 +810,13 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
       (action) => emitted.push(action),
       () => {},
     );
-    overlay.setMaxHeightProvider(() => 30);
+    overlay.setMaxHeightProvider(() => 48);
     overlay.focused = true;
 
-    const overlaySummary = stripAnsi(overlay.render(120).join('\n'));
-    expect(overlaySummary).toContain(`▌ ${t('tui.inboxFmt.secDeliverables')}`);
-    expect(overlaySummary).toContain(`▌ ${t('tui.inboxFmt.secUsage')}`);
-    expect(overlaySummary).not.toContain('只读 Explorer');
+    const overlayReply = stripAnsi(overlay.render(120).join('\n'));
+    expect(overlayReply).toContain(`▌ ${t('tui.inboxFmt.secDeliverables')}`);
+    expect(overlayReply).toContain('sync_menu.py');
+    expect(overlayReply).not.toContain('只读 Explorer');
 
     // Open Ctrl+L -> jump to item 5 (fallback Usage command) -> Enter copies command
     overlay.handleInput('\x0c');

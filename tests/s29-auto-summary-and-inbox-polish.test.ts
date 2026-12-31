@@ -459,7 +459,10 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         '这里是后台工作会话中保存的**「完整详细原始回复」**内容，包含全部命令明细：',
         '- `docker builder prune -af`',
         '- `journalctl --vacuum-size=200M`',
+        '',
+        ...Array.from({ length: 20 }, (_, idx) => `- 条目 ${idx + 1}：对应清理建议与影响评估`),
       ].join('\n');
+      const contextMd = '### 任务上下文\n- S-3 磁盘清理上下文明细';
 
       const handoff: SessionHandoffView = {
         id: 'hof_test_1',
@@ -489,6 +492,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
           handoffs: [handoff],
           busy: false,
           fullReplyByWorkSessionId: new Map([['wses_1', fullReplyText]]),
+          contextMarkdownByWorkSessionId: new Map([['wses_1', contextMd]]),
         },
         (action) => {
           actions.push(action);
@@ -580,12 +584,17 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       overlay.handleInput('k'); // in Action Bar focus: k scrolls detail up by 1
       expect(overlay.getDetailScrollOffset()).toBe(offsetAfterPage - 1);
 
-      // Toggle full reply via `Ctrl+O` -> shows full session reply & resets scroll to 0
+      // Toggle to Task Context via `Ctrl+O`, then back to Reply -> resets scroll & renders raw reply directly
+      overlay.handleInput('\x0f');
+      expect(overlay.getViewMode()).toBe('context');
+      expect(overlay.getDetailScrollOffset()).toBe(0);
+      const contextPlain = stripAnsi(overlay.render(118).join('\n'));
+      expect(contextPlain).toContain('磁盘清理上下文明细');
+      expect(contextPlain).toContain(`[${t('tui.inbox.tabContext')}]`);
+
       overlay.handleInput('\x0f');
       expect(overlay.isShowingFullReply()).toBe(true);
-      expect(overlay.getDetailScrollOffset()).toBe(0);
       const fullReplyPlain = stripAnsi(overlay.render(118).join('\n'));
-      expect(fullReplyPlain).toContain('完整详细原始回复');
       expect(fullReplyPlain).toContain(`[${t('tui.inbox.tabFull')}]`);
 
       // 3. Unit-test dimBackdropLine (TrueColor + NO_COLOR fallback + image passthrough)

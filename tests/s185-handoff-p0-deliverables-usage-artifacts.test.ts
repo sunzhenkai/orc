@@ -335,16 +335,19 @@ describe('S-185 P0 — Deliverables preservation, relaxed Usage gate, and Artifa
     }
     expect(capturedDistillInput).toContain('sync_menu.py');
 
-    // 2. Final summaryMarkdown has **交付产物** with 100% of 4 full MR URLs backfilled
-    expect(handoff!.summaryMarkdown).toContain('**交付产物**：');
+    // 2. Final summaryMarkdown preserves full raw reply verbatim with all 4 full MR URLs & Usage intact,
+    //    and structuredSummary.deliverables backfills all 4 MR URLs deterministically
     for (const url of Object.values(S31_MR_URLS)) {
       expect(handoff!.summaryMarkdown).toContain(url);
     }
+    expect(handoff!.structuredSummary?.deliverables?.map((d) => d.url)).toEqual(
+      expect.arrayContaining(Object.values(S31_MR_URLS)),
+    );
 
-    // 3. Usage is preserved in awaiting_action (backfilled even though LLM returned [])
-    expect(handoff!.summaryMarkdown).toContain('**Usage**：');
+    // 3. Usage is preserved in awaiting_action both in raw reply and structuredSummary.usage
     expect(handoff!.summaryMarkdown).toContain('sync_menu.py');
     expect(handoff!.summaryMarkdown).toContain('APP_MENU_FLAG');
+    expect(handoff!.structuredSummary?.usage?.join('\n')).toContain('sync_menu.py');
 
     // 4. Artifacts completely stripped of read-only / no-modification noise
     expect(handoff!.artifacts).toEqual(['src/router/menu-manifest.json']);
@@ -352,6 +355,7 @@ describe('S-185 P0 — Deliverables preservation, relaxed Usage gate, and Artifa
     // 5. Formatter renders Deliverables, Usage, and clean Artifacts
     const rendered = renderInboxSummaryLines({
       summaryMarkdown: handoff!.summaryMarkdown,
+      structuredSummary: handoff!.structuredSummary,
       artifacts: handoff!.artifacts,
       quickActions: handoff!.quickActions ?? [],
       outcome: handoff!.outcome,

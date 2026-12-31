@@ -335,6 +335,15 @@ function disambiguateContextualReplyLabels(
     while (prefixLen < minLen && sources.every((s) => s[prefixLen] === sources[0]![prefixLen])) {
       prefixLen += 1;
     }
+    // Preserve meaningful option qualifiers (e.g. `方案 A` / `选项 1` / `Option A`) when
+    // stripping a shared leading verb like `按方案 ` would otherwise leave a bare letter `A`.
+    const sharedPrefix = sources[0]!.slice(0, prefixLen);
+    const keepQualifierMatch = /(方案|选项|路径|策略|方式|版本|Option|Plan|Choice)\s*$/iu.exec(
+      sharedPrefix,
+    );
+    if (keepQualifierMatch && keepQualifierMatch.index !== undefined) {
+      prefixLen = keepQualifierMatch.index;
+    }
 
     const used = new Set<string>();
     group.forEach((cand, idx) => {
@@ -2327,10 +2336,10 @@ function parseLlmDistillationResponse(
             })
             .filter((x): x is NonNullable<typeof x> => x !== null)
         : [];
-      if (headline && conclusion) {
+      if (headline) {
         return {
           headline: clipText(headline, 110),
-          conclusion: clipText(conclusion, 800),
+          conclusion: conclusion ? clipText(conclusion, 800) : '',
           ...(rawDeliverables.length > 0 ? { deliverables: rawDeliverables.slice(0, 16) } : {}),
           ...(rawDispositions.length > 0 ? { dispositions: rawDispositions.slice(0, 10) } : {}),
           ...(outputs.length > 0 ? { outputs: outputs.slice(0, 10) } : {}),
@@ -2953,25 +2962,24 @@ export class SessionHandoffService {
 
     const systemPrompt = [
       ORC_HANDOFF_SUMMARIZER_MARKER,
-      '你是 orc 工作会话结果的人话简报提炼器。将后台工作会话的原始输出整理成面向主会话用户、一眼能看出结论、交付入口与处置方案的简体中文汇报。',
+      '你是 orc 工作会话的快捷操作与元数据提炼器。处置框已直接展示后台会话的完整原回复，你不需要重写正文或总结背景，只需精准提炼一句话标题、可点击交付链接和供用户一键拍板的快捷操作。',
       '严格要求：',
-      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","conclusion":"1-2句总览结论：做什么、关键量化结果与整体判定，不展开逐项命令","deliverables":[{"label":"仓库/文档名与编号如 api-service MR !11","url":"原文中的完整 http(s):// 链接（严禁截断或省略域名）","kind":"mr|pr|issue|preview|doc|link","detail":"状态或简注（可省）"}],"dispositions":[{"target":"对象/仓库/选项名（可省）","tag":"2-6字标签如 建议保留/建议丢弃/待二选一/推荐/可选","action":"明确处置动作，命令与路径用反引号包裹；多选时用 ① ② 标清","reason":"一句极简依据（可省）"}],"usage":["当最终完成(done)且有新用法，或原回复/产物中已显式给出 Usage/使用方式/接入步骤（含 awaiting_action/waiting 交付 MR 态）时填写，每条给出具体命令/键名/用法（1-8条）；纯排查/调研或无新用法时必须为空数组 []"],"outputs":["未被 conclusion/deliverables/dispositions/usage 覆盖的实质补充事实、改动明细或验证结果，无展示必要则空数组 []"],"nextStep":"只写仍需用户拍板/确认的点（1-2句），无展示必要则空字符串","quickActions":[{"label":"不超过18字的快捷回复按钮名","prompt":"用户点选后发给该后台会话的明确指令","recommended":true}]}。',
-      '2. 极简隐藏原则（无展示必要一律置空，禁止凑数）：',
+      '1. 只输出一个 JSON 对象，格式为：{"headline":"一句不超过50字的人话结论","deliverables":[{"label":"仓库/文档名与编号如 api-service MR !11","url":"原文中的完整 http(s):// 链接（严禁截断或省略域名）","kind":"mr|pr|issue|preview|doc|link","detail":"状态或简注（可省）"}],"nextStep":"仅在仍需用户拍板/确认时写1句提示，无待确认则空字符串","quickActions":[{"label":"不超过18字的清晰按钮名（如 方案 A：收口到 Release）","prompt":"用户点选后发给该后台会话的明确指令","description":"一句话简述该选项做法与利弊（不超过65字，可省）","recommended":true}]}。',
+      '2. 极简隐藏原则（无必要一律置空，禁止凑数）：',
       '   - deliverables：凡原文存在可操作的外部交付链接（MR/PR/Issue/工单/部署预览/文档 URL 等），必须逐条提取并完整保留原始 http(s):// URL，严禁省略或只留 !11/#42 短号；无此类链接时输出 []。',
-      '   - dispositions：仅在存在针对具体对象（如多仓库、多文件、多清理档位）的处理建议或需用户选择的方案时填写；若会话已最终完成（done）且无待选处置，或新增功能/配置的使用/接入步骤，严禁放入 dispositions（使用/接入步骤放 usage，确无处置时输出 []）。',
-      '   - usage：当状态为最终完成（done）且新增/修改了功能、命令、快捷键、配置、CLI 参数或接入方式，或原回复中已显式给出 Usage/使用方式/接入说明（包括 awaiting_action/waiting 交付 MR 后等待合入/确认的场景）时，如实提炼保留；纯排查/调研/无新用法时严禁强行编造，必须输出 []。',
-      '   - outputs：仅保留有价值的补充细节；若 conclusion/deliverables 已覆盖或仅为无意义占位，输出 []。',
-      '   - nextStep：仅写明确待用户确认/拍板的事项；若会话已 done 且无待确认项，必须输出 ""（严禁把“重启生效/如何使用”或“可标已读/归档”写进 nextStep）。',
-      '3. quickActions 最多 5 项：只输出点选后能直接驱动后台会话执行实质动作的业务回复项；严格禁止输出无用占位项或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。当 dispositions 包含待用户选择的方案（无论是多条可选项，还是单条内含 ① ② ③ 多选方案，标签如 推荐/可选/备选/待二选一/待选择/待拍板/待确认/待决定）或原文列出 [1]/[2]/①/② 供用户抉择时，无论会话处于 waiting 还是 done，quickActions 都必须逐项同步输出对应的可执行选项并保留 recommended 标记，严禁留空 quickActions: []；同时严禁把普通实施方案/步骤列表（1. 2. 3.）误当成 quickActions。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true；若明确推荐多项一并执行，可同时将多个对应选项标为 recommended: true。',
+      '   - nextStep：仅写明确待用户确认/拍板的事项；若会话已 done 且无待确认项，必须输出 ""（严禁把“重启生效/如何使用/可标已读/归档”写进 nextStep）。',
+      '3. quickActions 最多 5 项：',
+      '   - 仅当原文明确列出待用户抉择的选项/方案（如 [1]/[2]/①/②/方案 A/方案 B/二选一/待拍板/待确认动作）或存在待确认的未提交/未合入/未推送 Git 交付动作时输出；纯陈述性汇报、已完成且无后续抉择时必须输出 []。',
+      '   - 严格禁止输出无用占位项、普通实施步骤列表（1. 2. 3.）或与系统按钮（批准方案并执行/验收完成/标已读/归档/取消）重复的项。',
+      '   - label 必须简洁直观且各选项互异（直接带方案标识与核心动作，如「方案 A：收口到 Release」「方案 B：保留双写」「先发 moss v2 止血」），严禁多个选项复用同一冗长前缀导致截断；description 用一句话写清差异或依据；保留原文 recommended 标记。若存在未提交/未合入/未推送改动，优先保留完整收尾项为 recommended: true；若明确推荐多项一并执行，可同时将多个对应选项标为 recommended: true。',
       ...(confirmCtx.hasPendingDraftPlan
         ? [
             '   - 当前会话已有待审方案草案：若方案已定稿且无互斥分支需用户拍板，请输出 quickActions: []（系统会自动提供「批准方案并执行」按钮）；若用户仍需在多个具体选项/方案间抉择（如方案一/方案二），则仅输出这些具体选项，切勿再额外添加通用的「批准方案并执行」按钮。',
           ]
         : []),
-      '4. 禁止贴大段代码或工具调用流水账；禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，必须在 conclusion 或 nextStep 中写清仓库/分支与状态，并给出可执行 quickActions。',
+      '4. 禁止编造原文没有的事实；如果会话处于 waiting/paused/blocked（非 done），headline 必须如实体现“待确认/待继续”而非宣称已彻底完结。若输入包含“工作区 Git 交付现状（系统实测）”且存在未提交/未合入/未推送改动，给出可执行 quickActions。',
       '5. 并发会话隔离约束：如检测到与本会话改动无关的未推送提交，提醒可能是其他并发会话合入的无关提交，建议核对后再决定是否推送，切勿擅自推走无关改动。',
-      '6. 多轮会话最新优先：当会话包含历史子任务时，headline、conclusion、deliverables、dispositions、nextStep 与 quickActions 必须严格基于「本轮最新回复原文」生成，禁止照搬过往轮次的处置内容。',
-      '7. 金字塔结构与长度硬约束：严格采用结论前置的金字塔汇报结构（先给核心结论与关键量化结果，再给交付链接与待拍板/下一步，最后才放补充产出）；conclusion、dispositions、usage、outputs 与 nextStep 合并后的总长度严格控制在 450 字以内，但 deliverables 中的完整 URL 不计入 450 字正文预算，严禁为了控字数而丢弃或截断任何交付 URL。',
+      '6. 多轮会话最新优先：当会话包含历史子任务时，headline、deliverables、nextStep 与 quickActions 必须严格基于「本轮最新回复原文」生成，禁止照搬过往轮次的处置内容。',
     ].join('\n');
 
     let parsed: ReturnType<typeof parseLlmDistillationResponse> = null;
@@ -3191,9 +3199,27 @@ export class SessionHandoffService {
       ...(outputs ? { outputs } : {}),
       ...(nextStep ? { nextStep } : {}),
     };
+    const cleanedRawReply = rawReply
+      ? rawReply
+          .replace(/```orc-quick-actions\s*\n[\s\S]*?```/giu, '')
+          .replace(/<!--\s*orc-quick-actions:\s*\[[\s\S]*?\]\s*-->/giu, '')
+          .trim()
+      : '';
+    const gitDeliverySuffix =
+      allowGitDeliveryActions &&
+      input.gitDelivery?.hasPendingDelivery &&
+      input.gitDelivery.summaryLine &&
+      !mentionsPendingGitDelivery(cleanedRawReply)
+        ? `\n\nGit 交付状态（实测）：${input.gitDelivery.summaryLine}`
+        : '';
+    const summaryMarkdown = cleanedRawReply
+      ? `${cleanedRawReply}${gitDeliverySuffix}`
+      : parsed.conclusion
+        ? formatStructuredMarkdown(structuredSummary)
+        : heuristic.summaryMarkdown;
     const distilledResult: StructuredSummaryResult = {
       headline: parsed.headline,
-      summaryMarkdown: formatStructuredMarkdown(structuredSummary),
+      summaryMarkdown,
       structuredSummary,
       artifacts: cleanArtifacts,
       followUpHint: nextStep ?? fallbackFollowUpHint,
@@ -3473,11 +3499,17 @@ export class SessionHandoffService {
           extractReplyQuickActionsFromDispositions(
             distilled.structuredSummary?.dispositions ?? [],
           ).length > 0;
+        const hasReplyChoiceSignal =
+          liveHandoff.outcome === 'awaiting_action' &&
+          liveSession.status === 'waiting' &&
+          /(?:\[\d\]|[①②③④⑤]|方案\s*[A-Za-z1-9一二三]|选项|二选一|三选一|请选择|请决定|请拍板|请确认|还是|或者|\?|\uff1f)/iu.test(
+            rawText,
+          );
         const distilledReplies = distilled.quickActions.filter((a) => a.kind === 'reply');
         const enrichedQuickActions =
           !liveHasAuthoritativeApprovePlan &&
           !liveHasStructuredBlockReplies &&
-          hasGroundedDispositions &&
+          (hasGroundedDispositions || hasReplyChoiceSignal) &&
           distilledReplies.length > 0
             ? buildQuickActionsForHandoff({
                 workSessionStatus: liveSession.status,
