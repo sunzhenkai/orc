@@ -112,7 +112,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
           input: {
             patch: [
               '*** Begin Patch',
-              '*** Update File: repos/app/src/NotesPage.tsx',
+              '*** Update File: repos/app/src/NotesHomePage.tsx',
               '*** End Patch',
             ].join('\n'),
           },
@@ -125,7 +125,7 @@ describe('Slice 50: Delivery Gate, Real Git Status Handoff Injection, and $ship 
     expect(touched).toEqual([
       '/tmp/workspace-root/repos/app/src/NotesPage.tsx',
       '/tmp/workspace-root/repos/app/src/doc-search.ts',
-      '/tmp/workspace-root/repos/app/src/NotesPage.tsx',
+      '/tmp/workspace-root/repos/app/src/NotesHomePage.tsx',
       '/tmp/workspace-root/repos/app/src/index.css',
     ]);
 

@@ -139,7 +139,7 @@ function makeS31Handoff(overrides: Partial<SessionHandoffView> = {}): SessionHan
     `- **app-charts MR !44**：${MR_URLS[3]}`,
     '',
     '**Usage**：',
-    '- 应用导航入口：启用 `APP_MENU_FLAG` 后访问 `/navigation`',
+    '- 应用导航入口：启用 `APP_MENU_FLAG` 后访问 `/nav`',
     '- 同步应用菜单：执行 `python3 scripts/sync_menu.py --manifest <web-app>/src/router/menu-manifest.json`',
     '',
     '**关键产出**：',
@@ -735,8 +735,8 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
       extractUsageBulletsFromText('**Usage**：\n- 在 `portal-api` 执行 `python3 scripts/sync_menu.py --dry-run`'),
     ).toEqual(['在 `portal-api` 执行 `python3 scripts/sync_menu.py --dry-run`']);
     expect(
-      extractUsageBulletsFromText('## Usage\n- 启用 `APP_MENU_FLAG` 后访问 `/navigation`'),
-    ).toEqual(['启用 `APP_MENU_FLAG` 后访问 `/navigation`']);
+      extractUsageBulletsFromText('## Usage\n- 启用 `APP_MENU_FLAG` 后访问 `/nav`'),
+    ).toEqual(['启用 `APP_MENU_FLAG` 后访问 `/nav`']);
     expect(extractUsageBulletsFromText('**Usage**：无')).toEqual([]);
     expect(
       extractUsageBulletsFromText('## 排查结论\n仅排查超时配置，未修改代码或新增用法。'),
@@ -761,7 +761,7 @@ describe('S-185 T5 — P0 Links/Mouse Interactions & P1 Inbox Information Archit
       `| app-charts | [!44](${MR_URLS[3]}) |`,
       '',
       'Usage：',
-      '- 应用导航入口：配置 APP_MENU_FLAG 并设置 enabled: true；访问 /navigation 进入统一导航中心。',
+      '- 应用导航入口：配置 APP_MENU_FLAG 并设置 enabled: true；访问 /nav 进入统一导航中心。',
       '- 同步应用菜单：在 portal-api 执行 python3 scripts/sync_menu.py --manifest <web-app>/src/router/menu-manifest.json（默认 --dry-run 预览；加 --apply --regen 同步）。',
     ].join('\n');
 

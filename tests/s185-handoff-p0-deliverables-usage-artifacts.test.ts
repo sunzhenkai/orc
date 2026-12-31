@@ -112,7 +112,7 @@ function buildRealisticS31Reply(): string {
     fillerB,
     '',
     '## Usage',
-    '- 应用导航入口：启用 `APP_MENU_FLAG` 且设置 `enabled: true`，访问 `/navigation` 进入统一导航中心。',
+    '- 应用导航入口：启用 `APP_MENU_FLAG` 且设置 `enabled: true`，访问 `/nav` 进入统一导航中心。',
     '- 同步应用菜单：在 `portal-api` 执行 `python3 scripts/sync_menu.py --manifest <web-app>/src/router/menu-manifest.json`（默认 `--dry-run` 预览；加 `--apply --regen` 同步 `menu-source.json` 并重生成权限声明；加 `--export-config <out.json>` 导出配置）。',
     '',
     '## 待确认与上线前置',
@@ -281,7 +281,7 @@ describe('S-185 P0 — Deliverables preservation, relaxed Usage gate, and Artifa
 
     const ws = app.workSessions.createWorkSession({
       title: 'demo 登录权限系统与 portal 导航统一',
-      goal: 'TASK#18 / TICKET#80 跨 4 仓登录权限与导航统一',
+      goal: 'TASK#18 / TICKET#80 跨 4 仓登录与菜单统一',
       cwd: dir,
     });
     app.workSessions.transitionWorkSession(ws.id, 'waiting', {

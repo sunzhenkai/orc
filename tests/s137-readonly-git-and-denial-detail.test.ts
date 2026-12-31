@@ -251,7 +251,7 @@ describe('S-137: Read-only git allowlist expansion & untruncated denial detail p
 
   it('propagates untruncated real denyDetail through executeBridgeWithPermissionRecovery without misdiagnosing unclosed quotes', async () => {
     const longSshCommand = `ssh -o BatchMode=yes build-host 'cd /home/dev/work/demo-platform/core/demo-protocols && git log -n 5 --oneline && echo "this command is well over 160 characters long"'`;
-    const longGitCommand = `git -C /home/dev/work/demo-platform/core/demo-protocols log --output=/tmp/leak --format="%h %ai %an %s" -- proto/sample-model/sample_context.proto "quoted tail"`;
+    const longGitCommand = `git -C /home/dev/work/demo-platform/core/demo-protocols/packages/sample log --output=/tmp/leak --format="%h %ai %an %s" -- proto/sample-model/sample_context.proto "quoted tail"`;
     expect(longSshCommand.length).toBeGreaterThan(160);
     expect(longGitCommand.length).toBeGreaterThan(160);
 
@@ -534,7 +534,7 @@ describe('S-137: Read-only git allowlist expansion & untruncated denial detail p
 
     // 2. WorkSessionRunner appends （denyDetail） after [work_session_orchestration_only]
     const dir = await makeTempDir('orc-s137-ws-runner-');
-    const longSsh = `ssh -o BatchMode=yes build-host 'cd /home/dev/work/demo-platform/core/demo-protocols && git status -sb && echo "very long remote command over 160 characters"'`;
+    const longSsh = `ssh -o BatchMode=yes build-host 'cd /home/dev/work/demo-platform/core/demo-protocols/packages/sample && git status -sb && echo "very long remote command over 160 characters"'`;
     const seenInputs: string[] = [];
     let wsTurn = 0;
     const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
