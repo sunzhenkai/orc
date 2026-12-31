@@ -5001,10 +5001,6 @@ export class SqliteStore {
           ? rec['description'].trim()
           : undefined;
       const recommended = rec['recommended'] === true;
-      const deliveryActionId =
-        typeof rec['deliveryActionId'] === 'string' && rec['deliveryActionId'].trim()
-          ? rec['deliveryActionId'].trim()
-          : undefined;
       out.push({
         id,
         label,
@@ -5012,7 +5008,6 @@ export class SqliteStore {
         ...(prompt !== undefined ? { prompt } : {}),
         ...(description !== undefined ? { description } : {}),
         ...(recommended ? { recommended: true } : {}),
-        ...(deliveryActionId !== undefined ? { deliveryActionId } : {}),
       });
     }
     return out;

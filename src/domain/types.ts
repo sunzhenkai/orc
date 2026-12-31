@@ -1377,8 +1377,6 @@ export interface SessionQuickAction {
   readonly prompt?: string;
   readonly description?: string;
   readonly recommended?: boolean;
-  /** Server-issued opaque reference for frozen verified Git delivery actions (never model-authored). */
-  readonly deliveryActionId?: string;
 }
 
 export interface SessionHandoff {

@@ -476,7 +476,7 @@ task_upsert({
   - `design_review_pending` / `design_review_blocking_findings` / `unresolved_review_findings`: protected implementation, ordinary successor, or `session_complete` blocked until design review or P0/P1 findings are verified.
   - `finding_remediation_stalled`: same-cause P0/P1 finding remained unresolved across 2+ review rounds; automatic remediation expansion pauses and returns to design while preserving retry budgets.
   - `cannot_downgrade_acceptance_spec` / `cannot_bypass_acceptance_checks` / `cannot_skip_governed_task`: manual `task_complete`, `task_skip`, role downgrade, or stripping `acceptanceSpec` on governed tasks is rejected.
-  - `delivery_action_drifted` / `proof_incomplete`: workspace or candidate SHA changed after verification/display, or workspace snapshot scan hit safety bounds/unreadable files; re-verify and re-confirm a freshly displayed action.
+  - `proof_incomplete`: workspace snapshot scan hit safety bounds or unreadable files; re-verify cleanly before proceeding.
 - **Check-Only & Remediation Recovery**:
 
 ```json

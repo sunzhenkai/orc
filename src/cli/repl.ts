@@ -3398,7 +3398,6 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     explicitConfirmationMeta: {
                       selectedActionLabel: composed.actionLabel,
                       selectedActionPrompt: composed.prompt,
-                      isMultiActionSelection: true,
                       ...(autoWrap ? { autoWrapAfterComplete: true } : {}),
                     },
                   });
@@ -3455,9 +3454,6 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     explicitConfirmationMeta: {
                       selectedActionLabel: parsedQuickSpec.action.label,
                       selectedActionPrompt: selectedPrompt,
-                      ...(parsedQuickSpec.action.deliveryActionId
-                        ? { deliveryActionId: parsedQuickSpec.action.deliveryActionId }
-                        : {}),
                       ...(autoWrap ? { autoWrapAfterComplete: true } : {}),
                     },
                   });

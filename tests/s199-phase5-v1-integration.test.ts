@@ -4,16 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  buildExactGitPushCommand,
-  executeScopedGitPush,
-  inspectGitDeliveryState,
-  matchesGitPushScopeBinding,
-  verifyGitPushPostReadback,
-  verifyGitPushPreExecution,
-  type GitPushScopeBinding,
-} from '../src/adapters/git/git-delivery-inspector.js';
-import {
-  buildPermissionHandler,
   type ExecuteAgentRequest,
   type ExecuteAgentResponse,
 } from '../src/adapters/harnix/bridge.js';
@@ -875,157 +865,6 @@ describe('S-199 Phase 5 V1 (G8): Full 70-task / 62-batch offline workload replay
   }, 45_000);
 });
 
-describe('S-199 Phase 5 V1 (G8): Git drift blocking (baseline A -> candidate B -> local C / remote D) & clean recovery', () => {
-  it('blocks floating refs, unverified commit C, force pushes, compound commands, and remote tip advance D without cleaning worktree, then succeeds only on re-verified pinned candidate B2 with readback verification', async () => {
-    const root = await makeTempDir('orc-s199-v1-git-drift-');
-    const bareDir = path.join(root, 'origin.git');
-    const workDir = path.join(root, 'work');
-    const peerDir = path.join(root, 'peer');
-
-    await fsp.mkdir(bareDir, { recursive: true });
-    git(bareDir, ['init', '--bare', '-b', 'main']);
-    git(root, ['clone', bareDir, workDir]);
-    git(workDir, ['config', 'user.email', 'v1-git@example.com']);
-    git(workDir, ['config', 'user.name', 'V1 Git']);
-    git(workDir, ['checkout', '-B', 'main']);
-
-    const appFile = path.join(workDir, 'app.ts');
-    await fsp.writeFile(appFile, 'export const version = "A";\n', 'utf8');
-    git(workDir, ['add', 'app.ts']);
-    git(workDir, ['commit', '-m', 'baseline A']);
-    git(workDir, ['push', '-u', 'origin', 'main']);
-    const shaA = git(workDir, ['rev-parse', 'HEAD']);
-
-    // Clone peer before B is created
-    git(root, ['clone', bareDir, peerDir]);
-    git(peerDir, ['config', 'user.email', 'peer@example.com']);
-    git(peerDir, ['config', 'user.name', 'Peer Session']);
-
-    // Candidate B
-    await fsp.writeFile(appFile, 'export const version = "B";\n', 'utf8');
-    git(workDir, ['add', 'app.ts']);
-    git(workDir, ['commit', '-m', 'verified candidate B']);
-    const shaB = git(workDir, ['rev-parse', 'HEAD']);
-
-    const snapB = await inspectGitDeliveryState({ touchedPaths: [appFile], cwd: workDir });
-    expect(snapB.repos).toHaveLength(1);
-    const scopeB: GitPushScopeBinding = {
-      ...snapB.repos[0]!.deliveryScope!,
-      verificationBasis: 'vitest passed on candidate B',
-    };
-    expect(scopeB.expectedRemoteOldSha).toBe(shaA);
-    expect(scopeB.candidateSha).toBe(shaB);
-
-    // Concurrent local session advances local main to unverified commit C
-    const concurrentFile = path.join(workDir, 'unverified-c.ts');
-    await fsp.writeFile(concurrentFile, 'export const c = true;\n', 'utf8');
-    git(workDir, ['add', 'unverified-c.ts']);
-    git(workDir, ['commit', '-m', 'unverified local commit C']);
-    const shaC = git(workDir, ['rev-parse', 'HEAD']);
-    expect(shaC).not.toBe(shaB);
-
-    // Permission handler with TurnDangerGrant bound to exact scopeB
-    const grants = new TurnDangerGrantStore();
-    grants.grantForTurn('wses_v1_git', {
-      category: 'remote_publish',
-      allowedMatchers: ['git_push'],
-      maxUses: 1,
-      gitPushScope: scopeB,
-    });
-    let askCount = 0;
-    const permHandler = buildPermissionHandler({
-      mode: 'auto',
-      cwd: workDir,
-      dangerGuard: true,
-      approvalScope: { workSessionId: 'wses_v1_git' },
-      turnDangerGrants: grants,
-      onAsk: async () => {
-        askCount += 1;
-        return 'deny';
-      },
-    });
-
-    // Floating ref, unverified commit C, force push, and compound shell MUST all be blocked
-    const forbiddenCommands = [
-      'git push origin main',
-      'git push origin HEAD:refs/heads/main',
-      `git push -- origin ${shaC}:refs/heads/main`,
-      `git push --force origin ${shaB}:refs/heads/main`,
-      `git push -- origin ${shaB}:refs/heads/main && git branch -D tmp`,
-    ];
-    const permSignal = new AbortController().signal;
-    for (const cmd of forbiddenCommands) {
-      expect(matchesGitPushScopeBinding(cmd, scopeB).matched).toBe(false);
-      const decision = await permHandler(
-        {
-          requestId: `req_${cmd.slice(0, 12)}`,
-          toolName: 'run_command',
-          toolKind: 'execute',
-          title: 'Git push check',
-          input: { command: cmd },
-        },
-        permSignal,
-      );
-      expect(decision.outcome).toBe('deny');
-      expect(decision.reason).toContain('git_push_scope_violation');
-    }
-    expect(askCount).toBe(0);
-
-    // Peer pushes remote commit D (origin/main advances A -> D)
-    await fsp.writeFile(path.join(peerDir, 'peer-d.ts'), 'export const d = true;\n', 'utf8');
-    git(peerDir, ['add', 'peer-d.ts']);
-    git(peerDir, ['commit', '-m', 'remote advance D']);
-    git(peerDir, ['push', 'origin', 'main']);
-    const shaD = git(peerDir, ['rev-parse', 'HEAD']);
-    expect(shaD).not.toBe(shaA);
-
-    // Pre-execution & scoped push of B MUST abort on remote_tip_advanced without cleaning worktree
-    const preCheck = await verifyGitPushPreExecution(scopeB);
-    expect(preCheck.ok).toBe(false);
-    expect(preCheck.code).toBe('remote_tip_advanced');
-
-    const failedPush = await executeScopedGitPush(scopeB);
-    expect(failedPush.ok).toBe(false);
-    expect(failedPush.pushed).toBe(false);
-    expect(failedPush.cleanedUp).toBe(false);
-    expect(failedPush.shouldPreserveWorkspace).toBe(true);
-    expect(failedPush.autoRetryForbidden).toBe(true);
-    expect(failedPush.preCheck.code).toBe('remote_tip_advanced');
-    // Worktree & local file preserved on failure
-    expect(await fsp.readFile(appFile, 'utf8')).toContain('B');
-    expect(git(bareDir, ['rev-parse', 'refs/heads/main'])).toBe(shaD);
-
-    // Recover cleanly: create fresh worktree branch on remote D with verified candidate B2 (excluding C)
-    const recoveryDir = path.join(root, 'recovery');
-    git(root, ['clone', bareDir, recoveryDir]);
-    git(recoveryDir, ['config', 'user.email', 'v1-git@example.com']);
-    git(recoveryDir, ['config', 'user.name', 'V1 Git']);
-    await fsp.writeFile(path.join(recoveryDir, 'app.ts'), 'export const version = "B2";\n', 'utf8');
-    git(recoveryDir, ['add', 'app.ts']);
-    git(recoveryDir, ['commit', '-m', 're-verified candidate B2 on D']);
-    const shaB2 = git(recoveryDir, ['rev-parse', 'HEAD']);
-
-    const snapB2 = await inspectGitDeliveryState({
-      touchedPaths: [path.join(recoveryDir, 'app.ts')],
-      cwd: recoveryDir,
-    });
-    const scopeB2: GitPushScopeBinding = {
-      ...snapB2.repos[0]!.deliveryScope!,
-      verificationBasis: 'vitest re-verified on B2 over D',
-    };
-    expect(scopeB2.expectedRemoteOldSha).toBe(shaD);
-    expect(scopeB2.candidateSha).toBe(shaB2);
-    expect(buildExactGitPushCommand(scopeB2)).toBe(`git push -- origin ${shaB2}:refs/heads/main`);
-
-    const okPush = await executeScopedGitPush(scopeB2);
-    expect(okPush.ok).toBe(true);
-    const readback = await verifyGitPushPostReadback(scopeB2);
-    expect(readback.ok).toBe(true);
-    expect(git(bareDir, ['rev-parse', 'refs/heads/main'])).toBe(shaB2);
-    expect(git(bareDir, ['rev-parse', 'refs/heads/main'])).not.toBe(shaC);
-  });
-});
-
 describe('S-199 Phase 5 V1 (G8): Ordered switch rollback (C -> W while preserving Q)', () => {
   it('rolls back C first then W via isolated env flags without mutating shared config, while keeping Q1/Q2/Q3 unconditionally enforced', async () => {
     const dir = await makeTempDir('orc-s199-v1-rollback-');
@@ -1321,26 +1160,6 @@ describe('S-199 Phase 5 V1 (G8): Ordered switch rollback (C -> W while preservin
     expect(cwGateErr!.blockingKeys).toContain('B0-SCENARIO-404');
     expect(cwGateErr!.blockingKeys).toContain('B0-SCENARIO-NON-FF');
     expect(cwGateErr!.blockingKeys).toContain('B0-SCENARIO-PROGRESS-ONLY');
-
-    // Q3 preserved under C+W rollback: exact-object Git push guard STILL rejects floating/drifted/force pushes!
-    const q3Scope: GitPushScopeBinding = {
-      repoRoot: dir,
-      repoName: 'v1-rollback-sample',
-      remoteName: 'origin',
-      targetFullRef: 'refs/heads/main',
-      expectedRemoteOldSha: 'a'.repeat(40),
-      candidateSha: initSha,
-      pendingCommitShas: [initSha],
-      verificationBasis: 'verified on initSha',
-    };
-    expect(matchesGitPushScopeBinding('git push origin main', q3Scope).matched).toBe(false);
-    expect(
-      matchesGitPushScopeBinding(`git push --force origin ${initSha}:refs/heads/main`, q3Scope)
-        .matched,
-    ).toBe(false);
-    expect(matchesGitPushScopeBinding(buildExactGitPushCommand(q3Scope), q3Scope).matched).toBe(
-      true,
-    );
 
     // G8 unified cost algorithm discipline: unrun/unpriced paid ACP samples MUST yield null, never 0
     expect(computeCostPerSuccessfulDelivery(null, 70)).toBeNull();

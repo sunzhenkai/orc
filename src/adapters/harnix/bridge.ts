@@ -61,10 +61,6 @@ import {
   upgradeAcpAgentEntry,
   upgradeDiscoveredLocalAgent,
 } from '../acp/acp-compat.js';
-import {
-  verifyGitPushPreExecution,
-  verifyManagedGitPushCommandPreExecution,
-} from '../git/git-delivery-inspector.js';
 import { probeAcpAgentCommands, type ProbeAcpCommandsResult } from '../acp/acp-review.js';
 import type { SecretStore } from '../secrets/secret-store.js';
 import type { RuntimeErrorLogger } from '../../app/issue-log-service.js';
@@ -156,7 +152,6 @@ export interface ExecuteAgentRequest {
   readonly approvalStore?: SessionApprovalStore;
   readonly approvalScope?: ApprovalScope;
   readonly turnDangerGrants?: TurnDangerGrantStore;
-  readonly resolveVerifiedCandidateSha?: () => string | undefined;
   readonly mcpServers?: readonly unknown[];
   readonly extraEnvOverrides?: Readonly<Record<string, string>>;
   readonly readonlyAllowedRoots?: readonly string[];
@@ -261,24 +256,7 @@ export const DEFAULT_ACP_IDLE_TTL_MS = 5 * 60 * 1000;
 export const DEFAULT_ACP_WORKER_IDLE_TTL_MS = 60 * 1000;
 
 export function buildPermissionHandler(options: PermissionPolicyOptions): PermissionHandler {
-  return createPermissionPolicyHandler({
-    ...options,
-    preExecuteGitPushCheck:
-      options.preExecuteGitPushCheck ??
-      ((scope, commandText, cwd) =>
-        verifyGitPushPreExecution(scope, {
-          commandText,
-          ...(cwd ? { cwd } : {}),
-        })),
-    preExecuteUnscopedGitPushCheck:
-      options.preExecuteUnscopedGitPushCheck ??
-      ((commandText, cwd, expectedVerifiedCandidateSha) =>
-        verifyManagedGitPushCommandPreExecution(
-          commandText,
-          cwd,
-          expectedVerifiedCandidateSha ? { expectedVerifiedCandidateSha } : undefined,
-        )),
-  });
+  return createPermissionPolicyHandler(options);
 }
 
 export class ApprovalWaitTimeoutError extends Error {
@@ -1060,9 +1038,6 @@ export class HarnixBridge implements AgentExecutionPort {
           ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
           ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
           ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
-          ...(request.resolveVerifiedCandidateSha
-            ? { resolveVerifiedCandidateSha: request.resolveVerifiedCandidateSha }
-            : {}),
           ...(request.onAskPermission
             ? {
                 onAsk: (permReq, inferredKind) =>
@@ -1194,9 +1169,6 @@ export class HarnixBridge implements AgentExecutionPort {
           ...(request.approvalStore ? { approvalStore: request.approvalStore } : {}),
           ...(request.approvalScope ? { approvalScope: request.approvalScope } : {}),
           ...(request.turnDangerGrants ? { turnDangerGrants: request.turnDangerGrants } : {}),
-          ...(request.resolveVerifiedCandidateSha
-            ? { resolveVerifiedCandidateSha: request.resolveVerifiedCandidateSha }
-            : {}),
           ...(wrappedOnAsk ? { onAsk: wrappedOnAsk } : {}),
         }),
       );

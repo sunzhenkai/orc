@@ -79,7 +79,6 @@ import {
 } from '../domain/skill-policy.js';
 import { createCapabilityPlugin } from '../plugins/capability-plugin.js';
 import { createExternalMcpPlugin } from '../plugins/external-mcp-plugin.js';
-import { createGitDeliveryPlugin } from '../plugins/git-delivery-plugin.js';
 import { createKnowledgePlugin } from '../plugins/knowledge-plugin.js';
 import { createOrcControlPlugin } from '../plugins/orc-control-plugin.js';
 import {
@@ -95,7 +94,6 @@ import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
 import { DecisionService } from './decision-service.js';
 import { DelegationService } from './delegation-service.js';
-import { DeliveryActionRegistry } from './delivery-action-registry.js';
 import { DiagnosticsService } from './diagnostics-service.js';
 import { DomainService } from './domain-service.js';
 import { IssueLogService } from './issue-log-service.js';
@@ -157,7 +155,6 @@ export class OrcApp {
   readonly bridge: AgentExecutionPort;
   readonly permissionApprovals: SessionApprovalStore;
   readonly turnDangerGrants: TurnDangerGrantStore;
-  readonly deliveryActions: DeliveryActionRegistry;
   readonly githubIssueClient: GithubIssueClient;
   readonly turnHooks: ActiveTurnHookRegistry;
   readonly domains: DomainService;
@@ -219,7 +216,6 @@ export class OrcApp {
     this.bridge = options.bridge ?? new HarnixBridge(this.secrets);
     this.permissionApprovals = new SessionApprovalStore();
     this.turnDangerGrants = new TurnDangerGrantStore();
-    this.deliveryActions = new DeliveryActionRegistry(this.instanceToken);
     this.githubIssueClient = options.githubIssueClient ?? new GithubIssueClient();
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
@@ -421,7 +417,6 @@ export class OrcApp {
       this.checkpoints,
       {
         decisions: this.decisions,
-        deliveryActions: this.deliveryActions,
         efficiencyFlags: this.efficiencyFlags,
         ...(options.handoffDistillTimeoutMs !== undefined
           ? { distillTimeoutMs: options.handoffDistillTimeoutMs }
@@ -476,7 +471,6 @@ export class OrcApp {
         issueLog: this.issueLog,
         roles: this.roles,
         turnDangerGrants: this.turnDangerGrants,
-        deliveryActions: this.deliveryActions,
         knowledgeRetrieval: this.knowledgeRetrieval,
         efficiencyFlags: this.efficiencyFlags,
         ...(options.env ? { env: options.env } : {}),
@@ -549,7 +543,6 @@ export class OrcApp {
     this.plugins.register(createExternalMcpPlugin(this));
     this.plugins.register(createSessionTasksPlugin(this.sessionTasks, this.workSessions));
     this.plugins.register(createWorkSessionsPlugin(this));
-    this.plugins.register(createGitDeliveryPlugin(this));
     registerBuiltInReadOnlySymbolTools(this.plugins, {
       ...(options.env ? { env: options.env } : {}),
     });
