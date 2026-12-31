@@ -23,7 +23,7 @@ export type SymbolKind =
   | 'namespace'
   | 'candidate';
 
-export type SymbolParserEngine = 'typescript-ast' | 'structural-fallback' | 'text-locator';
+export type SymbolParserEngine = 'typescript-ast' | 'text-locator';
 
 export type SymbolReadErrorCode =
   | 'INVALID_PATH'
@@ -528,257 +528,12 @@ function extractSymbolsWithTypeScriptAst(
  * Computes net brace delta (`{` minus `}`) for a single line while ignoring strings,
  * template literals, and single/multi-line comments.
  */
-function scanLineBraces(
-  line: string,
-  state: { inBlockComment: boolean; inTemplate: boolean },
-): { readonly delta: number; readonly sawOpenBrace: boolean; readonly sawSemicolonAtZero: boolean } {
-  let delta = 0;
-  let sawOpenBrace = false;
-  let sawSemicolonAtZero = false;
-  let quote: "'" | '"' | null = null;
-
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]!;
-    const next = line[i + 1];
-
-    if (state.inBlockComment) {
-      if (ch === '*' && next === '/') {
-        state.inBlockComment = false;
-        i += 1;
-      }
-      continue;
-    }
-    if (quote) {
-      if (ch === '\\') {
-        i += 1;
-      } else if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (state.inTemplate) {
-      if (ch === '\\') {
-        i += 1;
-      } else if (ch === '`') {
-        state.inTemplate = false;
-      }
-      continue;
-    }
-
-    if (ch === '/' && next === '/') break;
-    if (ch === '/' && next === '*') {
-      state.inBlockComment = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch === '`') {
-      state.inTemplate = true;
-      continue;
-    }
-    if (ch === '{') {
-      delta += 1;
-      sawOpenBrace = true;
-    } else if (ch === '}') {
-      delta -= 1;
-    } else if (ch === ';' && delta === 0 && !sawOpenBrace) {
-      sawSemicolonAtZero = true;
-    }
-  }
-
-  return { delta, sawOpenBrace, sawSemicolonAtZero };
-}
-
-/**
- * Zero-dependency TypeScript/JavaScript structural outline parser used when `typescript`
- * is unavailable at runtime.
- */
-function extractSymbolsWithStructuralFallback(lines: readonly string[]): SymbolEntry[] {
-  const symbols: SymbolEntry[] = [];
-  const state = { inBlockComment: false, inTemplate: false };
-  let braceDepth = 0;
-
-  interface OpenBlock {
-    readonly index: number;
-    readonly baseDepth: number;
-    readonly kind: SymbolKind;
-    readonly qualifiedName: string;
-    sawBrace: boolean;
-  }
-
-  const openBlocks: OpenBlock[] = [];
-  const activeClassStack: Array<{ readonly qualifiedName: string; readonly bodyDepth: number }> = [];
-
-  const topLevelFnRe = /^(export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s+([A-Za-z_$][\w$]*)\b/u;
-  const topLevelClassRe = /^(export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b/u;
-  const topLevelIfaceRe = /^(export\s+)?(?:declare\s+)?interface\s+([A-Za-z_$][\w$]*)\b/u;
-  const topLevelTypeRe = /^(export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)\b/u;
-  const topLevelEnumRe = /^(export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)\b/u;
-  const topLevelNsRe = /^(export\s+)?(?:declare\s+)?(?:namespace|module)\s+([A-Za-z_$][\w$]*)\b/u;
-  const topLevelVarRe = /^(export\s+)?(?:declare\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/u;
-  const classMethodRe =
-    /^(?:(?:public|private|protected|static|readonly|override|abstract|async)\s+)*(get\s+|set\s+)?(constructor|[A-Za-z_$][\w$]*)\s*(?:<[^>{]*>)?\s*\(/u;
-  const CONTROL_KEYWORDS = new Set([
-    'if',
-    'for',
-    'while',
-    'switch',
-    'catch',
-    'return',
-    'throw',
-    'new',
-    'typeof',
-    'await',
-  ]);
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const lineNum = i + 1;
-    const rawLine = lines[i]!;
-    const trimmed = rawLine.trim();
-    const depthBefore = braceDepth;
-
-    let pendingBlock: OpenBlock | undefined;
-
-    if (!state.inBlockComment && !state.inTemplate && trimmed && !trimmed.startsWith('//')) {
-      const currentClass = activeClassStack[activeClassStack.length - 1];
-      if (depthBefore === 0) {
-        let matched: { name: string; kind: SymbolKind; exported: boolean } | undefined;
-        let m: RegExpExecArray | null;
-        if ((m = topLevelFnRe.exec(trimmed))) {
-          matched = { name: m[2]!, kind: 'function', exported: Boolean(m[1]) };
-        } else if ((m = topLevelClassRe.exec(trimmed))) {
-          matched = { name: m[2]!, kind: 'class', exported: Boolean(m[1]) };
-        } else if ((m = topLevelIfaceRe.exec(trimmed))) {
-          matched = { name: m[2]!, kind: 'interface', exported: Boolean(m[1]) };
-        } else if ((m = topLevelTypeRe.exec(trimmed))) {
-          matched = { name: m[2]!, kind: 'type', exported: Boolean(m[1]) };
-        } else if ((m = topLevelEnumRe.exec(trimmed))) {
-          matched = { name: m[2]!, kind: 'enum', exported: Boolean(m[1]) };
-        } else if ((m = topLevelNsRe.exec(trimmed))) {
-          matched = { name: m[2]!, kind: 'namespace', exported: Boolean(m[1]) };
-        } else if ((m = topLevelVarRe.exec(trimmed))) {
-          const isFn = /=>|\bfunction\b/u.test(trimmed);
-          matched = { name: m[2]!, kind: isFn ? 'function' : 'variable', exported: Boolean(m[1]) };
-        }
-        if (matched) {
-          const idx = symbols.length;
-          symbols.push({
-            name: matched.name,
-            qualifiedName: matched.name,
-            kind: matched.kind,
-            exported: matched.exported,
-            startLine: lineNum,
-            endLine: lineNum,
-            signature: makeSignatureFromLines(lines, lineNum),
-          });
-          pendingBlock = {
-            index: idx,
-            baseDepth: depthBefore,
-            kind: matched.kind,
-            qualifiedName: matched.name,
-            sawBrace: false,
-          };
-          openBlocks.push(pendingBlock);
-        }
-      } else if (currentClass && depthBefore === currentClass.bodyDepth) {
-        const m = classMethodRe.exec(trimmed);
-        if (m && !CONTROL_KEYWORDS.has(m[2]!)) {
-          const accessor = m[1]?.trim();
-          const name = m[2]!;
-          const kind: SymbolKind =
-            name === 'constructor'
-              ? 'constructor'
-              : accessor === 'get'
-                ? 'getter'
-                : accessor === 'set'
-                  ? 'setter'
-                  : 'method';
-          const idx = symbols.length;
-          symbols.push({
-            name,
-            qualifiedName: `${currentClass.qualifiedName}.${name}`,
-            kind,
-            exported: false,
-            startLine: lineNum,
-            endLine: lineNum,
-            signature: makeSignatureFromLines(lines, lineNum),
-          });
-          pendingBlock = {
-            index: idx,
-            baseDepth: depthBefore,
-            kind,
-            qualifiedName: `${currentClass.qualifiedName}.${name}`,
-            sawBrace: false,
-          };
-          openBlocks.push(pendingBlock);
-        }
-      }
-    }
-
-    const scan = scanLineBraces(rawLine, state);
-    braceDepth = Math.max(0, braceDepth + scan.delta);
-
-    if (pendingBlock && scan.sawOpenBrace) {
-      pendingBlock.sawBrace = true;
-      if (pendingBlock.kind === 'class') {
-        activeClassStack.push({
-          qualifiedName: pendingBlock.qualifiedName,
-          bodyDepth: pendingBlock.baseDepth + 1,
-        });
-      }
-    } else if (scan.sawOpenBrace) {
-      for (let b = openBlocks.length - 1; b >= 0; b -= 1) {
-        const blk = openBlocks[b]!;
-        if (!blk.sawBrace && braceDepth > blk.baseDepth) {
-          blk.sawBrace = true;
-          if (blk.kind === 'class') {
-            activeClassStack.push({
-              qualifiedName: blk.qualifiedName,
-              bodyDepth: blk.baseDepth + 1,
-            });
-          }
-          break;
-        }
-      }
-    }
-
-    // Close completed blocks
-    for (let b = openBlocks.length - 1; b >= 0; b -= 1) {
-      const blk = openBlocks[b]!;
-      const closedByBrace = blk.sawBrace && braceDepth <= blk.baseDepth;
-      const closedBySemicolon =
-        !blk.sawBrace &&
-        (blk.kind === 'type' || blk.kind === 'variable') &&
-        (scan.sawSemicolonAtZero || trimmed.endsWith(';'));
-      if (closedByBrace || closedBySemicolon) {
-        const prev = symbols[blk.index]!;
-        symbols[blk.index] = { ...prev, endLine: lineNum };
-        openBlocks.splice(b, 1);
-      }
-    }
-
-    while (
-      activeClassStack.length > 0 &&
-      braceDepth < activeClassStack[activeClassStack.length - 1]!.bodyDepth
-    ) {
-      activeClassStack.pop();
-    }
-  }
-
-  for (const blk of openBlocks) {
-    const prev = symbols[blk.index]!;
-    symbols[blk.index] = { ...prev, endLine: Math.max(prev.startLine, lines.length) };
-  }
-
-  return symbols;
-}
-
 function extractTextLocatorCandidates(lines: readonly string[]): SymbolEntry[] {
   const candidates: SymbolEntry[] = [];
   const patterns: readonly { readonly re: RegExp; readonly group: number }[] = [
+    { re: /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_][\w]*)\s*[<(]/u, group: 1 },
+    { re: /^\s*(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z_][\w]*)\b/u, group: 1 },
+    { re: /^\s*(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_][\w]*)\b/u, group: 1 },
     { re: /^\s*(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(/u, group: 1 },
     { re: /^\s*class\s+([A-Za-z_][\w]*)\b/u, group: 1 },
     { re: /^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][\w]*)\s*\(/u, group: 1 },
@@ -827,8 +582,8 @@ function parseFileSymbols(
       }
     }
     return {
-      parserEngine: 'structural-fallback',
-      symbols: extractSymbolsWithStructuralFallback(lines),
+      parserEngine: 'text-locator',
+      symbols: extractTextLocatorCandidates(lines),
     };
   }
   return {

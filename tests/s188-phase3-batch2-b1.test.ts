@@ -208,55 +208,45 @@ describe('S-188 Phase 3 Batch 2 B1: symbol-level code reading (code_outline / re
     const reductionRatio = 1 - combinedPayloadBytes / fullBytes;
     expect(reductionRatio).toBeGreaterThan(0.8);
 
-    // 2. Zero-dep structural-fallback (simulated runtime without devDependencies/typescript)
+    // 2. Fallback when runtime TypeScript AST is unavailable: degrades honestly to text-locator
+    //    without hand-rolled brace counting or guessing declaration end lines.
     const fallbackOutline = codeOutline({
       workspaceRoot: workspace,
       filePath: relPath,
       query: 'OrderProcessor',
       disableTypeScriptAst: true,
     });
-    expect(fallbackOutline.parserEngine).toBe('structural-fallback');
+    expect(fallbackOutline.parserEngine).toBe('text-locator');
+    expect(fallbackOutline.requiresLocationConfirm).toBe(true);
     expect(fallbackOutline.contentVersion).toBe(astOutline.contentVersion);
-    const fallbackEntry = fallbackOutline.symbols.find(
-      (s) => s.qualifiedName === 'OrderProcessor.settleBatch',
-    );
+    const fallbackEntry = fallbackOutline.symbols.find((s) => s.name === 'OrderProcessor');
     expect(fallbackEntry).toBeDefined();
-    expect(fallbackEntry!.startLine).toBe(settleEntry!.startLine);
-    expect(fallbackEntry!.endLine).toBe(settleEntry!.endLine);
+    expect(fallbackEntry!.kind).toBe('candidate');
 
+    // Confirmed line range read works deterministically under text-locator fallback
     const fallbackRead = readSymbol({
       workspaceRoot: workspace,
       filePath: relPath,
-      symbol: 'OrderProcessor.settleBatch',
+      startLine: settleEntry!.startLine,
+      endLine: settleEntry!.endLine,
       expectedVersion: fallbackOutline.contentVersion,
       disableTypeScriptAst: true,
     });
-    expect(fallbackRead.parserEngine).toBe('structural-fallback');
+    expect(fallbackRead.parserEngine).toBe('text-locator');
     expect(fallbackRead.snippet).toBe(astRead.snippet);
     expect(fallbackRead.startLine).toBe(astRead.startLine);
     expect(fallbackRead.endLine).toBe(astRead.endLine);
 
-    // Verify interface/type/enum/getter extraction in structural-fallback too
+    // Verify interface/type/enum candidates are located by line under text-locator fallback
     const allFallback = codeOutline({
       workspaceRoot: workspace,
       filePath: relPath,
       limit: 200,
       disableTypeScriptAst: true,
     });
-    expect(allFallback.symbols.some((s) => s.name === 'LedgerEntry' && s.kind === 'interface')).toBe(
-      true,
-    );
-    expect(allFallback.symbols.some((s) => s.name === 'SettlementStatus' && s.kind === 'type')).toBe(
-      true,
-    );
-    expect(allFallback.symbols.some((s) => s.name === 'SettlementMode' && s.kind === 'enum')).toBe(
-      true,
-    );
-    expect(
-      allFallback.symbols.some(
-        (s) => s.qualifiedName === 'OrderProcessor.currentMode' && s.kind === 'getter',
-      ),
-    ).toBe(true);
+    expect(allFallback.symbols.some((s) => s.name === 'LedgerEntry')).toBe(true);
+    expect(allFallback.symbols.some((s) => s.name === 'SettlementStatus')).toBe(true);
+    expect(allFallback.symbols.some((s) => s.name === 'SettlementMode')).toBe(true);
   });
 
   it('uses text-locator for non-TS/JS files without guessing and allows confirmed line ranges', async () => {
