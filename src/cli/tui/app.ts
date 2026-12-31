@@ -7811,8 +7811,6 @@ export class OrcTuiController {
           ...(action.actionId ? { actionId: action.actionId } : {}),
           ...(action.actionLabel ? { actionLabel: action.actionLabel } : {}),
           ...(action.actionPrompt ? { actionPrompt: action.actionPrompt } : {}),
-          ...(action.deliveryActionId ? { deliveryActionId: action.deliveryActionId } : {}),
-          ...(action.isMultiActionSelection ? { isMultiActionSelection: true } : {}),
           source: 'inbox',
         });
         this.refreshOrCloseInboxOverlay();
@@ -7988,7 +7986,6 @@ export class OrcTuiController {
       actionId: composed.actionId,
       actionLabel: composed.actionLabel,
       actionPrompt: composed.prompt,
-      isMultiActionSelection: true,
       source: 'do',
     });
   }
@@ -8006,7 +8003,6 @@ export class OrcTuiController {
           actionId: composed.actionId,
           actionLabel: composed.actionLabel,
           actionPrompt: action.prompt ?? composed.prompt,
-          ...(action.deliveryActionId ? { deliveryActionId: action.deliveryActionId } : {}),
           source: 'do',
         });
         return;
@@ -8626,8 +8622,6 @@ export class OrcTuiController {
       readonly actionId?: string;
       readonly actionLabel?: string;
       readonly actionPrompt?: string;
-      readonly deliveryActionId?: string;
-      readonly isMultiActionSelection?: boolean;
       readonly source?: 'inbox' | 'do' | 'reply';
     },
   ): Promise<void> {
@@ -13632,8 +13626,6 @@ export class OrcTuiController {
         readonly actionId?: string;
         readonly actionLabel?: string;
         readonly actionPrompt?: string;
-        readonly deliveryActionId?: string;
-        readonly isMultiActionSelection?: boolean;
         readonly source?: 'inbox' | 'do' | 'reply';
       };
     } = {},
@@ -13738,8 +13730,6 @@ export class OrcTuiController {
       (opts.disposition &&
         (opts.disposition.actionLabel ||
           opts.disposition.actionPrompt ||
-          opts.disposition.deliveryActionId ||
-          opts.disposition.isMultiActionSelection ||
           autoWrapRequested))
         ? {
             ...(opts.disposition?.actionLabel
@@ -13747,12 +13737,6 @@ export class OrcTuiController {
               : {}),
             ...(opts.disposition?.actionPrompt
               ? { selectedActionPrompt: opts.disposition.actionPrompt }
-              : {}),
-            ...(opts.disposition?.deliveryActionId
-              ? { deliveryActionId: opts.disposition.deliveryActionId }
-              : {}),
-            ...(opts.disposition?.isMultiActionSelection
-              ? { isMultiActionSelection: true }
               : {}),
             ...(opts.autoWrapAfterComplete === false
               ? { autoWrapAfterComplete: false }

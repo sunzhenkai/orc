@@ -143,8 +143,6 @@ export type TaskInboxAction =
       readonly actionId?: string;
       readonly actionLabel?: string;
       readonly actionPrompt?: string;
-      readonly deliveryActionId?: string;
-      readonly isMultiActionSelection?: boolean;
     }
   | {
       readonly type: 'resume_session';
@@ -1232,9 +1230,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.feedback = undefined;
       this.draftByWorkSessionId.delete(selected.workSessionId);
       this.editor.setText('');
-      const isMultiActionSelection = pickedReplies.length > 1;
-      const singleDeliveryActionId =
-        !isMultiActionSelection ? pickedReplies[0]?.deliveryActionId : undefined;
       this.onAction({
         type: 'reply_session',
         handoffId: selected.id,
@@ -1243,8 +1238,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         actionId: composed.actionId,
         actionLabel: composed.actionLabel,
         actionPrompt: composed.prompt,
-        ...(singleDeliveryActionId ? { deliveryActionId: singleDeliveryActionId } : {}),
-        ...(isMultiActionSelection ? { isMultiActionSelection: true } : {}),
       });
       return true;
     }
@@ -1558,7 +1551,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           actionId: composed.actionId,
           actionLabel: composed.actionLabel,
           actionPrompt: action.prompt ?? composed.prompt,
-          ...(action.deliveryActionId ? { deliveryActionId: action.deliveryActionId } : {}),
         });
         return;
       }
@@ -1681,7 +1673,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             actionId: composed.actionId,
             actionLabel: composed.actionLabel,
             actionPrompt: composed.prompt,
-            isMultiActionSelection: true,
           });
         }
         return;

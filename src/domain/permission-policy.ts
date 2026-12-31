@@ -16,15 +16,6 @@ import {
   type DangerousActionAssessment,
   type TurnDangerGrantMatcherId,
 } from './dangerous-actions.js';
-import {
-  buildExactGitPushCommand,
-  matchesGitPushScopeBinding,
-  parseManagedGitPushCommand,
-  selectMatchingGitPushScopeForToolArgs,
-  type GitPushPreCheckResult,
-  type GitPushScopeBinding,
-  type GitPushToolFilterArgs,
-} from './git-delivery-scope.js';
 import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from './internal-mcp.js';
 import {
   MAIN_ALLOWED_CONTROL_PLUGINS,
@@ -57,12 +48,6 @@ export interface TurnDangerGrantSpec {
   readonly maxUses?: number;
   readonly ttlMs?: number;
   readonly reason?: string;
-  /**
-   * Phase 5 Q3: optional exact-object Git push scope binding.
-   * When present, auto-authorization NEVER relaxes to branch-level, floating refs,
-   * force push, or compound shell commands.
-   */
-  readonly gitPushScope?: GitPushScopeBinding;
 }
 
 export interface TurnDangerGrant {
@@ -73,7 +58,6 @@ export interface TurnDangerGrant {
   readonly usedCount: number;
   readonly expiresAt: number;
   readonly reason?: string;
-  readonly gitPushScope?: GitPushScopeBinding;
 }
 
 export interface InferTurnDangerGrantInput {
@@ -434,7 +418,6 @@ function matchesTurnDangerGrantCommand(
   assessment: DangerousActionAssessment,
   allowedMatchers: readonly TurnDangerGrantMatcher[],
   cwd?: string,
-  gitPushScope?: GitPushScopeBinding,
 ): boolean {
   if (assessment.category !== 'remote_publish' || allowedMatchers.length === 0) {
     return false;
@@ -460,22 +443,6 @@ function matchesTurnDangerGrantCommand(
     return allowedMatchers.includes('orc_github_issue_create');
   }
 
-  // Dedicated `git_push` tool: strictly requires an exact bound `gitPushScope` matching tool args.
-  if (allHits.every((hit) => hit.reasonKey === 'git_push_tool')) {
-    if (!allowedMatchers.includes('git_push') || !gitPushScope) return false;
-    const unwrapped = resolveEffectivePluginToolRequest(request);
-    const toolArgs = unwrapped?.inputArgs;
-    const filterArgs: GitPushToolFilterArgs = {
-      ...(typeof toolArgs?.['repo'] === 'string' ? { repo: toolArgs['repo'] } : {}),
-      ...(typeof toolArgs?.['repoRoot'] === 'string' ? { repoRoot: toolArgs['repoRoot'] } : {}),
-      ...(typeof toolArgs?.['sha'] === 'string' ? { sha: toolArgs['sha'] } : {}),
-      ...(typeof toolArgs?.['remote'] === 'string' ? { remote: toolArgs['remote'] } : {}),
-      ...(typeof toolArgs?.['branch'] === 'string' ? { branch: toolArgs['branch'] } : {}),
-      ...(typeof toolArgs?.['targetRef'] === 'string' ? { targetRef: toolArgs['targetRef'] } : {}),
-    };
-    return selectMatchingGitPushScopeForToolArgs([gitPushScope], filterArgs).ok;
-  }
-
   const kind = inferToolKind(request.toolName, request.toolKind);
   if (NON_EXECUTE_TOOL_KINDS_FOR_GRANT.has(kind)) {
     return false;
@@ -485,13 +452,6 @@ function matchesTurnDangerGrantCommand(
   const commandText = extractShellCommandFromRequest(request, true);
   if (!commandText) return false;
   if (FORBIDDEN_GRANT_WRAPPER_RE.test(commandText)) return false;
-
-  // Phase 5 Q3: When an exact-object `gitPushScope` is bound, forbid compound shell,
-  // floating branches/HEAD, force flags, cross-repo `-C`, and any SHA/ref/remote drift.
-  if (gitPushScope) {
-    if (!allowedMatchers.includes('git_push')) return false;
-    return matchesGitPushScopeBinding(commandText, gitPushScope, cwd ? { cwd } : undefined).matched;
-  }
 
   const segments = splitAndSegmentsRespectingQuotes(commandText);
   if (!segments || segments.length === 0) return false;
@@ -577,7 +537,6 @@ interface MutableTurnDangerGrant {
   usedCount: number;
   readonly expiresAt: number;
   readonly reason?: string;
-  readonly gitPushScope?: GitPushScopeBinding;
 }
 
 /**
@@ -591,25 +550,8 @@ interface MutableTurnDangerGrant {
  * - NEVER grants `git_destructive`, `fs_destructive`, `data_destructive`, `infra_change`,
  *   `privilege_escalation`, force-push/ref-delete, or `npm publish` / `docker push` / `gh release`.
  */
-export interface TurnRemotePublishBlock {
-  readonly code: string;
-  readonly reason: string;
-}
-
-export interface ConsumedGitPushExecutionRecord {
-  readonly workSessionId: string;
-  readonly scope: GitPushScopeBinding;
-  readonly executionId?: string;
-  readonly deliveryActionId?: string;
-  readonly consumedAt: number;
-}
-
 export class TurnDangerGrantStore {
   private readonly grantsByWorkSession = new Map<string, MutableTurnDangerGrant[]>();
-  private readonly remotePublishBlocks = new Map<string, TurnRemotePublishBlock>();
-  private readonly consumedGitPushExecutions = new Map<string, ConsumedGitPushExecutionRecord[]>();
-  private readonly boundGitPushScopesByWorkSession = new Map<string, readonly GitPushScopeBinding[]>();
-  private readonly gitPushScopeErrorByWorkSession = new Map<string, string>();
 
   private pruneExpired(workSessionId: string, now: number): MutableTurnDangerGrant[] {
     const existing = this.grantsByWorkSession.get(workSessionId);
@@ -666,26 +608,15 @@ export class TurnDangerGrantStore {
         usedCount: 0,
         expiresAt: now + ttlMs,
         ...(spec.reason?.trim() ? { reason: spec.reason.trim() } : {}),
-        ...(spec.gitPushScope ? { gitPushScope: spec.gitPushScope } : {}),
       });
     }
 
     if (normalized.length === 0) {
       this.grantsByWorkSession.delete(trimmedId);
-      this.boundGitPushScopesByWorkSession.delete(trimmedId);
       return [];
     }
 
     this.grantsByWorkSession.set(trimmedId, normalized);
-    const scopes = normalized
-      .map((g) => g.gitPushScope)
-      .filter((s): s is GitPushScopeBinding => Boolean(s));
-    if (scopes.length > 0) {
-      this.boundGitPushScopesByWorkSession.set(trimmedId, scopes);
-      this.gitPushScopeErrorByWorkSession.delete(trimmedId);
-    } else {
-      this.boundGitPushScopesByWorkSession.delete(trimmedId);
-    }
     return normalized.map((g) => ({ ...g }));
   }
 
@@ -712,26 +643,12 @@ export class TurnDangerGrantStore {
           input.assessment,
           grant.allowedMatchers,
           input.cwd,
-          grant.gitPushScope,
         )
       ) {
         continue;
       }
       grant.usedCount += 1;
       const snapshot: TurnDangerGrant = { ...grant };
-      if (grant.gitPushScope) {
-        const list = this.consumedGitPushExecutions.get(trimmedId) ?? [];
-        list.push({
-          workSessionId: trimmedId,
-          scope: grant.gitPushScope,
-          ...(grant.gitPushScope.executionId ? { executionId: grant.gitPushScope.executionId } : {}),
-          ...(grant.gitPushScope.deliveryActionId
-            ? { deliveryActionId: grant.gitPushScope.deliveryActionId }
-            : {}),
-          consumedAt: now,
-        });
-        this.consumedGitPushExecutions.set(trimmedId, list);
-      }
       if (grant.usedCount >= grant.maxUses) {
         active.splice(i, 1);
         if (active.length === 0) {
@@ -750,71 +667,12 @@ export class TurnDangerGrantStore {
     return this.pruneExpired(trimmedId, now).map((g) => ({ ...g }));
   }
 
-  getActiveGitPushScopes(workSessionId: string, now = Date.now()): readonly GitPushScopeBinding[] {
-    const trimmedId = workSessionId.trim();
-    if (!trimmedId) return [];
-    return this.pruneExpired(trimmedId, now)
-      .map((g) => g.gitPushScope)
-      .filter((s): s is GitPushScopeBinding => Boolean(s));
-  }
-
-  blockRemotePublishForTurn(workSessionId: string, block: TurnRemotePublishBlock): void {
-    const trimmedId = workSessionId.trim();
-    if (!trimmedId) return;
-    this.remotePublishBlocks.set(trimmedId, block);
-  }
-
-  getRemotePublishBlock(workSessionId: string): TurnRemotePublishBlock | undefined {
-    const trimmedId = workSessionId.trim();
-    if (!trimmedId) return undefined;
-    return this.remotePublishBlocks.get(trimmedId);
-  }
-
-  getConsumedGitPushExecutions(workSessionId: string): readonly ConsumedGitPushExecutionRecord[] {
-    const trimmedId = workSessionId.trim();
-    if (!trimmedId) return [];
-    return [...(this.consumedGitPushExecutions.get(trimmedId) ?? [])];
-  }
-
-  /**
-   * Returns the exact `GitPushScopeBinding`(s) bound for the current turn (remains readable
-   * by the dedicated `git_push` tool right after `consumeMatchingGrant` authorizes execution,
-   * and is always cleared when `clearWorkSessionGrants` runs in turn `finally`).
-   */
-  getTurnBoundGitPushScopes(workSessionId: string): readonly GitPushScopeBinding[] {
-    const trimmedId = workSessionId.trim();
-    if (!trimmedId) return [];
-    return this.boundGitPushScopesByWorkSession.get(trimmedId) ?? [];
-  }
-
-  setGitPushScopeError(workSessionId: string, reason: string): void {
-    const trimmedId = workSessionId.trim();
-    const trimmedReason = reason.trim();
-    if (!trimmedId || !trimmedReason) return;
-    this.gitPushScopeErrorByWorkSession.set(trimmedId, trimmedReason);
-  }
-
-  getGitPushScopeError(workSessionId: string): string | undefined {
-    const trimmedId = workSessionId.trim();
-    if (!trimmedId) return undefined;
-    return this.gitPushScopeErrorByWorkSession.get(trimmedId);
-  }
-
   clearWorkSessionGrants(workSessionId?: string): void {
     if (!workSessionId) {
       this.grantsByWorkSession.clear();
-      this.remotePublishBlocks.clear();
-      this.consumedGitPushExecutions.clear();
-      this.boundGitPushScopesByWorkSession.clear();
-      this.gitPushScopeErrorByWorkSession.clear();
       return;
     }
-    const trimmedId = workSessionId.trim();
-    this.grantsByWorkSession.delete(trimmedId);
-    this.remotePublishBlocks.delete(trimmedId);
-    this.consumedGitPushExecutions.delete(trimmedId);
-    this.boundGitPushScopesByWorkSession.delete(trimmedId);
-    this.gitPushScopeErrorByWorkSession.delete(trimmedId);
+    this.grantsByWorkSession.delete(workSessionId.trim());
   }
 }
 
@@ -1218,26 +1076,6 @@ export interface PermissionPolicyOptions {
   readonly approvalStore?: SessionApprovalStore;
   readonly approvalScope?: ApprovalScope;
   readonly turnDangerGrants?: TurnDangerGrantStore;
-  /**
-   * Phase 5 Q3: live pre-execution Git push verification hook run before honoring
-   * a `gitPushScope`-bound push authorization (wired by HarnixBridge and OrcIpcServer).
-   */
-  readonly preExecuteGitPushCheck?: (
-    scope: GitPushScopeBinding,
-    commandText: string,
-    cwd?: string,
-  ) => Promise<GitPushPreCheckResult>;
-  /**
-   * Phase 5 Q3 (P1-1): live pre-execution verification hook for managed WorkSession / TaskWorker
-   * `git push` commands without a pre-seeded TurnDangerGrant (interactive one-time approval).
-   */
-  readonly preExecuteUnscopedGitPushCheck?: (
-    commandText: string,
-    cwd?: string,
-    expectedVerifiedCandidateSha?: string,
-  ) => Promise<GitPushPreCheckResult>;
-  readonly expectedVerifiedCandidateSha?: string;
-  readonly resolveVerifiedCandidateSha?: () => string | undefined;
   readonly onAsk?: InteractivePermissionPrompt;
 }
 
@@ -1510,182 +1348,6 @@ export function createPermissionPolicyHandler(
     assessment: DangerousActionAssessment,
   ): Promise<PermissionDecision> => {
     const workSessionId = approvalScope?.workSessionId;
-    const activeGitPushScopes = workSessionId
-      ? (options.turnDangerGrants?.getActiveGitPushScopes(workSessionId) ?? [])
-      : [];
-    const gitPushScopeError = workSessionId
-      ? options.turnDangerGrants?.getGitPushScopeError(workSessionId)
-      : undefined;
-    const isGitPushToolAttempt = assessment.reasonKey === 'git_push_tool';
-    const rawCommandText = isGitPushToolAttempt
-      ? undefined
-      : extractShellCommandFromRequest(request, true);
-    const isGitPushAttempt = Boolean(
-      isGitPushToolAttempt ||
-        assessment.reasonKey === 'git_push' ||
-        (rawCommandText && /\bgit\b[\s\S]*\bpush\b/iu.test(rawCommandText)),
-    );
-
-    const isManagedSessionAgent =
-      options.agentMode === 'work_session' || options.agentMode === 'task_worker';
-
-    // P1: If this confirmation turn was explicitly rejected due to delivery action drift,
-    // invalid/expired/replayed actionId, or missing deliveryActionId, fail closed immediately
-    // without invoking `onAsk` or executing either old B or drifted C!
-    if (isGitPushAttempt && workSessionId) {
-      const turnBlock = options.turnDangerGrants?.getRemotePublishBlock(workSessionId);
-      if (turnBlock) {
-        const optionId = matchOptionId(request, 'reject_once');
-        return {
-          outcome: 'deny',
-          ...(optionId ? { optionId } : {}),
-          reason: `git_push_scope_violation:${turnBlock.code}:${turnBlock.reason}`,
-        };
-      }
-    }
-
-    // Phase 5 Q3:
-    // 1) Dedicated `git_push` tool: strictly binds to an authorized exact-object `gitPushScope`
-    //    (never executes without user-confirmed scope binding, and runs live pre-execution check).
-    // 2) Shell `git push` when active exact-object git push scope(s) exist: NEVER relax to
-    //    floating branch/HEAD, force push, compound shell, cross-repo `-C`, or unverified SHAs.
-    // 3) For ALL managed WorkSession/TaskWorker shell git pushes (even without a pre-seeded grant),
-    //    strictly forbid floating refs, `--force`, and compound shell, and run live pre-check!
-    let matchedScope: GitPushScopeBinding | undefined;
-    let unscopedPreRemoteSha: string | undefined;
-
-    if (isGitPushToolAttempt) {
-      if (activeGitPushScopes.length === 0) {
-        const optionId = matchOptionId(request, 'reject_once');
-        return {
-          outcome: 'deny',
-          ...(optionId ? { optionId } : {}),
-          reason: `git_push_scope_unresolved:${gitPushScopeError ?? '当前回合没有已授权的推送范围（gitPushScope）。请先经用户明确确认推送目标。'}`,
-        };
-      }
-      const unwrapped = resolveEffectivePluginToolRequest(request);
-      const toolArgs = unwrapped?.inputArgs;
-      const filterArgs: GitPushToolFilterArgs = {
-        ...(typeof toolArgs?.['repo'] === 'string' ? { repo: toolArgs['repo'] } : {}),
-        ...(typeof toolArgs?.['repoRoot'] === 'string' ? { repoRoot: toolArgs['repoRoot'] } : {}),
-        ...(typeof toolArgs?.['sha'] === 'string' ? { sha: toolArgs['sha'] } : {}),
-        ...(typeof toolArgs?.['remote'] === 'string' ? { remote: toolArgs['remote'] } : {}),
-        ...(typeof toolArgs?.['branch'] === 'string' ? { branch: toolArgs['branch'] } : {}),
-        ...(typeof toolArgs?.['targetRef'] === 'string' ? { targetRef: toolArgs['targetRef'] } : {}),
-      };
-      const selected = selectMatchingGitPushScopeForToolArgs(activeGitPushScopes, filterArgs);
-      if (!selected.ok) {
-        const optionId = matchOptionId(request, 'reject_once');
-        return {
-          outcome: 'deny',
-          ...(optionId ? { optionId } : {}),
-          reason: `git_push_scope_violation:push_scope_mismatch:${selected.reason}`,
-        };
-      }
-      matchedScope = selected.scope;
-      if (options.preExecuteGitPushCheck) {
-        const pre = await options.preExecuteGitPushCheck(
-          matchedScope,
-          buildExactGitPushCommand(matchedScope),
-          matchedScope.repoRoot,
-        );
-        if (!pre.ok) {
-          const optionId = matchOptionId(request, 'reject_once');
-          return {
-            outcome: 'deny',
-            ...(optionId ? { optionId } : {}),
-            reason: `git_push_precheck_failed:${pre.code}:${pre.reason}`,
-          };
-        }
-      }
-    } else if (isGitPushAttempt && (activeGitPushScopes.length > 0 || gitPushScopeError || isManagedSessionAgent)) {
-      if (activeGitPushScopes.length === 0 && gitPushScopeError) {
-        const optionId = matchOptionId(request, 'reject_once');
-        return {
-          outcome: 'deny',
-          ...(optionId ? { optionId } : {}),
-          reason: `git_push_scope_unresolved:${gitPushScopeError}`,
-        };
-      }
-      if (!rawCommandText) {
-        const optionId = matchOptionId(request, 'reject_once');
-        return {
-          outcome: 'deny',
-          ...(optionId ? { optionId } : {}),
-          reason: 'git_push_scope_violation:push_scope_mismatch:missing_command_text',
-        };
-      }
-
-      if (activeGitPushScopes.length > 0) {
-        let lastViolation: { readonly code?: string; readonly reason?: string } | undefined;
-        for (const scope of activeGitPushScopes) {
-          const check = matchesGitPushScopeBinding(
-            rawCommandText,
-            scope,
-            options.cwd ? { cwd: options.cwd } : undefined,
-          );
-          if (check.matched) {
-            matchedScope = scope;
-            break;
-          }
-          lastViolation = check;
-        }
-        if (!matchedScope) {
-          const optionId = matchOptionId(request, 'reject_once');
-          return {
-            outcome: 'deny',
-            ...(optionId ? { optionId } : {}),
-            reason: `git_push_scope_violation:${lastViolation?.code ?? 'push_scope_mismatch'}:${lastViolation?.reason ?? 'Push command does not match authorized exact Git object.'}`,
-          };
-        }
-        if (options.preExecuteGitPushCheck) {
-          const pre = await options.preExecuteGitPushCheck(
-            matchedScope,
-            rawCommandText,
-            options.cwd,
-          );
-          if (!pre.ok) {
-            const optionId = matchOptionId(request, 'reject_once');
-            return {
-              outcome: 'deny',
-              ...(optionId ? { optionId } : {}),
-              reason: `git_push_precheck_failed:${pre.code}:${pre.reason}`,
-            };
-          }
-        }
-      } else {
-        // Managed WorkSession/TaskWorker git push without a pre-seeded scope grant:
-        // still strictly enforce exact 40-char SHA + full ref + no force + no compound shell!
-        const parsed = parseManagedGitPushCommand(rawCommandText);
-        if (!parsed.valid) {
-          const optionId = matchOptionId(request, 'reject_once');
-          return {
-            outcome: 'deny',
-            ...(optionId ? { optionId } : {}),
-            reason: `git_push_scope_violation:${parsed.rejectCode ?? 'push_scope_mismatch'}:${parsed.rejectReason ?? 'Managed git push requires single explicit <40-char-sha>:refs/heads/<branch> without force.'}`,
-          };
-        }
-        if (options.preExecuteUnscopedGitPushCheck) {
-          const expectedVerifiedSha =
-            options.resolveVerifiedCandidateSha?.() ?? options.expectedVerifiedCandidateSha;
-          const pre = await options.preExecuteUnscopedGitPushCheck(
-            rawCommandText,
-            options.cwd,
-            expectedVerifiedSha,
-          );
-          if (!pre.ok) {
-            const optionId = matchOptionId(request, 'reject_once');
-            return {
-              outcome: 'deny',
-              ...(optionId ? { optionId } : {}),
-              reason: `git_push_precheck_failed:${pre.code}:${pre.reason}`,
-            };
-          }
-          unscopedPreRemoteSha = pre.actualRemoteOldSha;
-        }
-      }
-    }
-
     const matchedGrant = options.turnDangerGrants?.consumeMatchingGrant({
       ...(workSessionId ? { workSessionId } : {}),
       request,
@@ -1700,59 +1362,7 @@ export function createPermissionPolicyHandler(
         reason: `user_granted_turn_danger:${matchedGrant.category}`,
       };
     }
-    const prompted = await promptDangerousAction(request, assessment);
-    // Re-verify live pre-check AFTER interactive human approval too (covers drift during approval wait!)
-    if (
-      prompted.outcome === 'allow' &&
-      isGitPushAttempt &&
-      (matchedScope || isManagedSessionAgent) &&
-      rawCommandText
-    ) {
-      if (matchedScope && options.preExecuteGitPushCheck) {
-        const postAskScoped = await options.preExecuteGitPushCheck(
-          matchedScope,
-          rawCommandText,
-          options.cwd,
-        );
-        if (!postAskScoped.ok) {
-          const optionId = matchOptionId(request, 'reject_once');
-          return {
-            outcome: 'deny',
-            ...(optionId ? { optionId } : {}),
-            reason: `git_push_precheck_failed:${postAskScoped.code}:${postAskScoped.reason}`,
-          };
-        }
-      } else if (options.preExecuteUnscopedGitPushCheck) {
-        const expectedVerifiedSha =
-          options.resolveVerifiedCandidateSha?.() ?? options.expectedVerifiedCandidateSha;
-        const postAskPre = await options.preExecuteUnscopedGitPushCheck(
-          rawCommandText,
-          options.cwd,
-          expectedVerifiedSha,
-        );
-        if (!postAskPre.ok) {
-          const optionId = matchOptionId(request, 'reject_once');
-          return {
-            outcome: 'deny',
-            ...(optionId ? { optionId } : {}),
-            reason: `git_push_precheck_failed:${postAskPre.code}:${postAskPre.reason}`,
-          };
-        }
-        if (
-          unscopedPreRemoteSha !== undefined &&
-          postAskPre.actualRemoteOldSha !== undefined &&
-          postAskPre.actualRemoteOldSha !== unscopedPreRemoteSha
-        ) {
-          const optionId = matchOptionId(request, 'reject_once');
-          return {
-            outcome: 'deny',
-            ...(optionId ? { optionId } : {}),
-            reason: `git_push_precheck_failed:remote_tip_advanced:Remote tip changed during approval wait (${unscopedPreRemoteSha.slice(0, 12)} -> ${postAskPre.actualRemoteOldSha.slice(0, 12)}).`,
-          };
-        }
-      }
-    }
-    return prompted;
+    return promptDangerousAction(request, assessment);
   };
 
   const detectDangerousAction = async (
@@ -2111,22 +1721,6 @@ export interface IpcPluginPermissionInput {
   readonly approvalScope?: ApprovalScope;
   readonly cwd?: string;
   readonly turnDangerGrants?: TurnDangerGrantStore;
-  readonly preExecuteGitPushCheck?: (
-    scope: GitPushScopeBinding,
-    commandText: string,
-    cwd?: string,
-  ) => Promise<GitPushPreCheckResult>;
-  /**
-   * Phase 5 Q3 (P1-1): live pre-execution verification hook for managed WorkSession / TaskWorker
-   * `git push` commands without a pre-seeded TurnDangerGrant (interactive one-time approval).
-   */
-  readonly preExecuteUnscopedGitPushCheck?: (
-    commandText: string,
-    cwd?: string,
-    expectedVerifiedCandidateSha?: string,
-  ) => Promise<GitPushPreCheckResult>;
-  readonly expectedVerifiedCandidateSha?: string;
-  readonly resolveVerifiedCandidateSha?: () => string | undefined;
   readonly onAsk?: InteractivePermissionPrompt;
 }
 
@@ -2210,12 +1804,6 @@ export async function evaluateIpcPluginPermission(
     ...(input.approvalScope ? { approvalScope: input.approvalScope } : {}),
     ...(input.cwd ? { cwd: input.cwd } : {}),
     ...(input.turnDangerGrants ? { turnDangerGrants: input.turnDangerGrants } : {}),
-    ...(input.preExecuteGitPushCheck
-      ? { preExecuteGitPushCheck: input.preExecuteGitPushCheck }
-      : {}),
-    ...(input.preExecuteUnscopedGitPushCheck
-      ? { preExecuteUnscopedGitPushCheck: input.preExecuteUnscopedGitPushCheck }
-      : {}),
     ...(input.onAsk ? { onAsk: input.onAsk } : {}),
   });
 

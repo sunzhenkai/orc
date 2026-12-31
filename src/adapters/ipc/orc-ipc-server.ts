@@ -13,10 +13,6 @@ import {
   redactSensitiveText,
   type RuntimeErrorLogger,
 } from '../../app/issue-log-service.js';
-import {
-  verifyGitPushPreExecution,
-  verifyManagedGitPushCommandPreExecution,
-} from '../git/git-delivery-inspector.js';
 import type { InteractivePermissionPrompt } from '../harnix/bridge.js';
 import { parseExternalMcpToolName } from '../../domain/external-mcp.js';
 import { isReadOnlyOrcSlashCommand } from '../../domain/orc-command.js';
@@ -353,17 +349,6 @@ export class OrcIpcServer {
         ...(this.options.turnDangerGrants
           ? { turnDangerGrants: this.options.turnDangerGrants }
           : {}),
-        preExecuteGitPushCheck: (pushScope, commandText, cwd) =>
-          verifyGitPushPreExecution(pushScope, {
-            commandText,
-            ...(cwd ? { cwd } : {}),
-          }),
-        preExecuteUnscopedGitPushCheck: (commandText, cwd, expectedVerifiedCandidateSha) =>
-          verifyManagedGitPushCommandPreExecution(
-            commandText,
-            cwd,
-            expectedVerifiedCandidateSha ? { expectedVerifiedCandidateSha } : undefined,
-          ),
         ...(ask ? { onAsk: ask } : {}),
       },
       signal,
