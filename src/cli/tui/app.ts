@@ -14,6 +14,8 @@ import {
   isKeyRelease,
   isKeyRepeat,
   matchesKey,
+  truncateToWidth,
+  visibleWidth,
   type OverlayHandle,
   type Terminal,
 } from '@mariozechner/pi-tui';
@@ -368,6 +370,23 @@ import {
 } from './theme.js';
 
 const GENERIC_MCP_WRAPPER_TOOLS = new Set(['call_mcp_tool', 'mcp_call', 'use_mcp_tool']);
+
+export function formatInboxTargetFeedbackPrefix(
+  sessionCode: string,
+  sessionTitle?: string,
+  maxTitleWidth = 36,
+): string {
+  const cleanCode = sanitizeInlineText(sessionCode).trim();
+  const cleanTitle = sessionTitle ? sanitizeInlineText(sessionTitle).trim() : '';
+  if (!cleanTitle) return cleanCode;
+  const clippedTitle =
+    visibleWidth(cleanTitle) > maxTitleWidth
+      ? sanitizeInlineText(truncateToWidth(cleanTitle, maxTitleWidth, '…', false))
+          .trim()
+          .replace(/\s+…$/u, '…')
+      : cleanTitle;
+  return `${cleanCode} ${clippedTitle}`;
+}
 
 function asPlainRecordOrJson(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -6984,7 +7003,10 @@ export class OrcTuiController {
         this.cancelSessionInUi(target.code, reason ?? 'Cancelled from Session Inbox');
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已取消工作会话 ${target.code}` });
+          overlay?.setFeedback({
+            level: 'ok',
+            message: `${this.formatInboxTargetPrefix(target.code, target.title)} 已取消工作会话`,
+          });
         }
         return;
       }
@@ -7196,6 +7218,11 @@ export class OrcTuiController {
     }
   }
 
+  private formatInboxTargetPrefix(sessionCode: string, knownTitle?: string): string {
+    const title = knownTitle ?? this.app.store.getWorkSessionByRef(sessionCode)?.title;
+    return formatInboxTargetFeedbackPrefix(sessionCode, title);
+  }
+
   private handleInboxAction(action: TaskInboxAction): void {
     switch (action.type) {
       case 'close':
@@ -7224,7 +7251,7 @@ export class OrcTuiController {
             res.ok
               ? {
                   level: 'ok',
-                  message: `已批准方案 v${res.plan.version} 并自动启动后台实施 → ${res.session.code}`,
+                  message: `${this.formatInboxTargetPrefix(res.session.code, res.session.title)} 已批准方案 v${res.plan.version} 并自动启动后台实施`,
                 }
               : { level: 'err', message: res.error },
           );
@@ -7246,7 +7273,7 @@ export class OrcTuiController {
           if (res.ok) {
             overlay?.setFeedback({
               level: 'ok',
-              message: `已完成工作会话 ${res.session.code}`,
+              message: `${this.formatInboxTargetPrefix(res.session.code, res.session.title)} 已完成工作会话`,
             });
           } else if (res.gateBlocked && !allowIncompleteClosure) {
             this.pendingForceCompleteSessionCode = action.sessionCode;
@@ -7290,6 +7317,7 @@ export class OrcTuiController {
 
       case 'reply_session': {
         const overlay = this.activeInboxOverlay;
+        const targetPrefix = this.formatInboxTargetPrefix(action.sessionCode);
         this.recordInboxHistory(action.prompt);
         void this.replyToWorkSessionInBackground(action.sessionCode, action.prompt, {
           ...(action.actionId ? { actionId: action.actionId } : {}),
@@ -7306,8 +7334,8 @@ export class OrcTuiController {
           overlay?.setFeedback({
             level: 'ok',
             message: choiceLabel
-              ? `已选择处置 ${choiceLabel} → ${action.sessionCode}`
-              : `已发送回复 → ${action.sessionCode}`,
+              ? `${targetPrefix} 已选择处置 ${choiceLabel}`
+              : `${targetPrefix} 已发送回复`,
           });
         }
         return;
@@ -7315,6 +7343,7 @@ export class OrcTuiController {
 
       case 'resume_session': {
         const overlay = this.activeInboxOverlay;
+        const targetPrefix = this.formatInboxTargetPrefix(action.sessionCode);
         void this.resumeSessionInUi(action.sessionCode, {
           ...(action.prompt ? { prompt: action.prompt } : {}),
           ...(action.resetFailed ? { resetFailed: true } : {}),
@@ -7322,7 +7351,7 @@ export class OrcTuiController {
         });
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已在后台继续 ${action.sessionCode}` });
+          overlay?.setFeedback({ level: 'ok', message: `${targetPrefix} 已在后台继续` });
         }
         return;
       }
@@ -7347,6 +7376,10 @@ export class OrcTuiController {
             .listPending(this.domain.slug)
             .find((h) => h.id === action.handoffId) ??
           this.app.handoffs.resolveHandoffsForAction(this.domain.slug, [action.sessionCode])[0];
+        const targetPrefix = this.formatInboxTargetPrefix(
+          action.sessionCode,
+          matched?.sessionTitle,
+        );
         if (matched) {
           this.dismissHandoffsInUi([matched]);
         } else {
@@ -7358,23 +7391,25 @@ export class OrcTuiController {
         }
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已标记已读：${action.sessionCode}` });
+          overlay?.setFeedback({ level: 'ok', message: `${targetPrefix} 已标记已读` });
         }
         return;
       }
 
       case 'cancel_session': {
         const overlay = this.activeInboxOverlay;
+        const targetPrefix = this.formatInboxTargetPrefix(action.sessionCode);
         this.cancelSessionInUi(action.sessionCode, action.reason ?? 'Cancelled from Session Inbox');
         this.refreshOrCloseInboxOverlay();
         if (this.activeInboxOverlay === overlay) {
-          overlay?.setFeedback({ level: 'ok', message: `已取消工作会话 ${action.sessionCode}` });
+          overlay?.setFeedback({ level: 'ok', message: `${targetPrefix} 已取消工作会话` });
         }
         return;
       }
 
       case 'post_completion': {
         const overlay = this.activeInboxOverlay;
+        const targetPrefix = this.formatInboxTargetPrefix(action.sessionCode);
         const actions = normalizePostCompletionActions(action.actions ?? action.action);
         const labelZh = formatPostCompletionActionsLabelZh(actions);
         const cmdText = formatPostCompletionActionsCommand(actions);
@@ -7386,7 +7421,7 @@ export class OrcTuiController {
         if (this.activeInboxOverlay === overlay) {
           overlay?.setFeedback({
             level: 'ok',
-            message: `已触发 ${labelZh} ($${cmdText}) → ${action.sessionCode}`,
+            message: `${targetPrefix} 已触发 ${labelZh} ($${cmdText})`,
           });
         }
         return;

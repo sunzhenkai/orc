@@ -7,7 +7,10 @@ import type { ExecuteAgentRequest } from '../src/adapters/harnix/bridge.js';
 import { createOrcApp } from '../src/app/orc-app.js';
 import { t } from '../src/i18n/index.js';
 import { ORC_HANDOFF_SUMMARIZER_MARKER } from '../src/app/session-handoff-service.js';
-import { OrcTuiController } from '../src/cli/tui/app.js';
+import {
+  OrcTuiController,
+  formatInboxTargetFeedbackPrefix,
+} from '../src/cli/tui/app.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
 const tempDirs: string[] = [];
@@ -192,6 +195,13 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         term.sendInput('\r'); // arm confirm for pre-selected [1] 推送到远端
         expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
         term.sendInput('\r'); // confirm & submit
+        expect(overlay.getFeedback()).toEqual({
+          level: 'ok',
+          message: 'S-1 发版确认 已选择处置 [1] 确认推送到 origin/main',
+        });
+        expect(stripAnsi(overlay.render(120).join('\n'))).toContain(
+          '✓ S-1 发版确认 已选择处置 [1] 确认推送到 origin/main',
+        );
         await waitFor(() => task1TurnCount === 2);
         await app.workSessionRunner.waitForSessions(['S-1']);
 
@@ -208,6 +218,10 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('dismiss_one');
         term.sendInput('\r');
         expect(app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-2')).toBe(false);
+        expect(overlay.getFeedback()).toEqual({
+          level: 'ok',
+          message: 'S-2 清理缓存 已标记已读',
+        });
 
         // 4. Complete S-3 via 'd' + Enter -> Enter
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-3') {
@@ -222,6 +236,12 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
         term.sendInput('\r');
         expect(app.workSessions.getWorkSession('S-3').status).toBe('done');
+        if (ctrl.isInboxOverlayOpen()) {
+          expect(overlay.getFeedback()).toEqual({
+            level: 'ok',
+            message: 'S-3 归档演练 已完成工作会话',
+          });
+        }
 
         // Close overlay if S-1's second turn handoff is still open
         if (ctrl.isInboxOverlayOpen()) {
@@ -545,5 +565,19 @@ describe('Disposition selection results visibility in Main Session and Task Wind
     } finally {
       await app.close();
     }
+  });
+
+  it('formats inbox feedback target prefix with session code and clipped title', () => {
+    expect(formatInboxTargetFeedbackPrefix('S-28', '拆解 adx-server')).toBe('S-28 拆解 adx-server');
+    expect(formatInboxTargetFeedbackPrefix('S-28', '')).toBe('S-28');
+    expect(formatInboxTargetFeedbackPrefix('S-28', undefined)).toBe('S-28');
+    const clipped = formatInboxTargetFeedbackPrefix(
+      'S-28',
+      '重构 adx-server bidding pipeline 并在 staging 回归验证全链路指标',
+      24,
+    );
+    expect(clipped.startsWith('S-28 ')).toBe(true);
+    expect(clipped.endsWith('…')).toBe(true);
+    expect(clipped).not.toContain('\x1b');
   });
 });
