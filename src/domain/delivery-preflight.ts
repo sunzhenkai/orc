@@ -66,11 +66,13 @@ export function detectPrematureProgressReply(
     return { isPremature: false };
   }
 
-  // Never flag structured technical outputs (fenced code blocks, markdown tables, or substantial multi-item lists)
+  // Never flag structured technical outputs (fenced code blocks, structured quick-action comments,
+  // markdown tables, or substantial multi-item lists)
   const hasCodeFence = /```/u.test(trimmed);
+  const hasStructuredQuickActions = /<!--\s*orc-quick-actions:/iu.test(trimmed);
   const hasTable = /(?:^|\n)\s*\|[^\n]+\|\s*\n\s*\|[\s:|-]+\|/u.test(trimmed);
   const bulletCount = trimmed.match(/^\s*(?:[-*•]|\d+[.)、])\s+/gmu)?.length ?? 0;
-  if (hasCodeFence || hasTable || (bulletCount >= 3 && trimmed.length >= 260)) {
+  if (hasCodeFence || hasStructuredQuickActions || hasTable || (bulletCount >= 3 && trimmed.length >= 260)) {
     return { isPremature: false };
   }
 

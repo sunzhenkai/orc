@@ -273,15 +273,23 @@ describe('S-159: Default selection of recommended dispositions (including multi-
       checkedActionIds: ['1', '3'],
     });
 
-    const inlineText =
-      '建议选择：1) 推荐：修复配置解析；2) 仅打印告警日志；3) 推荐：补齐单测覆盖。';
-    const inline = extractReplyQuickActionsFromText(inlineText);
-    expect(inline.map((a) => ({ id: a.id, recommended: Boolean(a.recommended) }))).toEqual([
+    const structuredText = [
+      '请确认以下修复项：',
+      '```orc-quick-actions',
+      JSON.stringify([
+        { label: '修复配置解析', prompt: '修复配置解析', recommended: true },
+        { label: '仅打印告警日志', prompt: '仅打印告警日志' },
+        { label: '补齐单测覆盖', prompt: '补齐单测覆盖', recommended: true },
+      ]),
+      '```',
+    ].join('\n');
+    const structured = extractReplyQuickActionsFromText(structuredText);
+    expect(structured.map((a) => ({ id: a.id, recommended: Boolean(a.recommended) }))).toEqual([
       { id: '1', recommended: true },
       { id: '2', recommended: false },
       { id: '3', recommended: true },
     ]);
-    expect(resolveDefaultRecommendedSelection(inline)).toEqual({
+    expect(resolveDefaultRecommendedSelection(structured)).toEqual({
       focusIndex: 0,
       checkedActionIds: ['1', '3'],
     });
