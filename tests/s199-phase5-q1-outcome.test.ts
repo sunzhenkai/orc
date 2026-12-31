@@ -356,7 +356,14 @@ describe('S-199 Phase 5 Q1 (G1): pure Worker outcome evaluator', () => {
     expect(classifyCheckFamilies('pytest tests/')).toEqual(['test']);
     expect(classifyCheckFamilies('python3 -m pytest tests/')).toEqual(['test']);
     expect(classifyCheckFamilies('node --test tests/a.test.mjs')).toEqual(['test']);
-    expect(classifyCheckFamilies('env CI=1 pnpm exec vitest run | tail -n 20')).toEqual(['test']);
+    expect(classifyCheckFamilies('env CI=1 pnpm exec vitest run | tail -n 20')).toEqual([]);
+    expect(
+      classifyCheckFamilies('set -o pipefail && env CI=1 pnpm exec vitest run | tail -n 20'),
+    ).toEqual(['test']);
+    expect(classifyCheckFamilies('bash -o pipefail -c "pnpm exec vitest run | tail -n 20"')).toEqual([
+      'test',
+    ]);
+    expect(classifyCheckFamilies('npx vitest run tests/a.test.ts 2>&1 | grep -E "FAIL" | head -n 40')).toEqual([]);
     expect(classifyCheckFamilies('sh -c "cd pkg && pnpm test"')).toEqual(['test']);
     expect(new Set(classifyCheckFamilies('pnpm typecheck && pnpm exec vitest run'))).toEqual(
       new Set(['typecheck', 'test']),

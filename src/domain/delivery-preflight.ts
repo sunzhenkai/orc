@@ -119,6 +119,8 @@ export function detectPrematureProgressReply(
 
 export interface DeliveryPreflightCheckInput {
   readonly cwd: string;
+  /** Optional fallback workspace/worktree roots (e.g. task-level cwd or sub-repo worktrees) for resolving relative artifacts. */
+  readonly fallbackCwds?: readonly string[];
   readonly replyText: string;
   readonly declaredArtifacts: readonly string[];
   readonly stopReason?: string;
@@ -346,18 +348,47 @@ export function runDeliveryPreflightCheck(
   const shouldCheckFs = input.checkFilesystem !== false && input.cwd.trim().length > 0;
   if (shouldCheckFs && input.declaredArtifacts.length > 0) {
     const resolvedCwd = path.resolve(input.cwd);
+    const searchRoots: string[] = [resolvedCwd];
+    for (const extra of input.fallbackCwds ?? []) {
+      const trimmedExtra = extra.trim();
+      if (!trimmedExtra) continue;
+      const normExtra = path.resolve(trimmedExtra);
+      if (!searchRoots.includes(normExtra)) {
+        searchRoots.push(normExtra);
+      }
+    }
+    const isInsideRoot = (root: string, target: string): boolean => {
+      const rel = path.relative(root, target);
+      return !rel.startsWith('..') && !path.isAbsolute(rel);
+    };
     for (const rawEntry of input.declaredArtifacts) {
       const candidate = extractCheckableArtifactPath(rawEntry);
       if (!candidate) continue;
-      const targetPath = path.isAbsolute(candidate)
-        ? path.resolve(candidate)
-        : path.resolve(resolvedCwd, candidate);
-      const rel = path.relative(resolvedCwd, targetPath);
-      // Only check paths inside the workspace cwd; skip external paths.
-      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      if (path.isAbsolute(candidate)) {
+        const targetPath = path.resolve(candidate);
+        // Only check paths inside one of the known workspace roots; skip external paths.
+        if (!searchRoots.some((root) => isInsideRoot(root, targetPath))) {
+          continue;
+        }
+        if (!fs.existsSync(targetPath)) {
+          missingSet.add(candidate);
+        }
         continue;
       }
-      if (!fs.existsSync(targetPath)) {
+      let checkedAnyRoot = false;
+      let foundInAnyRoot = false;
+      for (const root of searchRoots) {
+        const targetPath = path.resolve(root, candidate);
+        if (!isInsideRoot(root, targetPath)) {
+          continue;
+        }
+        checkedAnyRoot = true;
+        if (fs.existsSync(targetPath)) {
+          foundInAnyRoot = true;
+          break;
+        }
+      }
+      if (checkedAnyRoot && !foundInAnyRoot) {
         missingSet.add(candidate);
       }
     }

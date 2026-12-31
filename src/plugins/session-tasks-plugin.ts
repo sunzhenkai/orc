@@ -85,7 +85,7 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
       title: null,
       objective: null,
       acceptance: null,
-      acceptanceSpec: 'Structured acceptance constraints (checks/designReviewKey/findingIds)',
+      acceptanceSpec: 'Structured acceptance constraints (cwd/checks/designReviewKey/findingIds)',
       dependsOn: null,
       roleId: null,
       bindingSpec: null,
@@ -441,6 +441,7 @@ function formatSummaryTaskItem(
       ? {
           acceptanceSpec: {
             kind: t.acceptanceSpec.kind,
+            ...(t.acceptanceSpec.cwd ? { cwd: t.acceptanceSpec.cwd } : {}),
             ...(t.acceptanceSpec.designReviewKey
               ? { designReviewKey: t.acceptanceSpec.designReviewKey }
               : {}),
@@ -1173,7 +1174,7 @@ export function createSessionTasksPlugin(
               acceptanceSpec: {
                 type: ['object', 'null'],
                 description:
-                  'Optional structured TaskAcceptanceSpec (version:1, kind, designReviewKey?, caseIds?, checks?, remediationForFindingIds?, verifiesFindingIds?, enforced?)',
+                  'Optional structured TaskAcceptanceSpec (version:1, kind, cwd?, designReviewKey?, caseIds?, checks?, remediationForFindingIds?, verifiesFindingIds?, enforced?)',
               },
               dependsOn: { type: 'array', items: { type: 'string' } },
               roleId: {

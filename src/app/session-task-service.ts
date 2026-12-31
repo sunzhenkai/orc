@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
@@ -7088,8 +7089,7 @@ export class SessionTaskService {
     contextReuseBasis?: ContextReuseDecision['basis'],
   ): string {
     const byKey = new Map(allTasks.filter((t) => t.key).map((t) => [t.key!, t]));
-    const effectiveWorkspaceRoot =
-      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const effectiveWorkspaceRoot = this.resolveTaskWorkspaceRoots(session, task).primaryRoot;
     const artifactHandoffEnabled = this.isArtifactHandoffEnabled();
     const contextBudgetEnabled = this.isContextBudgetEnabled();
     const independentReview = isIndependentReviewTask(task, effectiveRoleId);
@@ -9007,6 +9007,7 @@ export class SessionTaskService {
 
       let prematureProgressWarning: string | undefined;
       let prematureContinuationAttempted = false;
+      let verificationContinuationAttempted = false;
       let verifiedStandardCheckResults: EvaluatedStandardCheckEvidence[] = [];
       let standardCheckResultRows: Array<{
         readonly resultKind: TaskAcceptanceResultKind;
@@ -9037,9 +9038,11 @@ export class SessionTaskService {
           deniedPermissions: allDeniedPermissions,
           hasPendingApproval: checkPendingApproval(),
           prematureProgressContinuationAttempted: prematureContinuationAttempted,
+          verificationContinuationAttempted,
           declaredArtifacts: extractArtifactsFromOutput(finalOutput),
         });
 
+      const resolvedTaskRootsBeforeChecks = this.resolveTaskWorkspaceRoots(session, started);
       let outcomeDecision = evaluateCurrentOutcome();
 
       // P2 A4: When structured acceptanceSpec.checks exist and the worker finished without
@@ -9053,8 +9056,7 @@ export class SessionTaskService {
             outcomeDecision.errorCategory === 'missing_verification_evidence')) &&
         !options.signal?.aborted
       ) {
-        const effectiveWorkspaceRoot =
-          session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+        const effectiveWorkspaceRoot = resolvedTaskRootsBeforeChecks.primaryRoot;
         const ranChecks = await this.executeAcceptanceSpecChecks({
           session,
           task: started,
@@ -9132,8 +9134,79 @@ export class SessionTaskService {
         }
       }
 
-      const effectiveWorkspaceRootForSnap =
-        session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+      const shouldRunVerificationContinuation =
+        outcomeDecision.outcome === 'blocked' &&
+        outcomeDecision.errorCategory === 'missing_verification_evidence' &&
+        outcomeDecision.eligibleForVerificationContinuation === true &&
+        !options.signal?.aborted &&
+        started.attempts <= maxAttempts;
+
+      if (shouldRunVerificationContinuation) {
+        verificationContinuationAttempted = true;
+        const diagLines = (outcomeDecision.missingEvidenceDiagnostics ?? []).map(
+          (d) => `- ${d.checkId} (${d.cause})`,
+        );
+        const verificationContinuationPrompt = [
+          'Your task cannot be marked done yet because required acceptance verification evidence is missing or invalidated after your last edit:',
+          ...(diagLines.length > 0
+            ? diagLines
+            : (outcomeDecision.missingItems ?? []).map((item) => `- ${item}`)),
+          '',
+          'Run the missing verification command(s) cleanly now in the target repo/worktree:',
+          '- Execute bare check commands or chain them with `&&` (do NOT append trailing `;`, `||`, or pipes `|` without `set -o pipefail`).',
+          '- Do not edit unrelated files; only fix if a check actually fails, then re-run the verification cleanly after the final edit.',
+          '- Conclude with `## Summary` and `## Artifacts`.',
+        ].join('\n');
+        try {
+          const contResult = await this.chat.sendMessage({
+            ...workerOptions,
+            skipEmptyAssistantMessagePersist: true,
+            input: verificationContinuationPrompt,
+          });
+          if (options.signal?.aborted) {
+            const cur = this.store.getSessionTaskById(started.id);
+            if (cur) {
+              this.store.updateSessionTask(started.id, {
+                status: 'pending',
+                attempts: priorAttempts,
+                error: null,
+                finishedAt: null,
+              });
+              this.emitTasksChanged('work_session', session.id);
+            }
+            throw new Error('Task execution aborted by caller');
+          }
+          if (contResult.warnings.length > 0) {
+            allWarnings.push(...contResult.warnings);
+          }
+          observedRunUsages.push(contResult.usage);
+          if (contResult.deniedPermissions && contResult.deniedPermissions.length > 0) {
+            allDeniedPermissions.push(...contResult.deniedPermissions);
+          }
+          const contText = contResult.reply.content.trim();
+          if (contText.length > 0) {
+            finalOutput = contText;
+            finalStopReason = contResult.stopReason;
+          }
+        } catch (contErr) {
+          if (isAbortError(contErr, options.signal)) {
+            throw contErr;
+          }
+          // Non-fatal continuation failure; fall through to re-evaluate final outcome.
+        }
+
+        outcomeDecision = evaluateCurrentOutcome();
+        if (
+          outcomeDecision.outcome === 'blocked' &&
+          outcomeDecision.errorCategory === 'missing_verification_evidence'
+        ) {
+          allWarnings.push(
+            `Verification evidence still incomplete after 1 automatic verification continuation (${(outcomeDecision.missingItems ?? []).join(', ')}).`,
+          );
+        }
+      }
+
+      const effectiveWorkspaceRootForSnap = resolvedTaskRootsBeforeChecks.primaryRoot;
       const terminalSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRootForSnap });
       const terminalSnapToken = terminalSnap.ok
         ? terminalSnap.snapshotDigest
@@ -9194,14 +9267,18 @@ export class SessionTaskService {
       let summary = extractSummaryFromOutput(finalOutput);
       const artifacts = await enrichArtifactsWithWorktreeCommonRoots(
         extractArtifactsFromOutput(finalOutput),
-        session.cwd,
+        resolvedTaskRootsBeforeChecks.primaryRoot,
         session.worktree?.repoRoot ?? session.cwd,
       );
+      const preflightTaskRoots = this.resolveTaskWorkspaceRoots(session, started, artifacts);
       const checkFilesystem = !(
         effectiveRoleId && STRICT_READONLY_PREFLIGHT_ROLES.has(effectiveRoleId)
       );
       const preflight = runDeliveryPreflightCheck({
-        cwd: session.cwd,
+        cwd: preflightTaskRoots.primaryRoot,
+        ...(preflightTaskRoots.fallbackRoots.length > 0
+          ? { fallbackCwds: preflightTaskRoots.fallbackRoots }
+          : {}),
         replyText: finalOutput,
         declaredArtifacts: artifacts,
         ...(finalStopReason ? { stopReason: finalStopReason } : {}),
@@ -13238,8 +13315,7 @@ export class SessionTaskService {
       );
     }
 
-    const effectiveWorkspaceRoot =
-      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const effectiveWorkspaceRoot = this.resolveTaskWorkspaceRoots(session, task).primaryRoot;
     const effectivePermissionMode = this.workSessions.resolvePermissionMode(
       session.id,
       options?.permissionMode,
@@ -13332,6 +13408,86 @@ export class SessionTaskService {
       warnings: [],
       outcomeDecision: decision,
     };
+  }
+
+  private resolveTaskWorkspaceRoots(
+    session: WorkSession,
+    task: SessionTask,
+    artifactHints?: readonly string[],
+  ): { readonly primaryRoot: string; readonly fallbackRoots: readonly string[] } {
+    const baseRoot =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const resolvedBase = path.resolve(baseRoot);
+    let primaryRoot = resolvedBase;
+    const fallbackRoots: string[] = [];
+    const pushFallback = (dir: string): void => {
+      const norm = path.resolve(dir);
+      if (norm === primaryRoot || fallbackRoots.includes(norm)) return;
+      fallbackRoots.push(norm);
+    };
+
+    const specCwd = task.acceptanceSpec?.cwd?.trim();
+    if (specCwd) {
+      const candidate = path.isAbsolute(specCwd)
+        ? path.resolve(specCwd)
+        : path.resolve(resolvedBase, specCwd);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+          primaryRoot = candidate;
+          pushFallback(resolvedBase);
+        }
+      } catch {
+        // Non-fatal; fall back to session base root
+      }
+    }
+
+    if (session.cwd && path.resolve(session.cwd) !== primaryRoot) {
+      pushFallback(session.cwd);
+    }
+
+    if (artifactHints && artifactHints.length > 0) {
+      for (const rawEntry of artifactHints) {
+        let candidate = rawEntry.trim();
+        const mdLink = /^\[[^\]]+\]\(([^)]+)\)$/u.exec(candidate);
+        if (mdLink?.[1]) {
+          candidate = mdLink[1].trim();
+          if (candidate.startsWith('file://')) {
+            candidate = candidate.slice('file://'.length);
+          }
+        }
+        candidate = candidate
+          .replace(/^['"`]+|['"`]+$/gu, '')
+          .replace(/#L\d+(?:-L?\d+)?$/iu, '')
+          .replace(/:\d+(?::\d+)?(?:-\d+)?$/u, '')
+          .trim();
+        if (!candidate || !path.isAbsolute(candidate)) continue;
+        let cur = candidate;
+        try {
+          if (fs.existsSync(cur) && !fs.statSync(cur).isDirectory()) {
+            cur = path.dirname(cur);
+          } else if (!fs.existsSync(cur)) {
+            cur = path.dirname(cur);
+          }
+        } catch {
+          continue;
+        }
+        for (let depth = 0; depth < 12; depth += 1) {
+          try {
+            if (fs.existsSync(path.join(cur, '.git'))) {
+              pushFallback(cur);
+              break;
+            }
+          } catch {
+            break;
+          }
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      }
+    }
+
+    return { primaryRoot, fallbackRoots };
   }
 
   private async executeAcceptanceSpecChecks(params: {
@@ -14271,9 +14427,13 @@ export class SessionTaskService {
         );
       }
       if (task.status === 'failed' || task.status === 'blocked') {
+        const hasStructuredChecks = (task.acceptanceSpec?.checks?.length ?? 0) > 0;
+        const recoveryHint = hasStructuredChecks
+          ? 'use task_retry / checksOnly, task_insert remediation, or resolve blocker'
+          : 'use task_retry to re-run verification, configure acceptanceSpec.checks via task_upsert before checksOnly, or task_insert remediation';
         throw new DynamicDagError(
           'PROTECTED_TASK',
-          `cannot_bypass_acceptance_checks: Cannot mark ${task.status} task '${task.key ?? task.id}' as done directly via completeTask (use task_retry / checksOnly, task_insert remediation, or resolve blocker).`,
+          `cannot_bypass_acceptance_checks: Cannot mark ${task.status} task '${task.key ?? task.id}' as done directly via completeTask (${recoveryHint}).`,
           { conflictKeys: [task.key ?? task.id] },
         );
       }

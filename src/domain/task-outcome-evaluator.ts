@@ -72,6 +72,18 @@ export interface WorkerDeniedPermissionInput {
   readonly commandSummary?: string | undefined;
 }
 
+export type MissingEvidenceCause =
+  | 'stale_after_write'
+  | 'masked_exit_code'
+  | 'failed_last_run'
+  | 'never_run';
+
+export interface MissingEvidenceDiagnostic {
+  readonly checkId: string;
+  readonly family: string;
+  readonly cause: MissingEvidenceCause;
+}
+
 export interface EvaluateWorkerOutcomeInput {
   readonly taskKey: string;
   readonly taskTitle?: string;
@@ -87,6 +99,7 @@ export interface EvaluateWorkerOutcomeInput {
   readonly deniedPermissions?: readonly WorkerDeniedPermissionInput[];
   readonly hasPendingApproval?: boolean;
   readonly prematureProgressContinuationAttempted?: boolean;
+  readonly verificationContinuationAttempted?: boolean;
   readonly declaredArtifacts?: readonly string[];
   readonly preflight?: DeliveryPreflightCheckResult;
 }
@@ -96,6 +109,7 @@ export interface WorkerOutcomeDecision {
   readonly errorCategory?: WorkerOutcomeErrorCategory;
   readonly reason?: string;
   readonly missingItems?: readonly string[];
+  readonly missingEvidenceDiagnostics?: readonly MissingEvidenceDiagnostic[];
   readonly hasExternalSideEffect: boolean;
   readonly sideEffectReason?: string;
   readonly reviewVerdict?: ReviewVerdict;
@@ -103,6 +117,7 @@ export interface WorkerOutcomeDecision {
   readonly blockingFindings?: readonly string[];
   readonly structuredFindings?: readonly ParsedReviewFinding[];
   readonly eligibleForReadOnlyContinuation?: boolean;
+  readonly eligibleForVerificationContinuation?: boolean;
 }
 
 export interface StandaloneErrorEnvelopeMatch {
@@ -481,6 +496,31 @@ const WRITE_TOOL_NAMES = new Set([
 const MUTATING_SHELL_CMD_RE =
   /(?:\b(?:git\s+(?:push|commit|merge|rebase|reset|checkout|cherry-pick|tag|clean)|rm\s+|mv\s+|cp\s+|chmod\s+|chown\s+|sudo\s+|sed\s+(?:[^\n]*\s)?(?:-[^\s]*i|--in-place\b)|tee\b|sqlite3\b|docker\s+(?:push|compose\s+up|rm)|kubectl\s+(?:apply|delete|rollout)|pnpm\s+publish|npm\s+publish|curl\s+[^|\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s))|(?:^|[^-=<>])(?:[0-9]?>|>>)\s*[^\s=>])/iu;
 
+const HARMLESS_FD_OR_DEVNULL_REDIR_RE =
+  /(^|[\s;|&])(?:[0-9]?>&[0-9-]+|&>[0-9-]+|(?:[0-9]?>|>>|&>)\s*\/dev\/null)(?=$|[\s;|&>])/gu;
+
+const TMP_LOG_REDIR_RE =
+  /(^|[\s;|&])(?:[0-9]?>|>>|&>)\s*((?:\/tmp\/|\.tmp\/)[^\s;|&><]+)(?=$|[\s;|&>])/gu;
+
+/**
+ * Strips harmless fd duplications (`2>&1`, `1>&2`, `>&2`, `2>&-`) and `/dev/null`
+ * redirections so read-only / verification commands are never misclassified as file writes.
+ */
+function stripHarmlessRedirections(command: string): string {
+  return command.replace(HARMLESS_FD_OR_DEVNULL_REDIR_RE, '$1');
+}
+
+/**
+ * Strips redirections targeting `/tmp/...` or `.tmp/...` (without `..` traversal) so
+ * writing verification logs to temp files does not invalidate workspace freshness (`lastWriteIdx`).
+ */
+function stripTempLogRedirections(command: string): string {
+  return command.replace(TMP_LOG_REDIR_RE, (full, prefix: string, targetPath: string) => {
+    if (targetPath.includes('..')) return full;
+    return prefix;
+  });
+}
+
 const GIT_PUSH_CMD_RE = /\bgit\s+(?:-[A-Za-z]\s+\S+\s+)*push\b/iu;
 
 const GIT_PUSH_REJECTION_RE =
@@ -696,14 +736,22 @@ function classifyCheckTokens(tokens: readonly string[], depth: number): readonly
   if (i >= tokens.length) return [];
   const bin = executableBaseName(tokens[i]!);
 
-  // Unwrap `sh -c <cmd>` / `bash -lc <cmd>` / `zsh -c <cmd>`
+  // Unwrap `sh -c <cmd>` / `bash -lc <cmd>` / `zsh -c <cmd>` (preserving `-o pipefail`)
   if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
     let j = i + 1;
+    let shellPipefail = false;
     while (j < tokens.length && tokens[j]!.startsWith('-')) {
       const flag = tokens[j]!;
+      if (/^-[a-z]*o$/u.test(flag)) {
+        if (tokens[j + 1]?.toLowerCase() === 'pipefail') {
+          shellPipefail = true;
+        }
+        j += 2;
+        continue;
+      }
       if (/^-[a-z]*c[a-z]*$/u.test(flag)) {
         const inner = tokens[j + 1];
-        return inner ? classifyCheckFamilies(inner, depth + 1) : [];
+        return inner ? classifyCheckFamilies(inner, depth + 1, shellPipefail) : [];
       }
       j += 1;
     }
@@ -807,34 +855,87 @@ function classifyCheckTokens(tokens: readonly string[], depth: number): readonly
   return [];
 }
 
+function detectPipefailToggle(segment: string): 'on' | 'off' | undefined {
+  const tokens = tokenizeShellSegment(segment.trim());
+  if (tokens.length < 3 || executableBaseName(tokens[0]!) !== 'set') {
+    return undefined;
+  }
+  let state: 'on' | 'off' | undefined;
+  for (let i = 1; i < tokens.length - 1; i += 1) {
+    const tok = tokens[i]!;
+    const next = tokens[i + 1]?.toLowerCase();
+    if (next !== 'pipefail') continue;
+    if (/^-[a-z]*o$/u.test(tok)) {
+      state = 'on';
+      i += 1;
+    } else if (/^\+[a-z]*o$/u.test(tok)) {
+      state = 'off';
+      i += 1;
+    }
+  }
+  return state;
+}
+
 /**
  * Classifies all verification check families whose pass is proven by an exit-0 shell command.
  * - For `;` / newline chains, only the final non-empty clause's exit status determines exit 0.
  * - For `&&` chains, every segment must exit 0 for the whole clause to exit 0.
  * - Any segment containing top-level `||` (e.g. `tsc --noEmit || true`) is excluded because
  *   a fallback can mask a failing check.
- * - Each pipe stage is matched by executable/runner token(s), never by arguments of
+ * - For `|` pipes, unless `set -o pipefail` (or `bash -o pipefail -c`) is active, only the
+ *   final pipe stage determines exit status — earlier stages like `vitest | grep FAIL` or
+ *   `vitest | tail -n 20` can mask a non-zero test exit code and are excluded.
+ * - Each stage is matched by executable/runner token(s), never by arguments of
  *   non-check commands such as `echo`, `rg`, `grep`, `cat`, or `git`.
  */
-export function classifyCheckFamilies(command: string | undefined, depth = 0): readonly string[] {
+export function classifyCheckFamilies(
+  command: string | undefined,
+  depth = 0,
+  pipefailInherited = false,
+): readonly string[] {
   if (!command || depth > 4) return [];
   const trimmed = command.trim();
   if (!trimmed) return [];
   const seqClauses = splitTopLevelShellClauses(trimmed, ';')
     .map((s) => s.trim())
     .filter(Boolean);
-  const finalClause = seqClauses[seqClauses.length - 1];
-  if (!finalClause) return [];
+  if (seqClauses.length === 0) return [];
 
+  let pipefailActive = pipefailInherited;
+  for (let idx = 0; idx < seqClauses.length - 1; idx += 1) {
+    for (const seg of splitTopLevelShellClauses(seqClauses[idx]!, '&&')) {
+      const toggled = detectPipefailToggle(seg);
+      if (toggled === 'on') pipefailActive = true;
+      else if (toggled === 'off') pipefailActive = false;
+    }
+  }
+
+  const finalClause = seqClauses[seqClauses.length - 1]!;
   const families = new Set<string>();
   const andSegments = splitTopLevelShellClauses(finalClause, '&&');
   for (const rawSeg of andSegments) {
     const seg = rawSeg.trim();
     if (!seg) continue;
+    const toggled = detectPipefailToggle(seg);
+    if (toggled === 'on') {
+      pipefailActive = true;
+      continue;
+    }
+    if (toggled === 'off') {
+      pipefailActive = false;
+      continue;
+    }
     // Top-level `||` can swallow a non-zero exit code (e.g. `tsc --noEmit || true`)
     if (splitTopLevelShellClauses(seg, '||').length > 1) continue;
-    for (const stage of splitTopLevelShellClauses(seg, '|')) {
-      const tokens = tokenizeShellSegment(stage.trim());
+    const stages = splitTopLevelShellClauses(seg, '|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (stages.length === 0) continue;
+    // Without `pipefail`, only the final stage determines exit status of a pipeline.
+    const effectiveStages =
+      stages.length > 1 && !pipefailActive ? [stages[stages.length - 1]!] : stages;
+    for (const stage of effectiveStages) {
+      const tokens = tokenizeShellSegment(stage);
       for (const fam of classifyCheckTokens(tokens, depth)) {
         families.add(fam);
       }
@@ -843,7 +944,61 @@ export function classifyCheckFamilies(command: string | undefined, depth = 0): r
   return [...families];
 }
 
-function isToolWriteOrSideEffect(exec: WorkerToolExecutionRecord): {
+/**
+ * Diagnostic-only classifier: finds check families invoked anywhere in a shell command
+ * (including masked `;`, `||`, or non-pipefail `|` segments) so `missing_verification_evidence`
+ * can explain whether a check was masked, stale, failed, or never run.
+ */
+function classifyCheckFamiliesDiagnostic(
+  command: string | undefined,
+  depth = 0,
+): readonly string[] {
+  if (!command || depth > 4) return [];
+  const trimmed = command.trim();
+  if (!trimmed) return [];
+  const families = new Set<string>();
+  for (const seq of splitTopLevelShellClauses(trimmed, ';')) {
+    for (const andSeg of splitTopLevelShellClauses(seq, '&&')) {
+      for (const orSeg of splitTopLevelShellClauses(andSeg, '||')) {
+        for (const stage of splitTopLevelShellClauses(orSeg, '|')) {
+          const tokens = tokenizeShellSegment(stage.trim());
+          if (tokens.length === 0) continue;
+          const bin = executableBaseName(tokens[0]!);
+          if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
+            let j = 1;
+            while (j < tokens.length && tokens[j]!.startsWith('-')) {
+              const flag = tokens[j]!;
+              if (/^-[a-z]*o$/u.test(flag)) {
+                j += 2;
+                continue;
+              }
+              if (/^-[a-z]*c[a-z]*$/u.test(flag)) {
+                const inner = tokens[j + 1];
+                if (inner) {
+                  for (const f of classifyCheckFamiliesDiagnostic(inner, depth + 1)) {
+                    families.add(f);
+                  }
+                }
+                break;
+              }
+              j += 1;
+            }
+            continue;
+          }
+          for (const fam of classifyCheckTokens(tokens, depth)) {
+            families.add(fam);
+          }
+        }
+      }
+    }
+  }
+  return [...families];
+}
+
+function isToolWriteOrSideEffect(
+  exec: WorkerToolExecutionRecord,
+  options?: { readonly ignoreTmpLogRedir?: boolean },
+): {
   readonly isWrite: boolean;
   readonly isExternalSideEffect: boolean;
   readonly reason?: string;
@@ -862,7 +1017,10 @@ function isToolWriteOrSideEffect(exec: WorkerToolExecutionRecord): {
         ...(ext.reason ? { reason: ext.reason } : {}),
       };
     }
-    if (MUTATING_SHELL_CMD_RE.test(cmd)) {
+    const sanitizedForMutation = options?.ignoreTmpLogRedir
+      ? stripTempLogRedirections(stripHarmlessRedirections(cmd))
+      : stripHarmlessRedirections(cmd);
+    if (MUTATING_SHELL_CMD_RE.test(sanitizedForMutation)) {
       return { isWrite: true, isExternalSideEffect: GIT_PUSH_CMD_RE.test(cmd) };
     }
   }
@@ -900,7 +1058,7 @@ export function isMutatingDeniedPermission(denial: WorkerDeniedPermissionInput):
   if (WRITE_TOOL_NAMES.has(toolLower)) return true;
   const summary = `${denial.commandSummary ?? ''} ${denial.title ?? ''} ${denial.reason ?? ''}`;
   return (
-    MUTATING_SHELL_CMD_RE.test(summary) ||
+    MUTATING_SHELL_CMD_RE.test(stripHarmlessRedirections(summary)) ||
     detectExternalSideEffect({ command: summary }).hasSideEffect ||
     /write|mutat|push|deploy|danger|privilege/iu.test(summary)
   );
@@ -1277,10 +1435,11 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
         };
       }
     } else if (reqs.textCheckRequirements.length > 0) {
-      // Find index of last write tool call so checks run BEFORE a later edit do not count as fresh evidence
+      // Find index of last workspace-mutating tool call so checks run BEFORE a later edit do not
+      // count as fresh evidence (temp log redirections like `> /tmp/*.log` do not mutate workspace).
       let lastWriteIdx = -1;
       for (let i = 0; i < toolExecutions.length; i += 1) {
-        const w = isToolWriteOrSideEffect(toolExecutions[i]!);
+        const w = isToolWriteOrSideEffect(toolExecutions[i]!, { ignoreTmpLogRedir: true });
         if (w.isWrite) lastWriteIdx = i;
       }
       const passingFamiliesAfterWrite = new Set<string>();
@@ -1311,20 +1470,118 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
         }
       }
 
-      const missingFamilies = reqs.textCheckRequirements
-        .filter((r) => !passingFamiliesAfterWrite.has(r.family))
-        .map((r) => r.id);
+      const missingReqs = reqs.textCheckRequirements.filter(
+        (r) => !passingFamiliesAfterWrite.has(r.family),
+      );
+      const missingFamilies = missingReqs.map((r) => r.id);
       if (reqs.unprovableTextRequirements.length > 0) {
         missingFamilies.push(...reqs.unprovableTextRequirements);
       }
       if (missingFamilies.length > 0) {
+        // Diagnose exact cause for each missing text check requirement so orchestrator/worker
+        // know whether to re-run after edits, remove exit-code masking, or fix a failing check.
+        const diagnoseMissingFamily = (family: string): MissingEvidenceCause => {
+          let sawFailedAfterWrite = false;
+          let sawMaskedAfterWrite = false;
+          for (let i = lastWriteIdx + 1; i < toolExecutions.length; i += 1) {
+            const exec = toolExecutions[i]!;
+            if (!exec.started || !exec.completed) continue;
+            const cmdText = exec.command ?? exec.title;
+            const mentioned = classifyCheckFamiliesDiagnostic(cmdText);
+            if (!mentioned.includes(family)) continue;
+            const failed =
+              exec.isError === true ||
+              (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0);
+            if (failed) {
+              sawFailedAfterWrite = true;
+            } else {
+              sawMaskedAfterWrite = true;
+            }
+          }
+          if (sawFailedAfterWrite) return 'failed_last_run';
+          if (sawMaskedAfterWrite) return 'masked_exit_code';
+
+          let sawPassedBeforeWrite = false;
+          let sawMaskedBeforeWrite = false;
+          let sawFailedBeforeWrite = false;
+          for (let i = 0; i <= lastWriteIdx && i < toolExecutions.length; i += 1) {
+            const exec = toolExecutions[i]!;
+            if (!exec.started || !exec.completed) continue;
+            const cmdText = exec.command ?? exec.title;
+            const mentioned = classifyCheckFamiliesDiagnostic(cmdText);
+            if (!mentioned.includes(family)) continue;
+            const failed =
+              exec.isError === true ||
+              (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0);
+            if (failed) {
+              sawFailedBeforeWrite = true;
+            } else if (classifyCheckFamilies(cmdText).includes(family)) {
+              sawPassedBeforeWrite = true;
+            } else {
+              sawMaskedBeforeWrite = true;
+            }
+          }
+          if (sawPassedBeforeWrite || (sawMaskedBeforeWrite && lastWriteIdx >= 0)) {
+            return 'stale_after_write';
+          }
+          if (sawFailedBeforeWrite) return 'failed_last_run';
+          return 'never_run';
+        };
+
+        const missingEvidenceDiagnostics: MissingEvidenceDiagnostic[] = missingReqs.map((r) => ({
+          checkId: r.id,
+          family: r.family,
+          cause: diagnoseMissingFamily(r.family),
+        }));
+
+        const detailedItems = [
+          ...missingEvidenceDiagnostics.map((d) => `${d.checkId}[${d.cause}]`),
+          ...reqs.unprovableTextRequirements,
+        ];
+        const hasMaskingCause = missingEvidenceDiagnostics.some(
+          (d) => d.cause === 'masked_exit_code',
+        );
+        const hasStaleCause = missingEvidenceDiagnostics.some(
+          (d) => d.cause === 'stale_after_write',
+        );
+        const guidanceParts: string[] = [];
+        if (hasStaleCause) {
+          guidanceParts.push('re-run verification after the final file edit');
+        }
+        if (hasMaskingCause) {
+          guidanceParts.push(
+            "run check commands directly or chained with '&&' (avoid trailing ';', '||', or '|' without 'set -o pipefail')",
+          );
+        }
+        const guidanceSuffix =
+          guidanceParts.length > 0 ? ` Remediation: ${guidanceParts.join('; ')}.` : '';
+
+        const hasRecoverableEvidenceGap =
+          missingEvidenceDiagnostics.length > 0 &&
+          reqs.unprovableTextRequirements.length === 0 &&
+          missingEvidenceDiagnostics.every((d) => d.cause !== 'failed_last_run') &&
+          (hasAnyWriteTool ||
+            missingEvidenceDiagnostics.some(
+              (d) => d.cause === 'stale_after_write' || d.cause === 'masked_exit_code',
+            ));
+        const eligibleForVerificationContinuation =
+          hasRecoverableEvidenceGap &&
+          !hasExternalSideEffect &&
+          !hasActiveCommands &&
+          deniedPermissions.length === 0 &&
+          !input.verificationContinuationAttempted;
+
         return {
           outcome: 'blocked',
           errorCategory: 'missing_verification_evidence',
-          reason: `[missing_verification_evidence] Task '${taskKey}' declares required verification in acceptance without valid passing execution evidence (${missingFamilies.join(', ')}). Text-only pass claims are rejected.`,
+          reason: `[missing_verification_evidence] Task '${taskKey}' declares required verification in acceptance without valid passing execution evidence (${detailedItems.join(', ')}).${guidanceSuffix} Text-only pass claims are rejected.`,
           missingItems: missingFamilies,
+          ...(missingEvidenceDiagnostics.length > 0 ? { missingEvidenceDiagnostics } : {}),
           hasExternalSideEffect,
           ...(sideEffectReason ? { sideEffectReason } : {}),
+          ...(eligibleForVerificationContinuation
+            ? { eligibleForVerificationContinuation: true }
+            : {}),
         };
       }
     }

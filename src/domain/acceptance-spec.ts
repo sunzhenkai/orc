@@ -49,6 +49,12 @@ function isUnsafePathSegment(raw: string): boolean {
   return norm.split('/').some((seg) => seg === '..');
 }
 
+function isUnsafeWorkspaceCwd(raw: string): boolean {
+  const norm = raw.trim().replace(/\\/gu, '/');
+  if (!norm || SHELL_META_RE.test(norm) || CONTROL_CHAR_RE.test(norm)) return true;
+  return norm.split('/').some((seg) => seg === '..');
+}
+
 /**
  * Validates and normalizes an incoming `TaskAcceptanceSpec`.
  * Rejects the entire batch on any invalid template, duplicate/invalid check ID,
@@ -77,6 +83,18 @@ export function validateAcceptanceSpec(raw: unknown): ValidateAcceptanceSpecResu
       code: 'invalid_acceptance_spec',
       reason: `Invalid acceptanceSpec.kind '${String(kind)}'.`,
     };
+  }
+
+  let cwd: string | undefined;
+  if (obj['cwd'] !== undefined) {
+    if (typeof obj['cwd'] !== 'string' || isUnsafeWorkspaceCwd(obj['cwd'])) {
+      return {
+        ok: false,
+        code: 'invalid_acceptance_spec',
+        reason: `Unsafe or invalid acceptanceSpec.cwd '${String(obj['cwd'])}'.`,
+      };
+    }
+    cwd = obj['cwd'].trim();
   }
 
   let designReviewKey: string | undefined;
@@ -383,6 +401,7 @@ export function validateAcceptanceSpec(raw: unknown): ValidateAcceptanceSpecResu
       version: 1,
       specVersion,
       kind: kind as TaskAcceptanceKind,
+      ...(cwd ? { cwd } : {}),
       ...(designReviewKey ? { designReviewKey } : {}),
       ...(caseIds && caseIds.length > 0 ? { caseIds } : {}),
       ...(targetKeys && targetKeys.length > 0 ? { targetKeys } : {}),

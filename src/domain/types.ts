@@ -1136,6 +1136,8 @@ export interface TaskAcceptanceSpec {
   readonly version: 1;
   readonly specVersion?: number;
   readonly kind: TaskAcceptanceKind;
+  /** Optional task-level workspace/worktree root (absolute or relative to WorkSession cwd) for checks & preflight. */
+  readonly cwd?: string;
   readonly designReviewKey?: string;
   readonly caseIds?: readonly string[];
   readonly targetKeys?: readonly string[];
