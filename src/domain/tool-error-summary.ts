@@ -937,3 +937,49 @@ export function formatFailureEvidenceForBrief(evidence: StructuredFailureEvidenc
   );
   return lines.join('\n');
 }
+
+/**
+ * Formats a concise, ANSI-free error summary for standard-check task failures and runtime logs.
+ * Prioritizes parsed failing cases/summary over noisy head banners (e.g. vitest `RUN v3.2.7 ...`),
+ * and falls back to the cleaned tail of the log when unparseable.
+ */
+export function formatStandardCheckFailureDetail(input: {
+  readonly failureMsg?: string;
+  readonly evidence?: StructuredFailureEvidence;
+  readonly rawLog?: string;
+  readonly maxChars?: number;
+}): string {
+  const maxChars = Math.max(120, input.maxChars ?? 600);
+  const prefix = input.failureMsg ? inline(input.failureMsg) : '';
+  const evidence = input.evidence;
+
+  if (evidence?.parsed) {
+    const headline = prefix ? `${prefix} ${evidence.summary}` : evidence.summary;
+    const caseLines: string[] = [];
+    for (const c of evidence.failingCases.slice(0, 4)) {
+      const loc = c.file
+        ? `${c.file}${c.line !== undefined ? `:${c.line}` : ''}`
+        : '(unknown file)';
+      const name = c.testName ? ` — ${formatCompactTaskError(c.testName, 90)}` : '';
+      const msg = c.message ? ` (${formatCompactTaskError(c.message, 120)})` : '';
+      caseLines.push(`- ${loc}${name}${msg}`);
+    }
+    const combined = caseLines.length > 0 ? `${headline}\n${caseLines.join('\n')}` : headline;
+    return combined.length <= maxChars ? combined : `${combined.slice(0, maxChars - 1).trimEnd()}…`;
+  }
+
+  const cleanLog = stripVTControlCharacters(input.rawLog ?? '').trim();
+  if (!cleanLog) return prefix;
+
+  const budget = prefix ? Math.max(60, maxChars - prefix.length - 1) : maxChars;
+  let excerpt = cleanLog;
+  if (excerpt.length > budget) {
+    const start = excerpt.length - budget;
+    const boundary = excerpt.indexOf('\n', start);
+    excerpt =
+      boundary >= 0 && boundary < excerpt.length - 1
+        ? excerpt.slice(boundary + 1).trimStart()
+        : excerpt.slice(-budget).trimStart();
+  }
+  return prefix ? `${prefix}\n${excerpt}` : excerpt;
+}

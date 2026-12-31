@@ -103,6 +103,7 @@ import {
   detectExternalSideEffect,
   extractStructuredFailureEvidence,
   formatFailureEvidenceForBrief,
+  formatStandardCheckFailureDetail,
   formatToolCompletedOutput,
   type StructuredFailureEvidence,
 } from '../domain/tool-error-summary.js';
@@ -8240,15 +8241,13 @@ export class SessionTaskService {
           (checkRes.status === 'denied'
             ? 'Standard check denied by permission policy.'
             : `Standard check failed with exit code ${checkRes.exitCode ?? 'null'}.`);
-        const detailError = checkRes.redactedLog
-          ? `${failureMsg}\n${checkRes.redactedLog.slice(0, 600)}`
-          : failureMsg;
+        let capturedFailure: StructuredFailureEvidence | undefined;
         if (checkRes.status !== 'denied') {
           const isTaskReadOnly = Boolean(
             (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
               resolved.binding.permissionMode === 'readonly',
           );
-          const capturedFailure =
+          capturedFailure =
             partialRerunResult?.latestFailureEvidence ??
             (checkRes.redactedLog
               ? extractStructuredFailureEvidence(checkRes.redactedLog, {
@@ -8264,6 +8263,12 @@ export class SessionTaskService {
             this.taskFailureEvidenceByTaskId.set(startedCheck.id, capturedFailure);
           }
         }
+        const detailError = formatStandardCheckFailureDetail({
+          failureMsg,
+          ...(capturedFailure ? { evidence: capturedFailure } : {}),
+          ...(checkRes.redactedLog ? { rawLog: checkRes.redactedLog } : {}),
+          maxChars: 600,
+        });
         const failedTask = this.store.updateSessionTask(startedCheck.id, {
           status: 'failed',
           error: detailError,

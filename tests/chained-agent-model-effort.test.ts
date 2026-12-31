@@ -165,12 +165,16 @@ describe('Chained Agent -> Model -> Effort interactive selection', () => {
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       const runPromise = ctrl.run();
 
-      // Open $role -> pick @fixer
+      // Open $role -> pick @fixer -> Primary & Fallbacks manager -> Set Primary Binding
       await ctrl.handleSubmit('$role');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       term.sendInput('fixer');
       term.sendInput('\r');
       let rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('@fixer');
+      expect(rendered).toContain('Set Primary Binding');
+      term.sendInput('\r');
+      rendered = await renderFrameWithOverlays(ctrl);
       expect(rendered).toContain('Bind @fixer');
 
       // Filter by 'agy' -> select acp:antigravity -> opens Model Picker (Step 2/3)
@@ -203,9 +207,13 @@ describe('Chained Agent -> Model -> Effort interactive selection', () => {
       expect(rendered).toContain('high');
       expect(rendered).not.toContain('xhigh');
 
-      // Pick 'high' (current is 'medium' -> down once to 'high')
+      // Pick 'high' (current is 'medium' -> down once to 'high') -> returns to @fixer Primary & Fallbacks manager
       term.sendInput('\x1b[B');
       term.sendInput('\r');
+      rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Set Primary Binding');
+      term.sendInput('\x1b'); // back to Role Studio
+      term.sendInput('\x1b'); // close Role Studio
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
       const fixerView = app.roles.getRoleView('fixer', app.domains.getActive());
@@ -215,14 +223,19 @@ describe('Chained Agent -> Model -> Effort interactive selection', () => {
       await ctrl.handleSubmit('$role');
       term.sendInput('oracle');
       term.sendInput('\r');
+      term.sendInput('\r'); // Set Primary Binding
       term.sendInput('native:openai@gpt-5');
       term.sendInput('\r');
       rendered = await renderFrameWithOverlays(ctrl);
       expect(rendered).toContain('Select Effort for @oracle (openai@gpt-5)');
       expect(rendered).toContain('Step 2/2');
-      // Move up from medium -> low
+      // Move up from medium -> low -> returns to @oracle Primary & Fallbacks manager
       term.sendInput('\x1b[A');
       term.sendInput('\r');
+      rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Set Primary Binding');
+      term.sendInput('\x1b');
+      term.sendInput('\x1b');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
       const oracleView = app.roles.getRoleView('oracle', app.domains.getActive());
@@ -266,6 +279,10 @@ describe('Chained Agent -> Model -> Effort interactive selection', () => {
       expect(rendered).toContain('Select Effort for Council Master (acp:antigravity@gemini-4-neon)');
       term.sendInput('xhigh');
       term.sendInput('\r');
+      rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Council Manager');
+      term.sendInput('\x1b'); // back to Role Studio
+      term.sendInput('\x1b'); // close Role Studio
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
       const councilView = app.roles.getRoleView('council', app.domains.getActive());
@@ -286,7 +303,11 @@ describe('Chained Agent -> Model -> Effort interactive selection', () => {
       term.sendInput('\r');
       rendered = await renderFrameWithOverlays(ctrl);
       expect(rendered).toContain('Select Effort for Council Seat (acp:antigravity@gemini-4-carbon)');
-      term.sendInput('\x1b'); // Esc uses default effort
+      term.sendInput('\x1b'); // Esc uses default effort -> returns to Council Manager
+      rendered = await renderFrameWithOverlays(ctrl);
+      expect(rendered).toContain('Council Manager');
+      term.sendInput('\x1b');
+      term.sendInput('\x1b');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
       const afterSeat = app.roles.getRoleView('council', app.domains.getActive());

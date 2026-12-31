@@ -18,6 +18,7 @@ import { resolveEffectiveRolePermission } from '../domain/roles.js';
 import {
   detectExternalSideEffect,
   extractStructuredFailureEvidence,
+  formatStandardCheckFailureDetail,
   type StructuredFailureEvidence,
 } from '../domain/tool-error-summary.js';
 import type {
@@ -2115,6 +2116,11 @@ export class StandardCheckExecutor {
         const failReason = proc.timedOut
           ? `Standard check '${plan.displayCommand}' timed out after ${timeoutMs}ms.`
           : `Standard check '${plan.displayCommand}' exited with code ${proc.exitCode ?? 'null'}.`;
+        const logExcerpt = formatStandardCheckFailureDetail({
+          ...(failureEvidence ? { evidence: failureEvidence } : {}),
+          ...(redactedLog ? { rawLog: redactedLog } : {}),
+          maxChars: 400,
+        });
         this.issueLog?.recordRuntimeError({
           level: 'error',
           source: 'check',
@@ -2127,7 +2133,7 @@ export class StandardCheckExecutor {
             exitCode: proc.exitCode,
             timedOut: proc.timedOut,
             durationMs: proc.durationMs,
-            ...(redactedLog ? { logExcerpt: redactedLog.slice(0, 400) } : {}),
+            ...(logExcerpt ? { logExcerpt } : {}),
           },
         });
       }

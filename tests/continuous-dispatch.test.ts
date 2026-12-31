@@ -1,5 +1,4 @@
 import { spawn } from 'node:child_process';
-import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,13 +22,9 @@ import { FakeBridge } from './helpers/fake-bridge.js';
 const tempDirs: string[] = [];
 const openApps: OrcApp[] = [];
 
-function resolveProbeBaseDir(): string {
-  const workspaceTmp = path.join(os.homedir(), 'code', 'tmp');
-  return fsSync.existsSync(workspaceTmp) ? workspaceTmp : os.tmpdir();
-}
-
 async function makeIsolatedProbeDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(resolveProbeBaseDir(), prefix));
+  // Keep temp probe dirs in os.tmpdir() outside any parent Git repo so workspace snapshots stay fast and isolated.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
 }

@@ -1377,7 +1377,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(actionsPlain).toContain('Tab/Shift+Tab');
         expect(actionsPlain).not.toContain('m/a/v');
         term.sendInput('a');
-        expect(inbox.getSelectedQuickActions()[inbox.getSelectedActionIndex()]?.kind).toBe('archive');
+        expect(inbox.getFocusedQuickAction()?.kind).toBe('archive');
         expect(inbox.getPendingArchiveConfirm()).toBeUndefined();
         term.sendInput('\r');
         expect(inbox.getPendingArchiveConfirm()?.sessionCode).toBe(s1.code);

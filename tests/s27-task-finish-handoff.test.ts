@@ -531,9 +531,8 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         const deckPlain = stripAnsi(ctrl.tui.render(130).join('\n'));
         expect(deckPlain).toContain(t('tui.composer.pendingHint'));
 
-        // Shift+Tab -> Quick Action Bar -> clear default selection via Esc, then press 'd' selects complete without submitting until Enter!
+        // Shift+Tab -> Quick Action Bar -> press 'd' selects complete without submitting until Enter -> Enter!
         term.sendInput('\x1b[Z'); // Shift+Tab to Quick Action Bar
-        term.sendInput('\x1b'); // Clear default recommended selection first
         term.sendInput('d');
         expect(app.workSessions.getWorkSession('S-2').status).toBe('waiting');
         term.sendInput('\r');

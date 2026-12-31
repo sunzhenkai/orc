@@ -209,14 +209,13 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         term.sendInput('\r');
         expect(app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-2')).toBe(false);
 
-        // 4. Complete S-3 via 'd' + Enter -> Enter (clear default recommended 'done' first, then press 'd' to select)
+        // 4. Complete S-3 via 'd' + Enter -> Enter
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-3') {
           term.sendInput('\x1b[1;5B');
         }
         if (overlay.getFocusArea() !== 'actions') {
           term.sendInput('\x1b[Z');
         }
-        term.sendInput('\x1b'); // clear default selection
         term.sendInput('d'); // select complete_session
         expect(app.workSessions.getWorkSession('S-3').status).toBe('waiting');
         term.sendInput('\r');

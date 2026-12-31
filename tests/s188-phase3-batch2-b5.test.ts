@@ -17,6 +17,7 @@ import {
   detectExternalSideEffect,
   extractStructuredFailureEvidence,
   formatFailureEvidenceForBrief,
+  formatStandardCheckFailureDetail,
 } from '../src/domain/tool-error-summary.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
@@ -863,5 +864,71 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
     });
     expect(retriedExplicit.task.status).toBe('done');
     expect(offCalls).toBe(2);
+  });
+
+  it('formats ANSI-free structured failure details for standard-check task errors instead of truncating head banners', async () => {
+    const dir = await makeTempDir('orc-b5-stdchk-error-detail-');
+    await fs.mkdir(path.join(dir, 'tests'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'tests/s67.test.ts'), 'export {};\n', 'utf8');
+
+    const noisyHead = [
+      '\x1b[1m\x1b[46m RUN \x1b[49m\x1b[22m \x1b[36mv3.2.7 \x1b[39m\x1b[90m/tmp/worktree\x1b[39m',
+      ...Array.from(
+        { length: 12 },
+        (_, i) => `\x1b[32m✓\x1b[39m passing suite > passing case ${i + 1} with long description text 2ms`,
+      ),
+      ' FAIL  tests/s67.test.ts > Post-Completion Workflows > surfaces wrap shortcut',
+      "AssertionError: expected 'dismiss' to be 'wrap'",
+      ' ❯ tests/s67.test.ts:293:87',
+    ].join('\n');
+
+    const app = createOrcApp({
+      dbPath: ':memory:',
+      homeDir: dir,
+      bridge: new FakeBridge(async () => ({ text: 'SHOULD_NOT_CALL_MODEL' })),
+      standardCheckProcessRunner: async () => ({
+        exitCode: 1,
+        stdout: noisyHead,
+        stderr: '',
+        timedOut: false,
+        durationMs: 42,
+      }),
+    });
+    openApps.push(app);
+    seedProviders(app);
+
+    const ws = app.workSessions.createWorkSession({
+      title: 'Standard check failure detail',
+      goal: 'Ensure persisted task.error preserves real failure instead of RUN header',
+      cwd: dir,
+      permissionMode: 'auto',
+    });
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'CHECK_VITEST',
+      title: 'Run vitest suite',
+      objective: 'vitest run tests/s67.test.ts',
+      roleId: 'fixer',
+    });
+
+    await expect(app.sessionTasks.runTask(ws.id, 'CHECK_VITEST')).rejects.toThrow(
+      /Standard check exited with code 1/,
+    );
+    const failed = app.store.getSessionTaskByKey('work_session', ws.id, 'CHECK_VITEST');
+    expect(failed?.status).toBe('failed');
+    expect(failed?.error).toContain('Standard check exited with code 1.');
+    expect(failed?.error).toContain('tests/s67.test.ts:293');
+    expect(failed?.error).toContain("expected 'dismiss' to be 'wrap'");
+    expect(failed?.error).not.toContain('\x1b[');
+    expect(failed?.error).not.toContain('RUN  v3.2.7');
+
+    // Unparseable logs fall back to ANSI-stripped tail excerpt rather than noisy head lines
+    const unparseable = formatStandardCheckFailureDetail({
+      failureMsg: 'Standard check exited with code 1.',
+      rawLog: `${'INFO startup banner line\n'.repeat(40)}\x1b[31mFATAL: missing sqlite binding\x1b[39m`,
+      maxChars: 240,
+    });
+    expect(unparseable).toContain('Standard check exited with code 1.');
+    expect(unparseable).toContain('FATAL: missing sqlite binding');
+    expect(unparseable).not.toContain('\x1b[');
   });
 });
