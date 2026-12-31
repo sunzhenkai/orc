@@ -4,7 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { resolveOrcHome, type SecretStore } from '../adapters/secrets/secret-store.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
-import { HttpSyncClient, type SyncTransport } from '../adapters/sync/http-sync-client.js';
+import {
+  HttpSyncClient,
+  SyncHttpClientError,
+  type SyncRequestOptions,
+  type SyncTransport,
+} from '../adapters/sync/http-sync-client.js';
 import { isExternalSecretRef } from '../domain/credential-helper.js';
 import { normalizeStoredDomainPolicy } from '../domain/domain-policy.js';
 import {
@@ -14,6 +19,8 @@ import {
   isDomainIncludedInSyncScope,
   isSyncableSettingKey,
   LOCAL_ONLY_UI_PREFERENCE_KEYS,
+  MAX_SYNC_PUSH_BATCH_BYTES,
+  MAX_SYNC_PUSH_BATCH_SIZE,
   normalizeSyncClientConfig,
   normalizeSyncDomainScopeList,
   normalizeSyncServerUrl,
@@ -21,7 +28,9 @@ import {
   sanitizeDomainForSync,
   sanitizeProviderForSync,
   sanitizeSettingForSync,
+  sanitizeWorkSessionForSync,
   SYNC_CONFIG_SETTING_KEY,
+  SYNC_ENTITY_TYPES,
   SYNCABLE_SETTING_KEYS,
   type SyncAcceptedChange,
   type SyncChange,
@@ -35,16 +44,38 @@ import {
   type SyncEntityType,
   type SyncOp,
   type SyncPushChange,
+  type SyncRuntimeState,
+  type SyncRuntimeStatusKind,
+  type SyncWorkSessionPayload,
 } from '../domain/sync.js';
 import type { AgentBinding, ProviderKind } from '../domain/types.js';
 
 const DELETED_ENTITY_HASH = '__DELETED__';
 const LOCAL_ONLY_UI_KEY_SET: ReadonlySet<string> = new Set(LOCAL_ONLY_UI_PREFERENCE_KEYS);
 
+const ENTITY_PULL_PRIORITY: Readonly<Record<SyncEntityType, number>> = {
+  domain: 0,
+  provider: 1,
+  setting: 2,
+  work_session: 3,
+};
+
+export const DEFAULT_AUTO_SYNC_DEBOUNCE_MS = 3_000;
+export const DEFAULT_AUTO_SYNC_STARTUP_DELAY_MS = 500;
+export const DEFAULT_AUTO_SYNC_INITIAL_BACKOFF_MS = 15_000;
+export const DEFAULT_AUTO_SYNC_MAX_BACKOFF_MS = 300_000;
+export const DEFAULT_AUTO_SYNC_TIMEOUT_MS = 5_000;
+
 export interface SyncServiceOptions {
   readonly orcHome?: string;
   readonly client?: SyncTransport;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly autoSyncDebounceMs?: number;
+  readonly autoSyncStartupDelayMs?: number;
+  readonly autoSyncInitialBackoffMs?: number;
+  readonly autoSyncMaxBackoffMs?: number;
+  readonly autoSyncTimeoutMs?: number;
+  readonly onRuntimeWarning?: (message: string) => void;
 }
 
 export interface SyncBootstrapOptions {
@@ -56,6 +87,8 @@ export interface SyncBootstrapOptions {
   readonly conflictStrategy?: SyncConflictStrategy;
   readonly excludeDomains?: readonly string[];
   readonly includeDomains?: readonly string[];
+  readonly syncTasks?: boolean;
+  readonly autoSync?: boolean;
 }
 
 export interface SyncMissingDomainCwd {
@@ -116,6 +149,11 @@ export interface SyncBootstrapResult {
   readonly missingProviderCredentials: readonly SyncMissingProviderCredential[];
 }
 
+export interface SyncEntityTypeCounts {
+  readonly tracked: number;
+  readonly pending: number;
+}
+
 export interface SyncStatusReport {
   readonly configured: boolean;
   readonly config?: SyncClientConfig;
@@ -125,7 +163,9 @@ export interface SyncStatusReport {
   readonly serverError?: string;
   readonly trackedEntities: number;
   readonly pendingLocalChanges: number;
+  readonly countsByType: Readonly<Record<SyncEntityType, SyncEntityTypeCounts>>;
   readonly unresolvedConflicts: number;
+  readonly runtime: SyncRuntimeState;
   readonly missingDomainCwds: readonly SyncMissingDomainCwd[];
   readonly missingProviderCredentials: readonly SyncMissingProviderCredential[];
 }
@@ -172,14 +212,37 @@ function sanitizeFilenameSegment(raw: string): string {
 }
 
 /**
- * Local-first Tier 1 configuration sync orchestrator (`domains`, `providers` references,
- * and allowlisted `settings`). Stores the per-device Bearer token ONLY in `SecretStore`
- * via `tokenSecretRef` and never writes plaintext secrets to `orc.db`.
+ * Local-first Tier 1 + Tier 2 sync orchestrator (`domains`, `providers` references,
+ * allowlisted `settings`, and `work_session` aggregate snapshots) with built-in
+ * non-blocking background scheduling and offline exponential backoff.
+ * Stores the per-device Bearer token ONLY in `SecretStore` via `tokenSecretRef`
+ * and never writes plaintext secrets to `orc.db`.
  */
 export class SyncService {
   private readonly orcHome?: string;
   private readonly client: SyncTransport;
   private readonly env: Readonly<Record<string, string | undefined>>;
+  private readonly autoSyncDebounceMs: number;
+  private readonly autoSyncStartupDelayMs: number;
+  private readonly autoSyncInitialBackoffMs: number;
+  private readonly autoSyncMaxBackoffMs: number;
+  private readonly autoSyncTimeoutMs: number;
+  private readonly onRuntimeWarning?: (message: string) => void;
+
+  private closed = false;
+  private runtimeStatus: SyncRuntimeStatusKind = 'idle';
+  private lastAttemptAt: string | undefined;
+  private lastSuccessAt: string | undefined;
+  private lastError: string | undefined;
+  private lastReason: string | undefined;
+  private consecutiveFailures = 0;
+  private nextRetryAtMs: number | undefined;
+
+  private debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private inFlightPromise: Promise<SyncRuntimeState> | undefined;
+  private inFlightAbort: AbortController | undefined;
+  private pendingResyncReason: string | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -191,6 +254,17 @@ export class SyncService {
     }
     this.client = options.client ?? new HttpSyncClient();
     this.env = options.env ?? process.env;
+    this.autoSyncDebounceMs = options.autoSyncDebounceMs ?? DEFAULT_AUTO_SYNC_DEBOUNCE_MS;
+    this.autoSyncStartupDelayMs =
+      options.autoSyncStartupDelayMs ?? DEFAULT_AUTO_SYNC_STARTUP_DELAY_MS;
+    this.autoSyncInitialBackoffMs =
+      options.autoSyncInitialBackoffMs ?? DEFAULT_AUTO_SYNC_INITIAL_BACKOFF_MS;
+    this.autoSyncMaxBackoffMs =
+      options.autoSyncMaxBackoffMs ?? DEFAULT_AUTO_SYNC_MAX_BACKOFF_MS;
+    this.autoSyncTimeoutMs = options.autoSyncTimeoutMs ?? DEFAULT_AUTO_SYNC_TIMEOUT_MS;
+    if (options.onRuntimeWarning) {
+      this.onRuntimeWarning = options.onRuntimeWarning;
+    }
   }
 
   getConfig(): SyncClientConfig | undefined {
@@ -213,6 +287,8 @@ export class SyncService {
     readonly conflictStrategy?: SyncConflictStrategy;
     readonly excludeDomains?: readonly string[];
     readonly includeDomains?: readonly string[] | null;
+    readonly syncTasks?: boolean;
+    readonly autoSync?: boolean;
   }): SyncClientConfig {
     const current = this.requireConfig();
     const nextExclude =
@@ -232,14 +308,268 @@ export class SyncService {
       ...(patch.conflictStrategy !== undefined
         ? { conflictStrategy: parseSyncConflictStrategyStrict(patch.conflictStrategy) }
         : {}),
+      ...(patch.syncTasks !== undefined ? { syncTasks: Boolean(patch.syncTasks) } : {}),
+      ...(patch.autoSync !== undefined ? { autoSync: Boolean(patch.autoSync) } : {}),
       excludeDomains: nextExclude,
       ...(nextInclude && nextInclude.length > 0 ? { includeDomains: nextInclude } : {}),
     };
+    // Reset error/backoff state whenever config is updated so user fixes take effect immediately.
+    this.resetFailureState();
+    if (patch.autoSync === false) {
+      this.clearTimers();
+    }
     if (patch.includeDomains === null || (nextInclude && nextInclude.length === 0)) {
       const { includeDomains: _removed, ...withoutInclude } = next;
       return this.saveConfig(withoutInclude);
     }
     return this.saveConfig(next);
+  }
+
+  getRuntimeState(): SyncRuntimeState {
+    const config = this.getConfig();
+    const configured = Boolean(config);
+    const autoSyncEnabled = configured && config?.autoSync !== false;
+    const syncTasksEnabled = configured && config?.syncTasks !== false;
+    let state: SyncRuntimeStatusKind = this.runtimeStatus;
+    if (!configured || !autoSyncEnabled) {
+      if (state === 'idle' || state === 'offline') {
+        state = 'disabled';
+      }
+    }
+    return {
+      state,
+      autoSyncEnabled,
+      syncTasksEnabled,
+      ...(this.lastAttemptAt !== undefined ? { lastAttemptAt: this.lastAttemptAt } : {}),
+      ...(this.lastSuccessAt !== undefined ? { lastSuccessAt: this.lastSuccessAt } : {}),
+      ...(this.lastError !== undefined ? { lastError: this.lastError } : {}),
+      ...(this.lastReason !== undefined ? { lastReason: this.lastReason } : {}),
+      consecutiveFailures: this.consecutiveFailures,
+      ...(this.nextRetryAtMs !== undefined
+        ? { nextRetryAt: new Date(this.nextRetryAtMs).toISOString() }
+        : {}),
+    };
+  }
+
+  private clearTimers(): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+  }
+
+  private resetFailureState(): void {
+    this.consecutiveFailures = 0;
+    this.nextRetryAtMs = undefined;
+    this.lastError = undefined;
+    if (this.runtimeStatus === 'offline' || this.runtimeStatus === 'auth_error' || this.runtimeStatus === 'error') {
+      this.runtimeStatus = 'idle';
+    }
+  }
+
+  /**
+   * Starts non-blocking background sync after a short startup delay.
+   * Never throws; silently no-ops when sync is unconfigured or `autoSync === false`.
+   */
+  startAutoSync(options: { readonly immediate?: boolean } = {}): void {
+    if (this.closed) return;
+    const config = this.getConfig();
+    if (!config || config.autoSync === false) return;
+    if (!this.hasDeviceTokenSync(config)) return;
+
+    if (options.immediate) {
+      void this.runAutoSyncNow('startup');
+      return;
+    }
+    this.scheduleAutoSync('startup', { delayMs: this.autoSyncStartupDelayMs });
+  }
+
+  /**
+   * Schedules a debounced, non-blocking background sync (e.g. after task completion,
+   * pause, handoff, or wrapup). Never throws and respects offline exponential backoff.
+   */
+  scheduleAutoSync(
+    reason: string,
+    options: { readonly immediate?: boolean; readonly delayMs?: number } = {},
+  ): void {
+    if (this.closed) return;
+    const config = this.getConfig();
+    if (!config || config.autoSync === false) return;
+    if (!this.hasDeviceTokenSync(config)) return;
+
+    // Do not spam an invalid token until user re-bootstraps or runs manual sync.
+    if (this.runtimeStatus === 'auth_error' && !options.immediate) {
+      return;
+    }
+
+    // If currently in an offline backoff window, let the scheduled retry timer handle it
+    // unless caller explicitly asked for an immediate attempt.
+    if (
+      !options.immediate &&
+      this.nextRetryAtMs !== undefined &&
+      Date.now() < this.nextRetryAtMs
+    ) {
+      this.pendingResyncReason = reason;
+      return;
+    }
+
+    if (this.inFlightPromise) {
+      this.pendingResyncReason = reason;
+      return;
+    }
+
+    if (options.immediate) {
+      if (this.debounceTimer) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = undefined;
+      }
+      void this.runAutoSyncNow(reason);
+      return;
+    }
+
+    const delayMs = Math.max(0, options.delayMs ?? this.autoSyncDebounceMs);
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined;
+      void this.runAutoSyncNow(reason);
+    }, delayMs);
+    this.debounceTimer.unref?.();
+  }
+
+  /**
+   * Runs one guarded, single-flight pull-then-push sync cycle.
+   * Always resolves with `SyncRuntimeState` and NEVER throws, guaranteeing remote
+   * unavailability can never break or block local orc operations.
+   */
+  async runAutoSyncNow(reason = 'auto'): Promise<SyncRuntimeState> {
+    if (this.closed) {
+      return this.getRuntimeState();
+    }
+    const config = this.getConfig();
+    if (!config || config.autoSync === false) {
+      this.runtimeStatus = 'disabled';
+      return this.getRuntimeState();
+    }
+    if (this.inFlightPromise) {
+      this.pendingResyncReason = reason;
+      return this.inFlightPromise;
+    }
+
+    const runPromise = (async (): Promise<SyncRuntimeState> => {
+      this.runtimeStatus = 'syncing';
+      this.lastAttemptAt = nowIso();
+      this.lastReason = reason;
+      this.nextRetryAtMs = undefined;
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+      }
+
+      const controller = new AbortController();
+      this.inFlightAbort = controller;
+
+      try {
+        const reqOpts: SyncRequestOptions = {
+          timeoutMs: this.autoSyncTimeoutMs,
+          signal: controller.signal,
+        };
+        await this.pull({ requestOptions: reqOpts });
+        if (!this.closed && !controller.signal.aborted) {
+          await this.push({ requestOptions: reqOpts });
+        }
+        this.consecutiveFailures = 0;
+        this.lastSuccessAt = nowIso();
+        this.lastError = undefined;
+        this.nextRetryAtMs = undefined;
+        this.runtimeStatus = 'idle';
+      } catch (err) {
+        if (this.closed || controller.signal.aborted) {
+          this.runtimeStatus = 'idle';
+        } else {
+          this.handleBackgroundSyncError(err);
+        }
+      } finally {
+        if (this.inFlightAbort === controller) {
+          this.inFlightAbort = undefined;
+        }
+        this.inFlightPromise = undefined;
+      }
+
+      const followUpReason = this.pendingResyncReason;
+      this.pendingResyncReason = undefined;
+      if (
+        followUpReason &&
+        !this.closed &&
+        this.runtimeStatus === 'idle'
+      ) {
+        this.scheduleAutoSync(followUpReason, { delayMs: Math.min(250, this.autoSyncDebounceMs) });
+      }
+
+      return this.getRuntimeState();
+    })();
+
+    this.inFlightPromise = runPromise;
+    return runPromise;
+  }
+
+  private handleBackgroundSyncError(err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    this.lastError = message;
+    this.consecutiveFailures += 1;
+
+    const isAuthError =
+      err instanceof SyncHttpClientError && (err.status === 401 || err.status === 403);
+    const isNetworkOrServerError =
+      err instanceof SyncHttpClientError && (err.status === 0 || err.status >= 500 || err.status === 429);
+
+    if (isAuthError) {
+      this.runtimeStatus = 'auth_error';
+      this.nextRetryAtMs = undefined;
+      if (this.consecutiveFailures === 1) {
+        this.onRuntimeWarning?.(`Background sync authentication failed: ${message}`);
+      }
+      return;
+    }
+
+    this.runtimeStatus = isNetworkOrServerError ? 'offline' : 'error';
+    if (this.consecutiveFailures === 1) {
+      this.onRuntimeWarning?.(`Background sync deferred (${this.runtimeStatus}): ${message}`);
+    }
+
+    const exponent = Math.min(6, Math.max(0, this.consecutiveFailures - 1));
+    const baseDelay = Math.min(
+      this.autoSyncMaxBackoffMs,
+      this.autoSyncInitialBackoffMs * 2 ** exponent,
+    );
+    const jitter = Math.round(baseDelay * (0.85 + Math.random() * 0.3));
+    const delayMs = Math.max(50, Math.min(this.autoSyncMaxBackoffMs, jitter));
+    this.nextRetryAtMs = Date.now() + delayMs;
+
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+    }
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.nextRetryAtMs = undefined;
+      if (!this.closed) {
+        void this.runAutoSyncNow('backoff_retry');
+      }
+    }, delayMs);
+    this.retryTimer.unref?.();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.pendingResyncReason = undefined;
+    this.clearTimers();
+    this.inFlightAbort?.abort(new Error('SyncService closed'));
+    this.inFlightAbort = undefined;
   }
 
   private requireConfig(): SyncClientConfig {
@@ -327,6 +657,7 @@ export class SyncService {
   private getLocalEntitySnapshot(
     entityType: SyncEntityType,
     entityId: string,
+    config?: SyncClientConfig,
   ): LocalEntitySnapshot | undefined {
     if (entityType === 'domain') {
       const domain = this.store.getDomainBySlug(entityId.trim().toLowerCase());
@@ -353,6 +684,24 @@ export class SyncService {
       };
     }
 
+    if (entityType === 'work_session') {
+      const effectiveCfg = config ?? this.getConfig();
+      const rawSnap = this.store.exportWorkSessionSyncSnapshot(entityId, {
+        ...(effectiveCfg?.deviceId ? { originDeviceId: effectiveCfg.deviceId } : {}),
+        ...(effectiveCfg?.deviceName ? { originDeviceName: effectiveCfg.deviceName } : {}),
+      });
+      if (!rawSnap) return undefined;
+      const sanitized = sanitizeWorkSessionForSync(rawSnap);
+      const payload = sanitized.payload as unknown as SyncEntityPayload;
+      return {
+        entityType: 'work_session',
+        entityId: rawSnap.workSession.id,
+        domainSlug: rawSnap.domainSlug,
+        payload,
+        hash: hashPayload(payload),
+      };
+    }
+
     if (!isSyncableSettingKey(entityId)) return undefined;
     const raw = this.store.getSetting<unknown>(entityId);
     if (raw === undefined) return undefined;
@@ -367,8 +716,10 @@ export class SyncService {
 
   private collectLocalSyncableEntities(config: SyncClientConfig): Map<string, LocalEntitySnapshot> {
     const map = new Map<string, LocalEntitySnapshot>();
+    const domainSlugById = new Map<string, string>();
 
     for (const domain of this.store.listDomains()) {
+      domainSlugById.set(domain.id, domain.slug);
       if (!isDomainIncludedInSyncScope(domain.slug, config)) continue;
       const payload = sanitizeDomainForSync(domain) as unknown as SyncEntityPayload;
       map.set(`domain:${domain.slug}`, {
@@ -402,6 +753,27 @@ export class SyncService {
         payload,
         hash: hashPayload(payload),
       });
+    }
+
+    if (config.syncTasks !== false) {
+      for (const ws of this.store.listWorkSessions(undefined, { archived: 'all' })) {
+        const domainSlug = domainSlugById.get(ws.domainId);
+        if (!domainSlug || !isDomainIncludedInSyncScope(domainSlug, config)) continue;
+        const rawSnap = this.store.exportWorkSessionSyncSnapshot(ws.id, {
+          originDeviceId: config.deviceId,
+          originDeviceName: config.deviceName,
+        });
+        if (!rawSnap) continue;
+        const sanitized = sanitizeWorkSessionForSync(rawSnap);
+        const payload = sanitized.payload as unknown as SyncEntityPayload;
+        map.set(`work_session:${ws.id}`, {
+          entityType: 'work_session',
+          entityId: ws.id,
+          domainSlug,
+          payload,
+          hash: hashPayload(payload),
+        });
+      }
     }
 
     return map;
@@ -452,6 +824,17 @@ export class SyncService {
         !isDomainIncludedInSyncScope(tracked.entityId, config)
       ) {
         continue;
+      }
+      if (tracked.entityType === 'work_session') {
+        if (config.syncTasks === false) {
+          continue;
+        }
+        if (
+          tracked.domainSlug &&
+          !isDomainIncludedInSyncScope(tracked.domainSlug, config)
+        ) {
+          continue;
+        }
       }
       if (tracked.entityType === 'setting' && !isSyncableSettingKey(tracked.entityId)) {
         continue;
@@ -601,6 +984,112 @@ export class SyncService {
       };
     }
 
+    if (entityType === 'work_session') {
+      if (op === 'delete') {
+        const existing = this.store.getWorkSessionById(entityId);
+        if (!existing) {
+          return { applied: true, syncedHash: DELETED_ENTITY_HASH };
+        }
+        const lease = this.store.getWorkSessionLease(entityId);
+        if (lease?.active) {
+          warnings.push(
+            `Skipped remote delete of work session '${existing.code}' (${entityId}) because it has an active local execution lease.`,
+          );
+          return { applied: false, syncedHash: '' };
+        }
+        this.store.deleteWorkSession(entityId);
+        return { applied: true, syncedHash: DELETED_ENTITY_HASH };
+      }
+
+      if (!isPlainObject(payload)) {
+        warnings.push(`Ignored malformed remote work_session payload for '${entityId}'.`);
+        return { applied: false, syncedHash: '' };
+      }
+      const domainSlug =
+        typeof payload['domainSlug'] === 'string' && payload['domainSlug'].trim().length > 0
+          ? payload['domainSlug'].trim().toLowerCase()
+          : '';
+      if (!domainSlug) {
+        warnings.push(`Ignored remote work_session '${entityId}' with missing domainSlug.`);
+        return { applied: false, syncedHash: '' };
+      }
+
+      const normalizedPayload: SyncWorkSessionPayload = {
+        schemaVersion: 1,
+        id: entityId,
+        code:
+          typeof payload['code'] === 'string' && payload['code'].trim().length > 0
+            ? payload['code'].trim()
+            : 'S-1',
+        domainSlug,
+        ...(typeof payload['originDeviceId'] === 'string' && payload['originDeviceId'].trim()
+          ? { originDeviceId: payload['originDeviceId'].trim() }
+          : {}),
+        ...(typeof payload['originDeviceName'] === 'string' && payload['originDeviceName'].trim()
+          ? { originDeviceName: payload['originDeviceName'].trim() }
+          : {}),
+        title: typeof payload['title'] === 'string' ? payload['title'] : entityId,
+        goal: typeof payload['goal'] === 'string' ? payload['goal'] : '',
+        status: (typeof payload['status'] === 'string' ? payload['status'] : 'paused') as SyncWorkSessionPayload['status'],
+        policy: (isPlainObject(payload['policy']) ? payload['policy'] : {}) as unknown as SyncWorkSessionPayload['policy'],
+        ...(Array.isArray(payload['workflowSteps'])
+          ? { workflowSteps: payload['workflowSteps'] as NonNullable<SyncWorkSessionPayload['workflowSteps']> }
+          : {}),
+        ...(typeof payload['permissionMode'] === 'string'
+          ? { permissionMode: payload['permissionMode'] as NonNullable<SyncWorkSessionPayload['permissionMode']> }
+          : {}),
+        autoCreated: Boolean(payload['autoCreated']),
+        ...(typeof payload['routeReason'] === 'string' ? { routeReason: payload['routeReason'] } : {}),
+        ...(typeof payload['verificationSummary'] === 'string'
+          ? { verificationSummary: payload['verificationSummary'] }
+          : {}),
+        activePlanVersion:
+          typeof payload['activePlanVersion'] === 'number' &&
+          Number.isInteger(payload['activePlanVersion'])
+            ? payload['activePlanVersion']
+            : null,
+        ...(typeof payload['archivedAt'] === 'string' && payload['archivedAt'].trim()
+          ? { archivedAt: payload['archivedAt'].trim() }
+          : {}),
+        createdAt:
+          typeof payload['createdAt'] === 'string' && payload['createdAt'].trim()
+            ? payload['createdAt'].trim()
+            : nowIso(),
+        updatedAt:
+          typeof payload['updatedAt'] === 'string' && payload['updatedAt'].trim()
+            ? payload['updatedAt'].trim()
+            : nowIso(),
+        tasks: Array.isArray(payload['tasks'])
+          ? (payload['tasks'] as SyncWorkSessionPayload['tasks'])
+          : [],
+        plans: Array.isArray(payload['plans'])
+          ? (payload['plans'] as SyncWorkSessionPayload['plans'])
+          : [],
+        checkpoints: Array.isArray(payload['checkpoints'])
+          ? (payload['checkpoints'] as SyncWorkSessionPayload['checkpoints'])
+          : [],
+        handoffs: Array.isArray(payload['handoffs'])
+          ? (payload['handoffs'] as SyncWorkSessionPayload['handoffs'])
+          : [],
+        wrapup: isPlainObject(payload['wrapup'])
+          ? (payload['wrapup'] as unknown as SyncWorkSessionPayload['wrapup'])
+          : null,
+      };
+
+      const applied = this.store.applySyncedWorkSessionSnapshot(normalizedPayload);
+      if (applied.codeDisambiguated) {
+        warnings.push(
+          `Disambiguated remote work session '${normalizedPayload.code}' (${entityId}) to local code '${applied.workSession.code}'.`,
+        );
+      }
+      const config = this.getConfig();
+      const postSnap = this.getLocalEntitySnapshot('work_session', entityId, config);
+      return {
+        applied: true,
+        syncedHash: postSnap?.hash ?? hashPayload(normalizedPayload),
+      };
+    }
+
     // setting
     if (!isSyncableSettingKey(entityId)) {
       warnings.push(`Ignored remote setting '${entityId}' outside SYNCABLE_SETTING_KEYS.`);
@@ -676,8 +1165,11 @@ export class SyncService {
       conflictStrategy,
       excludeDomains,
       ...(includeDomains && includeDomains.length > 0 ? { includeDomains } : {}),
+      syncTasks: options.syncTasks ?? true,
+      autoSync: options.autoSync ?? true,
       lastSeq: 0,
     });
+    this.resetFailureState();
 
     const pull = await this.pull({ initialBootstrap: true });
     const latestConfig = this.getConfig() ?? savedConfig;
@@ -698,7 +1190,11 @@ export class SyncService {
    * Cursor-based incremental pull from the sync server.
    */
   async pull(
-    options: { readonly initialBootstrap?: boolean; readonly limit?: number } = {},
+    options: {
+      readonly initialBootstrap?: boolean;
+      readonly limit?: number;
+      readonly requestOptions?: SyncRequestOptions;
+    } = {},
   ): Promise<SyncPullResult> {
     const config = this.requireConfig();
     const token = await this.resolveDeviceToken(config);
@@ -722,11 +1218,24 @@ export class SyncService {
           : {}),
         ...(config.excludeDomains.length > 0 ? { excludeDomains: config.excludeDomains } : {}),
         limit,
+        ...(options.requestOptions?.timeoutMs !== undefined
+          ? { timeoutMs: options.requestOptions.timeoutMs }
+          : {}),
+        ...(options.requestOptions?.signal !== undefined
+          ? { signal: options.requestOptions.signal }
+          : {}),
       });
 
       serverLatestSeq = Math.max(serverLatestSeq, page.latestSeq);
 
-      for (const change of page.changes) {
+      // Apply domain/provider/setting changes before work_sessions within each page so domain FKs exist.
+      const orderedChanges = [...page.changes].sort(
+        (a, b) =>
+          (ENTITY_PULL_PRIORITY[a.entityType] ?? 9) - (ENTITY_PULL_PRIORITY[b.entityType] ?? 9) ||
+          a.seq - b.seq,
+      );
+
+      for (const change of orderedChanges) {
         const outcome = this.processPulledChange(
           change,
           config,
@@ -773,12 +1282,25 @@ export class SyncService {
     lwwBackups: SyncLwwBackupRecord[],
     warnings: string[],
   ): 'applied' | 'skipped' {
-    // Defense-in-depth client-side domain scope check.
+    // Defense-in-depth client-side domain & feature scope checks.
     if (
       change.entityType === 'domain' &&
       !isDomainIncludedInSyncScope(change.domainSlug ?? change.entityId, config)
     ) {
       return 'skipped';
+    }
+    if (change.entityType === 'work_session') {
+      if (config.syncTasks === false) {
+        return 'skipped';
+      }
+      const changeDomain =
+        change.domainSlug ??
+        (isPlainObject(change.payload) && typeof change.payload['domainSlug'] === 'string'
+          ? change.payload['domainSlug']
+          : undefined);
+      if (changeDomain && !isDomainIncludedInSyncScope(changeDomain, config)) {
+        return 'skipped';
+      }
     }
     if (change.entityType === 'setting' && !isSyncableSettingKey(change.entityId)) {
       return 'skipped';
@@ -789,7 +1311,7 @@ export class SyncService {
       return 'skipped';
     }
 
-    const localSnap = this.getLocalEntitySnapshot(change.entityType, change.entityId);
+    const localSnap = this.getLocalEntitySnapshot(change.entityType, change.entityId, config);
     const remoteHash =
       change.op === 'delete'
         ? DELETED_ENTITY_HASH
@@ -876,10 +1398,39 @@ export class SyncService {
     return 'applied';
   }
 
+  private partitionPushBatches(changes: readonly SyncPushChange[]): SyncPushChange[][] {
+    const batches: SyncPushChange[][] = [];
+    let current: SyncPushChange[] = [];
+    let currentBytes = 0;
+
+    for (const change of changes) {
+      const changeBytes = Buffer.byteLength(JSON.stringify(change), 'utf8') + 2;
+      if (
+        current.length > 0 &&
+        (current.length >= MAX_SYNC_PUSH_BATCH_SIZE ||
+          currentBytes + changeBytes > MAX_SYNC_PUSH_BATCH_BYTES)
+      ) {
+        batches.push(current);
+        current = [];
+        currentBytes = 0;
+      }
+      current.push(change);
+      currentBytes += changeBytes;
+    }
+
+    if (current.length > 0) {
+      batches.push(current);
+    }
+    return batches;
+  }
+
   /**
-   * Pushes dirty Tier 1 local changes to the sync server with optimistic locking.
+   * Pushes dirty Tier 1 + Tier 2 local changes to the sync server with optimistic locking
+   * and automatic byte-budget batching.
    */
-  async push(): Promise<SyncPushResult> {
+  async push(
+    options: { readonly requestOptions?: SyncRequestOptions } = {},
+  ): Promise<SyncPushResult> {
     const config = this.requireConfig();
     const token = await this.resolveDeviceToken(config);
     const { changes, localPayloadsByKey, localHashesByKey } =
@@ -897,16 +1448,71 @@ export class SyncService {
       };
     }
 
-    const response = await this.client.pushChanges(config.serverUrl, token, {
-      deviceId: config.deviceId,
-      changes,
-    });
-
+    const batches = this.partitionPushBatches(changes);
+    const allAccepted: SyncAcceptedChange[] = [];
+    const allServerConflicts: SyncConflict[] = [];
     const recordedConflicts: SyncConflictRecord[] = [];
     const lwwBackups: SyncLwwBackupRecord[] = [];
     const warnings: string[] = [];
+    let latestSeq = config.lastSeq;
+    let pushedCount = 0;
 
-    for (const acc of response.accepted) {
+    const pushBatchWithIsolation = async (
+      batch: readonly SyncPushChange[],
+    ): Promise<void> => {
+      try {
+        const response = await this.client.pushChanges(
+          config.serverUrl,
+          token,
+          {
+            deviceId: config.deviceId,
+            changes: batch,
+          },
+          options.requestOptions,
+        );
+        pushedCount += batch.length;
+        latestSeq = Math.max(latestSeq, response.latestSeq);
+        allAccepted.push(...response.accepted);
+        allServerConflicts.push(...response.conflicts);
+      } catch (err) {
+        // Isolate a single malformed/rejected item in a multi-item batch so healthy items still sync.
+        if (err instanceof SyncHttpClientError && err.status === 400 && batch.length > 1) {
+          for (const single of batch) {
+            try {
+              const singleRes = await this.client.pushChanges(
+                config.serverUrl,
+                token,
+                {
+                  deviceId: config.deviceId,
+                  changes: [single],
+                },
+                options.requestOptions,
+              );
+              pushedCount += 1;
+              latestSeq = Math.max(latestSeq, singleRes.latestSeq);
+              allAccepted.push(...singleRes.accepted);
+              allServerConflicts.push(...singleRes.conflicts);
+            } catch (singleErr) {
+              if (singleErr instanceof SyncHttpClientError && singleErr.status === 400) {
+                warnings.push(
+                  `Skipped rejected change '${single.entityType}:${single.entityId}': ${singleErr.message}`,
+                );
+                continue;
+              }
+              throw singleErr;
+            }
+          }
+          return;
+        }
+        throw err;
+      }
+    };
+
+    for (const batch of batches) {
+      await pushBatchWithIsolation(batch);
+    }
+
+    for (const acc of allAccepted) {
       const key = `${acc.entityType}:${acc.entityId}`;
       const syncedHash =
         acc.op === 'delete'
@@ -921,7 +1527,7 @@ export class SyncService {
       });
     }
 
-    for (const conflict of response.conflicts) {
+    for (const conflict of allServerConflicts) {
       const key = `${conflict.entityType}:${conflict.entityId}`;
       const localPayload = localPayloadsByKey.get(key) ?? null;
       const remotePayload =
@@ -979,11 +1585,11 @@ export class SyncService {
     // Advance lastSeq only when no conflicts occurred and all changes came cleanly from our push,
     // or keep lastSeq conservative so subsequent pull picks up unseen changes from other devices.
     const nextLastSeq =
-      response.conflicts.length === 0 &&
-      response.accepted.length > 0 &&
-      response.accepted[0]!.seq === config.lastSeq + 1 &&
-      response.accepted[response.accepted.length - 1]!.seq === response.latestSeq
-        ? response.latestSeq
+      allServerConflicts.length === 0 &&
+      allAccepted.length > 0 &&
+      allAccepted[0]!.seq === config.lastSeq + 1 &&
+      allAccepted[allAccepted.length - 1]!.seq === latestSeq
+        ? latestSeq
         : config.lastSeq;
 
     this.saveConfig({
@@ -993,13 +1599,13 @@ export class SyncService {
     });
 
     return {
-      pushed: changes.length,
-      accepted: response.accepted,
+      pushed: pushedCount,
+      accepted: allAccepted,
       conflicts: recordedConflicts,
-      serverConflicts: response.conflicts,
+      serverConflicts: allServerConflicts,
       lwwBackups,
       warnings,
-      latestSeq: response.latestSeq,
+      latestSeq,
     };
   }
 
@@ -1010,6 +1616,8 @@ export class SyncService {
     const pull = await this.pull();
     const push = await this.push();
     const config = this.requireConfig();
+    this.resetFailureState();
+    this.lastSuccessAt = nowIso();
     return { pull, push, config };
   }
 
@@ -1071,7 +1679,7 @@ export class SyncService {
     // resolution === 'local': push local state on top of `conflict.remoteVersion`
     const config = this.requireConfig();
     const token = await this.resolveDeviceToken(config);
-    const localSnap = this.getLocalEntitySnapshot(conflict.entityType, conflict.entityId);
+    const localSnap = this.getLocalEntitySnapshot(conflict.entityType, conflict.entityId, config);
     const change: SyncPushChange = localSnap
       ? {
           entityType: conflict.entityType,
@@ -1192,8 +1800,30 @@ export class SyncService {
   async status(options: { readonly checkServer?: boolean } = {}): Promise<SyncStatusReport> {
     const config = this.getConfig();
     const readiness = this.checkLocalReadiness();
-    const trackedEntities = this.store.listSyncEntityVersions().length;
+    const trackedRows = this.store.listSyncEntityVersions();
+    const trackedEntities = trackedRows.length;
     const unresolvedConflicts = this.store.listSyncConflicts().length;
+    const runtime = this.getRuntimeState();
+
+    const buildCountsByType = (
+      pendingChanges: readonly SyncPushChange[],
+    ): Readonly<Record<SyncEntityType, SyncEntityTypeCounts>> => {
+      const counts: Record<SyncEntityType, { tracked: number; pending: number }> = {
+        domain: { tracked: 0, pending: 0 },
+        provider: { tracked: 0, pending: 0 },
+        setting: { tracked: 0, pending: 0 },
+        work_session: { tracked: 0, pending: 0 },
+      };
+      for (const row of trackedRows) {
+        if ((SYNC_ENTITY_TYPES as readonly string[]).includes(row.entityType)) {
+          counts[row.entityType].tracked += 1;
+        }
+      }
+      for (const ch of pendingChanges) {
+        counts[ch.entityType].pending += 1;
+      }
+      return counts;
+    };
 
     if (!config) {
       return {
@@ -1201,14 +1831,18 @@ export class SyncService {
         tokenConfigured: false,
         trackedEntities,
         pendingLocalChanges: 0,
+        countsByType: buildCountsByType([]),
         unresolvedConflicts,
+        runtime,
         missingDomainCwds: readiness.missingDomainCwds,
         missingProviderCredentials: readiness.missingProviderCredentials,
       };
     }
 
     const tokenConfigured = this.hasDeviceTokenSync(config);
-    const pendingLocalChanges = this.computePendingLocalChanges(config).changes.length;
+    const pendingChanges = this.computePendingLocalChanges(config).changes;
+    const pendingLocalChanges = pendingChanges.length;
+    const countsByType = buildCountsByType(pendingChanges);
 
     let serverReachable: boolean | undefined;
     let serverLatestSeq: number | undefined;
@@ -1234,7 +1868,9 @@ export class SyncService {
       ...(serverError !== undefined ? { serverError } : {}),
       trackedEntities,
       pendingLocalChanges,
+      countsByType,
       unresolvedConflicts,
+      runtime,
       missingDomainCwds: readiness.missingDomainCwds,
       missingProviderCredentials: readiness.missingProviderCredentials,
     };

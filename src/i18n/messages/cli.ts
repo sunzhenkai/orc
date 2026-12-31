@@ -27,16 +27,19 @@ export const CLI_EN = {
   'cli.cmd.decision': 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests',
   'cli.cmd.review': 'Run read-only code review (builtin way2cr engine or ACP native review)',
   'cli.cmd.serve': 'Start the built-in HTTP+SQLite sync server (orc server)',
-  'cli.cmd.sync': 'Synchronize Tier 1 domains, provider refs, and settings across devices',
+  'cli.cmd.sync':
+    'Synchronize domains, provider refs, settings, and work-session tasks across devices',
   'cli.cmd.update': 'Update orc to the latest version (or a specific branch, tag, or commit)',
   'cli.cmd.ctl': 'Invoke a command on the currently running parent orc process via local IPC',
   'cli.sync.bootstrapDesc':
     'Register this device, store device token in SecretStore, and run initial pull',
   'cli.sync.statusDesc':
     'Show sync configuration, pending local changes, conflicts, and server health',
+  'cli.sync.configDesc':
+    'Update local sync settings (task sync toggle, background auto-sync, domain filters, conflict strategy)',
   'cli.sync.pullDesc': 'Pull incremental changes from the configured sync server',
   'cli.sync.pushDesc':
-    'Push local Tier 1 changes (domains, provider refs, whitelisted settings) to the sync server',
+    'Push local changes (domains, provider refs, settings, and work sessions) to the sync server',
   'cli.sync.nowDesc': 'Run a full pull-then-push synchronization cycle',
   'cli.sync.conflictsDesc': 'List recorded manual sync conflicts',
   'cli.sync.resolveDesc': 'Resolve a manual sync conflict by choosing local or remote state',
@@ -131,13 +134,14 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.cmd.decision': '配置 Decision 决策引擎（专用 Decision LLM / 继承默认代理、场景开关、审计与测试）',
   'cli.cmd.review': '运行只读代码审查（内置 way2cr 或 ACP 原生审查）',
   'cli.cmd.serve': '启动内置 HTTP+SQLite 同步服务端（orc server）',
-  'cli.cmd.sync': '跨设备同步 Tier 1 工作域、供应商引用与白名单配置',
+  'cli.cmd.sync': '跨设备同步工作域、供应商引用、白名单配置与任务快照',
   'cli.cmd.update': '更新 orc 到最新版本（或指定分支、标签、提交）',
   'cli.cmd.ctl': '通过本地 IPC 向当前运行的父 orc 进程发送内置命令',
   'cli.sync.bootstrapDesc': '注册本机设备、仅向 SecretStore 写入设备令牌并执行首次拉取',
   'cli.sync.statusDesc': '查看同步配置、待推送本地变更、冲突数量与服务端健康状态',
+  'cli.sync.configDesc': '更新本地同步配置（任务同步开关、后台自动同步、域过滤与冲突策略）',
   'cli.sync.pullDesc': '从已配置的同步服务端增量拉取变更',
-  'cli.sync.pushDesc': '将本地 Tier 1 变更（工作域、供应商引用与白名单配置）推送至同步服务端',
+  'cli.sync.pushDesc': '将本地变更（工作域、供应商引用、白名单配置与任务快照）推送至同步服务端',
   'cli.sync.nowDesc': '执行一次完整的先拉取后推送双向同步',
   'cli.sync.conflictsDesc': '列出已记录的手动同步冲突',
   'cli.sync.resolveDesc': '按 local 或 remote 方案解决指定的手动同步冲突',

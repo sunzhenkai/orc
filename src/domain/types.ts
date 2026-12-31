@@ -1032,6 +1032,9 @@ export interface WorkSession {
   readonly transcriptSessionId: string;
   readonly activePlanVersion: number | null;
   readonly archivedAt?: string;
+  readonly syncOriginDeviceId?: string;
+  readonly syncOriginDeviceName?: string;
+  readonly syncRemoteCode?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }

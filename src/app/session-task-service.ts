@@ -2546,9 +2546,9 @@ export class SessionTaskService {
       }
       throw new Error(`Duplicate task id '${clean}' in the same tree.`);
     }
-    let generated = `tsk_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    let generated = `tsk_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     while (usedInBatch.has(generated)) {
-      generated = `tsk_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      generated = `tsk_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     }
     usedInBatch.add(generated);
     return generated;

@@ -1,9 +1,36 @@
 import { sortedDefinedKeys } from './capability-contracts.js';
 import { normalizeStoredDomainPolicy, type DomainPolicy } from './domain-policy.js';
 import { SECRET_DETECTION_PATTERNS } from './knowledge.js';
-import type { AgentBinding, Domain, ProviderConfig, ProviderKind } from './types.js';
+import type {
+  AgentBinding,
+  Domain,
+  PermissionMode,
+  PlanSections,
+  ProviderConfig,
+  ProviderKind,
+  SessionCheckpoint,
+  SessionHandoff,
+  SessionPlan,
+  SessionPlanStatus,
+  SessionQuickAction,
+  SessionTask,
+  SessionTaskKind,
+  SessionTaskOrigin,
+  SessionTaskStatus,
+  SessionWrapupFollowUp,
+  SessionWrapupRecord,
+  StructuredHandoffSummary,
+  TaskAcceptanceSpec,
+  WorkSession,
+} from './types.js';
+import type { SpecialistRoleId } from './roles.js';
+import type {
+  WorkflowStep,
+  WorkSessionPolicy,
+  WorkSessionStatus,
+} from './work-session-state-machine.js';
 
-export const SYNC_ENTITY_TYPES = ['domain', 'provider', 'setting'] as const;
+export const SYNC_ENTITY_TYPES = ['domain', 'provider', 'setting', 'work_session'] as const;
 export type SyncEntityType = (typeof SYNC_ENTITY_TYPES)[number];
 
 export const SYNC_OPS = ['upsert', 'delete'] as const;
@@ -48,9 +75,16 @@ export const DEFAULT_SYNC_TOKEN_SECRET_REF = 'sync:device-token' as const;
 export const SYNC_DEVICE_TOKEN_PREFIX = 'orc_sync_' as const;
 
 export const MAX_SYNC_PUSH_BATCH_SIZE = 500;
+export const MAX_SYNC_PUSH_BATCH_BYTES = 1024 * 1024;
 export const MAX_SYNC_CHANGES_LIMIT = 500;
 export const DEFAULT_SYNC_CHANGES_LIMIT = 100;
 export const MAX_SYNC_ENTITY_ID_CHARS = 128;
+
+export const SYNC_WORK_SESSION_SCHEMA_VERSION = 1 as const;
+export const MAX_SYNC_WORK_SESSION_CHECKPOINTS = 20;
+export const MAX_SYNC_WORK_SESSION_HANDOFFS = 30;
+export const MAX_SYNC_WORK_SESSION_PAYLOAD_BYTES = 512 * 1024;
+export const SYNC_REDACTED_PLACEHOLDER = '[REDACTED_SECRET]' as const;
 
 /**
  * Tier 1 allowlist of global settings eligible for cross-device sync (ADR 0025).
@@ -89,6 +123,35 @@ export const LOCAL_ONLY_DOMAIN_FIELDS = [
 ] as const;
 
 const LOCAL_ONLY_DOMAIN_FIELD_SET: ReadonlySet<string> = new Set(LOCAL_ONLY_DOMAIN_FIELDS);
+
+/**
+ * Machine-local fields on `work_sessions` that MUST never be transmitted across devices.
+ */
+export const LOCAL_ONLY_WORK_SESSION_FIELDS = [
+  'cwd',
+  'worktree',
+  'worktree_json',
+  'ownerPid',
+  'owner_pid',
+  'ownerToken',
+  'owner_token',
+  'heartbeatAt',
+  'heartbeat_at',
+  'transcriptSessionId',
+  'transcript_session_id',
+  'originSessionId',
+  'origin_session_id',
+  'acpSessionId',
+  'acp_session_id',
+  'roleFailoverState',
+  'role_failover_json',
+  'knowledgeRetrieval',
+  'knowledge_retrieval_json',
+] as const;
+
+const LOCAL_ONLY_WORK_SESSION_FIELD_SET: ReadonlySet<string> = new Set(
+  LOCAL_ONLY_WORK_SESSION_FIELDS,
+);
 
 /**
  * Ephemeral / machine-local UI layout fields stripped from `ui_preferences` when syncing.
@@ -131,6 +194,158 @@ export interface SyncProviderPayload {
 export interface SyncSettingPayload {
   readonly key: SyncableSettingKey;
   readonly value: unknown;
+}
+
+export interface SyncWorkSessionTaskPayload {
+  readonly id: string;
+  readonly key?: string;
+  readonly parentId?: string;
+  readonly position: number;
+  readonly stepId?: string;
+  readonly origin?: SessionTaskOrigin;
+  readonly taskKind?: SessionTaskKind;
+  readonly priority?: number;
+  readonly proposedByTaskId?: string;
+  readonly title: string;
+  readonly objective: string;
+  readonly acceptance: string;
+  readonly acceptanceSpec?: TaskAcceptanceSpec;
+  readonly dependsOn: readonly string[];
+  readonly roleId?: SpecialistRoleId;
+  readonly binding?: AgentBinding;
+  readonly reuseWorkerFromTaskKey?: string;
+  readonly status: SessionTaskStatus;
+  readonly note?: string;
+  readonly summary?: string;
+  readonly artifacts: readonly string[];
+  readonly error?: string;
+  readonly attempts: number;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface SyncWorkSessionPlanPayload {
+  readonly id: string;
+  readonly version: number;
+  readonly markdown: string;
+  readonly sections: PlanSections;
+  readonly status: SessionPlanStatus;
+  readonly createdAt: string;
+}
+
+export interface SyncWorkSessionCheckpointPayload {
+  readonly id: string;
+  readonly version: number;
+  readonly stage: WorkSessionStatus;
+  readonly confirmedIntent?: string;
+  readonly criterion?: string;
+  readonly decisions: readonly string[];
+  readonly blockers: readonly string[];
+  readonly nextAction: string;
+  readonly contextSummary: string;
+  readonly activeTaskKeys: readonly string[];
+  readonly createdAt: string;
+}
+
+export interface SyncWorkSessionHandoffPayload {
+  readonly id: string;
+  readonly workSessionStatus: WorkSessionStatus;
+  readonly outcome: SessionHandoff['outcome'];
+  readonly headline: string;
+  readonly summaryMarkdown: string;
+  readonly structuredSummary?: StructuredHandoffSummary;
+  readonly distillFailureReason?: string;
+  readonly artifacts: readonly string[];
+  readonly followUpHint?: string;
+  readonly quickActions?: readonly SessionQuickAction[];
+  readonly summarySource: SessionHandoff['summarySource'];
+  readonly deliveryState: SessionHandoff['deliveryState'];
+  readonly dispositionKind?: SessionHandoff['dispositionKind'];
+  readonly dispositionLabel?: string;
+  readonly dispositionDetail?: string;
+  readonly disposedAt?: string;
+  readonly durationMs: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface SyncWorkSessionWrapupPayload {
+  readonly id: string;
+  readonly deliverySummary: string;
+  readonly knowledgeAdded: readonly string[];
+  readonly knowledgeCorrected: readonly string[];
+  readonly lessonsLearned: readonly string[];
+  readonly followUps: readonly SessionWrapupFollowUp[];
+  readonly externalSyncNotes: readonly string[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface SyncWorkSessionPayload {
+  readonly schemaVersion: typeof SYNC_WORK_SESSION_SCHEMA_VERSION;
+  readonly id: string;
+  readonly code: string;
+  readonly domainSlug: string;
+  readonly originDeviceId?: string;
+  readonly originDeviceName?: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly status: WorkSessionStatus;
+  readonly policy: WorkSessionPolicy;
+  readonly workflowSteps?: readonly WorkflowStep[];
+  readonly permissionMode?: PermissionMode;
+  readonly autoCreated: boolean;
+  readonly routeReason?: string;
+  readonly verificationSummary?: string;
+  readonly activePlanVersion: number | null;
+  readonly archivedAt?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly tasks: readonly SyncWorkSessionTaskPayload[];
+  readonly plans: readonly SyncWorkSessionPlanPayload[];
+  readonly checkpoints: readonly SyncWorkSessionCheckpointPayload[];
+  readonly handoffs: readonly SyncWorkSessionHandoffPayload[];
+  readonly wrapup: SyncWorkSessionWrapupPayload | null;
+}
+
+export interface SyncWorkSessionSnapshotInput {
+  readonly workSession: WorkSession;
+  readonly domainSlug: string;
+  readonly originDeviceId?: string;
+  readonly originDeviceName?: string;
+  readonly tasks: readonly SessionTask[];
+  readonly plans: readonly SessionPlan[];
+  readonly checkpoints: readonly SessionCheckpoint[];
+  readonly handoffs: readonly SessionHandoff[];
+  readonly wrapup?: SessionWrapupRecord | null;
+}
+
+export interface SanitizeWorkSessionResult {
+  readonly payload: SyncWorkSessionPayload;
+  readonly redactedCount: number;
+  readonly truncated: boolean;
+}
+
+export type SyncRuntimeStatusKind =
+  | 'disabled'
+  | 'idle'
+  | 'syncing'
+  | 'offline'
+  | 'auth_error'
+  | 'error';
+
+export interface SyncRuntimeState {
+  readonly state: SyncRuntimeStatusKind;
+  readonly autoSyncEnabled: boolean;
+  readonly syncTasksEnabled: boolean;
+  readonly lastAttemptAt?: string;
+  readonly lastSuccessAt?: string;
+  readonly lastError?: string;
+  readonly lastReason?: string;
+  readonly consecutiveFailures: number;
+  readonly nextRetryAt?: string;
 }
 
 export interface SyncChange {
@@ -230,6 +445,8 @@ export interface SyncClientConfig {
   readonly conflictStrategy: SyncConflictStrategy;
   readonly excludeDomains: readonly string[];
   readonly includeDomains?: readonly string[];
+  readonly syncTasks?: boolean;
+  readonly autoSync?: boolean;
   readonly lastSeq: number;
   readonly lastSyncAt?: string;
 }
@@ -390,6 +607,8 @@ export function normalizeSyncClientConfig(raw: unknown): SyncClientConfig | unde
     typeof rec['lastSyncAt'] === 'string' && rec['lastSyncAt'].trim().length > 0
       ? rec['lastSyncAt'].trim()
       : undefined;
+  const syncTasks = typeof rec['syncTasks'] === 'boolean' ? rec['syncTasks'] : true;
+  const autoSync = typeof rec['autoSync'] === 'boolean' ? rec['autoSync'] : true;
 
   return {
     serverUrl,
@@ -399,6 +618,8 @@ export function normalizeSyncClientConfig(raw: unknown): SyncClientConfig | unde
     conflictStrategy,
     excludeDomains,
     ...(includeDomains && includeDomains.length > 0 ? { includeDomains } : {}),
+    syncTasks,
+    autoSync,
     lastSeq,
     ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
   };
@@ -769,6 +990,411 @@ export function assertSyncPayloadNoSecrets(payload: unknown): void {
 }
 
 /**
+ * Builds a compact uppercase device tag (`[A-Z0-9]{2,6}`) used when disambiguating
+ * colliding cross-device work session codes (e.g. `MBP-S-1`).
+ */
+export function buildSyncDeviceTag(deviceName?: string, deviceId?: string): string {
+  const fromName = (deviceName ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/gu, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/gu, '');
+  if (fromName.length >= 2) {
+    return fromName.slice(0, 6);
+  }
+  const fromId = (deviceId ?? '')
+    .toUpperCase()
+    .replace(/^DEV[_-]?/u, '')
+    .replace(/[^A-Z0-9]+/gu, '');
+  if (fromId.length >= 2) {
+    return fromId.slice(-4);
+  }
+  return 'REM';
+}
+
+export interface ResolveLocalWorkSessionCodeInput {
+  readonly workSessionId: string;
+  readonly remoteCode: string;
+  readonly originDeviceId?: string;
+  readonly originDeviceName?: string;
+  readonly existingLocalCode?: string;
+  /** Uppercase codes currently occupied by OTHER work_session IDs on this machine. */
+  readonly occupiedCodes: ReadonlySet<string>;
+}
+
+export interface ResolveLocalWorkSessionCodeResult {
+  readonly code: string;
+  readonly disambiguated: boolean;
+}
+
+/**
+ * Deterministically assigns a locally unique `work_sessions.code` when applying a synced
+ * work session snapshot:
+ * 1. Updates to an existing `workSessionId` always keep their current local code stable.
+ * 2. New remote sessions reuse `remoteCode` directly when unoccupied on this machine.
+ * 3. Colliding codes (e.g. both offline devices created `S-1`) receive a readable,
+ *    deterministic disambiguated code (`<DEVTAG>-<origCode>`, falling back to
+ *    `<DEVTAG>-<origCode>-<idTail4>` and numeric suffix) while preserving `syncRemoteCode`.
+ */
+export function resolveLocalWorkSessionCode(
+  input: ResolveLocalWorkSessionCodeInput,
+): ResolveLocalWorkSessionCodeResult {
+  const existing = input.existingLocalCode?.trim();
+  if (existing) {
+    return { code: existing, disambiguated: false };
+  }
+
+  const normalizedRemote = input.remoteCode.trim().toUpperCase() || 'S-1';
+  if (!input.occupiedCodes.has(normalizedRemote)) {
+    return { code: normalizedRemote, disambiguated: false };
+  }
+
+  const deviceTag = buildSyncDeviceTag(input.originDeviceName, input.originDeviceId);
+  const prefixed = `${deviceTag}-${normalizedRemote}`;
+  if (!input.occupiedCodes.has(prefixed)) {
+    return { code: prefixed, disambiguated: true };
+  }
+
+  const idTail =
+    input.workSessionId
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/gu, '')
+      .slice(-4) || '0000';
+  const withTail = `${prefixed}-${idTail}`;
+  if (!input.occupiedCodes.has(withTail)) {
+    return { code: withTail, disambiguated: true };
+  }
+
+  for (let i = 2; i < 1000; i += 1) {
+    const candidate = `${withTail}-${i}`;
+    if (!input.occupiedCodes.has(candidate)) {
+      return { code: candidate, disambiguated: true };
+    }
+  }
+  return { code: `${withTail}-${Date.now().toString(36).toUpperCase()}`, disambiguated: true };
+}
+
+function makeGlobalRegex(regex: RegExp): RegExp {
+  const flags = regex.flags.includes('g') ? regex.flags : `${regex.flags}g`;
+  return new RegExp(regex.source, flags);
+}
+
+/**
+ * Replaces high-confidence plaintext secrets inside arbitrary text with `[REDACTED_SECRET]`
+ * so Tier 2 work-session text (summaries, plans, logs) never leaks secrets nor blocks sync.
+ */
+export function redactSyncSecretsInString(text: string): {
+  readonly text: string;
+  readonly redactedCount: number;
+} {
+  if (!text) return { text, redactedCount: 0 };
+  let current = text;
+  let redactedCount = 0;
+
+  for (const rule of ALL_SECRET_VALUE_PATTERNS) {
+    const globalRe = makeGlobalRegex(rule.regex);
+    current = current.replace(globalRe, () => {
+      redactedCount += 1;
+      return SYNC_REDACTED_PLACEHOLDER;
+    });
+  }
+
+  return { text: current, redactedCount };
+}
+
+function redactSyncValueRecursive(
+  value: unknown,
+  parentKeyLower: string | undefined,
+  depth: number,
+  counter: { count: number },
+): unknown {
+  if (depth > 32 || value === null || value === undefined) return value;
+
+  if (typeof value === 'string') {
+    const res = redactSyncSecretsInString(value);
+    counter.count += res.redactedCount;
+    return res.text;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSyncValueRecursive(item, undefined, depth + 1, counter));
+  }
+
+  if (!isPlainObject(value)) {
+    return value;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [key, fieldValue] of Object.entries(value)) {
+    const keyLower = key.trim().toLowerCase();
+    if (FORBIDDEN_SECRET_FIELD_KEYS.has(keyLower)) {
+      if (
+        fieldValue !== undefined &&
+        fieldValue !== null &&
+        !(typeof fieldValue === 'string' && fieldValue.trim().length === 0)
+      ) {
+        counter.count += 1;
+        continue;
+      }
+      continue;
+    }
+
+    if (parentKeyLower === 'headers' && SENSITIVE_HTTP_HEADER_KEYS.has(keyLower)) {
+      if (typeof fieldValue === 'string' && !isSafePlaceholderValue(fieldValue)) {
+        counter.count += 1;
+        out[key] = SYNC_REDACTED_PLACEHOLDER;
+        continue;
+      }
+    }
+
+    if (parentKeyLower === 'env' && SENSITIVE_ENV_KEY_SUFFIX_PATTERN.test(key)) {
+      if (typeof fieldValue === 'string' && !isSafePlaceholderValue(fieldValue)) {
+        counter.count += 1;
+        out[key] = SYNC_REDACTED_PLACEHOLDER;
+        continue;
+      }
+    }
+
+    out[key] = redactSyncValueRecursive(fieldValue, keyLower, depth + 1, counter);
+  }
+  return out;
+}
+
+export function redactSyncSecretsInValue<T>(value: T): {
+  readonly value: T;
+  readonly redactedCount: number;
+} {
+  const counter = { count: 0 };
+  const redacted = redactSyncValueRecursive(value, undefined, 0, counter) as T;
+  return { value: redacted, redactedCount: counter.count };
+}
+
+function truncateText(text: string, maxChars: number): { readonly text: string; readonly cut: boolean } {
+  if (text.length <= maxChars) return { text, cut: false };
+  return { text: `${text.slice(0, Math.max(0, maxChars - 16))}\n…[truncated]`, cut: true };
+}
+
+/**
+ * Produces a cross-device `work_session` aggregate payload:
+ * - Strictly excludes machine-local runtime fields (`cwd`, `worktree`, `owner_*`,
+ *   `transcriptSessionId`, `workerSessionId`, `digestedSessionId`, etc.).
+ * - Redacts plaintext secret patterns in free-text fields instead of deadlocking sync.
+ * - Enforces checkpoint/handoff count caps and the 512 KiB aggregate size budget.
+ */
+export function sanitizeWorkSessionForSync(
+  input: SyncWorkSessionSnapshotInput,
+): SanitizeWorkSessionResult {
+  const ws = input.workSession;
+  const domainSlug = input.domainSlug.trim().toLowerCase();
+  const originDeviceId = (ws.syncOriginDeviceId ?? input.originDeviceId)?.trim() || undefined;
+  const originDeviceName = (ws.syncOriginDeviceName ?? input.originDeviceName)?.trim() || undefined;
+  const sourceCode = (ws.syncRemoteCode ?? ws.code).trim();
+
+  const tasks: SyncWorkSessionTaskPayload[] = [...input.tasks]
+    .sort((a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    .map((task) => ({
+      id: task.id,
+      ...(task.key !== undefined ? { key: task.key } : {}),
+      ...(task.parentId !== undefined ? { parentId: task.parentId } : {}),
+      position: task.position,
+      ...(task.stepId !== undefined ? { stepId: task.stepId } : {}),
+      ...(task.origin !== undefined ? { origin: task.origin } : {}),
+      ...(task.taskKind !== undefined ? { taskKind: task.taskKind } : {}),
+      ...(task.priority !== undefined ? { priority: task.priority } : {}),
+      ...(task.proposedByTaskId !== undefined ? { proposedByTaskId: task.proposedByTaskId } : {}),
+      title: task.title,
+      objective: task.objective,
+      acceptance: task.acceptance,
+      ...(task.acceptanceSpec !== undefined ? { acceptanceSpec: task.acceptanceSpec } : {}),
+      dependsOn: [...task.dependsOn],
+      ...(task.roleId !== undefined ? { roleId: task.roleId } : {}),
+      ...(task.binding !== undefined ? { binding: cloneBinding(task.binding) } : {}),
+      ...(task.reuseWorkerFromTaskKey !== undefined
+        ? { reuseWorkerFromTaskKey: task.reuseWorkerFromTaskKey }
+        : {}),
+      status: task.status,
+      ...(task.note !== undefined ? { note: task.note } : {}),
+      ...(task.summary !== undefined ? { summary: task.summary } : {}),
+      artifacts: [...task.artifacts],
+      ...(task.error !== undefined ? { error: task.error } : {}),
+      attempts: task.attempts,
+      ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+      ...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    }));
+
+  const plans: SyncWorkSessionPlanPayload[] = [...input.plans]
+    .sort((a, b) => a.version - b.version)
+    .map((plan) => ({
+      id: plan.id,
+      version: plan.version,
+      markdown: plan.markdown,
+      sections: { ...plan.sections },
+      status: plan.status,
+      createdAt: plan.createdAt,
+    }));
+
+  let truncated = false;
+
+  const sortedCheckpoints = [...input.checkpoints].sort((a, b) => b.version - a.version);
+  if (sortedCheckpoints.length > MAX_SYNC_WORK_SESSION_CHECKPOINTS) {
+    truncated = true;
+  }
+  const checkpoints: SyncWorkSessionCheckpointPayload[] = sortedCheckpoints
+    .slice(0, MAX_SYNC_WORK_SESSION_CHECKPOINTS)
+    .reverse()
+    .map((cp) => ({
+      id: cp.id,
+      version: cp.version,
+      stage: cp.stage,
+      ...(cp.confirmedIntent !== undefined ? { confirmedIntent: cp.confirmedIntent } : {}),
+      ...(cp.criterion !== undefined ? { criterion: cp.criterion } : {}),
+      decisions: [...cp.decisions],
+      blockers: [...cp.blockers],
+      nextAction: cp.nextAction,
+      contextSummary: cp.contextSummary,
+      activeTaskKeys: [...cp.activeTaskKeys],
+      createdAt: cp.createdAt,
+    }));
+
+  const sortedHandoffs = [...input.handoffs].sort(
+    (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
+  );
+  if (sortedHandoffs.length > MAX_SYNC_WORK_SESSION_HANDOFFS) {
+    truncated = true;
+  }
+  const handoffs: SyncWorkSessionHandoffPayload[] = sortedHandoffs
+    .slice(0, MAX_SYNC_WORK_SESSION_HANDOFFS)
+    .reverse()
+    .map((h) => ({
+      id: h.id,
+      workSessionStatus: h.workSessionStatus,
+      outcome: h.outcome,
+      headline: h.headline,
+      summaryMarkdown: h.summaryMarkdown,
+      ...(h.structuredSummary !== undefined ? { structuredSummary: h.structuredSummary } : {}),
+      ...(h.distillFailureReason !== undefined ? { distillFailureReason: h.distillFailureReason } : {}),
+      artifacts: [...h.artifacts],
+      ...(h.followUpHint !== undefined ? { followUpHint: h.followUpHint } : {}),
+      ...(h.quickActions !== undefined ? { quickActions: h.quickActions } : {}),
+      summarySource: h.summarySource,
+      deliveryState: h.deliveryState,
+      ...(h.dispositionKind !== undefined ? { dispositionKind: h.dispositionKind } : {}),
+      ...(h.dispositionLabel !== undefined ? { dispositionLabel: h.dispositionLabel } : {}),
+      ...(h.dispositionDetail !== undefined ? { dispositionDetail: h.dispositionDetail } : {}),
+      ...(h.disposedAt !== undefined ? { disposedAt: h.disposedAt } : {}),
+      durationMs: h.durationMs,
+      createdAt: h.createdAt,
+      updatedAt: h.updatedAt,
+    }));
+
+  const wrapup: SyncWorkSessionWrapupPayload | null = input.wrapup
+    ? {
+        id: input.wrapup.id,
+        deliverySummary: input.wrapup.deliverySummary,
+        knowledgeAdded: [...input.wrapup.knowledgeAdded],
+        knowledgeCorrected: [...input.wrapup.knowledgeCorrected],
+        lessonsLearned: [...input.wrapup.lessonsLearned],
+        followUps: input.wrapup.followUps.map((f) => ({ ...f })),
+        externalSyncNotes: [...input.wrapup.externalSyncNotes],
+        createdAt: input.wrapup.createdAt,
+        updatedAt: input.wrapup.updatedAt,
+      }
+    : null;
+
+  const rawPayload: SyncWorkSessionPayload = {
+    schemaVersion: SYNC_WORK_SESSION_SCHEMA_VERSION,
+    id: ws.id,
+    code: sourceCode,
+    domainSlug,
+    ...(originDeviceId !== undefined ? { originDeviceId } : {}),
+    ...(originDeviceName !== undefined ? { originDeviceName } : {}),
+    title: ws.title,
+    goal: ws.goal,
+    status: ws.status,
+    policy: { ...ws.policy },
+    ...(ws.workflowSteps !== undefined ? { workflowSteps: ws.workflowSteps.map((s) => ({ ...s })) } : {}),
+    ...(ws.permissionMode !== undefined ? { permissionMode: ws.permissionMode } : {}),
+    autoCreated: ws.autoCreated,
+    ...(ws.routeReason !== undefined ? { routeReason: ws.routeReason } : {}),
+    ...(ws.verificationSummary !== undefined ? { verificationSummary: ws.verificationSummary } : {}),
+    activePlanVersion: ws.activePlanVersion,
+    ...(ws.archivedAt !== undefined ? { archivedAt: ws.archivedAt } : {}),
+    createdAt: ws.createdAt,
+    updatedAt: ws.updatedAt,
+    tasks,
+    plans,
+    checkpoints,
+    handoffs,
+    wrapup,
+  };
+
+  const redacted = redactSyncSecretsInValue(rawPayload);
+  let payload: SyncWorkSessionPayload = redacted.value;
+
+  const byteLen = (val: unknown): number =>
+    Buffer.byteLength(canonicalJsonStringify(val), 'utf8');
+
+  // Enforce 512 KiB aggregate size budget gracefully by trimming oldest history first.
+  if (byteLen(payload) > MAX_SYNC_WORK_SESSION_PAYLOAD_BYTES) {
+    truncated = true;
+    const mutableHandoffs = [...payload.handoffs];
+    const mutableCheckpoints = [...payload.checkpoints];
+    const mutablePlans = [...payload.plans];
+
+    while (mutableHandoffs.length > 1 && byteLen({ ...payload, handoffs: mutableHandoffs }) > MAX_SYNC_WORK_SESSION_PAYLOAD_BYTES) {
+      mutableHandoffs.shift();
+    }
+    payload = { ...payload, handoffs: mutableHandoffs };
+
+    while (mutableCheckpoints.length > 1 && byteLen({ ...payload, checkpoints: mutableCheckpoints }) > MAX_SYNC_WORK_SESSION_PAYLOAD_BYTES) {
+      mutableCheckpoints.shift();
+    }
+    payload = { ...payload, checkpoints: mutableCheckpoints };
+
+    while (mutablePlans.length > 1 && byteLen({ ...payload, plans: mutablePlans }) > MAX_SYNC_WORK_SESSION_PAYLOAD_BYTES) {
+      mutablePlans.shift();
+    }
+    payload = { ...payload, plans: mutablePlans };
+
+    if (byteLen(payload) > MAX_SYNC_WORK_SESSION_PAYLOAD_BYTES) {
+      payload = {
+        ...payload,
+        goal: truncateText(payload.goal, 8_000).text,
+        handoffs: payload.handoffs.map((h) => ({
+          ...h,
+          summaryMarkdown: truncateText(h.summaryMarkdown, 16_000).text,
+        })),
+        plans: payload.plans.map((p) => ({
+          ...p,
+          markdown: truncateText(p.markdown, 16_000).text,
+          sections: {
+            analysis: truncateText(p.sections.analysis, 4_000).text,
+            steps: truncateText(p.sections.steps, 4_000).text,
+            risks: truncateText(p.sections.risks, 4_000).text,
+            acceptance: truncateText(p.sections.acceptance, 4_000).text,
+          },
+        })),
+        tasks: payload.tasks.map((t) => ({
+          ...t,
+          objective: truncateText(t.objective, 4_000).text,
+          ...(t.summary !== undefined ? { summary: truncateText(t.summary, 4_000).text } : {}),
+          ...(t.error !== undefined ? { error: truncateText(t.error, 2_000).text } : {}),
+        })),
+      };
+    }
+  }
+
+  assertSyncPayloadNoSecrets(payload);
+  return {
+    payload,
+    redactedCount: redacted.redactedCount,
+    truncated,
+  };
+}
+
+/**
  * Detects machine-local domain fields (`defaultCwd`, `isActive`, snake_case variants)
  * that must never appear in a synced `domain` payload.
  */
@@ -777,6 +1403,21 @@ export function detectForbiddenLocalDomainFields(payload: unknown): string[] {
   const found: string[] = [];
   for (const key of Object.keys(payload)) {
     if (LOCAL_ONLY_DOMAIN_FIELD_SET.has(key) && payload[key] !== undefined) {
+      found.push(key);
+    }
+  }
+  return found;
+}
+
+/**
+ * Detects machine-local work_session runtime fields (`cwd`, `worktree`, `owner_*`,
+ * `transcriptSessionId`, `acpSessionId`, etc.) that must never cross the sync wire.
+ */
+export function detectForbiddenLocalWorkSessionFields(payload: unknown): string[] {
+  if (!isPlainObject(payload)) return [];
+  const found: string[] = [];
+  for (const key of Object.keys(payload)) {
+    if (LOCAL_ONLY_WORK_SESSION_FIELD_SET.has(key) && payload[key] !== undefined) {
       found.push(key);
     }
   }
@@ -916,6 +1557,45 @@ export function validateSyncPushChange(raw: unknown, index = 0): ValidatedSyncPu
         );
       }
     }
+    if (entityType === 'work_session') {
+      const localFields = detectForbiddenLocalWorkSessionFields(rawPayload);
+      if (localFields.length > 0) {
+        throw new SyncChangeValidationError(
+          'local_field_forbidden',
+          `changes[${index}] work_session payload must not include machine-local fields: ${localFields.join(', ')}.`,
+        );
+      }
+      if (
+        typeof rawPayload['id'] === 'string' &&
+        rawPayload['id'].trim().length > 0 &&
+        rawPayload['id'].trim() !== entityId
+      ) {
+        throw new SyncChangeValidationError(
+          'invalid_change',
+          `changes[${index}].payload.id '${rawPayload['id'].trim()}' must match work_session entityId '${entityId}'.`,
+        );
+      }
+      const payloadDomainSlug =
+        typeof rawPayload['domainSlug'] === 'string' && rawPayload['domainSlug'].trim().length > 0
+          ? rawPayload['domainSlug'].trim().toLowerCase()
+          : undefined;
+      if (
+        normalizedExplicitDomain !== undefined &&
+        payloadDomainSlug !== undefined &&
+        normalizedExplicitDomain !== payloadDomainSlug
+      ) {
+        throw new SyncChangeValidationError(
+          'invalid_change',
+          `changes[${index}].domainSlug '${normalizedExplicitDomain}' must match payload.domainSlug '${payloadDomainSlug}'.`,
+        );
+      }
+      if (!normalizedExplicitDomain && !payloadDomainSlug) {
+        throw new SyncChangeValidationError(
+          'invalid_change',
+          `changes[${index}] work_session upsert requires a non-empty domainSlug.`,
+        );
+      }
+    }
     const secretCheck = validateSyncPayloadNoSecrets(rawPayload);
     if (!secretCheck.ok) {
       throw new SyncChangeValidationError(
@@ -951,10 +1631,20 @@ export function validateSyncPushChange(raw: unknown, index = 0): ValidatedSyncPu
     );
   }
 
+  const payloadDomainSlugForWorkSession =
+    entityType === 'work_session' &&
+    isPlainObject(rawPayload) &&
+    typeof rawPayload['domainSlug'] === 'string' &&
+    rawPayload['domainSlug'].trim().length > 0
+      ? rawPayload['domainSlug'].trim().toLowerCase()
+      : undefined;
+
   const effectiveDomainSlug =
     entityType === 'domain'
       ? normalizedExplicitDomain ?? entityId.toLowerCase()
-      : normalizedExplicitDomain ?? null;
+      : entityType === 'work_session'
+        ? normalizedExplicitDomain ?? payloadDomainSlugForWorkSession ?? null
+        : normalizedExplicitDomain ?? null;
 
   const normalizedChange: SyncPushChange = {
     entityType,

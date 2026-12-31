@@ -7216,6 +7216,8 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     .option('--conflict-strategy <strategy>', 'Conflict strategy: lww | manual', 'lww')
     .option('--exclude-domains <csv>', 'Comma-separated domain slugs excluded from sync')
     .option('--include-domains <csv>', 'Comma-separated domain slug allowlist')
+    .option('--no-tasks', 'Disable Tier 2 work-session task synchronization')
+    .option('--no-auto', 'Disable background non-blocking auto-sync')
     .option('--json', t('cli.opt.json'))
     .action(
       async (opts: {
@@ -7228,6 +7230,8 @@ export function buildCli(appFactory?: CliAppFactory): Command {
         readonly conflictStrategy?: string;
         readonly excludeDomains?: string;
         readonly includeDomains?: string;
+        readonly tasks?: boolean;
+        readonly auto?: boolean;
         readonly json?: boolean;
       }) => {
         const envVar = opts.tokenEnv?.trim() || 'ORC_SYNC_BOOTSTRAP_TOKEN';
@@ -7259,6 +7263,8 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             conflictStrategy,
             excludeDomains,
             ...(includeDomains && includeDomains.length > 0 ? { includeDomains } : {}),
+            ...(opts.tasks !== undefined ? { syncTasks: opts.tasks } : {}),
+            ...(opts.auto !== undefined ? { autoSync: opts.auto } : {}),
           });
           if (opts.json) {
             printJson(result);
@@ -7312,6 +7318,9 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           `  token: ${report.tokenConfigured ? fmt.green('configured') : fmt.red('missing')} (${report.config.tokenSecretRef})\n`,
         );
         process.stdout.write(`  strategy: ${report.config.conflictStrategy}\n`);
+        process.stdout.write(
+          `  tasks: ${report.config.syncTasks !== false ? fmt.green('on') : fmt.yellow('off')} · autoSync: ${report.config.autoSync !== false ? fmt.green('on') : fmt.yellow('off')} · runtime: ${report.runtime.state}\n`,
+        );
         if (report.config.excludeDomains.length > 0) {
           process.stdout.write(`  excludeDomains: ${report.config.excludeDomains.join(', ')}\n`);
         }
@@ -7327,10 +7336,89 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           );
         }
         process.stdout.write(
-          `  tracked=${report.trackedEntities} pending=${report.pendingLocalChanges} conflicts=${report.unresolvedConflicts}\n`,
+          `  tracked=${report.trackedEntities} pending=${report.pendingLocalChanges} conflicts=${report.unresolvedConflicts} (tasks: tracked=${report.countsByType.work_session.tracked}, pending=${report.countsByType.work_session.pending})\n`,
         );
       });
     });
+
+  syncCmd
+    .command('config')
+    .description(t('cli.sync.configDesc'))
+    .option('--tasks <on|off>', 'Enable or disable Tier 2 work-session task sync')
+    .option('--auto <on|off>', 'Enable or disable background non-blocking auto-sync')
+    .option('--conflict-strategy <strategy>', 'Conflict strategy: lww | manual')
+    .option('--exclude-domains <csv>', 'Comma-separated domain slugs excluded from sync (empty to clear)')
+    .option('--include-domains <csv>', 'Comma-separated domain allowlist (empty to clear)')
+    .option('--json', t('cli.opt.json'))
+    .action(
+      async (opts: {
+        readonly tasks?: string;
+        readonly auto?: string;
+        readonly conflictStrategy?: string;
+        readonly excludeDomains?: string;
+        readonly includeDomains?: string;
+        readonly json?: boolean;
+      }) => {
+        const parseOnOff = (raw: string, flag: string): boolean => {
+          const cleaned = raw.trim().toLowerCase();
+          if (cleaned === 'on' || cleaned === 'true' || cleaned === '1') return true;
+          if (cleaned === 'off' || cleaned === 'false' || cleaned === '0') return false;
+          throw new Error(`Invalid value '${raw}' for ${flag}. Expected 'on' or 'off'.`);
+        };
+        const { normalizeSyncDomainScopeList, parseSyncConflictStrategyStrict } =
+          await import('../domain/sync.js');
+        await withApp(async (app) => {
+          const hasPatch =
+            opts.tasks !== undefined ||
+            opts.auto !== undefined ||
+            opts.conflictStrategy !== undefined ||
+            opts.excludeDomains !== undefined ||
+            opts.includeDomains !== undefined;
+          const config = hasPatch
+            ? app.sync.updateConfig({
+                ...(opts.tasks !== undefined ? { syncTasks: parseOnOff(opts.tasks, '--tasks') } : {}),
+                ...(opts.auto !== undefined ? { autoSync: parseOnOff(opts.auto, '--auto') } : {}),
+                ...(opts.conflictStrategy !== undefined
+                  ? { conflictStrategy: parseSyncConflictStrategyStrict(opts.conflictStrategy) }
+                  : {}),
+                ...(opts.excludeDomains !== undefined
+                  ? {
+                      excludeDomains: opts.excludeDomains.trim()
+                        ? normalizeSyncDomainScopeList(opts.excludeDomains.split(','))
+                        : [],
+                    }
+                  : {}),
+                ...(opts.includeDomains !== undefined
+                  ? {
+                      includeDomains: opts.includeDomains.trim()
+                        ? normalizeSyncDomainScopeList(opts.includeDomains.split(','))
+                        : null,
+                    }
+                  : {}),
+              })
+            : app.sync.getConfig();
+          if (!config) {
+            throw new Error(
+              "Sync is not configured on this machine. Run 'orc sync bootstrap --server <url> --token <bootstrap-token>' first.",
+            );
+          }
+          if (opts.json) {
+            printJson(config);
+            return;
+          }
+          process.stdout.write(`${fmt.green('Sync config updated')}\n`);
+          process.stdout.write(`  tasks: ${config.syncTasks !== false ? 'on' : 'off'}\n`);
+          process.stdout.write(`  autoSync: ${config.autoSync !== false ? 'on' : 'off'}\n`);
+          process.stdout.write(`  strategy: ${config.conflictStrategy}\n`);
+          process.stdout.write(
+            `  excludeDomains: ${config.excludeDomains.length > 0 ? config.excludeDomains.join(', ') : '(none)'}\n`,
+          );
+          process.stdout.write(
+            `  includeDomains: ${config.includeDomains && config.includeDomains.length > 0 ? config.includeDomains.join(', ') : '(all)'}\n`,
+          );
+        });
+      },
+    );
 
   syncCmd
     .command('pull')

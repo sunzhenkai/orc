@@ -150,14 +150,17 @@ import {
   type ModelPricingRate,
 } from '../../domain/usage-command.js';
 import { resolveOrcHome } from '../secrets/secret-store.js';
-import type {
-  SyncConflictReason,
-  SyncConflictRecord,
-  SyncConflictResolution,
-  SyncEntityPayload,
-  SyncEntityType,
-  SyncEntityVersionRecord,
-  SyncOp,
+import {
+  resolveLocalWorkSessionCode,
+  type SyncConflictReason,
+  type SyncConflictRecord,
+  type SyncConflictResolution,
+  type SyncEntityPayload,
+  type SyncEntityType,
+  type SyncEntityVersionRecord,
+  type SyncOp,
+  type SyncWorkSessionPayload,
+  type SyncWorkSessionSnapshotInput,
 } from '../../domain/sync.js';
 import { LATEST_MIGRATION_VERSION, MIGRATIONS } from './sqlite-migrations.js';
 
@@ -166,7 +169,16 @@ function nowIso(): string {
 }
 
 function newId(prefix: string): string {
-  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+}
+
+function deterministicRemappedId(prefix: string, scopeId: string, rawId: string): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${scopeId}:${rawId}`, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+  return `${prefix}_${digest}`;
 }
 
 function parseJson<T>(raw: unknown): T | undefined {
@@ -1481,6 +1493,9 @@ export class SqliteStore {
     const roleFailoverState = normalizeStoredRoleFailoverState(
       parseJsonSafe(row['role_failover_json']),
     );
+    const syncOriginDeviceId = asOptString(row['sync_origin_device_id']);
+    const syncOriginDeviceName = asOptString(row['sync_origin_device_name']);
+    const syncRemoteCode = asOptString(row['sync_remote_code']);
 
     return {
       id: asString(row['id']),
@@ -1503,6 +1518,9 @@ export class SqliteStore {
       transcriptSessionId: asString(row['transcript_session_id']),
       activePlanVersion,
       ...(archivedAt !== undefined ? { archivedAt } : {}),
+      ...(syncOriginDeviceId !== undefined ? { syncOriginDeviceId } : {}),
+      ...(syncOriginDeviceName !== undefined ? { syncOriginDeviceName } : {}),
+      ...(syncRemoteCode !== undefined ? { syncRemoteCode } : {}),
       createdAt: asString(row['created_at']),
       updatedAt: asString(row['updated_at']),
     };
@@ -4706,6 +4724,7 @@ export class SqliteStore {
     readonly activeWorkSessionIds?: ReadonlySet<string>;
     readonly selfOwnerToken?: string;
     readonly staleTtlMs?: number;
+    readonly localDeviceId?: string;
   }): WorkSession[] {
     const rows = this.db
       .prepare(
@@ -4725,12 +4744,23 @@ export class SqliteStore {
       )
       .all() as Array<Record<string, unknown>>;
     const stale: WorkSession[] = [];
+    const localDeviceId = options?.localDeviceId?.trim();
     for (const row of rows) {
       const id = asString(row['id']);
       if (options?.activeWorkSessionIds?.has(id)) continue;
       const ownerPid = typeof row['owner_pid'] === 'number' ? (row['owner_pid'] as number) : undefined;
       const ownerToken = asOptString(row['owner_token']);
       const heartbeatAt = asOptString(row['heartbeat_at']);
+      const syncOriginDeviceId = asOptString(row['sync_origin_device_id']);
+      // Never treat a synced remote device's active snapshot (no local lease) as a local crash.
+      if (
+        syncOriginDeviceId &&
+        ownerPid === undefined &&
+        !ownerToken &&
+        (!localDeviceId || syncOriginDeviceId !== localDeviceId)
+      ) {
+        continue;
+      }
       if (
         isLeaseActive(ownerPid, ownerToken, heartbeatAt, {
           ...(options?.selfOwnerToken ? { selfToken: options.selfOwnerToken } : {}),
@@ -6319,6 +6349,576 @@ export class SqliteStore {
   deleteSyncConflict(id: string): boolean {
     const res = this.db.prepare('DELETE FROM sync_conflicts WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  /**
+   * Exports a complete `WorkSession` aggregate (main row + tasks/plans/checkpoints/handoffs/wrapup)
+   * ready for Tier 2 cross-device sanitization.
+   */
+  exportWorkSessionSyncSnapshot(
+    workSessionId: string,
+    options?: { readonly originDeviceId?: string; readonly originDeviceName?: string },
+  ): SyncWorkSessionSnapshotInput | undefined {
+    const workSession = this.getWorkSessionById(workSessionId);
+    if (!workSession) return undefined;
+    const domain = this.getDomainById(workSession.domainId);
+    if (!domain) return undefined;
+    const tasks = this.listSessionTasks('work_session', workSession.id);
+    const plans = this.listSessionPlans(workSession.id);
+    const checkpoints = this.listSessionCheckpoints(workSession.id, 100);
+    const handoffs = this.listSessionHandoffs({ workSessionId: workSession.id, limit: 100 });
+    const wrapup = this.getSessionWrapup(workSession.id) ?? null;
+
+    return {
+      workSession,
+      domainSlug: domain.slug,
+      ...(options?.originDeviceId ? { originDeviceId: options.originDeviceId } : {}),
+      ...(options?.originDeviceName ? { originDeviceName: options.originDeviceName } : {}),
+      tasks,
+      plans,
+      checkpoints,
+      handoffs,
+      wrapup,
+    };
+  }
+
+  private resolveNonCollidingChildId(
+    table: 'session_tasks' | 'session_plans' | 'session_checkpoints' | 'session_handoffs' | 'session_wrapups',
+    prefix: string,
+    rawId: string,
+    workSessionId: string,
+    usedInBatch: Set<string>,
+  ): string {
+    const clean = rawId.trim() || newId(prefix);
+    const isOccupiedByOtherSession = (candidate: string): boolean => {
+      if (table === 'session_tasks') {
+        const row = this.db
+          .prepare('SELECT scope_type, scope_id FROM session_tasks WHERE id = ?')
+          .get(candidate) as { scope_type?: string; scope_id?: string } | undefined;
+        return Boolean(
+          row && (row.scope_type !== 'work_session' || row.scope_id !== workSessionId),
+        );
+      }
+      const row = this.db
+        .prepare(`SELECT work_session_id FROM ${table} WHERE id = ?`)
+        .get(candidate) as { work_session_id?: string } | undefined;
+      return Boolean(row && row.work_session_id !== workSessionId);
+    };
+
+    if (!usedInBatch.has(clean) && !isOccupiedByOtherSession(clean)) {
+      usedInBatch.add(clean);
+      return clean;
+    }
+
+    let candidate = deterministicRemappedId(prefix, workSessionId, clean);
+    let salt = 1;
+    while (usedInBatch.has(candidate) || isOccupiedByOtherSession(candidate)) {
+      salt += 1;
+      candidate = deterministicRemappedId(prefix, workSessionId, `${clean}#${salt}`);
+    }
+    usedInBatch.add(candidate);
+    return candidate;
+  }
+
+  /**
+   * Atomically applies a synced `WorkSession` aggregate snapshot into local SQLite:
+   * - Maps `domainSlug` -> local `domains.id` (creating a placeholder domain if absent).
+   * - Disambiguates colliding `work_sessions.code` (`S-n`) deterministically without touching
+   *   existing local sessions, keeping codes stable across subsequent updates of the same `id`.
+   * - Preserves machine-local state (`cwd`, `worktree_json`, `owner_*`, `transcript_session_id`,
+   *   `worker_session_id`, `digested_session_id`, `digested_message_id`).
+   * - Defensively remaps any cross-session child PK collision while maintaining parent/child FKs.
+   */
+  applySyncedWorkSessionSnapshot(
+    payload: SyncWorkSessionPayload,
+    options: { readonly fallbackCwd?: string } = {},
+  ): {
+    readonly workSession: WorkSession;
+    readonly codeDisambiguated: boolean;
+    readonly created: boolean;
+  } {
+    const fallbackCwd = options.fallbackCwd?.trim() || process.cwd();
+    const domainSlug = payload.domainSlug.trim().toLowerCase();
+    const now = nowIso();
+
+    return this.runInTransaction(() => {
+      // 1. Resolve domainSlug -> local domain row (lazy-create minimal placeholder if needed).
+      let domain = this.getDomainBySlug(domainSlug);
+      if (!domain) {
+        const domId = newId('dom');
+        this.db
+          .prepare(
+            `INSERT INTO domains (
+               id, slug, name, description, default_cwd, system_prompt, default_binding_json,
+               allowed_providers_json, env_passthrough_json, policy_json, is_active, created_at, updated_at
+             ) VALUES (?, ?, ?, '', NULL, NULL, NULL, NULL, NULL, NULL, 0, ?, ?)`,
+          )
+          .run(domId, domainSlug, domainSlug, now, now);
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+             VALUES (?, NULL, 0, ?)`,
+          )
+          .run(domainSlug, now);
+        domain = this.getDomainById(domId)!;
+      }
+
+      const existing = this.getWorkSessionById(payload.id);
+      const otherCodeRows = this.db
+        .prepare('SELECT code FROM work_sessions WHERE id != ?')
+        .all(payload.id) as Array<{ code: string }>;
+      const occupiedCodes = new Set(otherCodeRows.map((r) => r.code.trim().toUpperCase()));
+
+      const codeResolution = resolveLocalWorkSessionCode({
+        workSessionId: payload.id,
+        remoteCode: payload.code,
+        ...(payload.originDeviceId ? { originDeviceId: payload.originDeviceId } : {}),
+        ...(payload.originDeviceName ? { originDeviceName: payload.originDeviceName } : {}),
+        ...(existing ? { existingLocalCode: existing.code } : {}),
+        occupiedCodes,
+      });
+
+      const resolvedCwd = existing?.cwd || domain.defaultCwd?.trim() || fallbackCwd;
+      const status = mapLegacyTaskStatusToWorkSessionStatus(payload.status);
+      const policy = normalizeStoredWorkSessionPolicy(payload.policy);
+      const workflowSteps = normalizeStoredWorkflowSteps(payload.workflowSteps);
+      const permissionMode = normalizePermissionMode(payload.permissionMode) ?? null;
+      const activePlanVersion =
+        typeof payload.activePlanVersion === 'number' && Number.isInteger(payload.activePlanVersion)
+          ? payload.activePlanVersion
+          : null;
+      const createdAt = payload.createdAt?.trim() || existing?.createdAt || now;
+      const updatedAt = payload.updatedAt?.trim() || now;
+      const syncOriginDeviceId =
+        payload.originDeviceId?.trim() || existing?.syncOriginDeviceId || null;
+      const syncOriginDeviceName =
+        payload.originDeviceName?.trim() || existing?.syncOriginDeviceName || null;
+      const syncRemoteCode = payload.code.trim().toUpperCase() || existing?.syncRemoteCode || null;
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE work_sessions
+             SET domain_id = ?,
+                 title = ?,
+                 goal = ?,
+                 status = ?,
+                 policy_json = ?,
+                 workflow_steps_json = ?,
+                 permission_mode = ?,
+                 auto_created = ?,
+                 route_reason = ?,
+                 verification_summary = ?,
+                 active_plan_version = ?,
+                 archived_at = ?,
+                 sync_origin_device_id = ?,
+                 sync_origin_device_name = ?,
+                 sync_remote_code = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            domain.id,
+            payload.title,
+            payload.goal,
+            status,
+            JSON.stringify(policy),
+            workflowSteps && workflowSteps.length > 0 ? JSON.stringify(workflowSteps) : null,
+            permissionMode,
+            payload.autoCreated ? 1 : 0,
+            payload.routeReason ?? null,
+            payload.verificationSummary ?? null,
+            activePlanVersion,
+            payload.archivedAt ?? null,
+            syncOriginDeviceId,
+            syncOriginDeviceName,
+            syncRemoteCode,
+            updatedAt,
+            payload.id,
+          );
+      } else {
+        const transcriptId = newId('ses');
+        this.db
+          .prepare(
+            `INSERT INTO sessions (
+               id, domain_id, kind, work_session_id, session_task_id, title,
+               binding_json, acp_session_id, cwd, created_at, updated_at
+             ) VALUES (?, ?, 'work', ?, NULL, ?, NULL, NULL, ?, ?, ?)`,
+          )
+          .run(
+            transcriptId,
+            domain.id,
+            payload.id,
+            `[${codeResolution.code}] ${payload.title}`,
+            resolvedCwd,
+            createdAt,
+            updatedAt,
+          );
+
+        this.db
+          .prepare(
+            `INSERT INTO work_sessions (
+               id, domain_id, code, title, goal, status, policy_json, workflow_steps_json,
+               permission_mode, auto_created, route_reason, verification_summary,
+               cwd, worktree_json, role_failover_json, origin_session_id, transcript_session_id,
+               active_plan_version, archived_at, owner_pid, owner_token, heartbeat_at,
+               sync_origin_device_id, sync_origin_device_name, sync_remote_code,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            payload.id,
+            domain.id,
+            codeResolution.code,
+            payload.title,
+            payload.goal,
+            status,
+            JSON.stringify(policy),
+            workflowSteps && workflowSteps.length > 0 ? JSON.stringify(workflowSteps) : null,
+            permissionMode,
+            payload.autoCreated ? 1 : 0,
+            payload.routeReason ?? null,
+            payload.verificationSummary ?? null,
+            resolvedCwd,
+            transcriptId,
+            activePlanVersion,
+            payload.archivedAt ?? null,
+            syncOriginDeviceId,
+            syncOriginDeviceName,
+            syncRemoteCode,
+            createdAt,
+            updatedAt,
+          );
+      }
+
+      // 2. Replace session_tasks atomically (preserving local worker_session_id & topological FK order).
+      const existingTaskWorkers = new Map<string, string>();
+      const existingTaskRows = this.db
+        .prepare(
+          "SELECT id, worker_session_id FROM session_tasks WHERE scope_type = 'work_session' AND scope_id = ? AND worker_session_id IS NOT NULL",
+        )
+        .all(payload.id) as Array<{ id: string; worker_session_id: string }>;
+      for (const r of existingTaskRows) {
+        existingTaskWorkers.set(r.id, r.worker_session_id);
+      }
+
+      this.db
+        .prepare("DELETE FROM session_tasks WHERE scope_type = 'work_session' AND scope_id = ?")
+        .run(payload.id);
+
+      const usedTaskIds = new Set<string>();
+      const taskIdMap = new Map<string, string>();
+      for (const t of payload.tasks) {
+        const mappedId = this.resolveNonCollidingChildId(
+          'session_tasks',
+          'tsk',
+          t.id,
+          payload.id,
+          usedTaskIds,
+        );
+        taskIdMap.set(t.id, mappedId);
+      }
+
+      // Topological sort so parent rows are inserted before children (FK parent_id).
+      const pendingTasks = [...payload.tasks];
+      const insertedTaskIds = new Set<string>();
+      const orderedTasks: typeof pendingTasks = [];
+      const incomingRawIds = new Set(payload.tasks.map((t) => t.id));
+      let progressed = true;
+      while (pendingTasks.length > 0 && progressed) {
+        progressed = false;
+        for (let i = 0; i < pendingTasks.length; ) {
+          const t = pendingTasks[i]!;
+          const rawParent = t.parentId && incomingRawIds.has(t.parentId) ? t.parentId : undefined;
+          if (!rawParent || insertedTaskIds.has(rawParent)) {
+            orderedTasks.push(t);
+            insertedTaskIds.add(t.id);
+            pendingTasks.splice(i, 1);
+            progressed = true;
+          } else {
+            i += 1;
+          }
+        }
+      }
+      // Fallback for any broken/cyclic parent reference.
+      for (const t of pendingTasks) {
+        orderedTasks.push(t);
+      }
+
+      const usedTaskKeys = new Set<string>();
+      const insertTaskStmt = this.db.prepare(
+        `INSERT INTO session_tasks (
+           id, scope_type, scope_id, key, parent_id, position,
+           step_id, origin, task_kind, priority, proposed_by_task_id,
+           title, objective, acceptance, acceptance_spec_json,
+           depends_on_json, role_id, binding_json, reuse_worker_from_task_key,
+           status, worker_session_id, note, summary, artifacts_json, error,
+           attempts, started_at, finished_at, created_at, updated_at
+         ) VALUES (?, 'work_session', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertedMappedIds = new Set<string>();
+      for (const t of orderedTasks) {
+        const mappedId = taskIdMap.get(t.id)!;
+        const mappedParent =
+          t.parentId && taskIdMap.has(t.parentId) && insertedMappedIds.has(taskIdMap.get(t.parentId)!)
+            ? taskIdMap.get(t.parentId)!
+            : null;
+        const mappedProposedBy =
+          t.proposedByTaskId ? (taskIdMap.get(t.proposedByTaskId) ?? t.proposedByTaskId) : null;
+        let cleanKey: string | null = t.key?.trim() || null;
+        if (cleanKey) {
+          if (usedTaskKeys.has(cleanKey)) {
+            cleanKey = null;
+          } else {
+            usedTaskKeys.add(cleanKey);
+          }
+        }
+        const taskStatus = normalizeSessionTaskStatus(t.status);
+        const taskOrigin = normalizeSessionTaskOrigin(t.origin) ?? 'planned';
+        const taskKind = normalizeSessionTaskKind(t.taskKind) ?? 'task';
+        const preservedWorker = existingTaskWorkers.get(mappedId) ?? existingTaskWorkers.get(t.id) ?? null;
+
+        insertTaskStmt.run(
+          mappedId,
+          payload.id,
+          cleanKey,
+          mappedParent,
+          Number.isFinite(t.position) ? Math.floor(t.position) : 0,
+          t.stepId ?? null,
+          taskOrigin,
+          taskKind,
+          typeof t.priority === 'number' && Number.isFinite(t.priority) ? Math.floor(t.priority) : 0,
+          mappedProposedBy,
+          t.title,
+          t.objective ?? '',
+          t.acceptance ?? '',
+          t.acceptanceSpec ? JSON.stringify(t.acceptanceSpec) : null,
+          JSON.stringify(Array.isArray(t.dependsOn) ? t.dependsOn : []),
+          t.roleId ?? null,
+          t.binding ? JSON.stringify(t.binding) : null,
+          t.reuseWorkerFromTaskKey ?? null,
+          taskStatus,
+          preservedWorker,
+          t.note ?? null,
+          t.summary ?? null,
+          JSON.stringify(Array.isArray(t.artifacts) ? t.artifacts : []),
+          t.error ?? null,
+          typeof t.attempts === 'number' && Number.isFinite(t.attempts) ? Math.max(0, Math.floor(t.attempts)) : 0,
+          t.startedAt ?? null,
+          t.finishedAt ?? null,
+          t.createdAt || createdAt,
+          t.updatedAt || updatedAt,
+        );
+        insertedMappedIds.add(mappedId);
+      }
+
+      // 3. Replace session_plans (deduplicated by version).
+      this.db.prepare('DELETE FROM session_plans WHERE work_session_id = ?').run(payload.id);
+      const usedPlanIds = new Set<string>();
+      const seenPlanVersions = new Set<number>();
+      const insertPlanStmt = this.db.prepare(
+        `INSERT INTO session_plans (id, work_session_id, version, markdown, sections_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const plan of payload.plans) {
+        const ver = Math.floor(plan.version);
+        if (!Number.isFinite(ver) || ver <= 0 || seenPlanVersions.has(ver)) continue;
+        seenPlanVersions.add(ver);
+        const mappedPlanId = this.resolveNonCollidingChildId(
+          'session_plans',
+          'pln',
+          plan.id,
+          payload.id,
+          usedPlanIds,
+        );
+        const planStatus =
+          plan.status === 'draft' || plan.status === 'approved' || plan.status === 'superseded'
+            ? plan.status
+            : 'draft';
+        insertPlanStmt.run(
+          mappedPlanId,
+          payload.id,
+          ver,
+          plan.markdown ?? '',
+          JSON.stringify(plan.sections ?? { analysis: '', steps: '', risks: '', acceptance: '' }),
+          planStatus,
+          plan.createdAt || createdAt,
+        );
+      }
+
+      // 4. Replace session_checkpoints (deduplicated by version).
+      this.db.prepare('DELETE FROM session_checkpoints WHERE work_session_id = ?').run(payload.id);
+      const usedCpIds = new Set<string>();
+      const seenCpVersions = new Set<number>();
+      const insertCpStmt = this.db.prepare(
+        `INSERT INTO session_checkpoints (
+           id, work_session_id, version, stage, confirmed_intent, criterion,
+           decisions_json, blockers_json, next_action, context_summary, active_task_keys_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const cp of payload.checkpoints) {
+        const ver = Math.floor(cp.version);
+        if (!Number.isFinite(ver) || ver <= 0 || seenCpVersions.has(ver)) continue;
+        seenCpVersions.add(ver);
+        const mappedCpId = this.resolveNonCollidingChildId(
+          'session_checkpoints',
+          'chk',
+          cp.id,
+          payload.id,
+          usedCpIds,
+        );
+        insertCpStmt.run(
+          mappedCpId,
+          payload.id,
+          ver,
+          mapLegacyTaskStatusToWorkSessionStatus(cp.stage),
+          cp.confirmedIntent ?? null,
+          cp.criterion ?? null,
+          JSON.stringify(Array.isArray(cp.decisions) ? cp.decisions : []),
+          JSON.stringify(Array.isArray(cp.blockers) ? cp.blockers : []),
+          cp.nextAction ?? '',
+          cp.contextSummary ?? '',
+          JSON.stringify(Array.isArray(cp.activeTaskKeys) ? cp.activeTaskKeys : []),
+          cp.createdAt || createdAt,
+        );
+      }
+
+      // 5. Replace session_handoffs (preserving local digested_session_id / digested_message_id).
+      const existingDigested = new Map<
+        string,
+        { readonly sessionId: string | null; readonly messageId: string | null }
+      >();
+      const existingHandoffRows = this.db
+        .prepare(
+          'SELECT id, digested_session_id, digested_message_id FROM session_handoffs WHERE work_session_id = ?',
+        )
+        .all(payload.id) as Array<{
+        id: string;
+        digested_session_id: string | null;
+        digested_message_id: string | null;
+      }>;
+      for (const r of existingHandoffRows) {
+        existingDigested.set(r.id, {
+          sessionId: r.digested_session_id,
+          messageId: r.digested_message_id,
+        });
+      }
+
+      this.db.prepare('DELETE FROM session_handoffs WHERE work_session_id = ?').run(payload.id);
+      const usedHandoffIds = new Set<string>();
+      const insertHandoffStmt = this.db.prepare(
+        `INSERT INTO session_handoffs (
+           id, domain_id, work_session_id, origin_session_id, work_session_status, outcome,
+           headline, summary_markdown, structured_summary_json, distill_failure_reason,
+           artifacts_json, follow_up_hint, quick_actions_json, summary_source, delivery_state,
+           digested_session_id, digested_message_id,
+           disposition_kind, disposition_label, disposition_detail, disposed_at,
+           duration_ms, created_at, updated_at
+         ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const h of payload.handoffs) {
+        const mappedHandoffId = this.resolveNonCollidingChildId(
+          'session_handoffs',
+          'hof',
+          h.id,
+          payload.id,
+          usedHandoffIds,
+        );
+        const outcome =
+          h.outcome === 'awaiting_action' ||
+          h.outcome === 'done' ||
+          h.outcome === 'failed' ||
+          h.outcome === 'blocked'
+            ? h.outcome
+            : 'awaiting_action';
+        const summarySource = h.summarySource === 'llm' ? 'llm' : 'heuristic';
+        const deliveryState =
+          h.deliveryState === 'pending' ||
+          h.deliveryState === 'digested' ||
+          h.deliveryState === 'dismissed' ||
+          h.deliveryState === 'superseded'
+            ? h.deliveryState
+            : 'pending';
+        const dispositionKind = isSessionHandoffDispositionKind(h.dispositionKind)
+          ? h.dispositionKind
+          : null;
+        const localDigest = existingDigested.get(mappedHandoffId) ?? existingDigested.get(h.id);
+
+        insertHandoffStmt.run(
+          mappedHandoffId,
+          domain.id,
+          payload.id,
+          mapLegacyTaskStatusToWorkSessionStatus(h.workSessionStatus),
+          outcome,
+          h.headline ?? '',
+          h.summaryMarkdown ?? '',
+          h.structuredSummary ? JSON.stringify(h.structuredSummary) : null,
+          h.distillFailureReason ?? null,
+          JSON.stringify(Array.isArray(h.artifacts) ? h.artifacts : []),
+          h.followUpHint ?? null,
+          JSON.stringify(Array.isArray(h.quickActions) ? h.quickActions : []),
+          summarySource,
+          deliveryState,
+          localDigest?.sessionId ?? null,
+          localDigest?.messageId ?? null,
+          dispositionKind,
+          h.dispositionLabel ?? null,
+          h.dispositionDetail ?? null,
+          h.disposedAt ?? null,
+          typeof h.durationMs === 'number' && Number.isFinite(h.durationMs)
+            ? Math.max(0, Math.floor(h.durationMs))
+            : 0,
+          h.createdAt || createdAt,
+          h.updatedAt || updatedAt,
+        );
+      }
+
+      // 6. Replace session_wrapups (unique per work_session_id).
+      this.db.prepare('DELETE FROM session_wrapups WHERE work_session_id = ?').run(payload.id);
+      if (payload.wrapup) {
+        const usedWrapIds = new Set<string>();
+        const mappedWrapId = this.resolveNonCollidingChildId(
+          'session_wrapups',
+          'wrp',
+          payload.wrapup.id,
+          payload.id,
+          usedWrapIds,
+        );
+        this.db
+          .prepare(
+            `INSERT INTO session_wrapups (
+               id, work_session_id, domain_id, delivery_summary,
+               knowledge_added_json, knowledge_corrected_json, lessons_learned_json,
+               follow_ups_json, external_sync_notes_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            mappedWrapId,
+            payload.id,
+            domain.id,
+            payload.wrapup.deliverySummary ?? '',
+            JSON.stringify(Array.isArray(payload.wrapup.knowledgeAdded) ? payload.wrapup.knowledgeAdded : []),
+            JSON.stringify(
+              Array.isArray(payload.wrapup.knowledgeCorrected) ? payload.wrapup.knowledgeCorrected : [],
+            ),
+            JSON.stringify(
+              Array.isArray(payload.wrapup.lessonsLearned) ? payload.wrapup.lessonsLearned : [],
+            ),
+            JSON.stringify(Array.isArray(payload.wrapup.followUps) ? payload.wrapup.followUps : []),
+            JSON.stringify(
+              Array.isArray(payload.wrapup.externalSyncNotes) ? payload.wrapup.externalSyncNotes : [],
+            ),
+            payload.wrapup.createdAt || createdAt,
+            payload.wrapup.updatedAt || updatedAt,
+          );
+      }
+
+      return {
+        workSession: this.getWorkSessionById(payload.id)!,
+        codeDisambiguated: codeResolution.disambiguated,
+        created: !existing,
+      };
+    });
   }
 
   // ---- P2 (v22): Task Acceptance Results & Review Findings ----

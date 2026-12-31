@@ -18638,6 +18638,7 @@ export class OrcTuiController {
       this.tui.start();
       void this.refreshWorkspaceAndDiagnostics();
       void this.ensureIpcServer().catch(() => undefined);
+      this.app.sync.startAutoSync();
     });
     await (this.herdrReleasePromise ?? this.herdr.release());
     if (this.ipcClosePromise) {

@@ -1344,6 +1344,18 @@ export const MIGRATIONS: readonly {
     ],
     sql: '',
   },
+  {
+    version: 25,
+    ensureColumns: [
+      { table: 'work_sessions', column: 'sync_origin_device_id', definition: 'TEXT' },
+      { table: 'work_sessions', column: 'sync_origin_device_name', definition: 'TEXT' },
+      { table: 'work_sessions', column: 'sync_remote_code', definition: 'TEXT' },
+    ],
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_work_sessions_sync_origin
+        ON work_sessions (sync_origin_device_id);
+    `,
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

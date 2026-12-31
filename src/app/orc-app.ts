@@ -107,7 +107,7 @@ import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
 import { SessionHandoffService } from './session-handoff-service.js';
 import { SessionTaskService, type StandardCheckProcessRunner } from './session-task-service.js';
-import { SyncService } from './sync-service.js';
+import { SyncService, type SyncServiceOptions } from './sync-service.js';
 import { TaskHealthObserver } from './task-health-observer.js';
 import { UsageService } from './usage-service.js';
 import { UserMessageSummarizer } from './user-message-summarizer.js';
@@ -129,6 +129,7 @@ export interface CreateOrcAppOptions {
   readonly senvLoader?: SenvProviderLoader;
   readonly catalog?: ModelsDevCatalog;
   readonly syncTransport?: SyncTransport;
+  readonly syncOptions?: Omit<SyncServiceOptions, 'orcHome' | 'env' | 'client'>;
   readonly usageAdapterDeps?: UsageAdapterDeps;
   readonly handoffDistillTimeoutMs?: number;
   readonly immediateHandoffGraceMs?: number;
@@ -535,9 +536,22 @@ export class OrcApp {
       },
     );
     this.sync = new SyncService(this.store, this.secrets, {
+      ...(options.syncOptions ?? {}),
       ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
       ...(options.env ? { env: options.env } : {}),
       ...(options.syncTransport ? { client: options.syncTransport } : {}),
+      onRuntimeWarning: (message) => {
+        options.syncOptions?.onRuntimeWarning?.(message);
+        try {
+          this.issueLog.recordRuntimeError({
+            level: 'warn',
+            source: 'other',
+            message,
+          });
+        } catch {
+          // Never allow logging failure to affect sync or local workflows
+        }
+      },
     });
 
     this.plugins.register(createOrcControlPlugin(this));
@@ -549,8 +563,14 @@ export class OrcApp {
     registerBuiltInReadOnlySymbolTools(this.plugins, {
       ...(options.env ? { env: options.env } : {}),
     });
+    this.workSessionServiceUnsubscribe = this.workSessions.subscribe((ev) => {
+      if (this.closed) return;
+      this.sync.scheduleAutoSync(`work_session:${ev.kind}`);
+    });
+
     this.handoffLifecycleUnsubscribe = this.handoffs.subscribe((ev) => {
       if (this.closed || ev.kind !== 'created') return;
+      this.sync.scheduleAutoSync('handoff:created');
       const domain = this.store.getDomainById(ev.handoff.domainId);
       this.lifecycleHooks.emit({
         event: 'handoff.created',
@@ -567,6 +587,7 @@ export class OrcApp {
 
     this.workSessionRunnerUnsubscribe = this.workSessionRunner.subscribe((ev) => {
       if (ev.kind === 'waiting') {
+        this.sync.scheduleAutoSync('runner:waiting');
         const domain = this.store.getDomainById(ev.session.domainId);
         this.lifecycleHooks.emit({
           event: 'session.waiting',
@@ -581,6 +602,7 @@ export class OrcApp {
         return;
       }
       if (ev.kind === 'cancelled') {
+        this.sync.scheduleAutoSync('runner:cancelled');
         this.sessionTasks.cancelActiveDispatches(ev.workSessionId);
         this.capabilities.cancelSessionWriteIntents(ev.workSessionId, 'WorkSession cancelled');
         const ws = this.store.getWorkSessionById(ev.workSessionId);
@@ -596,6 +618,7 @@ export class OrcApp {
           ...(ws?.title ? { headline: ws.title } : {}),
         });
       } else if (ev.kind === 'finished') {
+        this.sync.scheduleAutoSync('runner:finished');
         const domain = this.store.getDomainById(ev.event.session.domainId);
         this.lifecycleHooks.emit({
           event: 'session.finished',
@@ -661,10 +684,12 @@ export class OrcApp {
       ...this.workSessionRunner.getActiveSessionIds(),
       ...this.sessionTasks.getActiveDispatchWorkSessionIds(),
     ]);
+    const localDeviceId = this.sync.getConfig()?.deviceId;
     const staleSessions = this.store.listStaleInFlightWorkSessions({
       activeWorkSessionIds,
       selfOwnerToken: this.instanceToken,
       staleTtlMs: this.staleLeaseTtlMs,
+      ...(localDeviceId ? { localDeviceId } : {}),
     });
 
     const recoveredWorkSessionIds: string[] = [];
@@ -1054,6 +1079,7 @@ export class OrcApp {
 
   private closed = false;
   private workSessionRunnerUnsubscribe: (() => void) | undefined;
+  private workSessionServiceUnsubscribe: (() => void) | undefined;
   private handoffLifecycleUnsubscribe: (() => void) | undefined;
 
   isPromptSlimEnabled(): boolean {
@@ -1092,8 +1118,11 @@ export class OrcApp {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.sync.close();
     this.workSessionRunnerUnsubscribe?.();
     this.workSessionRunnerUnsubscribe = undefined;
+    this.workSessionServiceUnsubscribe?.();
+    this.workSessionServiceUnsubscribe = undefined;
     this.handoffLifecycleUnsubscribe?.();
     this.handoffLifecycleUnsubscribe = undefined;
     this.userMessageSummarizer.close();

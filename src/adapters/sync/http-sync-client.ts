@@ -11,7 +11,12 @@ import {
 
 export const DEFAULT_HTTP_SYNC_TIMEOUT_MS = 15_000;
 
-export interface SyncChangesQueryOptions {
+export interface SyncRequestOptions {
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface SyncChangesQueryOptions extends SyncRequestOptions {
   readonly since?: number;
   readonly domains?: readonly string[];
   readonly excludeDomains?: readonly string[];
@@ -19,10 +24,11 @@ export interface SyncChangesQueryOptions {
 }
 
 export interface SyncTransport {
-  healthz(serverUrl: string): Promise<SyncHealthResponse>;
+  healthz(serverUrl: string, options?: SyncRequestOptions): Promise<SyncHealthResponse>;
   registerDevice(
     serverUrl: string,
     input: SyncDeviceRegisterRequest,
+    options?: SyncRequestOptions,
   ): Promise<SyncDeviceRegisterResponse>;
   getChanges(
     serverUrl: string,
@@ -33,6 +39,7 @@ export interface SyncTransport {
     serverUrl: string,
     token: string,
     request: SyncPushRequest,
+    options?: SyncRequestOptions,
   ): Promise<SyncPushResponse>;
 }
 
@@ -84,6 +91,8 @@ export class HttpSyncClient implements SyncTransport {
       readonly method: 'GET' | 'POST';
       readonly token?: string;
       readonly body?: unknown;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
     },
   ): Promise<T> {
     const headers: Record<string, string> = {
@@ -98,13 +107,19 @@ export class HttpSyncClient implements SyncTransport {
       bodyText = JSON.stringify(init.body);
     }
 
+    const effectiveTimeoutMs = init.timeoutMs ?? this.timeoutMs;
+    const timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs);
+    const combinedSignal = init.signal
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : timeoutSignal;
+
     let response: Response;
     try {
       response = await this.fetchImpl(url, {
         method: init.method,
         headers,
         ...(bodyText !== undefined ? { body: bodyText } : {}),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: combinedSignal,
       });
     } catch (err) {
       throw new SyncHttpClientError(
@@ -148,16 +163,19 @@ export class HttpSyncClient implements SyncTransport {
     return parsed as T;
   }
 
-  async healthz(serverUrl: string): Promise<SyncHealthResponse> {
+  async healthz(serverUrl: string, options?: SyncRequestOptions): Promise<SyncHealthResponse> {
     const base = normalizeSyncServerUrl(serverUrl);
     return this.requestJson<SyncHealthResponse>(`${base}/api/v1/healthz`, {
       method: 'GET',
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     });
   }
 
   async registerDevice(
     serverUrl: string,
     input: SyncDeviceRegisterRequest,
+    options?: SyncRequestOptions,
   ): Promise<SyncDeviceRegisterResponse> {
     const base = normalizeSyncServerUrl(serverUrl);
     return this.requestJson<SyncDeviceRegisterResponse>(`${base}/api/v1/devices/register`, {
@@ -167,6 +185,8 @@ export class HttpSyncClient implements SyncTransport {
         deviceName: input.deviceName,
         bootstrapToken: input.bootstrapToken,
       },
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     });
   }
 
@@ -198,6 +218,8 @@ export class HttpSyncClient implements SyncTransport {
     return this.requestJson<SyncChangesResponse>(url, {
       method: 'GET',
       token,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
   }
 
@@ -205,12 +227,15 @@ export class HttpSyncClient implements SyncTransport {
     serverUrl: string,
     token: string,
     request: SyncPushRequest,
+    options?: SyncRequestOptions,
   ): Promise<SyncPushResponse> {
     const base = normalizeSyncServerUrl(serverUrl);
     return this.requestJson<SyncPushResponse>(`${base}/api/v1/sync/push`, {
       method: 'POST',
       token,
       body: request,
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     });
   }
 }
