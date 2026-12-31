@@ -142,6 +142,8 @@ function seedProvider(app: ReturnType<typeof createOrcApp>): void {
 describe('S33: You header work session id + title badge', () => {
   it('renders work session id + title on You header, handles multi-session/long titles safely, and preserves live/history attribution', () => {
     const you = t('tui.feed.you');
+    const tsRe = / · \d{2}:\d{2}:\d{2}$/;
+    const stripTs = (line: string) => line.replace(tsRe, '');
     const feed = new MessageFeedComponent();
     feed.addUserMessage('今天天气如何？', 'chat');
     feed.addUserMessage(
@@ -180,14 +182,25 @@ describe('S33: You header work session id + title badge', () => {
     }
     const plainLines = lines.map((l) => stripAnsi(l).trimEnd());
 
-    expect(plainLines).toContain(`┃ ${you}`);
-    expect(plainLines).toContain(`┃ ${you} [S-4 · /commit-push]`);
-    expect(plainLines).toContain(`┃ ${you} [S-5 · 修一下登录超时] [/way2fix] [@src/auth.ts]`);
+    expect(plainLines.find((l) => l.startsWith(`┃ ${you} · `))).toMatch(
+      new RegExp(`^┃ ${you} · \\d{2}:\\d{2}:\\d{2}$`),
+    );
+    expect(plainLines.find((l) => l.startsWith(`┃ ${you} [S-4 · /commit-push]`))).toMatch(
+      new RegExp(`^┃ ${you} \\[S-4 · /commit-push\\] · \\d{2}:\\d{2}:\\d{2}$`),
+    );
+    expect(
+      plainLines.find((l) => l.startsWith(`┃ ${you} [S-5 · 修一下登录超时]`)),
+    ).toMatch(
+      new RegExp(
+        `^┃ ${you} \\[S-5 · 修一下登录超时\\] \\[/way2fix\\] \\[@src/auth\\.ts\\] · \\d{2}:\\d{2}:\\d{2}$`,
+      ),
+    );
     const multiHeader = plainLines.find((l) => l.startsWith(`┃ ${you} [S-1 · `));
     expect(multiHeader).toBeDefined();
     expect(multiHeader).toContain('S-2 · 清理缓存');
     expect(multiHeader).toContain('S-3 · 修单测');
     expect(multiHeader).toContain('+1');
+    expect(multiHeader).toMatch(tsRe);
     expect(plainLines.some((l) => l.includes('自动合并总结 4 条后台会话汇报'))).toBe(false);
 
     // loadHistory resolves per-message session refs via callback and omits redundant auto-summary body when badge is shown
@@ -224,11 +237,11 @@ describe('S33: You header work session id + title badge', () => {
       },
     );
     const histPlain = liveFeed.render(100).map((l) => stripAnsi(l).trimEnd());
-    expect(histPlain).toContain(`┃ ${you} [S-4 · /commit-push]`);
+    expect(histPlain.map(stripTs)).toContain(`┃ ${you} [S-4 · /commit-push]`);
     expect(histPlain.some((l) => l.includes('自动总结后台会话汇报：S-4 (/commit-push)'))).toBe(false);
     // Fallback: when session ref cannot be resolved, keep body text so the You header is not left bare
     expect(histPlain).toContain('┃ 自动总结后台会话汇报：S-99 (已删除会话)');
-    expect(histPlain).toContain(`┃ ${you}`);
+    expect(histPlain.map(stripTs)).toContain(`┃ ${you}`);
   });
 
   it('shows concrete work session id + title on You headers across auto-summary, $do reply, referenced chat, session switch, and Ctrl+X return', async () => {
@@ -365,10 +378,13 @@ describe('S33: You header work session id + title badge', () => {
         const feedLines = ctrl.feed.render(130).map((l) => stripAnsi(l).trimEnd());
 
         // Inspect exact You headers paired with their following body lines
+        const tsRe = / · \d{2}:\d{2}:\d{2}$/;
+        const stripTs = (line: string) => line.replace(tsRe, '');
         const headerBodyPairs: Array<{ header: string; body: string }> = [];
         for (let i = 0; i < feedLines.length - 1; i += 1) {
           if (feedLines[i]!.startsWith(`┃ ${you}`)) {
-            headerBodyPairs.push({ header: feedLines[i]!, body: feedLines[i + 1]! });
+            expect(feedLines[i]!).toMatch(tsRe);
+            headerBodyPairs.push({ header: stripTs(feedLines[i]!), body: feedLines[i + 1]! });
           }
         }
 
@@ -409,7 +425,7 @@ describe('S33: You header work session id + title badge', () => {
         const sessionFeedLines = ctrl.feed.render(130).map((l) => stripAnsi(l).trimEnd());
         const sessionYouHeaders = sessionFeedLines.filter((l) => l.startsWith(`┃ ${you}`));
         expect(sessionYouHeaders.length).toBeGreaterThanOrEqual(2);
-        expect(sessionYouHeaders.every((h) => h === `┃ ${you}`)).toBe(true);
+        expect(sessionYouHeaders.every((h) => tsRe.test(h) && stripTs(h) === `┃ ${you}`)).toBe(true);
 
         // 5. Return to Main Session via Ctrl+X -> reloaded history still preserves [S-1 · /commit-push]
         term.sendInput('\x18');
@@ -417,7 +433,11 @@ describe('S33: You header work session id + title badge', () => {
         const reloadedPairs: Array<{ header: string; body: string }> = [];
         for (let i = 0; i < reloadedMainLines.length - 1; i += 1) {
           if (reloadedMainLines[i]!.startsWith(`┃ ${you}`)) {
-            reloadedPairs.push({ header: reloadedMainLines[i]!, body: reloadedMainLines[i + 1]! });
+            expect(reloadedMainLines[i]!).toMatch(tsRe);
+            reloadedPairs.push({
+              header: stripTs(reloadedMainLines[i]!),
+              body: reloadedMainLines[i + 1]!,
+            });
           }
         }
         expect(

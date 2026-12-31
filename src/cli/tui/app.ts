@@ -3996,7 +3996,11 @@ export class OrcTuiController {
         }
       } else if (targetMainLive) {
         this.feed.attachBackgroundLiveView(
-          { userInput: targetMainLive.userInput, stream: targetMainLive.stream },
+          {
+            userInput: targetMainLive.userInput,
+            startedAt: targetMainLive.startedAt,
+            stream: targetMainLive.stream,
+          },
           trackMode,
           {
             compactUserMessage: true,
@@ -5849,6 +5853,7 @@ export class OrcTuiController {
             ...(ev.view.activatedSkills ? { activatedSkills: ev.view.activatedSkills } : {}),
             ...(ev.view.attachedFiles ? { attachedFiles: ev.view.attachedFiles } : {}),
             ...(ev.view.taskRefs ? { taskRefs: ev.view.taskRefs } : {}),
+            startedAt: ev.view.startedAt,
             stream: ev.view.stream,
           },
           this.currentTrackMode(),
@@ -5877,6 +5882,7 @@ export class OrcTuiController {
             ...(ev.view.activatedSkills ? { activatedSkills: ev.view.activatedSkills } : {}),
             ...(ev.view.attachedFiles ? { attachedFiles: ev.view.attachedFiles } : {}),
             ...(ev.view.taskRefs ? { taskRefs: ev.view.taskRefs } : {}),
+            startedAt: ev.view.startedAt,
             stream: ev.view.stream,
           },
           this.currentTrackMode(),
@@ -15583,6 +15589,7 @@ export class OrcTuiController {
             ...(liveView.activatedSkills ? { activatedSkills: liveView.activatedSkills } : {}),
             ...(liveView.attachedFiles ? { attachedFiles: liveView.attachedFiles } : {}),
             ...(liveView.taskRefs ? { taskRefs: liveView.taskRefs } : {}),
+            startedAt: liveView.startedAt,
             stream: liveView.stream,
           },
           this.currentTrackMode(),

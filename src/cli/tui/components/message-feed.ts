@@ -98,6 +98,7 @@ export interface UserFeedItem {
   /** True when this bubble logs a cross-task dispatch (e.g. `$ship`/`$task bg` for another task) rather than a turn of the active session. */
   readonly foreignTaskDispatch?: boolean;
   readonly mode: TrackMode;
+  readonly createdAt?: string;
 }
 
 export interface ShellFeedItem {
@@ -134,6 +135,7 @@ export interface LiveStreamAttachmentView {
   readonly attachedFiles?: readonly string[];
   readonly activatedSkills?: readonly string[];
   readonly taskRefs?: readonly FeedTaskRef[];
+  readonly startedAt?: number;
   readonly stream: WorkSessionLiveStream;
 }
 
@@ -181,6 +183,24 @@ function formatUserTaskTag(tasks: readonly FeedTaskRef[] | undefined, width: num
   });
   const overflowSuffix = overflow > 0 ? palette.subtle(` +${overflow}`) : '';
   return ` ${palette.subtle('[')}${parts.join(palette.subtle(', '))}${overflowSuffix}${palette.subtle(']')}`;
+}
+
+function formatUserMessageTimestamp(isoDate: string | undefined, now: Date = new Date()): string {
+  if (!isoDate) return '';
+  const parsed = new Date(isoDate);
+  if (Number.isNaN(parsed.getTime())) return '';
+  const year = parsed.getFullYear();
+  const month = String(parsed.getMonth() + 1).padStart(2, '0');
+  const day = String(parsed.getDate()).padStart(2, '0');
+  const hour = String(parsed.getHours()).padStart(2, '0');
+  const minute = String(parsed.getMinutes()).padStart(2, '0');
+  const second = String(parsed.getSeconds()).padStart(2, '0');
+  const sameYear = year === now.getFullYear();
+  const sameDay =
+    sameYear && parsed.getMonth() === now.getMonth() && parsed.getDate() === now.getDate();
+  if (sameDay) return `${hour}:${minute}:${second}`;
+  if (sameYear) return `${month}-${day} ${hour}:${minute}`;
+  return `${year}-${month}-${day} ${hour}:${minute}`;
 }
 
 function isForeignTaskUserItem(item: UserFeedItem): boolean {
@@ -371,7 +391,8 @@ function computeUserMetaSignature(item: UserFeedItem): string {
   const tasks = item.tasks?.map((t) => `${t.code}\0${t.title ?? ''}`).join('\x1f') ?? '';
   const files = item.attachedFiles?.join('\x1f') ?? '';
   const skills = item.activatedSkills?.join('\x1f') ?? '';
-  return `${tasks}\x1e${files}\x1e${skills}`;
+  const createdAt = item.createdAt ?? '';
+  return `${tasks}\x1e${files}\x1e${skills}\x1e${createdAt}`;
 }
 
 function summarizeAssistantToolsForCache(tools: readonly ToolCallItem[]): {
@@ -514,6 +535,7 @@ export class MessageFeedComponent implements Component {
       readonly compactInFeed?: boolean;
       readonly summary?: string;
       readonly summarizing?: boolean;
+      readonly createdAt?: string;
     },
   ): UserFeedItem {
     const normalizedTasks = normalizeFeedTaskRefs(tasks);
@@ -522,6 +544,7 @@ export class MessageFeedComponent implements Component {
       id: this.nextId('usr'),
       text,
       mode,
+      createdAt: options?.createdAt ?? new Date().toISOString(),
       ...(options?.summary ? { summary: options.summary } : {}),
       ...(options?.summarizing ? { summarizing: true } : {}),
       ...(options?.compactInFeed ? { compactInFeed: true } : {}),
@@ -572,6 +595,7 @@ export class MessageFeedComponent implements Component {
       id: prev.id,
       text: prev.text,
       mode: prev.mode,
+      ...(prev.createdAt !== undefined ? { createdAt: prev.createdAt } : {}),
       ...(nextSummary ? { summary: nextSummary } : {}),
       ...(nextSummarizing !== undefined ? { summarizing: nextSummarizing } : {}),
       ...(nextCompactInFeed ? { compactInFeed: true } : {}),
@@ -751,13 +775,24 @@ export class MessageFeedComponent implements Component {
     }
     if (!alreadyHasUser && liveView.userInput.trim()) {
       const taskRefs = 'taskRefs' in liveView ? liveView.taskRefs : undefined;
+      const liveCreatedAt =
+        typeof liveView.startedAt === 'number' && Number.isFinite(liveView.startedAt)
+          ? new Date(liveView.startedAt).toISOString()
+          : undefined;
+      const userOptions =
+        options?.compactUserMessage || liveCreatedAt
+          ? {
+              ...(options?.compactUserMessage ? { compactInFeed: true } : {}),
+              ...(liveCreatedAt ? { createdAt: liveCreatedAt } : {}),
+            }
+          : undefined;
       const addedUser = this.addUserMessage(
         liveView.userInput,
         mode,
         liveView.attachedFiles,
         liveView.activatedSkills,
         taskRefs,
-        options?.compactUserMessage ? { compactInFeed: true } : undefined,
+        userOptions,
       );
       options?.onUserMessageAdded?.(addedUser);
     }
@@ -987,7 +1022,9 @@ export class MessageFeedComponent implements Component {
   ): void {
     if (msg.role === 'user') {
       const tasks = resolveUserTasks?.(msg);
-      this.addUserMessage(msg.content, mode, undefined, undefined, tasks);
+      this.addUserMessage(msg.content, mode, undefined, undefined, tasks, {
+        createdAt: msg.createdAt,
+      });
     } else if (msg.role === 'assistant') {
       const normalizedTok = msg.usage ? normalizeUsageRecord(msg.usage).totalTokens : 0;
       const totalTok =
@@ -1350,9 +1387,14 @@ export class MessageFeedComponent implements Component {
       item.attachedFiles && item.attachedFiles.length > 0
         ? ` ${palette.subtle(`[${item.attachedFiles.map((f) => `@${f}`).join(', ')}]`)}`
         : '';
+    const timestamp = formatUserMessageTimestamp(item.createdAt);
+    const timeTag = timestamp ? palette.subtle(` · ${timestamp}`) : '';
 
     const lines: string[] = [
-      fitWidth(`${bar} ${track.accent(palette.bold(t('tui.feed.you')))}${taskTag}${skillTag}${attachTag}`, width),
+      fitWidth(
+        `${bar} ${track.accent(palette.bold(t('tui.feed.you')))}${taskTag}${skillTag}${attachTag}${timeTag}`,
+        width,
+      ),
     ];
     if (item.tasks && item.tasks.length > 0 && isAutoSummaryDisplayInput(item.text)) {
       return lines;
