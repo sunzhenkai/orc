@@ -516,6 +516,124 @@ describe('s180: ACP agent usage adapters', () => {
     expect(okRes.balance).toEqual({ currency: 'USD', remaining: 12.5 });
   });
 
+  it('refreshes expired Kimi OAuth via refresh_token, persists atomically and recovers stale locks', async () => {
+    const homeDir = await makeTempDir('orc-s180-kimi-refresh-');
+    const credDir = path.join(homeDir, '.kimi-code', 'credentials');
+    const credPath = path.join(credDir, 'kimi-code.json');
+    await fs.mkdir(credDir, { recursive: true });
+    await fs.writeFile(credPath, JSON.stringify({
+      access_token: 'kimi-expired-tok',
+      refresh_token: 'kimi-refresh-1',
+      expires_at: 1700000000,
+      scope: 'kimi-code',
+      token_type: 'Bearer',
+      expires_in: 900,
+    }), { mode: 0o600 });
+
+    // Simulate a crashed kimi process leaving a stale proper-lockfile directory behind.
+    const lockDir = path.join(homeDir, '.kimi-code', 'oauth', 'kimi-code.lock');
+    await fs.mkdir(lockDir, { recursive: true });
+    const past = new Date(Date.now() - 60_000);
+    await fs.utimes(lockDir, past, past);
+
+    const nowMs = Date.parse('2026-12-30T00:00:00.000Z');
+    const calls: Array<{ url: string; method?: string; body?: string; auth?: string }> = [];
+    const res = await queryAcpAgentUsage(makeAcpEntry({ id: 'kimi', command: 'kimi' }), {
+      homeDir,
+      now: () => nowMs,
+      fetchFn: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        const bodyStr = typeof init?.body === 'string' ? init.body : undefined;
+        calls.push({
+          url: String(url),
+          method: init?.method,
+          ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+          auth: headers.get('authorization') ?? undefined,
+        });
+        if (String(url).endsWith('/api/oauth/token')) {
+          return jsonResponse({
+            access_token: 'kimi-new-tok',
+            refresh_token: 'kimi-new-refresh',
+            expires_in: 900,
+            token_type: 'Bearer',
+            scope: 'kimi-code',
+          });
+        }
+        return jsonResponse({
+          usages: { limit_5h: { used_ratio: 0.4 } },
+        });
+      },
+    });
+
+    expect(res.status).toBe('ok');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.url).toBe('https://auth.kimi.com/api/oauth/token');
+    expect(calls[0]?.method).toBe('POST');
+    const form = new URLSearchParams(calls[0]?.body);
+    expect(form.get('grant_type')).toBe('refresh_token');
+    expect(form.get('refresh_token')).toBe('kimi-refresh-1');
+    expect(form.get('client_id')).toBe('17e5f671-d194-4dfb-9706-5516cb48c098');
+    expect(calls[1]?.auth).toBe('Bearer kimi-new-tok');
+
+    const saved = JSON.parse(await fs.readFile(credPath, 'utf8'));
+    expect(saved).toMatchObject({
+      access_token: 'kimi-new-tok',
+      refresh_token: 'kimi-new-refresh',
+      expires_at: Math.floor(nowMs / 1000) + 900,
+      expires_in: 900,
+    });
+    expect((await fs.stat(credPath)).mode & 0o777).toBe(0o600);
+    await expect(fs.stat(lockDir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retries Kimi usage once on 401 after refreshing and reports auth_error when refresh is rejected', async () => {
+    const homeDir = await makeTempDir('orc-s180-kimi-401-');
+    const credDir = path.join(homeDir, '.kimi-code', 'credentials');
+    const credPath = path.join(credDir, 'kimi-code.json');
+    await fs.mkdir(credDir, { recursive: true });
+    await fs.writeFile(credPath, JSON.stringify({
+      access_token: 'stale-unexpired-tok',
+      refresh_token: 'refresh-401',
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    }));
+
+    let usageCalls = 0;
+    const okAfter401 = await queryAcpAgentUsage(makeAcpEntry({ id: 'kimi', command: 'kimi' }), {
+      homeDir,
+      fetchFn: async (url, init) => {
+        if (String(url).endsWith('/api/oauth/token')) {
+          return jsonResponse({ access_token: 'after-401-tok', refresh_token: 'refresh-402', expires_in: 900 });
+        }
+        usageCalls += 1;
+        const token = new Headers(init?.headers).get('authorization');
+        if (token === 'Bearer after-401-tok') {
+          return jsonResponse({ usages: { limit_5h: { used_ratio: 0.1 } } });
+        }
+        return jsonResponse({ error: 'unauthorized' }, 401);
+      },
+    });
+    expect(okAfter401.status).toBe('ok');
+    expect(usageCalls).toBe(2);
+
+    await fs.writeFile(credPath, JSON.stringify({
+      access_token: 'expired-tok-2',
+      refresh_token: 'revoked-refresh',
+      expires_at: 1700000000,
+    }));
+    const rejected = await queryAcpAgentUsage(makeAcpEntry({ id: 'kimi', command: 'kimi' }), {
+      homeDir,
+      now: () => Date.parse('2026-12-30T00:00:00.000Z'),
+      fetchFn: async (url) => {
+        if (String(url).endsWith('/api/oauth/token')) {
+          return jsonResponse({ error: 'invalid_grant' }, 401);
+        }
+        throw new Error('usage endpoint should not be called when refresh fails');
+      },
+    });
+    expect(rejected.status).toBe('auth_error');
+    expect(rejected.error).toContain('re-login kimi');
+  });
+
   it('parses OpenCode local stats and Grok/Cursor CLI usage with clean unsupported degradation', async () => {
     // OpenCode stats
     const ocArgsSeen: string[][] = [];

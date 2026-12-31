@@ -1,4 +1,5 @@
 import { execFile, type ExecFileOptionsWithStringEncoding } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -295,6 +296,7 @@ async function fetchJsonWithTimeout(
   headers: Readonly<Record<string, string>>,
   deps: UsageAdapterDeps,
   signal?: AbortSignal,
+  request?: { readonly method?: string; readonly body?: string },
 ): Promise<HttpJsonResponse> {
   const fetchFn: UsageFetchFn = deps.fetchFn ?? ((input, init) => fetch(input, init));
   const timeoutMs = deps.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
@@ -319,8 +321,9 @@ async function fetchJsonWithTimeout(
 
   try {
     const res = await fetchFn(url, {
-      method: 'GET',
+      method: request?.method ?? 'GET',
       headers,
+      ...(request?.body !== undefined ? { body: request.body } : {}),
       signal: controller.signal,
     });
     const text = await res.text();
@@ -1106,6 +1109,252 @@ async function queryClaudeCodeAcp(
   };
 }
 
+const KIMI_CODE_DEFAULT_OAUTH_HOST = 'https://auth.kimi.com';
+const KIMI_CODE_OAUTH_CLIENT_ID = '17e5f671-d194-4dfb-9706-5516cb48c098';
+const KIMI_LOCK_STALE_MS = 5_000;
+
+type KimiRefreshOutcome =
+  | { readonly ok: true; readonly accessToken: string }
+  | { readonly ok: false; readonly authError: boolean; readonly message: string };
+
+function kimiOAuthHost(): string {
+  const override =
+    process.env['KIMI_CODE_OAUTH_HOST']?.trim() || process.env['KIMI_OAUTH_HOST']?.trim();
+  return (override || KIMI_CODE_DEFAULT_OAUTH_HOST).replace(/\/+$/u, '');
+}
+
+async function acquireKimiOAuthLock(
+  lockTarget: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+  const lockDir = `${lockTarget}.lock`;
+  fs.mkdirSync(path.dirname(lockTarget), { recursive: true });
+  try {
+    const fd = fs.openSync(lockTarget, 'a');
+    fs.closeSync(fd);
+  } catch {
+    // Touching the lock target mirrors kimi's proper-lockfile setup; lock ownership is the directory.
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (signal?.aborted) throw createAbortError(signal.reason);
+    try {
+      fs.mkdirSync(lockDir);
+      let lastMtime = fs.statSync(lockDir).mtime;
+      let released = false;
+      const timer = setInterval(() => {
+        if (released) return;
+        try {
+          const stat = fs.statSync(lockDir);
+          if (stat.mtime.getTime() === lastMtime.getTime()) {
+            const next = new Date();
+            fs.utimesSync(lockDir, next, next);
+            lastMtime = next;
+          } else {
+            lastMtime = stat.mtime;
+          }
+        } catch {
+          // Lock dir disappeared or mtime mismatch; release cleanup is best-effort.
+        }
+      }, 2_000);
+      timer.unref?.();
+      return async () => {
+        released = true;
+        clearInterval(timer);
+        try {
+          fs.rmdirSync(lockDir);
+        } catch {
+          // Already removed or stolen after staleness.
+        }
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') throw err;
+    }
+
+    try {
+      const stat = fs.statSync(lockDir);
+      if (stat.mtime.getTime() < Date.now() - KIMI_LOCK_STALE_MS) {
+        fs.rmdirSync(lockDir);
+        continue;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+    }
+
+    if (Date.now() >= deadline) {
+      throw new Error('Timed out waiting for Kimi OAuth refresh lock');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+function writeKimiCredentialFile(credentialPath: string, wire: Record<string, unknown>): void {
+  const dir = path.dirname(credentialPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${credentialPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  const data = Buffer.from(`${JSON.stringify(wire, null, 2)}\n`, 'utf8');
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmp, 'w', 0o600);
+    let written = 0;
+    while (written < data.length) {
+      written += fs.writeSync(fd, data, written, data.length - written);
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, credentialPath);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Best-effort cleanup.
+    }
+    throw err;
+  }
+}
+
+async function refreshKimiOAuthToken(
+  credentialPath: string,
+  deps: UsageAdapterDeps,
+  options?: { readonly signal?: AbortSignal; readonly rejectedAccessToken?: string },
+): Promise<KimiRefreshOutcome> {
+  const nowFn = deps.now ?? (() => Date.now());
+  const signal = options?.signal;
+  const kimiHomeDir = path.dirname(path.dirname(credentialPath));
+  const lockTarget = path.join(kimiHomeDir, 'oauth', 'kimi-code');
+  const lockTimeoutMs = (deps.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS) + 5_000;
+
+  let release: (() => Promise<void>) | undefined;
+  try {
+    release = await acquireKimiOAuthLock(lockTarget, lockTimeoutMs, signal);
+
+    const file = readJsonFileSafe(credentialPath);
+    if (file.error) {
+      return { ok: false, authError: false, message: `Failed to read Kimi credentials: ${file.error}` };
+    }
+    const root = asRecord(file.data);
+    const currentAccess =
+      asNonEmptyString(root?.['access_token']) ?? asNonEmptyString(root?.['accessToken']);
+    const refreshToken = asNonEmptyString(root?.['refresh_token']);
+
+    const currentExpMs = timestampToEpochMs(root?.['expires_at'] ?? root?.['expiresAt']);
+    if (currentAccess && currentExpMs !== undefined && currentExpMs > nowFn() + 30_000) {
+      const changedByPeer =
+        options?.rejectedAccessToken === undefined ||
+        currentAccess !== options.rejectedAccessToken;
+      if (changedByPeer) {
+        return { ok: true, accessToken: currentAccess };
+      }
+    }
+
+    if (!refreshToken) {
+      return {
+        ok: false,
+        authError: true,
+        message: 'OAuth token expired — re-login kimi',
+      };
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    };
+    try {
+      const deviceId = fs.readFileSync(path.join(kimiHomeDir, 'device_id'), 'utf8').trim();
+      if (deviceId) headers['X-Msh-Device-Id'] = deviceId;
+    } catch {
+      // device_id is optional for the token endpoint.
+    }
+
+    const body = new URLSearchParams({
+      client_id: KIMI_CODE_OAUTH_CLIENT_ID,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    }).toString();
+
+    let res: HttpJsonResponse;
+    try {
+      res = await fetchJsonWithTimeout(
+        `${kimiOAuthHost()}/api/oauth/token`,
+        headers,
+        deps,
+        signal,
+        { method: 'POST', body },
+      );
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) throw err;
+      return {
+        ok: false,
+        authError: false,
+        message: `Kimi token refresh failed: ${formatErrorMessage(err, [refreshToken])}`,
+      };
+    }
+
+    const json = asRecord(res.json);
+    const errorCode = typeof json?.['error'] === 'string' ? json['error'] : '';
+    if (
+      res.status === 401 ||
+      res.status === 403 ||
+      errorCode === 'invalid_grant'
+    ) {
+      return {
+        ok: false,
+        authError: true,
+        message: 'Kimi OAuth refresh rejected — re-login kimi',
+      };
+    }
+    if (!res.ok || !json) {
+      return {
+        ok: false,
+        authError: false,
+        message: `Kimi token refresh failed: ${extractHttpErrorSnippet(res, [refreshToken])}`,
+      };
+    }
+
+    const newAccessToken = asNonEmptyString(json['access_token']);
+    const expiresIn = parseFiniteNumber(json['expires_in']);
+    if (!newAccessToken || expiresIn === undefined || expiresIn <= 0) {
+      return {
+        ok: false,
+        authError: false,
+        message: 'Kimi token refresh response missing access_token or expires_in',
+      };
+    }
+
+    const newRefreshToken = asNonEmptyString(json['refresh_token']) ?? refreshToken;
+    const normalizedExpiresIn = Math.floor(expiresIn);
+    const wire = {
+      access_token: newAccessToken,
+      refresh_token: newRefreshToken,
+      expires_at: Math.floor(nowFn() / 1000) + normalizedExpiresIn,
+      scope: asNonEmptyString(json['scope']) ?? asNonEmptyString(root?.['scope']) ?? '',
+      token_type: asNonEmptyString(json['token_type']) ?? asNonEmptyString(root?.['token_type']) ?? 'Bearer',
+      expires_in: normalizedExpiresIn,
+    };
+    writeKimiCredentialFile(credentialPath, wire);
+    return { ok: true, accessToken: newAccessToken };
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) {
+      return { ok: false, authError: false, message: formatErrorMessage(err) };
+    }
+    return { ok: false, authError: false, message: formatErrorMessage(err) };
+  } finally {
+    if (release) await release();
+  }
+}
+
 async function queryKimiAcp(
   deps: UsageAdapterDeps,
   signal?: AbortSignal,
@@ -1117,8 +1366,10 @@ async function queryKimiAcp(
   const primaryPath = path.join(homeDir, '.kimi-code', 'credentials', 'kimi-code.json');
   const fallbackPath = path.join(homeDir, '.kimi', 'credentials', 'kimi-code.json');
 
+  let credentialPath = primaryPath;
   let file = readJsonFileSafe(primaryPath);
   if (!file.exists) {
+    credentialPath = fallbackPath;
     file = readJsonFileSafe(fallbackPath);
   }
   if (!file.exists) {
@@ -1140,7 +1391,7 @@ async function queryKimiAcp(
   }
 
   const root = asRecord(file.data);
-  const accessToken =
+  let accessToken =
     asNonEmptyString(root?.['access_token']) ?? asNonEmptyString(root?.['accessToken']);
   if (!accessToken) {
     const msg = 'OAuth token missing — re-login kimi';
@@ -1153,39 +1404,68 @@ async function queryKimiAcp(
     };
   }
 
+  const secretsToRedact = [accessToken];
   const expiresAtMs = timestampToEpochMs(root?.['expires_at'] ?? root?.['expiresAt']);
   if (expiresAtMs !== undefined && expiresAtMs <= nowFn()) {
-    const msg = 'OAuth token expired — re-login kimi';
-    return {
-      adapter: 'kimi',
-      status: 'auth_error',
-      summary: msg,
-      error: msg,
-      latencyMs: Math.max(0, nowFn() - startedAt),
-    };
+    const refreshed = await refreshKimiOAuthToken(credentialPath, deps, { ...(signal ? { signal } : {}) });
+    if (signal?.aborted) throw createAbortError(signal.reason);
+    if (!refreshed.ok) {
+      return {
+        adapter: 'kimi',
+        status: refreshed.authError ? 'auth_error' : 'error',
+        summary: refreshed.message,
+        error: refreshed.message,
+        latencyMs: Math.max(0, nowFn() - startedAt),
+      };
+    }
+    accessToken = refreshed.accessToken;
+    secretsToRedact.push(accessToken);
   }
 
-  const secretsToRedact = [accessToken];
-  try {
-    const res = await fetchJsonWithTimeout(
+  const fetchUsage = (token: string): Promise<HttpJsonResponse> =>
+    fetchJsonWithTimeout(
       'https://api.kimi.com/coding/v1/usages',
       {
-        Authorization: `Bearer ${accessToken}`,
+        Authorization: `Bearer ${token}`,
         Accept: 'application/json',
       },
       deps,
       signal,
     );
 
+  try {
+    let res = await fetchUsage(accessToken);
+
     if (res.status === 401) {
-      const msg = 'OAuth token expired — re-login kimi';
-      return {
-        adapter: 'kimi',
-        status: 'auth_error',
-        summary: msg,
-        error: msg,
-        latencyMs: Math.max(0, nowFn() - startedAt),
-      };
+      const refreshed = await refreshKimiOAuthToken(credentialPath, deps, {
+        ...(signal ? { signal } : {}),
+        rejectedAccessToken: accessToken,
+      });
+      if (signal?.aborted) throw createAbortError(signal.reason);
+      if (!refreshed.ok) {
+        return {
+          adapter: 'kimi',
+          status: refreshed.authError ? 'auth_error' : 'error',
+          summary: refreshed.message,
+          error: refreshed.message,
+          latencyMs: Math.max(0, nowFn() - startedAt),
+        };
+      }
+      if (refreshed.accessToken !== accessToken) {
+        accessToken = refreshed.accessToken;
+        secretsToRedact.push(accessToken);
+      }
+      res = await fetchUsage(accessToken);
+      if (res.status === 401) {
+        const msg = 'OAuth token expired — re-login kimi';
+        return {
+          adapter: 'kimi',
+          status: 'auth_error',
+          summary: msg,
+          error: msg,
+          latencyMs: Math.max(0, nowFn() - startedAt),
+        };
+      }
     }
     if (res.status === 403) {
       const msg = extractHttpErrorSnippet(res, secretsToRedact);
