@@ -235,18 +235,22 @@ export async function inspectGitWorktreeContext(cwd: string): Promise<GitWorktre
 }
 
 /**
- * Ensures a relative directory entry (e.g. `.worktrees/`) is ignored inside `.git/info/exclude`
- * when not already ignored by `.gitignore` or global excludes. Never modifies tracked `.gitignore`.
+ * Ensures a relative path entry (e.g. `.worktrees/` or `node_modules` symlink) is ignored inside
+ * `.git/info/exclude` when not already ignored by `.gitignore` or global excludes.
+ * Never modifies tracked `.gitignore`.
  */
 async function ensureLocalGitExclude(
   repoRoot: string,
   gitCommonDir: string,
-  relDirPosix: string,
+  relPathPosix: string,
+  options?: { readonly matchSymlink?: boolean },
 ): Promise<void> {
-  const cleanRel = relDirPosix.replace(/^\.\/+/u, '').replace(/\/+$/u, '');
+  const cleanRel = relPathPosix.replace(/^\.\/+/u, '').replace(/\/+$/u, '');
   if (!cleanRel || cleanRel.startsWith('..')) return;
 
-  const ignoreCheck = await execGit(repoRoot, ['check-ignore', '-q', `${cleanRel}/`]);
+  const matchSymlink = options?.matchSymlink === true;
+  const checkTarget = matchSymlink ? cleanRel : `${cleanRel}/`;
+  const ignoreCheck = await execGit(repoRoot, ['check-ignore', '-q', checkTarget]);
   if (ignoreCheck.ok) return;
 
   const excludePath = path.join(gitCommonDir, 'info', 'exclude');
@@ -258,10 +262,14 @@ async function ensureLocalGitExclude(
     existing = '';
   }
 
-  const entry = `/${cleanRel}/`;
-  const altEntry = `${cleanRel}/`;
+  const entry = matchSymlink ? `/${cleanRel}` : `/${cleanRel}/`;
+  const altEntry = matchSymlink ? cleanRel : `${cleanRel}/`;
   const lines = new Set(existing.split(/\r?\n/u).map((l) => l.trim()));
-  if (lines.has(entry) || lines.has(altEntry) || lines.has(cleanRel) || lines.has(`/${cleanRel}`)) {
+  if (
+    lines.has(entry) ||
+    lines.has(altEntry) ||
+    (!matchSymlink && (lines.has(cleanRel) || lines.has(`/${cleanRel}`)))
+  ) {
     return;
   }
 
@@ -271,6 +279,80 @@ async function ensureLocalGitExclude(
       ? `${entry}${eol}`
       : `${existing.endsWith('\n') || existing.endsWith('\r') ? '' : eol}${entry}${eol}`;
   await fs.writeFile(excludePath, `${existing}${suffix}`, 'utf8');
+}
+
+/**
+ * Symlinks gitignored `node_modules` directories from the primary checkout into a freshly created
+ * linked worktree so tools like `tsc` and `vitest` work out of the box without dirtying git status.
+ * Only links when the primary checkout already ignores `<rel>/node_modules/`.
+ */
+async function linkIgnoredNodeModulesIntoWorktree(
+  context: Extract<GitWorktreeContext, { isGitRepo: true }>,
+  worktreePath: string,
+): Promise<void> {
+  const candidates = new Set<string>(['node_modules']);
+  if (context.relSubdir) {
+    const relPosix = context.relSubdir.split(path.sep).join('/');
+    if (relPosix && !relPosix.startsWith('..')) {
+      candidates.add(`${relPosix}/node_modules`);
+    }
+  }
+
+  for (const relPosix of candidates) {
+    const relParts = relPosix.split('/');
+    const sourceDir = path.join(context.primaryRepoRoot, ...relParts);
+    const targetLink = path.join(worktreePath, ...relParts);
+    if (!(await dirExists(sourceDir))) continue;
+    if (await pathExists(targetLink)) continue;
+    if (!(await dirExists(path.dirname(targetLink)))) continue;
+
+    // Only reuse `node_modules` if the repository already ignores that directory.
+    const dirIgnored = await execGit(context.primaryRepoRoot, ['check-ignore', '-q', `${relPosix}/`]);
+    if (!dirIgnored.ok) continue;
+
+    try {
+      await fs.symlink(sourceDir, targetLink, 'dir');
+    } catch {
+      // Best-effort: symlink failure must not block worktree creation.
+      continue;
+    }
+
+    // `.gitignore` entries with a trailing slash (e.g. `node_modules/`) ignore directories in the
+    // primary checkout but do NOT ignore symlinks in the linked worktree; check inside `worktreePath`
+    // after symlink creation and record a slashless local exclude in `.git/info/exclude`.
+    await ensureLocalGitExclude(worktreePath, context.gitCommonDir, relPosix, {
+      matchSymlink: true,
+    });
+  }
+}
+
+/**
+ * Safely unlinks managed `node_modules` symlinks inside a linked worktree before removal.
+ * Never removes real directories and never touches the primary checkout's `node_modules`.
+ */
+async function unlinkManagedNodeModulesSymlinks(worktree: WorktreeInfo): Promise<void> {
+  const candidateLinks = new Set<string>([path.join(worktree.worktreePath, 'node_modules')]);
+  if (worktree.worktreeCwd && worktree.worktreeCwd !== worktree.worktreePath) {
+    candidateLinks.add(path.join(worktree.worktreeCwd, 'node_modules'));
+  }
+
+  const realRepoRoot = await safeRealpath(worktree.repoRoot);
+  for (const linkPath of candidateLinks) {
+    try {
+      const stat = await fs.lstat(linkPath);
+      if (!stat.isSymbolicLink()) continue;
+      const resolvedTarget = await safeRealpath(linkPath);
+      if (
+        resolvedTarget === path.join(realRepoRoot, 'node_modules') ||
+        (resolvedTarget.startsWith(`${realRepoRoot}${path.sep}`) &&
+          path.basename(resolvedTarget) === 'node_modules')
+      ) {
+        await fs.unlink(linkPath);
+      }
+    } catch {
+      // Ignore missing or already-removed symlinks.
+    }
+  }
 }
 
 async function resolveWorktreeContainerDir(options: {
@@ -414,6 +496,8 @@ export async function createGitWorktree(
   if (!addRes.ok) {
     throw new Error(`Failed to create Git worktree '${chosenDirPath}': ${addRes.stderr}`);
   }
+
+  await linkIgnoredNodeModulesIntoWorktree(context, chosenDirPath);
 
   const worktreeCwd = context.relSubdir
     ? path.join(chosenDirPath, context.relSubdir)
@@ -618,6 +702,7 @@ export async function removeGitWorktree(
 
   let removedWorktree = false;
   if (status.existsOnDisk || status.registeredInGit) {
+    await unlinkManagedNodeModulesSymlinks(worktree);
     const removeArgs = ['worktree', 'remove', ...(force ? ['--force'] : []), worktree.worktreePath];
     const rmRes = await execGit(worktree.repoRoot, removeArgs, GIT_WORKTREE_ADD_TIMEOUT_MS);
     if (!rmRes.ok) {

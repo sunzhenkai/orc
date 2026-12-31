@@ -468,23 +468,94 @@ const DOC_OR_PROSE_ONLY_OBJECTIVE_RE =
 const EXPECTED_FAILURE_OBJECTIVE_RE =
   /(?:expected\s+fail(?:ure)?|failing\s+(?:test|repro|reproducer|baseline)|confirm\s+(?:the\s+)?test\s+fails|tdd\s+red|预期失败|复现失败用例|红灯复现)/iu;
 
-function classifyCheckFamily(command: string | undefined): string | undefined {
-  if (!command) return undefined;
-  const c = command.trim().toLowerCase();
-  if (!c) return undefined;
-  if (/\b(?:vitest|jest|pytest|go\s+test|cargo\s+test|node\s+--test|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?test)\b/u.test(c)) {
-    return 'test';
+function splitTopLevelShellClauses(command: string, delimiter: ';' | '&&' | '||'): string[] {
+  const parts: string[] = [];
+  let buf = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        buf += ch + command[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      buf += ch + command[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (delimiter === ';' && (ch === ';' || ch === '\n')) {
+      parts.push(buf);
+      buf = '';
+      continue;
+    }
+    if (delimiter === '&&' && ch === '&' && command[i + 1] === '&') {
+      parts.push(buf);
+      buf = '';
+      i += 1;
+      continue;
+    }
+    if (delimiter === '||' && ch === '|' && command[i + 1] === '|') {
+      parts.push(buf);
+      buf = '';
+      i += 1;
+      continue;
+    }
+    buf += ch;
   }
-  if (/\b(?:tsc\b|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?typecheck)\b/u.test(c)) {
-    return 'typecheck';
+  parts.push(buf);
+  return parts;
+}
+
+/**
+ * Classifies all verification check families whose pass is proven by an exit-0 shell command.
+ * - For `;` / newline chains, only the final non-empty clause's exit status determines exit 0.
+ * - For `&&` chains, every segment must exit 0 for the whole clause to exit 0.
+ * - Any segment containing top-level `||` (e.g. `tsc --noEmit || true`) is excluded because
+ *   a fallback can mask a failing check.
+ */
+export function classifyCheckFamilies(command: string | undefined): readonly string[] {
+  if (!command) return [];
+  const trimmed = command.trim();
+  if (!trimmed) return [];
+  const seqClauses = splitTopLevelShellClauses(trimmed, ';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const finalClause = seqClauses[seqClauses.length - 1];
+  if (!finalClause) return [];
+
+  const families = new Set<string>();
+  const andSegments = splitTopLevelShellClauses(finalClause, '&&');
+  for (const rawSeg of andSegments) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    // Top-level `||` can swallow a non-zero exit code (e.g. `tsc --noEmit || true`)
+    if (splitTopLevelShellClauses(seg, '||').length > 1) continue;
+    const c = seg.toLowerCase();
+    if (/\b(?:vitest|jest|pytest|go\s+test|cargo\s+test|node\s+--test|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?test)\b/u.test(c)) {
+      families.add('test');
+    }
+    if (/\b(?:tsc\b|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?typecheck)\b/u.test(c)) {
+      families.add('typecheck');
+    }
+    if (/\b(?:(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?build|go\s+build|cargo\s+build)\b/u.test(c)) {
+      families.add('build');
+    }
+    if (/\b(?:eslint|biome|ruff|golangci-lint|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?lint)\b/u.test(c)) {
+      families.add('lint');
+    }
   }
-  if (/\b(?:(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?build|go\s+build|cargo\s+build)\b/u.test(c)) {
-    return 'build';
-  }
-  if (/\b(?:eslint|biome|ruff|golangci-lint|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?lint)\b/u.test(c)) {
-    return 'lint';
-  }
-  return undefined;
+  return [...families];
 }
 
 function isToolWriteOrSideEffect(exec: WorkerToolExecutionRecord): {
@@ -576,10 +647,6 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
   let sideEffectReason: string | undefined;
 
   let unresolvedPushRejection: string | undefined;
-  const lastCheckOutcomeByFamily = new Map<
-    string,
-    { readonly failed: boolean; readonly command: string; readonly exitCode?: number | null; readonly output?: string }
-  >();
 
   for (const exec of toolExecutions) {
     if (exec.started && !exec.completed) {
@@ -610,17 +677,6 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
       } else if (exec.completed && !execFailed && GIT_PUSH_CMD_RE.test(cmdText)) {
         unresolvedPushRejection = undefined;
       }
-    }
-
-    // Track check family outcomes in chronological order so later green supersedes earlier red
-    const checkFamily = classifyCheckFamily(cmdText);
-    if (checkFamily && exec.completed) {
-      lastCheckOutcomeByFamily.set(checkFamily, {
-        failed: execFailed,
-        command: cmdText,
-        ...(exec.exitCode !== undefined ? { exitCode: exec.exitCode } : {}),
-        ...(outText ? { output: outText } : {}),
-      });
     }
   }
 
@@ -748,7 +804,10 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
     }
   }
 
-  // 5) Structured tool execution failures (git push rejection & unresolved non-zero verification checks)
+  // 5) Structured external side-effect failure (git push rejection).
+  //    Intermediate non-zero check commands during development are NOT failed here;
+  //    verification requirements are enforced against explicit acceptance criteria in step 7.5
+  //    or dedicated final-snapshot check tasks.
   if (unresolvedPushRejection) {
     return {
       outcome: 'failed',
@@ -762,19 +821,6 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
   const isExpectedFailureTask = Boolean(
     input.taskObjective && EXPECTED_FAILURE_OBJECTIVE_RE.test(input.taskObjective),
   );
-  if (!isExpectedFailureTask) {
-    const unresolvedChecks = [...lastCheckOutcomeByFamily.entries()].filter(([, v]) => v.failed);
-    if (unresolvedChecks.length > 0) {
-      const [family, info] = unresolvedChecks[unresolvedChecks.length - 1]!;
-      return {
-        outcome: 'failed',
-        errorCategory: 'tool_execution_failed',
-        reason: `[tool_execution_failed] Task '${taskKey}' final ${family} check failed (${info.command}${info.exitCode !== undefined && info.exitCode !== null ? `, exitCode=${info.exitCode}` : ''}).`,
-        hasExternalSideEffect,
-        ...(sideEffectReason ? { sideEffectReason } : {}),
-      };
-    }
-  }
 
   // 6) Compatibility check for explicit git push rejection or remote mismatch/unknown in worker text
   //    (strictly guarded against documentation/prose quotes and red-then-green recoveries).
@@ -957,8 +1003,9 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
         const exec = toolExecutions[i]!;
         if (!exec.started || !exec.completed || exec.isError) continue;
         if (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0) continue;
-        const fam = classifyCheckFamily(exec.command ?? exec.title);
-        if (fam) passingFamiliesAfterWrite.add(fam);
+        for (const fam of classifyCheckFamilies(exec.command ?? exec.title)) {
+          passingFamiliesAfterWrite.add(fam);
+        }
       }
       // Also accept passing verified standard check results matching required families
       for (const sc of input.verifiedStandardCheckResults ?? []) {

@@ -911,6 +911,7 @@ describe('S-199 Q-REMEDIATION P2-1, P2-2, P2-3: Incomplete closure semantics, to
       key: 'JSON-EXIT',
       title: 'Run JSON exit tool',
       objective: 'Run JSON exit tool',
+      acceptance: 'pnpm lint',
       roleId: 'fixer',
     });
     // Non-zero JSON exit_code + no recovery green run -> must NOT be falsely marked done

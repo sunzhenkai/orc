@@ -978,9 +978,12 @@ describe('S-376 P2 S2 / F2 / S7 / F4: review parser hardening & permission denia
       key: 'S7-JSON',
       title: 'Lint with JSON exit_code',
       objective: 'Run pnpm lint',
+      acceptance: 'pnpm lint',
       roleId: 'fixer',
     });
-    await expect(app.sessionTasks.runTask(ws.id, 'S7-JSON')).rejects.toThrow(/tool_execution_failed/);
+    const s7Outcome = await app.sessionTasks.runTask(ws.id, 'S7-JSON');
+    expect(s7Outcome.task.status).toBe('blocked');
+    expect(s7Outcome.task.error).toMatch(/missing_verification_evidence/);
 
     app.sessionTasks.upsertTask('work_session', ws.id, {
       key: 'F4-DENY',
