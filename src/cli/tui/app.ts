@@ -47,6 +47,7 @@ import {
   extractSkillMentionNames,
   type WorkspaceSnapshot,
 } from '../../adapters/workspace/workspace-inspector.js';
+import { formatOrcAboutText } from '../../app/about-service.js';
 import {
   formatEvolutionHistory,
   parseDoctorCommandArgs,
@@ -14465,6 +14466,10 @@ export class OrcTuiController {
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       return;
     }
+    if (resolved.kind === 'about') {
+      this.openSettingsHubPicker('about');
+      return;
+    }
     if (resolved.kind === 'snapshot') {
       const summary = await formatOrcConfigSummary(this.app, this.currentCwd(), resolved.section);
       this.feed.addNotice(
@@ -14485,10 +14490,16 @@ export class OrcTuiController {
     );
   }
 
-  private buildSettingsOverlayData(overview?: {
-    readonly text?: string;
-    readonly loading?: boolean;
-  }): SettingsOverlayData {
+  private buildSettingsOverlayData(
+    overview?: {
+      readonly text?: string;
+      readonly loading?: boolean;
+    },
+    about?: {
+      readonly text?: string;
+      readonly loading?: boolean;
+    },
+  ): SettingsOverlayData {
     const prefs = this.app.getUiPreferences();
     const localeInfo = this.app.getLocaleInfo(this.options.language);
     const cliLangPref =
@@ -14563,6 +14574,8 @@ export class OrcTuiController {
       skillPolicyCount,
       ...(overview?.text !== undefined ? { overviewText: overview.text } : {}),
       ...(overview?.loading !== undefined ? { overviewLoading: overview.loading } : {}),
+      ...(about?.text !== undefined ? { aboutText: about.text } : {}),
+      ...(about?.loading !== undefined ? { aboutLoading: about.loading } : {}),
     };
   }
 
@@ -14573,13 +14586,22 @@ export class OrcTuiController {
     let overviewText: string | undefined;
     let overviewLoading = false;
     let overviewGeneration = 0;
+    let aboutText: string | undefined;
+    let aboutLoading = false;
+    let aboutGeneration = 0;
 
     const refreshModalData = (modal: SettingsOverlayComponent): void => {
       modal.updateData(
-        this.buildSettingsOverlayData({
-          ...(overviewText !== undefined ? { text: overviewText } : {}),
-          loading: overviewLoading,
-        }),
+        this.buildSettingsOverlayData(
+          {
+            ...(overviewText !== undefined ? { text: overviewText } : {}),
+            loading: overviewLoading,
+          },
+          {
+            ...(aboutText !== undefined ? { text: aboutText } : {}),
+            loading: aboutLoading,
+          },
+        ),
       );
     };
 
@@ -14601,6 +14623,29 @@ export class OrcTuiController {
             return;
           }
           overviewLoading = false;
+          refreshModalData(modal);
+        });
+    };
+
+    const loadAboutInfo = (modal: SettingsOverlayComponent): void => {
+      const gen = ++aboutGeneration;
+      aboutLoading = true;
+      refreshModalData(modal);
+      const locale = this.app.getLocaleInfo(this.options.language).locale;
+      void formatOrcAboutText(locale)
+        .then((text) => {
+          if (this.closed || gen !== aboutGeneration || this.activeSettingsOverlay !== modal) {
+            return;
+          }
+          aboutText = text;
+          aboutLoading = false;
+          refreshModalData(modal);
+        })
+        .catch(() => {
+          if (this.closed || gen !== aboutGeneration || this.activeSettingsOverlay !== modal) {
+            return;
+          }
+          aboutLoading = false;
           refreshModalData(modal);
         });
     };
@@ -14628,6 +14673,7 @@ export class OrcTuiController {
           this.feed.invalidate();
           modal.invalidate();
           invalidateOverview();
+          aboutText = undefined;
           refreshModalData(modal);
           const nextLangDisplay = nextPref === 'auto' ? t('tui.settings.auto') : nextPref;
           modal.showSavedFeedback(`${t('tui.settings.item.lang.label')} → ${nextLangDisplay}`);
@@ -14847,7 +14893,10 @@ export class OrcTuiController {
     };
 
     const modal = new SettingsOverlayComponent(
-      this.buildSettingsOverlayData({ loading: initialTab === 'overview' }),
+      this.buildSettingsOverlayData(
+        { loading: initialTab === 'overview' },
+        { loading: initialTab === 'about' },
+      ),
       (action) => {
         if (action.type === 'close') {
           this.closeOverlay();
@@ -14856,11 +14905,17 @@ export class OrcTuiController {
         if (action.type === 'tab_changed') {
           if (action.tab === 'overview' && overviewText === undefined && !overviewLoading) {
             loadOverviewSnapshot(modal);
+          } else if (action.tab === 'about' && aboutText === undefined && !aboutLoading) {
+            loadAboutInfo(modal);
           }
           return;
         }
         if (action.type === 'refresh_overview') {
           loadOverviewSnapshot(modal);
+          return;
+        }
+        if (action.type === 'refresh_about') {
+          loadAboutInfo(modal);
           return;
         }
         if (action.type === 'activate_item') {
@@ -14876,6 +14931,8 @@ export class OrcTuiController {
     this.activeSettingsOverlay = modal;
     if (initialTab === 'overview') {
       loadOverviewSnapshot(modal);
+    } else if (initialTab === 'about') {
+      loadAboutInfo(modal);
     }
   }
 

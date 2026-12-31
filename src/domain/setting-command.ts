@@ -41,6 +41,11 @@ const SETTING_SUBCOMMAND_ENTRIES = [
     description: 'Show sanitized orc configuration snapshot',
   },
   {
+    id: 'about',
+    group: 'Inspect',
+    description: 'Show orc version, runtime info, and release notes',
+  },
+  {
     id: 'output',
     group: 'Preferences',
     argumentHint: '[standard|minimal]',
@@ -156,6 +161,7 @@ export const SETTING_SUBCOMMANDS: readonly SettingSubcommandDefinition[] =
 export type ParsedSettingCommand =
   | { readonly kind: 'hub' }
   | { readonly kind: 'help' }
+  | { readonly kind: 'about' }
   | { readonly kind: 'snapshot'; readonly section: OrcConfigSection }
   | {
       readonly kind: 'delegate';
@@ -199,6 +205,17 @@ export function resolveSettingCommand(rawRest: string): ParsedSettingCommand {
 
   if (head === 'help' || head === '-h' || head === '--help') {
     return { kind: 'help' };
+  }
+
+  if (head === 'about') {
+    if (!tail) {
+      return { kind: 'about' };
+    }
+    return {
+      kind: 'invalid',
+      subcommand: 'about',
+      message: 'Usage: $setting about',
+    };
   }
 
   if (head === 'show' || head === 'status' || head === 'config') {

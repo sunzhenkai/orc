@@ -320,7 +320,12 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
     const spaceIdx = normalized.indexOf(' ');
     const rest = spaceIdx >= 0 ? normalized.slice(spaceIdx + 1) : '';
     const resolved = resolveSettingCommand(rest);
-    if (resolved.kind === 'hub' || resolved.kind === 'help' || resolved.kind === 'snapshot') {
+    if (
+      resolved.kind === 'hub' ||
+      resolved.kind === 'help' ||
+      resolved.kind === 'about' ||
+      resolved.kind === 'snapshot'
+    ) {
       return true;
     }
     if (resolved.kind === 'delegate') {

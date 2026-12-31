@@ -581,7 +581,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'logs', group: 'Task', argumentHint: '[key]', description: 'Inspect run logs and recorded events', contextualModes: ['work_session', 'task_worker'] },
 
   // Workspace & System
-  { name: 'setting', group: 'System', argumentHint: '[show|main|role|preset|provider|decision|kb|mcp|hook|skill|permission|delivery|output|lang|context|worktree|review|wrap]', description: 'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, MCP, hooks, skills, permissions, delivery, output, language & context' },
+  { name: 'setting', group: 'System', argumentHint: '[show|about|main|role|preset|provider|decision|kb|mcp|hook|skill|permission|delivery|output|lang|context|worktree|review|wrap]', description: 'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, MCP, hooks, skills, permissions, delivery, output, language & context' },
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Chat directly in Main session, init workspace (.tmp/.worktrees), or inspect/manage orc config' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', argumentHint: '[evolve [--offline] [--out <file>] [focus] | history | show [1|id]]', description: 'Run static health diagnostics or context-based self-evolution exploration saved to file' },
@@ -1334,10 +1334,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         SETTING_SUBCOMMANDS.map(
           (s) =>
             ({
-              value: s.id === 'show' ? 'show' : `${s.id} `,
+              value: s.id === 'show' || s.id === 'about' ? s.id : `${s.id} `,
               label: s.id,
               description: `[${s.group}] ${s.argumentHint ? s.argumentHint + ' — ' : ''}${s.description}`,
-              ...(s.id === 'show' ? { autoSubmitOnConfirm: true } : {}),
+              ...(s.id === 'show' || s.id === 'about' ? { autoSubmitOnConfirm: true } : {}),
             }) as OrcAutocompleteItem,
         ),
         { searchDescription: true },

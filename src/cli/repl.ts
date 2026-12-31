@@ -13,6 +13,7 @@ import {
   isWorkSessionWriteGated,
   resolveScopedWorkSessionPermissionMode,
 } from '../adapters/ipc/ipc-scope-policy.js';
+import { formatOrcAboutText } from '../app/about-service.js';
 import { executeDecisionSlashCommand } from '../app/decision-service.js';
 import {
   formatDomainDetailLines,
@@ -1421,6 +1422,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               process.stdout.write(
                 `${fmt.bold('Settings ($setting)')}\n${formatSettingUsage()}\n\n`,
               );
+              continue;
+            }
+            if (resolved.kind === 'about') {
+              const aboutText = await formatOrcAboutText(app.getLocaleInfo(options.language).locale);
+              process.stdout.write(`${aboutText}\n\n`);
               continue;
             }
             if (resolved.kind === 'snapshot') {

@@ -105,6 +105,17 @@ function makeSampleData(overrides?: Partial<SettingsOverlayData>): SettingsOverl
     skillPolicyCount: 4,
     overviewText: Array.from({ length: 40 }, (_, i) => `config.line.${i + 1} = value_${i + 1}`).join('\n'),
     overviewLoading: false,
+    aboutText: [
+      'orc v0.1.0',
+      '',
+      'Version & Runtime:',
+      '  version=0.1.0',
+      '  node=v22.13.0  platform=linux x64',
+      '',
+      'Release Notes:',
+      ...Array.from({ length: 30 }, (_, i) => `  - note item ${i + 1}`),
+    ].join('\n'),
+    aboutLoading: false,
     ...overrides,
   };
 }
@@ -131,7 +142,7 @@ afterEach(async () => {
 });
 
 describe('s198: SettingsOverlayComponent fixed-size tabbed modal', () => {
-  it('maintains exact fixed height and exact column width across all 5 tabs and narrow viewports (en-US & zh-CN)', () => {
+  it('maintains exact fixed height and exact column width across all 6 tabs and narrow viewports (en-US & zh-CN)', () => {
     const viewports: readonly { readonly width: number; readonly maxHeight: number }[] = [
       { width: 96, maxHeight: 24 },
       { width: 68, maxHeight: 19 }, // ~86% of 80x24
@@ -162,7 +173,7 @@ describe('s198: SettingsOverlayComponent fixed-size tabbed modal', () => {
     }
   });
 
-  it('switches tabs via Tab, Shift+Tab, Left/Right, h/l, and 1-5 keys', () => {
+  it('switches tabs via Tab, Shift+Tab, Left/Right, h/l, and 1-6 keys', () => {
     setActiveLocale('en-US');
     const actions: SettingsOverlayAction[] = [];
     const modal = new SettingsOverlayComponent(
@@ -180,27 +191,33 @@ describe('s198: SettingsOverlayComponent fixed-size tabbed modal', () => {
     expect(modal.getActiveTab()).toBe('extensions');
     modal.handleInput('\t');
     expect(modal.getActiveTab()).toBe('overview');
+    modal.handleInput('\t');
+    expect(modal.getActiveTab()).toBe('about');
     modal.handleInput('\t'); // wraps to preferences
     expect(modal.getActiveTab()).toBe('preferences');
 
-    modal.handleInput('\x1b[Z'); // Shift+Tab wraps backwards to overview
+    modal.handleInput('\x1b[Z'); // Shift+Tab wraps backwards to about
+    expect(modal.getActiveTab()).toBe('about');
+    modal.handleInput('\x1b[D'); // Left arrow
     expect(modal.getActiveTab()).toBe('overview');
     modal.handleInput('\x1b[D'); // Left arrow
     expect(modal.getActiveTab()).toBe('extensions');
     modal.handleInput('h');
     expect(modal.getActiveTab()).toBe('workflows');
 
-    // Direct 1-5 keys
+    // Direct 1-6 keys
     modal.handleInput('1');
     expect(modal.getActiveTab()).toBe('preferences');
     modal.handleInput('4');
     expect(modal.getActiveTab()).toBe('extensions');
     modal.handleInput('5');
     expect(modal.getActiveTab()).toBe('overview');
+    modal.handleInput('6');
+    expect(modal.getActiveTab()).toBe('about');
     modal.handleInput('2');
     expect(modal.getActiveTab()).toBe('agents');
 
-    expect(actions.filter((a) => a.type === 'tab_changed').length).toBeGreaterThanOrEqual(10);
+    expect(actions.filter((a) => a.type === 'tab_changed').length).toBeGreaterThanOrEqual(13);
     modal.dispose();
   });
 
@@ -328,7 +345,51 @@ describe('s198: SettingsOverlayComponent fixed-size tabbed modal', () => {
     }
   });
 
-  it('renders clean bilingual zh-CN across all 5 tabs and every row without English leaks', () => {
+  it('scrolls About tab independently from Overview, emits refresh_about on r, and renders 6:About at narrow width 56', () => {
+    setActiveLocale('en-US');
+    const actions: SettingsOverlayAction[] = [];
+    const modal = new SettingsOverlayComponent(
+      makeSampleData(),
+      (a) => actions.push(a),
+      () => {},
+      'overview',
+    );
+    modal.setMaxHeightProvider(() => 20);
+    modal.render(90);
+    modal.handleInput('j');
+    modal.handleInput('j');
+    expect(modal.getOverviewScrollOffset()).toBe(2);
+
+    modal.handleInput('6');
+    expect(modal.getActiveTab()).toBe('about');
+    expect(modal.getAboutScrollOffset()).toBe(0);
+
+    const initialAbout = stripAnsi(modal.render(90).join('\n'));
+    expect(initialAbout).toContain('orc v0.1.0');
+    expect(initialAbout).toContain('$setting about');
+    expect(initialAbout).toContain('1-6/Tab/←→ tab');
+
+    // Narrow width 56 keeps active 6:About label and exact width
+    const narrowLines = modal.render(56);
+    expect(narrowLines.length).toBe(20);
+    for (const line of narrowLines) {
+      expect(visibleWidth(line)).toBe(56);
+    }
+    expect(stripAnsi(narrowLines[1]!)).toContain('6:About');
+    expect(stripAnsi(narrowLines.join('\n'))).toContain('1-6/←→ tab');
+
+    modal.handleInput('G');
+    expect(modal.getAboutScrollOffset()).toBeGreaterThan(0);
+    expect(modal.getOverviewScrollOffset()).toBe(2);
+    const bottomAbout = stripAnsi(modal.render(90).join('\n'));
+    expect(bottomAbout).toContain('note item 30');
+
+    modal.handleInput('r');
+    expect(actions).toContainEqual({ type: 'refresh_about' });
+    modal.dispose();
+  });
+
+  it('renders clean bilingual zh-CN across all 6 tabs and every row without English leaks', () => {
     setActiveLocale('zh-CN');
     const zhModal = new SettingsOverlayComponent(
       makeSampleData({
@@ -353,6 +414,15 @@ describe('s198: SettingsOverlayComponent fixed-size tabbed modal', () => {
         expect(rendered).toContain('实时脱敏配置快照');
         expect(rendered).not.toContain('Overview');
         expect(rendered).not.toContain('Live sanitized');
+        continue;
+      }
+      if (tab.id === 'about') {
+        const rendered = stripAnsi(zhModal.render(96).join('\n'));
+        expect(rendered).toContain('设置中心');
+        expect(rendered).toContain('关于');
+        expect(rendered).toContain('版本信息、运行环境与更新日志');
+        expect(rendered).not.toContain('Release Notes (read-only)');
+        expect(rendered).toContain('1-6/Tab/←→ 切页');
         continue;
       }
 
@@ -481,6 +551,14 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
         await waitFor(() => {
           const rendered = stripAnsi(modal!.render(96).join('\n'));
           return rendered.includes('Lines 1-') || rendered.includes('preferences');
+        });
+
+        // 6b. About tab loads version + release notes asynchronously
+        modal!.handleInput('6');
+        expect(modal!.getActiveTab()).toBe('about');
+        await waitFor(() => {
+          const rendered = stripAnsi(modal!.render(96).join('\n'));
+          return rendered.includes('orc v0.1.0') && rendered.includes('Version & Runtime:');
         });
 
         // 7. Agents tab launches Role Studio sub-picker and returns to Settings modal on Esc

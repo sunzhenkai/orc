@@ -22,7 +22,14 @@ import type { HeightAwareOverlay } from '../layout-safety.js';
 import { MOUSE_WHEEL_SCROLL_LINES, parseMouseInput } from '../mouse.js';
 import { fitWidth, palette, renderPanel, sanitizeInlineText } from '../theme.js';
 
-export type SettingsTabId = 'preferences' | 'agents' | 'workflows' | 'extensions' | 'overview';
+export type SettingsTabId = 'preferences' | 'agents' | 'workflows' | 'extensions' | 'overview' | 'about';
+
+type SettingsListTabId = Exclude<SettingsTabId, 'overview' | 'about'>;
+type SettingsTextTabId = 'overview' | 'about';
+
+function isTextTab(tab: SettingsTabId): tab is SettingsTextTabId {
+  return tab === 'overview' || tab === 'about';
+}
 
 export type SettingsItemId =
   // Preferences
@@ -98,13 +105,17 @@ export interface SettingsOverlayData {
   // Overview
   readonly overviewText?: string;
   readonly overviewLoading?: boolean;
+  // About
+  readonly aboutText?: string;
+  readonly aboutLoading?: boolean;
 }
 
 export type SettingsOverlayAction =
   | { readonly type: 'close' }
   | { readonly type: 'tab_changed'; readonly tab: SettingsTabId }
   | { readonly type: 'activate_item'; readonly itemId: SettingsItemId; readonly tab: SettingsTabId }
-  | { readonly type: 'refresh_overview' };
+  | { readonly type: 'refresh_overview' }
+  | { readonly type: 'refresh_about' };
 
 interface SettingsTabDef {
   readonly id: SettingsTabId;
@@ -118,6 +129,7 @@ export const SETTINGS_TABS: readonly SettingsTabDef[] = [
   { id: 'workflows', key: '3', labelKey: 'tui.settings.tab.workflows' },
   { id: 'extensions', key: '4', labelKey: 'tui.settings.tab.extensions' },
   { id: 'overview', key: '5', labelKey: 'tui.settings.tab.overview' },
+  { id: 'about', key: '6', labelKey: 'tui.settings.tab.about' },
 ];
 
 type SettingsRowKind = 'toggle' | 'cycle' | 'picker' | 'prefill';
@@ -162,7 +174,7 @@ const OVERVIEW_ANSI_RE =
 // eslint-disable-next-line no-control-regex
 const OVERVIEW_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu;
 const OVERVIEW_HEADER_SECTION_RE = /^\s*\[.*\]\s*$/u;
-const OVERVIEW_HEADER_LABEL_RE = /^[A-Za-z0-9 _&/()-]+:\s*$/u;
+const OVERVIEW_HEADER_LABEL_RE = /^[\p{L}\p{N} _&/()-]+[:：]\s*$/u;
 const OVERVIEW_TOKEN_RE =
   /(missing:|(?<=^|\s)->(?=$|\s)|(?<=^|[\s([,])(?:[A-Za-z][A-Za-z0-9._-]*=)|(?<=^|[\s=(])(?:on|off)(?=$|[\s,)\]])|[✓✗])/gu;
 
@@ -240,31 +252,44 @@ function formatOverviewVisualLines(rawText: string | undefined, innerWidth: numb
 }
 
 /**
- * Fixed-size 5-tab Settings modal (`$setting`):
+ * Fixed-size 6-tab Settings modal (`$setting`):
  * - Tab 1: Preferences (lang, output, permission, dangerGuard, delivery, context, worktree)
  * - Tab 2: Agents (main binding/think/style, role studio, presets, providers)
  * - Tab 3: Workflows (review engine/save, decision enabled/mode, wrap quick/repo, kb)
  * - Tab 4: Extensions (mcp, hook, skill)
  * - Tab 5: Overview (scrollable live configuration snapshot)
+ * - Tab 6: About (scrollable version, runtime metadata, and release notes)
  */
 export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
   private activeTab: SettingsTabId;
-  private selectedByTab: Record<Exclude<SettingsTabId, 'overview'>, number> = {
+  private selectedByTab: Record<SettingsListTabId, number> = {
     preferences: 0,
     agents: 0,
     workflows: 0,
     extensions: 0,
   };
-  private windowStartByTab: Record<Exclude<SettingsTabId, 'overview'>, number> = {
+  private windowStartByTab: Record<SettingsListTabId, number> = {
     preferences: 0,
     agents: 0,
     workflows: 0,
     extensions: 0,
   };
-  private overviewScrollOffset = 0;
-  private lastOverviewWidth = 80;
-  private lastOverviewViewportHeight = 10;
-  private lastOverviewLineCount = 0;
+  private textScrollOffset: Record<SettingsTextTabId, number> = {
+    overview: 0,
+    about: 0,
+  };
+  private lastTextWidth: Record<SettingsTextTabId, number> = {
+    overview: 80,
+    about: 80,
+  };
+  private lastTextViewportHeight: Record<SettingsTextTabId, number> = {
+    overview: 10,
+    about: 10,
+  };
+  private lastTextLineCount: Record<SettingsTextTabId, number> = {
+    overview: 0,
+    about: 0,
+  };
   private data: SettingsOverlayData;
   private maxHeightProvider: (() => number) | undefined;
   private savedFeedback: string | undefined;
@@ -279,7 +304,7 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
   ) {
     this.data = initialData;
     this.activeTab = initialTab;
-    if (initialSelectedIndex !== undefined && initialTab !== 'overview') {
+    if (initialSelectedIndex !== undefined && !isTextTab(initialTab)) {
       this.selectedByTab[initialTab] = initialSelectedIndex;
       this.clampAllSelections();
     }
@@ -293,18 +318,22 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
     return this.activeTab;
   }
 
-  getSelectedIndex(tab: Exclude<SettingsTabId, 'overview'> = this.activeTab === 'overview' ? 'preferences' : this.activeTab): number {
+  getSelectedIndex(tab: SettingsListTabId = isTextTab(this.activeTab) ? 'preferences' : this.activeTab): number {
     return this.selectedByTab[tab];
   }
 
   getSelectedItemId(): SettingsItemId | undefined {
-    if (this.activeTab === 'overview') return undefined;
+    if (isTextTab(this.activeTab)) return undefined;
     const rows = this.buildRowsForTab(this.activeTab);
     return rows[this.selectedByTab[this.activeTab]]?.id;
   }
 
   getOverviewScrollOffset(): number {
-    return this.overviewScrollOffset;
+    return this.textScrollOffset.overview;
+  }
+
+  getAboutScrollOffset(): number {
+    return this.textScrollOffset.about;
   }
 
   getSavedFeedback(): string | undefined {
@@ -314,7 +343,8 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
   updateData(next: SettingsOverlayData): void {
     this.data = next;
     this.clampAllSelections();
-    this.clampOverviewScroll();
+    this.clampTextScroll('overview');
+    this.clampTextScroll('about');
     this.onChange();
   }
 
@@ -352,7 +382,9 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
     if (this.activeTab === tab) return;
     this.activeTab = tab;
     this.clampAllSelections();
-    this.clampOverviewScroll();
+    if (isTextTab(tab)) {
+      this.clampTextScroll(tab);
+    }
     this.onAction({ type: 'tab_changed', tab });
     this.onChange();
   }
@@ -368,28 +400,29 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
     }
   }
 
-  private overviewVisualLines(innerWidth = this.lastOverviewWidth): string[] {
-    return formatOverviewVisualLines(this.data.overviewText, innerWidth);
+  private textVisualLines(tab: SettingsTextTabId, innerWidth = this.lastTextWidth[tab]): string[] {
+    const raw = tab === 'about' ? this.data.aboutText : this.data.overviewText;
+    return formatOverviewVisualLines(raw, innerWidth);
   }
 
-  private clampOverviewScroll(knownTotal?: number): void {
-    const total = knownTotal ?? this.overviewVisualLines().length;
-    this.lastOverviewLineCount = total;
-    const maxOffset = Math.max(0, total - Math.max(1, this.lastOverviewViewportHeight));
-    this.overviewScrollOffset = Math.max(0, Math.min(this.overviewScrollOffset, maxOffset));
+  private clampTextScroll(tab: SettingsTextTabId, knownTotal?: number): void {
+    const total = knownTotal ?? this.textVisualLines(tab).length;
+    this.lastTextLineCount[tab] = total;
+    const maxOffset = Math.max(0, total - Math.max(1, this.lastTextViewportHeight[tab]));
+    this.textScrollOffset[tab] = Math.max(0, Math.min(this.textScrollOffset[tab], maxOffset));
   }
 
-  private scrollOverview(delta: number): void {
-    const total = this.overviewVisualLines().length;
-    this.lastOverviewLineCount = total;
-    const maxOffset = Math.max(0, total - Math.max(1, this.lastOverviewViewportHeight));
-    const next = Math.max(0, Math.min(this.overviewScrollOffset + delta, maxOffset));
-    if (next === this.overviewScrollOffset) return;
-    this.overviewScrollOffset = next;
+  private scrollTextTab(tab: SettingsTextTabId, delta: number): void {
+    const total = this.textVisualLines(tab).length;
+    this.lastTextLineCount[tab] = total;
+    const maxOffset = Math.max(0, total - Math.max(1, this.lastTextViewportHeight[tab]));
+    const next = Math.max(0, Math.min(this.textScrollOffset[tab] + delta, maxOffset));
+    if (next === this.textScrollOffset[tab]) return;
+    this.textScrollOffset[tab] = next;
     this.onChange();
   }
 
-  private buildRowsForTab(tab: Exclude<SettingsTabId, 'overview'>): SettingsRowSpec[] {
+  private buildRowsForTab(tab: SettingsListTabId): SettingsRowSpec[] {
     const d = this.data;
     const toggleOptionsHint = `${t('tui.settings.on')} | ${t('tui.settings.off')}`;
     if (tab === 'preferences') {
@@ -720,9 +753,9 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
 
     const mouse = parseMouseInput(data);
     if (mouse) {
-      if (this.activeTab === 'overview') {
-        if (mouse.kind === 'wheel_up') this.scrollOverview(-MOUSE_WHEEL_SCROLL_LINES);
-        else if (mouse.kind === 'wheel_down') this.scrollOverview(MOUSE_WHEEL_SCROLL_LINES);
+      if (isTextTab(this.activeTab)) {
+        if (mouse.kind === 'wheel_up') this.scrollTextTab(this.activeTab, -MOUSE_WHEEL_SCROLL_LINES);
+        else if (mouse.kind === 'wheel_down') this.scrollTextTab(this.activeTab, MOUSE_WHEEL_SCROLL_LINES);
       } else {
         const rows = this.buildRowsForTab(this.activeTab);
         if (rows.length > 0) {
@@ -746,12 +779,9 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
       return;
     }
 
-    // Direct 1-5 tab jumps
-    if (data === '1') return this.switchTab('preferences');
-    if (data === '2') return this.switchTab('agents');
-    if (data === '3') return this.switchTab('workflows');
-    if (data === '4') return this.switchTab('extensions');
-    if (data === '5') return this.switchTab('overview');
+    // Direct numeric tab jumps derived from SETTINGS_TABS
+    const directTab = SETTINGS_TABS.find((tb) => tb.key === data);
+    if (directTab) return this.switchTab(directTab.id);
 
     // Tab / Shift+Tab and Left / Right (h / l) tab switching
     if (matchesKey(data, 'shift+tab') || matchesKey(data, 'left') || data === 'h') {
@@ -763,34 +793,35 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
       return this.switchTab(SETTINGS_TABS[(idx + 1) % SETTINGS_TABS.length]!.id);
     }
 
-    // Overview tab scrolling & refresh
-    if (this.activeTab === 'overview') {
+    // Scrollable text tabs (Overview & About) scrolling & refresh
+    if (isTextTab(this.activeTab)) {
+      const tab = this.activeTab;
       if (matchesKey(data, 'down') || data === 'j') {
-        this.scrollOverview(1);
+        this.scrollTextTab(tab, 1);
         return;
       }
       if (matchesKey(data, 'up') || data === 'k') {
-        this.scrollOverview(-1);
+        this.scrollTextTab(tab, -1);
         return;
       }
       if (matchesKey(data, 'pageDown')) {
-        this.scrollOverview(Math.max(1, this.lastOverviewViewportHeight - 2));
+        this.scrollTextTab(tab, Math.max(1, this.lastTextViewportHeight[tab] - 2));
         return;
       }
       if (matchesKey(data, 'pageUp')) {
-        this.scrollOverview(-Math.max(1, this.lastOverviewViewportHeight - 2));
+        this.scrollTextTab(tab, -Math.max(1, this.lastTextViewportHeight[tab] - 2));
         return;
       }
       if (data === 'g') {
-        this.scrollOverview(-Math.max(1, this.lastOverviewLineCount));
+        this.scrollTextTab(tab, -Math.max(1, this.lastTextLineCount[tab]));
         return;
       }
       if (data === 'G') {
-        this.scrollOverview(Math.max(1, this.lastOverviewLineCount));
+        this.scrollTextTab(tab, Math.max(1, this.lastTextLineCount[tab]));
         return;
       }
       if (data === 'r' || data === 'R') {
-        this.onAction({ type: 'refresh_overview' });
+        this.onAction({ type: tab === 'about' ? 'refresh_about' : 'refresh_overview' });
         return;
       }
       return;
@@ -850,7 +881,15 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
         ? palette.activePill(label)
         : palette.subtle(label);
     }).join(' ');
-    return fitWidth(compactTabs, innerWidth);
+    if (visibleWidth(compactTabs) <= innerWidth) {
+      return fitWidth(compactTabs, innerWidth);
+    }
+    const microTabs = SETTINGS_TABS.map((tb) =>
+      tb.id === this.activeTab
+        ? palette.activePill(`${tb.key}:${t(tb.labelKey)}`)
+        : palette.subtle(tb.key),
+    ).join(' ');
+    return fitWidth(microTabs, innerWidth);
   }
 
   render(width: number): string[] {
@@ -887,23 +926,36 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
     const inspectorLines: string[] = [];
     let rightTitleText = palette.subtle('$setting');
 
-    if (this.activeTab === 'overview') {
-      this.lastOverviewWidth = innerWidth;
-      this.lastOverviewViewportHeight = bodyHeight;
-      const lines = this.overviewVisualLines(innerWidth);
-      this.clampOverviewScroll(lines.length);
+    if (isTextTab(this.activeTab)) {
+      const tab = this.activeTab;
+      const isAbout = tab === 'about';
+      const isLoading = isAbout ? this.data.aboutLoading : this.data.overviewLoading;
+      this.lastTextWidth[tab] = innerWidth;
+      this.lastTextViewportHeight[tab] = bodyHeight;
+      const lines = this.textVisualLines(tab, innerWidth);
+      this.clampTextScroll(tab, lines.length);
 
-      if (this.data.overviewLoading && lines.length === 0) {
-        bodyLines.push(fitWidth(`  ${palette.muted(t('tui.settings.loadingOverview'))}`, innerWidth));
+      if (isLoading && lines.length === 0) {
+        bodyLines.push(
+          fitWidth(
+            `  ${palette.muted(t(isAbout ? 'tui.settings.loadingAbout' : 'tui.settings.loadingOverview'))}`,
+            innerWidth,
+          ),
+        );
       } else if (lines.length === 0) {
-        bodyLines.push(fitWidth(`  ${palette.subtle(t('tui.settings.emptyOverview'))}`, innerWidth));
+        bodyLines.push(
+          fitWidth(
+            `  ${palette.subtle(t(isAbout ? 'tui.settings.emptyAbout' : 'tui.settings.emptyOverview'))}`,
+            innerWidth,
+          ),
+        );
       } else {
-        const start = this.overviewScrollOffset;
+        const start = this.textScrollOffset[tab];
         const slice = lines.slice(start, start + bodyHeight);
         for (const styledLine of slice) {
           bodyLines.push(fitWidth(styledLine, innerWidth));
         }
-        const rangeLabel = t('tui.settings.overviewLines', {
+        const rangeLabel = t(isAbout ? 'tui.settings.aboutLines' : 'tui.settings.overviewLines', {
           start: start + 1,
           end: Math.min(lines.length, start + slice.length),
           total: lines.length,
@@ -911,18 +963,22 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
         rightTitleText = palette.subtle(rangeLabel);
       }
 
-      // Inspector strip for Overview
+      // Inspector strip for scrollable text tab
       if (inspectorContentLines >= 1) {
-        const overviewLine1 = joinLeftRight(
-          palette.muted(t('tui.settings.inspectorOverviewHint')),
+        const hintKey = isAbout
+          ? 'tui.settings.inspectorAboutHint'
+          : 'tui.settings.inspectorOverviewHint';
+        const cliCmd = isAbout ? '$setting about' : '$setting show [section]';
+        const line1 = joinLeftRight(
+          palette.muted(t(hintKey)),
           this.savedFeedback ? palette.ok(this.savedFeedback) : '',
           innerWidth,
         );
-        inspectorLines.push(overviewLine1);
+        inspectorLines.push(line1);
         if (inspectorContentLines >= 3) {
           inspectorLines.push(
             fitWidth(
-              `${palette.subtle(`${t('tui.settings.inspectorCommand')}:`)} ${palette.code('$setting show [section]')}`,
+              `${palette.subtle(`${t('tui.settings.inspectorCommand')}:`)} ${palette.code(cliCmd)}`,
               innerWidth,
             ),
           );
@@ -930,7 +986,7 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
         } else if (inspectorContentLines === 2) {
           inspectorLines.push(
             fitWidth(
-              `${palette.subtle(`${t('tui.settings.inspectorCommand')}:`)} ${palette.code('$setting show [section]')}`,
+              `${palette.subtle(`${t('tui.settings.inspectorCommand')}:`)} ${palette.code(cliCmd)}`,
               innerWidth,
             ),
           );
@@ -1027,14 +1083,13 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
       panelLines.push(...fixedInspectorLines);
     }
 
-    const footerRaw =
-      this.activeTab === 'overview'
-        ? safeWidth >= 66
-          ? t('tui.settings.footer.overview')
-          : t('tui.settings.footer.overviewCompact')
-        : safeWidth >= 66
-          ? t('tui.settings.footer.list')
-          : t('tui.settings.footer.listCompact');
+    const footerRaw = isTextTab(this.activeTab)
+      ? safeWidth >= 66
+        ? t('tui.settings.footer.overview')
+        : t('tui.settings.footer.overviewCompact')
+      : safeWidth >= 66
+        ? t('tui.settings.footer.list')
+        : t('tui.settings.footer.listCompact');
 
     return renderPanel({
       width: safeWidth,

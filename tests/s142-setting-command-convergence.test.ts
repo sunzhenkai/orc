@@ -115,6 +115,13 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
     expect(resolveSettingCommand('-h')).toEqual({ kind: 'help' });
     expect(resolveSettingCommand('--help')).toEqual({ kind: 'help' });
 
+    // About form
+    expect(resolveSettingCommand('about')).toEqual({ kind: 'about' });
+    expect(resolveSettingCommand('about extra')).toMatchObject({
+      kind: 'invalid',
+      subcommand: 'about',
+    });
+
     // Show / status / config snapshots
     expect(resolveSettingCommand('show')).toEqual({ kind: 'snapshot', section: 'all' });
     expect(resolveSettingCommand('status')).toEqual({ kind: 'snapshot', section: 'all' });
@@ -410,11 +417,12 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       expect(inboxNames).not.toContain(cmd);
     }
 
-    // $setting <empty> lists all subcommands (including delivery, mcp, hook & skill)
+    // $setting <empty> lists all subcommands (including about, delivery, mcp, hook & skill)
     const subSugg = await mainAc.getSuggestions(['$setting '], 0, 9, { signal });
     const subLabels = (subSugg?.items ?? []).map((i) => i.label);
     expect(subLabels).toEqual(SETTING_SUBCOMMANDS.map((s) => s.id));
-    expect(subLabels).toHaveLength(18);
+    expect(subLabels).toHaveLength(19);
+    expect(subLabels).toContain('about');
     expect(subLabels).toContain('delivery');
     expect(subLabels).toContain('mcp');
     expect(subLabels).toContain('hook');
@@ -527,6 +535,7 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       '$setting',
       '$settings',
       '$setting help',
+      '$setting about',
       '$setting show',
       '$setting show roles',
       '$setting main',
@@ -591,6 +600,10 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
       affectsNextTurn: false,
     });
     expect(classifyBusySubmission('$setting help', busyCtx)).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: false,
+    });
+    expect(classifyBusySubmission('$setting about', busyCtx)).toEqual({
       kind: 'immediate',
       affectsNextTurn: false,
     });
@@ -662,6 +675,11 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
 
         const snap = await sendAndReadDelta('$setting show preferences');
         expect(snap).toContain('preferences');
+
+        const aboutOut = await sendAndReadDelta('$setting about');
+        expect(aboutOut).toContain('orc v0.1.0');
+        expect(aboutOut).toContain('Version & Runtime:');
+        expect(aboutOut).toContain('Release Notes:');
 
         const outMin = await sendAndReadDelta('$setting output minimal');
         expect(outMin).toMatch(/minimal/i);
@@ -795,6 +813,16 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
         expect(modalRendered).toContain('Language');
         expect(modalRendered).toContain('Output Mode');
         expect(modalRendered).toContain('Agents');
+        ctrl.tui.hideOverlay();
+
+        // $setting about opens Settings modal directly on the About tab
+        await ctrl.handleSubmit('$setting about');
+        expect(capturedModal).toBeDefined();
+        expect(capturedModal!.getActiveTab()).toBe('about');
+        await waitFor(() => {
+          const text = stripAnsi(capturedModal!.render(96).join('\n'));
+          return text.includes('orc v0.1.0') && text.includes('Version & Runtime:');
+        });
         ctrl.tui.hideOverlay();
 
         // $setting output minimal

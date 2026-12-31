@@ -138,6 +138,7 @@ export function classifyBusySubmission(
       }
       if (
         resolved.kind === 'help' ||
+        resolved.kind === 'about' ||
         resolved.kind === 'snapshot' ||
         resolved.kind === 'unknown' ||
         resolved.kind === 'invalid'

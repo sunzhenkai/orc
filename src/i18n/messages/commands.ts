@@ -10,7 +10,7 @@ export const COMMANDS_EN = {
   'cmd.desc.setting':
     'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, permissions, delivery, output, language & context',
   'cmd.help.settingCompatNote':
-    'Settings ($setting / $settings): show · output · lang · permission · delivery · context · worktree · main · decision · role · preset · provider · kb · review · wrap (legacy top-level forms like $main / $lang remain callable)',
+    'Settings ($setting / $settings): show · about · output · lang · permission · delivery · context · worktree · main · decision · role · preset · provider · kb · review · wrap (legacy top-level forms like $main / $lang remain callable)',
   'cmd.desc.main': 'Inspect or configure single-active Main session (think / style / agent)',
   'cmd.desc.switch': 'Switch default WorkSession style: Sage or Orchestrator (Ctrl+K)',
   'cmd.desc.board': 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)',
@@ -133,7 +133,7 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.desc.setting':
     '打开设置中心或配置主会话、角色、预设、供应商、决策、知识库、权限、交付、输出、语言与上下文',
   'cmd.help.settingCompatNote':
-    '设置项（$setting / $settings）：show · output · lang · permission · delivery · context · worktree · main · decision · role · preset · provider · kb · review · wrap（旧顶级命令如 $main / $lang 仍保留兼容可直接输入）',
+    '设置项（$setting / $settings）：show · about · output · lang · permission · delivery · context · worktree · main · decision · role · preset · provider · kb · review · wrap（旧顶级命令如 $main / $lang 仍保留兼容可直接输入）',
   'cmd.desc.main': '查看或配置单活主会话（思考深度 / 默认会话风格 / 专属代理）',
   'cmd.desc.switch': '切换新工作会话的默认风格：智者（Sage）或编排（Orchestrator）（Ctrl+K）',
   'cmd.desc.board': '打开交互式 Sessions / Tasks & Workers / Archive 三页签看板（Ctrl+B）',
