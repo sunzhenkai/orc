@@ -253,9 +253,10 @@ import {
   wrapOrcPromptForTurn,
 } from '../../domain/orc-command.js';
 import { formatSettingUsage, resolveSettingCommand } from '../../domain/setting-command.js';
+import { isAbortError } from '../../adapters/usage/usage-adapters.js';
 import {
-  formatUsageReport,
   parseUsageCommandArgs,
+  type ParsedUsageCommand,
 } from '../../domain/usage-command.js';
 import { formatOrcConfigSummary } from '../../plugins/orc-control-plugin.js';
 import { normalizePluginToolName } from '../../plugins/registry.js';
@@ -329,6 +330,7 @@ import {
   type TaskInboxAction,
   type TaskInboxData,
 } from './components/task-inbox-overlay.js';
+import { UsageOverlayComponent } from './components/usage-overlay.js';
 import {
   TaskSidebarComponent,
   type MainSidebarMeta,
@@ -601,6 +603,7 @@ export class OrcTuiController {
     | undefined;
   private activeArchiveConfirmDialog: ConfirmDialogComponent | undefined;
   private activeSettingsOverlay: SettingsOverlayComponent | undefined;
+  private activeUsageOverlay: UsageOverlayComponent | undefined;
 
   // Dirty-flag snapshot caches: prevents SQLite storms on 80ms spinner ticks & streaming deltas
   private sessionsDirty = true;
@@ -1112,6 +1115,10 @@ export class OrcTuiController {
 
   getSettingsOverlay(): SettingsOverlayComponent | undefined {
     return this.activeSettingsOverlay;
+  }
+
+  getUsageOverlay(): UsageOverlayComponent | undefined {
+    return this.activeUsageOverlay;
   }
 
   isArchiveConfirmOpen(): boolean {
@@ -3993,7 +4000,8 @@ export class OrcTuiController {
               this.activeInboxOverlay ||
               this.activeHistoryOverlay ||
               this.activeBoardOverlay ||
-              this.activeSettingsOverlay
+              this.activeSettingsOverlay ||
+              this.activeUsageOverlay
             ) {
               return undefined;
             }
@@ -5221,6 +5229,8 @@ export class OrcTuiController {
     this.activeArchiveConfirmDialog = undefined;
     this.activeSettingsOverlay?.dispose();
     this.activeSettingsOverlay = undefined;
+    this.activeUsageOverlay?.dispose();
+    this.activeUsageOverlay = undefined;
     if (this.activeOverlay) {
       const closingOverlay = this.activeOverlay;
       closingOverlay.hide();
@@ -14763,6 +14773,179 @@ export class OrcTuiController {
     }
   }
 
+  private openUsageOverlay(parsed: ParsedUsageCommand): void {
+    const activeDomainId = this.domain.id;
+    let currentOpts = {
+      includeAll: parsed.includeAll,
+      onlyUsed: parsed.onlyUsed,
+    };
+    let remoteAbort: AbortController | undefined;
+    let localAbort: AbortController | undefined;
+    let remoteGen = 0;
+    let localGen = 0;
+
+    const abortAll = (): void => {
+      remoteAbort?.abort();
+      remoteAbort = undefined;
+      localAbort?.abort();
+      localAbort = undefined;
+    };
+
+    const runLocalQuery = (forceRefresh = false): void => {
+      localAbort?.abort();
+      const ac = new AbortController();
+      localAbort = ac;
+      const gen = ++localGen;
+
+      void this.app.usage
+        .queryUsage({
+          scope: 'local',
+          includeAll: currentOpts.includeAll,
+          onlyUsed: currentOpts.onlyUsed,
+          forceRefresh,
+          ...(parsed.days !== undefined ? { days: parsed.days } : {}),
+          ...(parsed.sessionRef !== undefined ? { sessionRef: parsed.sessionRef } : {}),
+          ...(parsed.taskRef !== undefined ? { taskRef: parsed.taskRef } : {}),
+          ...(parsed.since !== undefined ? { since: parsed.since } : {}),
+          ...(parsed.until !== undefined ? { until: parsed.until } : {}),
+          ...(parsed.window !== undefined ? { window: parsed.window } : {}),
+          ...(parsed.budgetUsd !== undefined ? { budgetUsd: parsed.budgetUsd } : {}),
+          domainId: activeDomainId,
+          signal: ac.signal,
+        })
+        .then((report) => {
+          if (
+            this.closed ||
+            ac.signal.aborted ||
+            gen !== localGen ||
+            this.activeUsageOverlay !== overlay
+          ) {
+            return;
+          }
+          if (localAbort === ac) localAbort = undefined;
+          if (report.localUsage) {
+            overlay.setLocalUsage(report.localUsage);
+          } else {
+            overlay.setLocalError('No local token usage data returned.');
+          }
+          this.tui.requestRender();
+        })
+        .catch((err: unknown) => {
+          if (
+            this.closed ||
+            ac.signal.aborted ||
+            gen !== localGen ||
+            this.activeUsageOverlay !== overlay ||
+            isAbortError(err)
+          ) {
+            return;
+          }
+          if (localAbort === ac) localAbort = undefined;
+          const msg = err instanceof Error ? err.message : String(err);
+          overlay.setLocalError(msg);
+          this.tui.requestRender();
+        });
+    };
+
+    const runRemoteQuery = (forceRefresh: boolean): void => {
+      remoteAbort?.abort();
+      const ac = new AbortController();
+      remoteAbort = ac;
+      const gen = ++remoteGen;
+
+      const effectiveScope =
+        parsed.scope === 'local'
+          ? currentOpts.includeAll
+            ? 'all'
+            : 'default'
+          : parsed.scope === 'default' && currentOpts.includeAll
+            ? 'all'
+            : parsed.scope === 'all' && !currentOpts.includeAll
+              ? 'default'
+              : parsed.scope;
+
+      void this.app.usage
+        .queryUsage({
+          ...parsed,
+          scope: effectiveScope,
+          includeAll: currentOpts.includeAll,
+          onlyUsed: currentOpts.onlyUsed,
+          forceRefresh,
+          domainId: activeDomainId,
+          signal: ac.signal,
+        })
+        .then((report) => {
+          if (
+            this.closed ||
+            ac.signal.aborted ||
+            gen !== remoteGen ||
+            this.activeUsageOverlay !== overlay
+          ) {
+            return;
+          }
+          if (remoteAbort === ac) remoteAbort = undefined;
+          overlay.setReport(report);
+          this.tui.requestRender();
+        })
+        .catch((err: unknown) => {
+          if (
+            this.closed ||
+            ac.signal.aborted ||
+            gen !== remoteGen ||
+            this.activeUsageOverlay !== overlay ||
+            isAbortError(err)
+          ) {
+            return;
+          }
+          if (remoteAbort === ac) remoteAbort = undefined;
+          const msg = err instanceof Error ? err.message : String(err);
+          overlay.setError(msg);
+          this.tui.requestRender();
+        });
+    };
+
+    const overlay = new UsageOverlayComponent({
+      initialScope: parsed.scope,
+      ...(parsed.targetId !== undefined ? { initialTargetId: parsed.targetId } : {}),
+      includeAll: parsed.includeAll,
+      onlyUsed: parsed.onlyUsed,
+      loading: parsed.scope !== 'local',
+      localLoading: parsed.scope === 'local',
+      onClose: () => {
+        this.closeOverlay();
+      },
+      onChange: () => {
+        this.tui.requestRender();
+      },
+      onRefresh: () => {
+        runRemoteQuery(true);
+      },
+      onOptionsChange: (opts) => {
+        currentOpts = { includeAll: opts.includeAll, onlyUsed: opts.onlyUsed };
+        if (overlay.getActiveTab().kind === 'local') {
+          runLocalQuery(true);
+        } else {
+          runRemoteQuery(false);
+        }
+      },
+      onLoadLocal: () => {
+        runLocalQuery(true);
+      },
+      onDispose: () => {
+        abortAll();
+      },
+    });
+
+    this.openOverlay(overlay, '88%', { maxHeightPct: 84, minWidth: 58 });
+    this.activeUsageOverlay = overlay;
+
+    if (parsed.scope === 'local') {
+      runLocalQuery(parsed.forceRefresh);
+    } else {
+      runRemoteQuery(parsed.forceRefresh);
+    }
+  }
+
   private async handleReviewSlashCommand(rest: string): Promise<void> {
     const parsed = parseReviewCommandArgs(rest);
 
@@ -16116,17 +16299,7 @@ export class OrcTuiController {
 
         case 'usage': {
           const parsed = parseUsageCommandArgs(rest);
-          if (parsed.scope !== 'local') {
-            this.feed.addNotice('info', 'Querying provider & ACP agent usage…');
-            this.refreshUi();
-          }
-          const report = await this.app.usage.queryUsage(parsed);
-          const title =
-            parsed.scope === 'local'
-              ? 'Local Token Usage'
-              : `Usage (${report.cached ? 'cached' : 'live'})`;
-          this.feed.addNotice('info', title, formatUsageReport(report));
-          this.refreshUi();
+          this.openUsageOverlay(parsed);
           return;
         }
 
@@ -18410,6 +18583,8 @@ export class OrcTuiController {
     this.clearCopyNoticeTimer();
     this.activeSettingsOverlay?.dispose();
     this.activeSettingsOverlay = undefined;
+    this.activeUsageOverlay?.dispose();
+    this.activeUsageOverlay = undefined;
     if (this.streamRedrawTimer) {
       clearTimeout(this.streamRedrawTimer);
       this.streamRedrawTimer = undefined;
