@@ -223,7 +223,8 @@ const MARKDOWN_REF_LINK_DEF_RE = /^\[\d\]:\s*<?https?:\/\/\S+/iu;
 const RECOMMENDED_MARKER_RE =
   /(?:^\s*[\[(（]?\s*(?:recommended|推荐)\s*[\])）]?\s*[:：-]?\s*|\s*[\[(（]\s*(?:recommended|推荐)\s*[\])）]\s*$)/iu;
 const GENERIC_PLACEHOLDER_LABEL_RE =
-  /^(?:其他|自定义|手动输入|自行补充|自行输入|无|暂无|忽略|跳过|不用了|算了|暂不处理|先不处理|稍后再说|无操作|(?:选项|option)\s*\d+|none|other|custom|skip|ignore|later)(?:[（(][^）)]*[）)])?$/iu;
+  /^(?:其他|自定义|手动输入|自行补充|自行输入|无|暂无|忽略|跳过|不用了|算了|暂不处理|先不处理|稍后再说|无操作|none|other|custom|skip|ignore|later)(?:[（(][^）)]*[）)])?$/iu;
+const NUMBERED_FALLBACK_LABEL_RE = /^(?:选项|option)\s*\d+$/iu;
 const TEMPLATE_SLOT_RE =
   /(?:[:：]\s*(?:…|\.{2,}|_+|<[^>]*>|\[[^\]]*\])?\s*$|(?:…|\.{3,})\s*$|<[^>\n]{1,24}(?:填写|输入|路径|内容|placeholder|todo)[^>\n]{0,12}>|\[(?:请填写|待填写|在此输入|your\s+[^\]]+)\]|_{3,})/iu;
 const PASSIVE_NOOP_RE =
@@ -257,6 +258,9 @@ export function isPlaceholderQuickReplyAction(action: {
 
   if (!rawLabel || !cleanPrompt) return true;
   if (GENERIC_PLACEHOLDER_LABEL_RE.test(rawLabel)) return true;
+  if (NUMBERED_FALLBACK_LABEL_RE.test(rawLabel) && NUMBERED_FALLBACK_LABEL_RE.test(cleanPrompt)) {
+    return true;
+  }
   if (TEMPLATE_SLOT_RE.test(rawPrompt)) return true;
   if (PASSIVE_NOOP_RE.test(cleanPrompt) || PASSIVE_NOOP_RE.test(rawLabel)) {
     const remaining = cleanPrompt.replace(NEGATED_OR_PASSIVE_CLAUSE_RE, ' ').trim();
