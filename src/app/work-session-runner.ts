@@ -1101,8 +1101,7 @@ export class WorkSessionRunner {
       const turnMutatedPaths = sanitizeArtifacts([...toolPaths, ...eventPaths], {
         maxItemLength: 512,
       });
-      const includeHistoricalRepos =
-        session.status === 'done' || turnMutatedPaths.length > 0;
+      const includeHistoricalRepos = session.status === 'done';
       const taskArtifacts = includeHistoricalRepos
         ? sanitizeArtifacts(
             this.store

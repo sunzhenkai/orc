@@ -1000,7 +1000,10 @@ export function renderInboxSummaryLines(options: {
     (options.summarySource === 'heuristic' &&
       !SECTION_HEADER_RE.test(options.summaryMarkdown.split('\n', 1)[0] ?? ''))
   ) {
-    const rawBody = (options.fallbackReplyText?.trim() || options.summaryMarkdown).trim();
+    const rawBody = (options.fallbackReplyText?.trim() || options.summaryMarkdown)
+      .replace(/```orc-quick-actions\s*\n[\s\S]*?```/giu, '')
+      .replace(/<!--\s*orc-quick-actions:\s*\[[\s\S]*?\]\s*-->/giu, '')
+      .trim();
     const lines: string[] = [];
     if (options.distillFailureReason) {
       const noticeText =

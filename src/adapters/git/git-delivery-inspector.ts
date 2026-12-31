@@ -475,10 +475,19 @@ async function inspectSingleRepoDelivery(
     pendingItems.push('unpushed_commits');
   }
 
+  const leafName = path.basename(canonicalRoot);
+  const commonName = commonRepoRoot ? path.basename(commonRepoRoot) : undefined;
+  const repoName =
+    isWorktree && commonName
+      ? leafName && leafName !== commonName
+        ? `${commonName} (${leafName})`
+        : commonName
+      : leafName;
+
   return {
     repoRoot: canonicalRoot,
     displayRoot: formatDisplayPath(canonicalRoot),
-    repoName: path.basename(canonicalRoot),
+    repoName,
     branch,
     ...(defaultBranch ? { defaultBranch } : {}),
     isWorktree,
@@ -629,6 +638,8 @@ export function buildGitDeliveryQuickActions(
   const defaultBranchLabel = primary.defaultBranch ?? '主分支';
 
   const actions: SessionQuickAction[] = [];
+  const finalize = (items: SessionQuickAction[]): SessionQuickAction[] =>
+    items.map((a) => ({ ...a, source: 'git_delivery' as const }));
 
   if (hasUncommitted) {
     if (hasWorktreeOrUnmerged) {
@@ -700,7 +711,7 @@ export function buildGitDeliveryQuickActions(
       prompt: `展示 ${targetDesc} 的 git status 与关键 diff 摘要，再决定是否提交与发布。`,
       description: '复核未提交文件与关键变更后再决定',
     });
-    return actions;
+    return finalize(actions);
   }
 
   if (hasWorktreeOrUnmerged) {
@@ -731,7 +742,7 @@ export function buildGitDeliveryQuickActions(
         recommended: true,
       });
     }
-    return actions;
+    return finalize(actions);
   }
 
   if (hasUnpushed) {
@@ -746,6 +757,6 @@ export function buildGitDeliveryQuickActions(
     });
   }
 
-  return actions;
+  return finalize(actions);
 }
 

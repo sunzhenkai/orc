@@ -8,9 +8,11 @@ import { normalizeOutputMode } from '../../domain/output-mode.js';
 import {
   DEFAULT_UI_PREFERENCES,
   DEFAULT_WORK_SESSION_POLICY,
+  QUICK_ACTION_SOURCES,
   QUICK_ACTION_TURN_GRANTS,
   SESSION_QUICK_ACTION_KINDS,
   type QuickActionTurnGrant,
+  type SessionQuickActionSource,
   WRAPUP_FOLLOWUP_CATEGORIES,
   WRAPUP_FOLLOWUP_PRIORITIES,
   WRAPUP_FOLLOWUP_STATUSES,
@@ -5005,12 +5007,17 @@ export class SqliteStore {
           : undefined;
       const recommended = rec['recommended'] === true;
       const validGrants = new Set<string>(QUICK_ACTION_TURN_GRANTS);
+      const validSources = new Set<string>(QUICK_ACTION_SOURCES);
       const rawGrants = Array.isArray(rec['turnGrants'])
         ? rec['turnGrants'].filter(
             (g): g is QuickActionTurnGrant => typeof g === 'string' && validGrants.has(g),
           )
         : [];
       const autoWrap = typeof rec['autoWrap'] === 'boolean' ? rec['autoWrap'] : undefined;
+      const source =
+        typeof rec['source'] === 'string' && validSources.has(rec['source'])
+          ? (rec['source'] as SessionQuickActionSource)
+          : undefined;
       out.push({
         id,
         label,
@@ -5020,6 +5027,7 @@ export class SqliteStore {
         ...(recommended ? { recommended: true } : {}),
         ...(rawGrants.length > 0 ? { turnGrants: rawGrants } : {}),
         ...(autoWrap !== undefined ? { autoWrap } : {}),
+        ...(source !== undefined ? { source } : {}),
       });
     }
     return out;
@@ -5320,9 +5328,10 @@ export class SqliteStore {
   }
 
   /**
-   * Atomically updates ONLY summary presentation fields on a still-pending handoff row.
-   * Never mutates `work_session_status`, `outcome`, `delivery_state`, `artifacts_json`,
-   * or authoritative `quick_actions_json`.
+   * Atomically updates summary presentation fields (and optionally contextual quickActions
+   * when callers have verified no authoritative approval/structured actions are overwritten)
+   * on a still-pending handoff row.
+   * Never mutates `work_session_status`, `outcome`, `delivery_state`, or `artifacts_json`.
    */
   updateSessionHandoffSummaryEnrichment(
     id: string,
@@ -5331,6 +5340,7 @@ export class SqliteStore {
       readonly summaryMarkdown: string;
       readonly structuredSummary?: StructuredHandoffSummary;
       readonly followUpHint?: string;
+      readonly quickActions?: readonly SessionQuickAction[];
       readonly summarySource: SessionHandoffSummarySource;
     },
   ): SessionHandoffView | undefined {
@@ -5343,6 +5353,7 @@ export class SqliteStore {
             structured_summary_json = COALESCE(?, structured_summary_json),
             distill_failure_reason = NULL,
             follow_up_hint = COALESCE(?, follow_up_hint),
+            quick_actions_json = COALESCE(?, quick_actions_json),
             summary_source = ?,
             updated_at = ?
         WHERE id = ? AND delivery_state = 'pending'
@@ -5352,6 +5363,7 @@ export class SqliteStore {
         patch.summaryMarkdown,
         patch.structuredSummary ? JSON.stringify(patch.structuredSummary) : null,
         patch.followUpHint ?? null,
+        patch.quickActions ? JSON.stringify(patch.quickActions) : null,
         patch.summarySource,
         now,
         id,

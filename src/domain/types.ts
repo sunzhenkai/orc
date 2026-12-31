@@ -1377,6 +1377,14 @@ export type SessionQuickActionKind = (typeof SESSION_QUICK_ACTION_KINDS)[number]
 export const QUICK_ACTION_TURN_GRANTS = ['git_push', 'github_issue'] as const;
 export type QuickActionTurnGrant = (typeof QUICK_ACTION_TURN_GRANTS)[number];
 
+export const QUICK_ACTION_SOURCES = [
+  'structured_block',
+  'llm',
+  'git_delivery',
+  'system',
+] as const;
+export type SessionQuickActionSource = (typeof QUICK_ACTION_SOURCES)[number];
+
 export interface SessionQuickAction {
   readonly id: string;
   readonly label: string;
@@ -1386,6 +1394,7 @@ export interface SessionQuickAction {
   readonly recommended?: boolean;
   readonly turnGrants?: readonly QuickActionTurnGrant[];
   readonly autoWrap?: boolean;
+  readonly source?: SessionQuickActionSource;
 }
 
 export interface StructuredHandoffDeliverable {

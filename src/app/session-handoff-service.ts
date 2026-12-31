@@ -45,6 +45,7 @@ import {
   type SessionHandoffView,
   type SessionPlanStatus,
   type SessionQuickAction,
+  type SessionQuickActionSource,
   type StructuredHandoffSummary,
   type SessionTask,
   type WorkSession,
@@ -237,7 +238,7 @@ const PASSIVE_NOOP_RE =
 const NEGATED_OR_PASSIVE_CLAUSE_RE =
   /(?:(?:暂不|先不|先别|不要|不用|无需|暂缓|暂时不做|不做|不清理|不删除|不提交|不推送)[^，,；;。！？!?\n]*|保留(?:本地|工作区|现状|原样|分支)(?:提交|改动|代码|状态)?|已(?:构建|提交|推送|完成|修改|清理|删除|确认|验证))/gu;
 const ACTIONABLE_VERB_RE =
-  /(?:commit|push|merge|rebase|build|test|lint|deploy|sync|clean|提交|推送|拉取|清理|删除|修复|修改|重构|实现|落地|落位|执行|运行|构建|发布|发版|部署|测试|重试|继续|批准|授权|创建|合并|回滚|评估|分析|排查|检查|查看|看下|给我看|说明|输出|拆分|规划)/iu;
+  /(?:commit|push|merge|rebase|build|test|lint|deploy|sync|clean|提交|推送|拉取|清理|删除|修复|修改|重构|实现|落地|落位|执行|运行|构建|发布|发版|部署|测试|重试|继续|批准|授权|创建|合并|回滚|评估|分析|排查|检查|查看|看下|给我看|说明|输出|拆分|规划|处理|操作|添加|新增|补充|补齐|配置|绑定|签发|切换|启用|禁用|手动|手工|人工)/iu;
 const STRUCTURED_QUICK_ACTIONS_FENCE_RE =
   /```orc-quick-actions\s*\n([\s\S]*?)```/giu;
 const STRUCTURED_QUICK_ACTIONS_COMMENT_RE =
@@ -285,6 +286,7 @@ interface SanitizedReplyCandidate {
   readonly recommended?: boolean;
   readonly turnGrants?: readonly QuickActionTurnGrant[];
   readonly autoWrap?: boolean;
+  readonly source?: SessionQuickActionSource;
 }
 
 function cleanQuickActionLabelText(raw: string): string {
@@ -392,6 +394,7 @@ function sanitizeContextualReplyActions(
       ...(item.recommended ? { recommended: true } : {}),
       ...(item.turnGrants && item.turnGrants.length > 0 ? { turnGrants: item.turnGrants } : {}),
       ...(item.autoWrap !== undefined ? { autoWrap: item.autoWrap } : {}),
+      ...(item.source ? { source: item.source } : {}),
     });
   }
 
@@ -406,6 +409,7 @@ function sanitizeContextualReplyActions(
     ...(entry.recommended ? { recommended: true } : {}),
     ...(entry.turnGrants && entry.turnGrants.length > 0 ? { turnGrants: entry.turnGrants } : {}),
     ...(entry.autoWrap !== undefined ? { autoWrap: entry.autoWrap } : {}),
+    ...(entry.source ? { source: entry.source } : {}),
   }));
 }
 
@@ -417,13 +421,16 @@ function normalizeContextualReplyActions(
     readonly recommended?: boolean;
     readonly turnGrants?: readonly QuickActionTurnGrant[];
     readonly autoWrap?: boolean;
+    readonly source?: SessionQuickActionSource;
   }[],
+  defaultSource?: SessionQuickActionSource,
 ): SessionQuickAction[] {
   const candidates: SessionQuickAction[] = [];
   for (const item of rawActions) {
     const prompt = item.prompt.trim();
     const label = cleanQuickActionLabelText(item.label);
     if (!prompt || !label) continue;
+    const source = item.source ?? defaultSource;
     candidates.push({
       id: String(candidates.length + 1),
       label,
@@ -433,6 +440,7 @@ function normalizeContextualReplyActions(
       ...(item.recommended ? { recommended: true } : {}),
       ...(item.turnGrants && item.turnGrants.length > 0 ? { turnGrants: item.turnGrants } : {}),
       ...(item.autoWrap !== undefined ? { autoWrap: item.autoWrap } : {}),
+      ...(source ? { source } : {}),
     });
   }
   return sanitizeContextualReplyActions(candidates, MAX_CONTEXTUAL_REPLY_ACTIONS);
@@ -475,7 +483,7 @@ export function extractStructuredQuickActionsBlock(rawText?: string): SessionQui
           };
         })
         .filter((item) => item.label.trim() && item.prompt.trim());
-      const actions = normalizeContextualReplyActions(normalized);
+      const actions = normalizeContextualReplyActions(normalized, 'structured_block');
       if (actions.length > 0) return actions;
     } catch {
       // Ignore malformed JSON blocks and continue
@@ -551,7 +559,12 @@ export function extractReplyQuickActionsFromDispositions(
       .replace(/^\[\d\]\s*/u, '')
       .replace(/^(?:方案|选项|option)\s*\d*\s*[:：]\s*/iu, '')
       .trim();
-    const rawTarget = entry.item.target ? stripMarkdownNoise(entry.item.target).trim() : '';
+    const rawTarget = entry.item.target
+      ? stripMarkdownNoise(entry.item.target)
+          .replace(RECOMMENDED_MARKER_RE, '')
+          .replace(/^(?:\[\d+\]|[①②③④⑤⑥⑦⑧⑨⑩])\s*/u, '')
+          .trim()
+      : '';
     const target = rawTarget && !GENERIC_DISPOSITION_TARGET_RE.test(rawTarget) ? rawTarget : '';
     const label = cleanQuickActionLabelText(target || cleanAction);
     const prompt = target && !cleanAction.includes(target) ? `${target}：${cleanAction}` : cleanAction;
@@ -562,6 +575,7 @@ export function extractReplyQuickActionsFromDispositions(
       prompt,
       description: clipText(entry.item.reason?.trim() || cleanAction, 88),
       ...(entry.recommended ? { recommended: true } : {}),
+      source: 'llm',
     };
   });
 
@@ -782,12 +796,18 @@ function mentionsPendingGitDelivery(text?: string): boolean {
 function mergeGitDeliveryQuickActions(
   existing: readonly SessionQuickAction[],
   gitDelivery?: GitDeliverySnapshot,
+  options?: { readonly allowAppendWithExistingReplies?: boolean },
 ): SessionQuickAction[] {
   const sanitizedExisting = sanitizeContextualReplyActions(
     existing,
     MAX_CONTEXTUAL_REPLY_ACTIONS,
   );
   if (!gitDelivery?.hasPendingDelivery) {
+    return sanitizedExisting;
+  }
+  // When business choices are already present on a non-done turn, never let Git delivery
+  // buttons hijack or pollute the decision slots.
+  if (sanitizedExisting.length > 0 && !options?.allowAppendWithExistingReplies) {
     return sanitizedExisting;
   }
   const deliveryActions = buildGitDeliveryQuickActions(gitDelivery);
@@ -800,8 +820,12 @@ function mergeGitDeliveryQuickActions(
   if (hasDeliveryAction) {
     return sanitizedExisting;
   }
+  const existingHasRecommended = sanitizedExisting.some((a) => a.recommended);
+  const adjustedDelivery = existingHasRecommended
+    ? deliveryActions.map(({ recommended: _rec, ...rest }) => rest)
+    : deliveryActions;
   return sanitizeContextualReplyActions(
-    [...sanitizedExisting, ...deliveryActions],
+    [...sanitizedExisting, ...adjustedDelivery],
     MAX_CONTEXTUAL_REPLY_ACTIONS,
   );
 }
@@ -1161,6 +1185,18 @@ export function resolveEffectiveQuickActions(
         if (recoveredReplies.length > 0) {
           return buildLiveActions(recoveredReplies);
         }
+      }
+    } else if (
+      !hasPendingDraftPlan &&
+      handoff.currentSessionStatus !== 'cancelled' &&
+      effectiveReplies.every((a) => a.source === 'git_delivery') &&
+      handoff.structuredSummary?.dispositions?.length
+    ) {
+      const fromStructuredDisp = extractReplyQuickActionsFromDispositions(
+        handoff.structuredSummary.dispositions,
+      );
+      if (fromStructuredDisp.length > 0) {
+        return buildLiveActions(fromStructuredDisp);
       }
     }
     const postActions = handoff.quickActions.filter(
@@ -2549,7 +2585,9 @@ export class SessionHandoffService {
     const allowGitDeliveryActions =
       (isDoneTurn || isShipPreset) && !isAwaitingDraftPlanApproval;
     const contextualReplies = allowGitDeliveryActions
-      ? mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery)
+      ? mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery, {
+          allowAppendWithExistingReplies: isDoneTurn,
+        })
       : sanitizeContextualReplyActions(extractedReplies, MAX_CONTEXTUAL_REPLY_ACTIONS);
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
@@ -3085,7 +3123,7 @@ export class SessionHandoffService {
     const outputs = baseOutputs.length > 0 ? baseOutputs : undefined;
 
     const llmReplies = parsed.quickActions
-      ? normalizeContextualReplyActions(parsed.quickActions)
+      ? normalizeContextualReplyActions(parsed.quickActions, 'llm')
       : [];
     const rawContextualReplies =
       llmReplies.length > 0
@@ -3104,7 +3142,9 @@ export class SessionHandoffService {
     const allowGitDeliveryActions =
       (isDoneTurn || isShipPreset) && !isAwaitingDraftPlanApproval;
     const contextualReplies = allowGitDeliveryActions
-      ? mergeGitDeliveryQuickActions(rawContextualReplies, input.gitDelivery)
+      ? mergeGitDeliveryQuickActions(rawContextualReplies, input.gitDelivery, {
+          allowAppendWithExistingReplies: isDoneTurn,
+        })
       : sanitizeContextualReplyActions(rawContextualReplies, MAX_CONTEXTUAL_REPLY_ACTIONS);
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
@@ -3325,11 +3365,15 @@ export class SessionHandoffService {
     const hasAuthoritativeApprovePlan = heuristic.quickActions.some(
       (a) => a.kind === 'approve_plan',
     );
-    const hasInitialStructuredReplies = heuristic.quickActions.some((a) => a.kind === 'reply');
-    // Preserve authoritative plan-approval quickActions consistently across fast-grace (<50ms) and async (>50ms) paths.
-    const initialQuickActions = hasAuthoritativeApprovePlan
-      ? heuristic.quickActions
-      : initialChosen.quickActions;
+    const hasAuthoritativeStructuredReplies = heuristic.quickActions.some(
+      (a) => a.kind === 'reply' && a.source === 'structured_block',
+    );
+    // Preserve authoritative plan-approval and explicit orc-quick-actions replies consistently
+    // across fast-grace (<50ms) and async (>50ms) paths.
+    const initialQuickActions =
+      hasAuthoritativeApprovePlan || hasAuthoritativeStructuredReplies
+        ? heuristic.quickActions
+        : initialChosen.quickActions;
     const created = this.store.createSessionHandoff({
       domainId: freshSession.domainId,
       workSessionId: freshSession.id,
@@ -3410,7 +3454,46 @@ export class SessionHandoffService {
           }
           return;
         }
-        // Only enrich summary & structured presentation fields; never mutate authoritative status, outcome, or quickActions.
+        // Enrich summary & structured presentation fields; update contextual reply quickActions
+        // ONLY when neither authoritative plan-approval nor explicit orc-quick-actions replies exist
+        // AND the LLM output is grounded in selectable structured dispositions (preserving S-188's
+        // anti-injection invariant for unprompted LLM actions). Always rebuild system actions from
+        // the live session state.
+        const liveConfirmCtx = this.inspectSessionConfirmationContext(liveSession);
+        const liveQuickActions = liveHandoff.quickActions ?? [];
+        const liveHasAuthoritativeApprovePlan =
+          liveQuickActions.some((a) => a.kind === 'approve_plan') ||
+          (liveSession.status === 'waiting' &&
+            liveConfirmCtx.hasPendingDraftPlan &&
+            !liveConfirmCtx.hasApprovedPlan);
+        const liveHasStructuredBlockReplies = liveQuickActions.some(
+          (a) => a.kind === 'reply' && a.source === 'structured_block',
+        );
+        const hasGroundedDispositions =
+          extractReplyQuickActionsFromDispositions(
+            distilled.structuredSummary?.dispositions ?? [],
+          ).length > 0;
+        const distilledReplies = distilled.quickActions.filter((a) => a.kind === 'reply');
+        const enrichedQuickActions =
+          !liveHasAuthoritativeApprovePlan &&
+          !liveHasStructuredBlockReplies &&
+          hasGroundedDispositions &&
+          distilledReplies.length > 0
+            ? buildQuickActionsForHandoff({
+                workSessionStatus: liveSession.status,
+                outcome: liveHandoff.outcome,
+                ...(liveSession.policy.phaseGate
+                  ? { phaseGate: liveSession.policy.phaseGate }
+                  : {}),
+                hasPendingDraftPlan: liveConfirmCtx.hasPendingDraftPlan,
+                hasApprovedPlan: liveConfirmCtx.hasApprovedPlan,
+                isShapeAwaitingConfirm: liveConfirmCtx.isShapeAwaitingConfirm,
+                contextualReplies: distilledReplies,
+                includeDonePostCompletionActions: this.shouldIncludeDonePostCompletionActions(
+                  liveSession.domainId,
+                ),
+              })
+            : undefined;
         const updated = this.store.updateSessionHandoffSummaryEnrichment(created.id, {
           headline: distilled.headline,
           summaryMarkdown: distilled.summaryMarkdown,
@@ -3418,6 +3501,7 @@ export class SessionHandoffService {
             ? { structuredSummary: distilled.structuredSummary }
             : {}),
           followUpHint: distilled.followUpHint,
+          ...(enrichedQuickActions ? { quickActions: enrichedQuickActions } : {}),
           summarySource: 'llm',
         });
         if (!updated) {
