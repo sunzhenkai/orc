@@ -923,16 +923,16 @@ describe('S-154 T5: WorkSession reasoningEffort precedence & Decision timeout/ci
       input: { command: cmd },
     });
 
-    // 1. Compliant non-interactive readonly kubectl exec stays on 0ms safe_readonly_shell fast_path
-    const safeCmd = 'kubectl -n prod exec web-0 -- ls -la';
-    const safeOut = await app.decisions.decideDangerGuard(
-      { request: makeReq(safeCmd), commandText: safeCmd },
+    // 1. After S-377 Phase 3 simplification, kubectl exec fails closed (no hand-rolled Cobra parser
+    //    on 0ms safe_readonly_shell fast_path) and escalates to danger_guard LLM instead.
+    const execCmd = 'kubectl -n prod exec web-0 -- ls -la';
+    const execOut = await app.decisions.decideDangerGuard(
+      { request: makeReq(execCmd), commandText: execCmd },
       { cwd: dir },
     );
-    expect(safeOut.source).toBe('fast_path');
-    expect(safeOut.result.dangerous).toBe(false);
-    expect(safeOut.result.signals).toContain('safe_readonly_shell');
-    expect(llmCalls).toBe(0);
+    expect(execOut.source).toBe('decision_llm');
+    expect(execOut.result.signals ?? []).not.toContain('safe_readonly_shell');
+    expect(llmCalls).toBe(1);
 
     // Routine non-exec kubectl without kubeconfig/server override stays non-grey-zone
     expect(isGreyZoneShellCommand('kubectl -n prod get pods --show-labels')).toBe(false);

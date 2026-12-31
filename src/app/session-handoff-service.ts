@@ -588,6 +588,8 @@ const DISPOSITION_CHOICE_TAG_RE =
   /(?:推荐|recommended|可选|optional|备选|建议|二选一|三选一|选一|优先|待拍板|待选择|待确认|待决定)/iu;
 const DISPOSITION_SECTION_HEADER_RE =
   /^\s*\*\*(?:处置方案|Dispositions?)\*\*\s*[：:]\s*(.*)$/iu;
+const GENERIC_DISPOSITION_TARGET_RE =
+  /^(?:修复方向|修复方案|处理方向|处理方案|处置方向|处置方案|方案|选项|建议|下一步|option|choice|approach|plan)(?:\s*(?:\[\d+\]|\d+))?$/iu;
 
 /**
  * Converts structured dispositions into contextual `reply` quick actions.
@@ -628,8 +630,10 @@ export function extractReplyQuickActionsFromDispositions(
     const cleanAction = stripMarkdownNoise(entry.item.action)
       .replace(RECOMMENDED_MARKER_RE, '')
       .replace(/^\[\d\]\s*/u, '')
+      .replace(/^(?:方案|选项|option)\s*\d*\s*[:：]\s*/iu, '')
       .trim();
-    const target = entry.item.target ? stripMarkdownNoise(entry.item.target).trim() : '';
+    const rawTarget = entry.item.target ? stripMarkdownNoise(entry.item.target).trim() : '';
+    const target = rawTarget && !GENERIC_DISPOSITION_TARGET_RE.test(rawTarget) ? rawTarget : '';
     const label = cleanQuickActionLabelText(target || cleanAction);
     const prompt = target && !cleanAction.includes(target) ? `${target}：${cleanAction}` : cleanAction;
     return {

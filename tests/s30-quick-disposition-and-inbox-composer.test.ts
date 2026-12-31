@@ -888,9 +888,12 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     expect(donePlain.map((a) => a.id)).toEqual(['ack', 'archive', 'open', 'wrap']);
     expect(donePlain[0]!.recommended).toBe(true);
 
-    // 2. Inline numbered choices inside `需关注与下一步`
-    const s1NextStep =
-      '有两项待你拍板：1) 是否现在就批量清理「已合入且干净」的分支与空壳目录（需指定范围）；2) 是否先联网 fetch 刷新远端同步状态。另外 2 条未合入远端分支（app-media 的 fix/card-padding、cfg-cli 的 feat/owned-mode-upstream）需确认是合入还是废弃；5 个异常仓的未提交改动需确认取舍。';
+    // 2. Standalone bracketed choices inside `需关注与下一步`
+    const s1NextStep = [
+      '有两项待你拍板：',
+      '- [1] 批量清理「已合入且干净」的分支与空壳目录',
+      '- [2] 先联网 fetch 刷新远端同步状态',
+    ].join('\n');
     const s1Inline = extractReplyQuickActionsFromText(s1NextStep);
     expect(s1Inline).toHaveLength(2);
     expect(s1Inline[0]).toMatchObject({ id: '1', kind: 'reply' });
@@ -902,9 +905,17 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
     expect(s1Inline[1]!.prompt).toContain('fetch');
     expect(s1Inline[1]!.prompt).not.toContain('另外 2 条未合入远端分支');
 
-    // Parenthesized inline choices `(1) ...；(2) ...`
+    // Structured orc-quick-actions block
     const parenInline = extractReplyQuickActionsFromText(
-      '待确认：(1) 清理第 1 组 8 个可删 worktree；(2) 连同清理 5 个已合入本地分支。',
+      [
+        '待确认：',
+        '```orc-quick-actions',
+        JSON.stringify([
+          { label: '清理第 1 组 8 个可删 worktree', prompt: '清理第 1 组 8 个可删 worktree' },
+          { label: '连同清理 5 个已合入本地分支', prompt: '连同清理 5 个已合入本地分支' },
+        ]),
+        '```',
+      ].join('\n'),
     );
     expect(parenInline).toHaveLength(2);
     expect(parenInline[0]!.label).toContain('清理第 1 组');
@@ -1061,7 +1072,7 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
               conclusion: '共盘点 17 项，8 项可直接删除。',
               outputs: ['5 个 app-media 已合入 worktree', '3 个残留空壳目录'],
               nextStep:
-                '待你拍板：1) 先清理第 1 组 8 项 worktree 与空壳目录；2) 连同清理对应的 5 个已合入本地分支。',
+                '待你拍板：\n- [1] 先清理第 1 组 8 项 worktree 与空壳目录\n- [2] 连同清理对应的 5 个已合入本地分支',
               quickActions: [],
             }),
           };
