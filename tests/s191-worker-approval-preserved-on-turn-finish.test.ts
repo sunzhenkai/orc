@@ -25,11 +25,13 @@ afterEach(async () => {
   }
 });
 
-async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+async function waitFor(predicate: () => boolean, timeoutMs = 3000, label?: string): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
     if (Date.now() > deadline) {
-      throw new Error('Timed out waiting for condition');
+      throw new Error(
+        label ? `Timed out waiting for condition: ${label}` : 'Timed out waiting for condition',
+      );
     }
     await new Promise((r) => setTimeout(r, 10));
   }
@@ -184,7 +186,11 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
         input: 'ORCH_TURN_S191',
         style: 'sage',
       });
-      await waitFor(() => app.workSessionRunner.isRunning(orchHandle.session.id));
+      await waitFor(
+        () => app.workSessionRunner.isRunning(orchHandle.session.id),
+        3000,
+        'orchestrator session running',
+      );
 
       // Create two Layer 3 worker tasks with disjoint target paths so B6 runs both concurrently
       app.store.createSessionTask({
@@ -216,7 +222,11 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
 
       await worker1Asked.promise;
       await worker2Asked.promise;
-      await waitFor(() => ctrl!.getPendingApprovalCount() === 2 && approvalShows === 1);
+      await waitFor(
+        () => ctrl!.getPendingApprovalCount() === 2 && approvalShows === 1,
+        3000,
+        'both worker approvals pending and first card shown',
+      );
       expect(ctrl.tui.hasOverlay()).toBe(true);
 
       // Orchestrator finishes its turn (status -> waiting, outcome -> completed) while workers are still awaiting approval!
@@ -236,23 +246,39 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
       expect(ctrl.tui.hasOverlay()).toBe(true);
       expect(autoSummaryCalls).toHaveLength(0);
 
-      // Approve first worker -> resolves allow_once and pumps second worker's ApprovalCard
+      // Approve first worker -> resolves allow_once and pumps second worker's ApprovalCard.
+      // W1 and W2 dispatch with concurrency: 2, so approval arrival order is non-deterministic.
       term.sendInput('y');
-      await waitFor(() => worker1Outcome === 'allow_once' && approvalShows === 2);
+      await waitFor(
+        () =>
+          ((worker1Outcome === 'allow_once' && worker2Outcome === undefined) ||
+            (worker2Outcome === 'allow_once' && worker1Outcome === undefined)) &&
+          approvalShows === 2,
+        3000,
+        'first worker allow_once and second approval card shown',
+      );
       expect(ctrl.getPendingApprovalCount()).toBe(1);
       expect(ctrl.tui.hasOverlay()).toBe(true);
       expect(autoSummaryCalls).toHaveLength(0);
 
       // Approve second worker -> resolves allow_once, closes overlay, and lets auto-summary proceed afterwards
       term.sendInput('y');
-      await waitFor(() => worker2Outcome === 'allow_once');
+      await waitFor(
+        () => worker1Outcome === 'allow_once' && worker2Outcome === 'allow_once',
+        3000,
+        'both workers allow_once',
+      );
       await app.sessionTasks.waitForDispatch(orchHandle.session.id, {
         runId: dispatched.runId,
         maxWaitMs: 3000,
       });
       expect(ctrl.getPendingApprovalCount()).toBe(0);
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      await waitFor(() => autoSummaryCalls.length === 1 && !ctrl!.isBusy());
+      await waitFor(
+        () => autoSummaryCalls.length === 1 && !ctrl!.isBusy(),
+        3000,
+        'auto-summary completed after approvals settled',
+      );
     } finally {
       ctrl?.stop();
       await app.close();
@@ -634,7 +660,7 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
       // Dispatch through real TUI handleSubmit -> dispatchWorkSessionInBackground
       await ctrl.handleSubmit('TUI_ORCH_SELF_PERM');
       await orchAsked.promise;
-      await waitFor(() => ctrl!.getPendingApprovalCount() === 1);
+      await waitFor(() => ctrl!.getPendingApprovalCount() === 1, 3000, 'orchestrator permission prompt pending');
 
       const ws = app.workSessions.listWorkSessions('default')[0]!;
       expect(ws).toBeDefined();
@@ -802,7 +828,11 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
       const ac1 = new AbortController();
       const runPromise1 = app.sessionTasks.runTask(ws.id, 'W_ABORT', { signal: ac1.signal });
       await abortWorkerAsked.promise;
-      await waitFor(() => ctrl!.getPendingApprovalCount() === 1 && ctrl!.tui.hasOverlay());
+      await waitFor(
+        () => ctrl!.getPendingApprovalCount() === 1 && ctrl!.tui.hasOverlay(),
+        3000,
+        'abort worker approval pending',
+      );
 
       ac1.abort(new Error('caller cancelled worker'));
       await expect(runPromise1).rejects.toThrow();
@@ -826,10 +856,14 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
       });
       expect(dispatched.status).toBe('running');
       await dispatchWorkerAsked.promise;
-      await waitFor(() => ctrl!.getPendingApprovalCount() === 1 && ctrl!.tui.hasOverlay());
+      await waitFor(
+        () => ctrl!.getPendingApprovalCount() === 1 && ctrl!.tui.hasOverlay(),
+        3000,
+        'dispatch worker approval pending',
+      );
 
       app.sessionTasks.cancelActiveDispatches(ws.id);
-      await waitFor(() => dispatchWorkerOutcome === 'deny');
+      await waitFor(() => dispatchWorkerOutcome === 'deny', 3000, 'dispatch worker approval denied');
       expect(ctrl.getPendingApprovalCount()).toBe(0);
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
@@ -839,7 +873,11 @@ describe('S-191: preserve background Layer 3 worker approvals across non-termina
         signal: ac3.signal,
       });
       await chatWorkerAsked.promise;
-      await waitFor(() => ctrl!.getPendingApprovalCount() === 1 && ctrl!.tui.hasOverlay());
+      await waitFor(
+        () => ctrl!.getPendingApprovalCount() === 1 && ctrl!.tui.hasOverlay(),
+        3000,
+        'chat worker approval pending',
+      );
 
       ac3.abort(new Error('caller cancelled worker chat'));
       await chatPromise.catch(() => {});

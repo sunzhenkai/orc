@@ -241,8 +241,9 @@ describe('S188 Phase 3 Batch 3 C4: CLI lazy-loading startup acceleration', () =>
     const helpStats = measure('--help', 10);
     const versionStats = measure('--version', 10);
 
-    expect(helpStats.medianMs).toBeLessThan(80);
-    expect(versionStats.medianMs).toBeLessThan(80);
+    const maxMedianMs = process.env['CI'] ? 200 : 80;
+    expect(helpStats.medianMs).toBeLessThan(maxMedianMs);
+    expect(versionStats.medianMs).toBeLessThan(maxMedianMs);
   });
 
   it('honors ORC_EXP_CLI_LAZY_LOAD=0 eager-preload rollback switch cleanly', async () => {

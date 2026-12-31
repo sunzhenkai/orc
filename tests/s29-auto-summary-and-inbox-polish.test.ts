@@ -313,7 +313,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         cwd: dir,
         terminal: term,
         autoSummaryOnFinish: true,
-        autoSummaryDebounceMs: 40,
+        autoSummaryDebounceMs: 300,
       });
       try {
         void ctrl.run();
@@ -338,7 +338,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
 
         s3Gate.resolve('NAS 清理建议：删除过期快照释放 120GB。');
         await app.workSessionRunner.waitForSessions(['S-3']);
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 380));
         // Must NOT trigger while focused on sibling work session S-1!
         expect(digestInputs).toHaveLength(1);
 
@@ -350,7 +350,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         // Reopening & closing Ctrl+N must NOT retry the failed auto-summary automatically
         term.sendInput('\x0e');
         term.sendInput('\x1b');
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 380));
         expect(digestInputs).toHaveLength(2);
 
         // Manual `$digest S-3` still succeeds cleanly and marks S-3 digested
