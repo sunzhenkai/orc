@@ -25,12 +25,20 @@ import {
   type SingleBindingRoleId,
 } from '../domain/roles.js';
 import {
+  parsePresetReference,
+  toAgentPresetBinding,
+  type AgentPreset,
+} from '../domain/agent-presets.js';
+import {
   BUILT_IN_SCENARIO_SPECS,
   LLM_SCENARIO_IDS,
   parseLlmScenarioIdStrict,
   validateScenarioRoleOverride,
+  validateScenarioTargetOverride,
   type LlmScenarioId,
   type ScenarioSpec,
+  type ScenarioTargetKind,
+  type ScenarioTargetOverride,
 } from '../domain/scenarios.js';
 import {
   formatBinding,
@@ -53,7 +61,14 @@ export interface ScenarioStatusView {
   readonly spec: ScenarioSpec;
   readonly defaultRole: RoleId;
   readonly effectiveRole: RoleId;
+  readonly targetKind: ScenarioTargetKind;
+  readonly targetOverride?: ScenarioTargetOverride;
   readonly overrideRole?: SingleBindingRoleId;
+  readonly presetId?: string;
+  readonly presetLabel?: string;
+  readonly presetMissing?: boolean;
+  readonly directBinding?: AgentBinding;
+  readonly bindingLabel: string;
   readonly overridden: boolean;
   readonly readonlyRequired: boolean;
   readonly allowOverride: boolean;
@@ -73,6 +88,10 @@ export interface ResolveScenarioExecutionOptions {
 export interface ResolvedScenarioExecution extends ResolvedRoleExecution {
   readonly scenarioId: LlmScenarioId;
   readonly defaultRole: RoleId;
+  readonly targetKind: ScenarioTargetKind;
+  readonly targetOverride?: ScenarioTargetOverride;
+  readonly presetId?: string;
+  readonly presetMissing?: boolean;
   readonly overridden: boolean;
   readonly candidateBindings: readonly AgentBinding[];
   readonly warning?: string;
@@ -1242,39 +1261,119 @@ export class RoleService {
     return isReadOnlyRole(roleId);
   }
 
-  private evaluateScenarioOverride(scenarioId: LlmScenarioId): {
+  private evaluateScenarioTarget(scenarioId: LlmScenarioId): {
+    readonly targetKind: ScenarioTargetKind;
+    readonly targetOverride?: ScenarioTargetOverride;
     readonly effectiveRole: RoleId;
     readonly overrideRole?: SingleBindingRoleId;
+    readonly presetId?: string;
+    readonly presetLabel?: string;
+    readonly presetMissing?: boolean;
+    readonly preset?: AgentPreset;
+    readonly directBinding?: AgentBinding;
     readonly overridden: boolean;
     readonly warning?: string;
   } {
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
     const raw = this.store.getSetting<unknown>(ROLE_PROFILES_KEY);
-    const rawScenarioRoles =
+    const rawObj =
       raw && typeof raw === 'object' && !Array.isArray(raw)
-        ? (raw as Record<string, unknown>)['scenarioRoles']
+        ? (raw as Record<string, unknown>)
         : undefined;
+    const rawScenarioTargets =
+      rawObj?.['scenarioTargets'] &&
+      typeof rawObj['scenarioTargets'] === 'object' &&
+      !Array.isArray(rawObj['scenarioTargets'])
+        ? (rawObj['scenarioTargets'] as Record<string, unknown>)
+        : undefined;
+    const rawScenarioRoles =
+      rawObj?.['scenarioRoles'] &&
+      typeof rawObj['scenarioRoles'] === 'object' &&
+      !Array.isArray(rawObj['scenarioRoles'])
+        ? (rawObj['scenarioRoles'] as Record<string, unknown>)
+        : undefined;
+
+    if (
+      rawScenarioTargets &&
+      Object.prototype.hasOwnProperty.call(rawScenarioTargets, scenarioId) &&
+      rawScenarioTargets[scenarioId] !== undefined &&
+      rawScenarioTargets[scenarioId] !== null
+    ) {
+      const rawTarget = rawScenarioTargets[scenarioId];
+      const validation = validateScenarioTargetOverride(scenarioId, rawTarget);
+      if (!validation.ok) {
+        return {
+          targetKind: 'default',
+          effectiveRole: spec.defaultRole,
+          overridden: false,
+          warning: `Invalid scenario target override for '${scenarioId}': ${validation.error} Falling back to default role '${spec.defaultRole}'.`,
+        };
+      }
+      const target = validation.target;
+      if (target.kind === 'role') {
+        const overridden = target.roleId !== spec.defaultRole;
+        return {
+          targetKind: overridden ? 'role' : 'default',
+          ...(overridden ? { targetOverride: target, overrideRole: target.roleId } : {}),
+          effectiveRole: target.roleId,
+          overridden,
+        };
+      }
+      if (target.kind === 'preset') {
+        const preset = this.agents.getAgentPreset(target.presetId);
+        if (!preset) {
+          return {
+            targetKind: 'preset',
+            targetOverride: target,
+            presetId: target.presetId,
+            presetMissing: true,
+            effectiveRole: spec.defaultRole,
+            overridden: true,
+            warning: `Scenario '${scenarioId}' references missing agent preset '${target.presetId}'. Falling back to default role '${spec.defaultRole}'.`,
+          };
+        }
+        return {
+          targetKind: 'preset',
+          targetOverride: target,
+          presetId: preset.id,
+          presetLabel: preset.label ?? preset.id,
+          presetMissing: false,
+          preset,
+          effectiveRole: spec.defaultRole,
+          overridden: true,
+        };
+      }
+      return {
+        targetKind: 'binding',
+        targetOverride: target,
+        directBinding: target.binding,
+        effectiveRole: spec.defaultRole,
+        overridden: true,
+      };
+    }
+
     if (
       !rawScenarioRoles ||
-      typeof rawScenarioRoles !== 'object' ||
-      Array.isArray(rawScenarioRoles) ||
       !Object.prototype.hasOwnProperty.call(rawScenarioRoles, scenarioId)
     ) {
       return {
+        targetKind: 'default',
         effectiveRole: spec.defaultRole,
         overridden: false,
       };
     }
 
-    const rawOverride = (rawScenarioRoles as Record<string, unknown>)[scenarioId];
+    const rawOverride = rawScenarioRoles[scenarioId];
     if (rawOverride === undefined || rawOverride === null) {
       return {
+        targetKind: 'default',
         effectiveRole: spec.defaultRole,
         overridden: false,
       };
     }
     if (typeof rawOverride !== 'string') {
       return {
+        targetKind: 'default',
         effectiveRole: spec.defaultRole,
         overridden: false,
         warning: `Invalid scenario role override for '${scenarioId}': expected string role id. Falling back to default role '${spec.defaultRole}'.`,
@@ -1284,6 +1383,7 @@ export class RoleService {
     const validation = validateScenarioRoleOverride(scenarioId, rawOverride);
     if (!validation.ok) {
       return {
+        targetKind: 'default',
         effectiveRole: spec.defaultRole,
         overridden: false,
         warning: `Invalid scenario role override for '${scenarioId}': ${validation.error} Falling back to default role '${spec.defaultRole}'.`,
@@ -1292,22 +1392,125 @@ export class RoleService {
 
     const overridden = validation.roleId !== spec.defaultRole;
     return {
+      targetKind: overridden ? 'role' : 'default',
+      ...(overridden
+        ? {
+            targetOverride: { kind: 'role' as const, roleId: validation.roleId },
+            overrideRole: validation.roleId,
+          }
+        : {}),
       effectiveRole: validation.roleId,
-      ...(overridden ? { overrideRole: validation.roleId } : {}),
       overridden,
     };
   }
 
-  getScenarioView(scenario: string | LlmScenarioId): ScenarioStatusView {
+  /**
+   * Parses a user-supplied scenario target spec into a `ScenarioTargetOverride`:
+   * - `role:<id>` or `@<id>` (or bare known single-binding role id) -> `role`
+   * - `preset:<id>` (or bare saved preset id) -> `preset`
+   * - `<native|pi|acp>:<target>[@model]` -> `binding`
+   */
+  parseScenarioTargetSpec(
+    specRaw: string,
+    options?: {
+      readonly scenarioId?: LlmScenarioId;
+      readonly permissionMode?: PermissionMode;
+      readonly reasoningEffort?: ReasoningEffort;
+    },
+  ): ScenarioTargetOverride {
+    const spec = specRaw.trim();
+    if (!spec) {
+      throw new Error(
+        "Missing scenario target spec. Expected 'role:<id>', 'preset:<id>', or '<native|pi|acp>:<target>[@model]'.",
+      );
+    }
+
+    let candidate: ScenarioTargetOverride;
+    const lower = spec.toLowerCase();
+    if (lower.startsWith('role:') || lower.startsWith('@')) {
+      const roleRaw = lower.startsWith('role:') ? spec.slice(5).trim() : spec.slice(1).trim();
+      const roleLower = roleRaw.toLowerCase();
+      if (!isSingleBindingRoleId(roleLower)) {
+        throw new Error(
+          `Unknown or non-single-binding role '${roleRaw}'. Expected a single-binding role id.`,
+        );
+      }
+      candidate = { kind: 'role', roleId: roleLower };
+    } else {
+      const explicitPresetId = parsePresetReference(spec);
+      if (explicitPresetId !== undefined) {
+        const preset = this.agents.getAgentPreset(explicitPresetId);
+        if (!preset) {
+          const known = this.agents.listAgentPresets().map((p) => p.id).join(', ');
+          throw new Error(
+            `Unknown agent preset '${explicitPresetId}'.${known ? ` Available presets: ${known}.` : ' Add one via $preset add or $preset save.'}`,
+          );
+        }
+        candidate = { kind: 'preset', presetId: preset.id };
+      } else if (!spec.includes(':')) {
+        if (isSingleBindingRoleId(lower)) {
+          candidate = { kind: 'role', roleId: lower };
+        } else {
+          const preset = this.agents.getAgentPreset(spec);
+          if (!preset) {
+            const knownPresets = this.agents.listAgentPresets().map((p) => p.id).join(', ');
+            throw new Error(
+              `Invalid scenario target '${spec}'. Expected 'role:<id>', 'preset:<id>', or '<native|pi|acp>:<target>[@model]'${knownPresets ? ` (presets: ${knownPresets})` : ''}.`,
+            );
+          }
+          candidate = { kind: 'preset', presetId: preset.id };
+        }
+      } else {
+        const parsed = parseBindingSpec(spec, {
+          ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+        });
+        candidate = {
+          kind: 'binding',
+          binding: {
+            ...parsed,
+            ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+          },
+        };
+      }
+    }
+
+    if (options?.scenarioId) {
+      const validation = validateScenarioTargetOverride(options.scenarioId, candidate);
+      if (!validation.ok) {
+        throw new Error(validation.error);
+      }
+      return validation.target;
+    }
+    return candidate;
+  }
+
+  getScenarioView(scenario: string | LlmScenarioId, domain?: Domain): ScenarioStatusView {
     const scenarioId = parseLlmScenarioIdStrict(scenario);
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
-    const evaluated = this.evaluateScenarioOverride(scenarioId);
+    const evaluated = this.evaluateScenarioTarget(scenarioId);
+
+    let bindingLabel: string;
+    if (evaluated.targetKind === 'preset' && evaluated.preset) {
+      bindingLabel = formatBinding(toAgentPresetBinding(evaluated.preset));
+    } else if (evaluated.targetKind === 'binding' && evaluated.directBinding) {
+      bindingLabel = formatBinding(evaluated.directBinding);
+    } else {
+      bindingLabel = this.getRoleView(evaluated.effectiveRole, domain).effectiveLabel;
+    }
+
     return {
       id: scenarioId,
       spec,
       defaultRole: spec.defaultRole,
       effectiveRole: evaluated.effectiveRole,
+      targetKind: evaluated.targetKind,
+      ...(evaluated.targetOverride ? { targetOverride: evaluated.targetOverride } : {}),
       ...(evaluated.overrideRole ? { overrideRole: evaluated.overrideRole } : {}),
+      ...(evaluated.presetId ? { presetId: evaluated.presetId } : {}),
+      ...(evaluated.presetLabel ? { presetLabel: evaluated.presetLabel } : {}),
+      ...(evaluated.presetMissing !== undefined ? { presetMissing: evaluated.presetMissing } : {}),
+      ...(evaluated.directBinding ? { directBinding: evaluated.directBinding } : {}),
+      bindingLabel,
       overridden: evaluated.overridden,
       readonlyRequired: spec.readonlyRequired,
       allowOverride: spec.allowOverride,
@@ -1315,51 +1518,107 @@ export class RoleService {
     };
   }
 
-  listScenarios(): ScenarioStatusView[] {
-    return LLM_SCENARIO_IDS.map((scenarioId) => this.getScenarioView(scenarioId));
+  listScenarios(domain?: Domain): ScenarioStatusView[] {
+    return LLM_SCENARIO_IDS.map((scenarioId) => this.getScenarioView(scenarioId, domain));
   }
 
   getScenarioRole(scenario: string | LlmScenarioId): RoleId {
     return this.getScenarioView(scenario).effectiveRole;
   }
 
-  setScenarioRole(scenario: string | LlmScenarioId, roleId: string): ScenarioStatusView {
+  setScenarioTarget(
+    scenario: string | LlmScenarioId,
+    target: ScenarioTargetOverride,
+    domain?: Domain,
+  ): ScenarioStatusView {
     const scenarioId = parseLlmScenarioIdStrict(scenario);
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
-    const validation = validateScenarioRoleOverride(scenarioId, roleId);
+    const validation = validateScenarioTargetOverride(scenarioId, target);
     if (!validation.ok) {
       throw new Error(validation.error);
     }
 
+    if (validation.target.kind === 'preset') {
+      const preset = this.agents.getAgentPreset(validation.target.presetId);
+      if (!preset) {
+        const known = this.agents.listAgentPresets().map((p) => p.id).join(', ');
+        throw new Error(
+          `Agent preset '${validation.target.presetId}' not found.${known ? ` Available presets: ${known}.` : ' Add one via $preset add or $preset save.'}`,
+        );
+      }
+    } else if (validation.target.kind === 'binding') {
+      this.validateBindingIfPresent(validation.target.binding, domain);
+    }
+
     const config = this.getConfig();
+    const nextScenarioTargets: Partial<Record<LlmScenarioId, ScenarioTargetOverride>> = {
+      ...(config.scenarioTargets ?? {}),
+    };
     const nextScenarioRoles: Partial<Record<LlmScenarioId, SingleBindingRoleId>> = {
       ...(config.scenarioRoles ?? {}),
     };
-    if (validation.roleId === spec.defaultRole) {
-      delete nextScenarioRoles[scenarioId];
+
+    if (validation.target.kind === 'role') {
+      if (validation.target.roleId === spec.defaultRole) {
+        delete nextScenarioTargets[scenarioId];
+        delete nextScenarioRoles[scenarioId];
+      } else {
+        nextScenarioTargets[scenarioId] = validation.target;
+        nextScenarioRoles[scenarioId] = validation.target.roleId;
+      }
     } else {
-      nextScenarioRoles[scenarioId] = validation.roleId;
+      nextScenarioTargets[scenarioId] = validation.target;
+      delete nextScenarioRoles[scenarioId];
     }
 
-    this.saveConfig({ ...config, scenarioRoles: nextScenarioRoles });
-    return this.getScenarioView(scenarioId);
+    this.saveConfig({
+      ...config,
+      scenarioTargets: nextScenarioTargets,
+      scenarioRoles: nextScenarioRoles,
+    });
+    return this.getScenarioView(scenarioId, domain);
+  }
+
+  resetScenarioTarget(scenario: string | LlmScenarioId, domain?: Domain): ScenarioStatusView {
+    const scenarioId = parseLlmScenarioIdStrict(scenario);
+    const config = this.getConfig();
+    const nextScenarioTargets: Partial<Record<LlmScenarioId, ScenarioTargetOverride>> = {
+      ...(config.scenarioTargets ?? {}),
+    };
+    const nextScenarioRoles: Partial<Record<LlmScenarioId, SingleBindingRoleId>> = {
+      ...(config.scenarioRoles ?? {}),
+    };
+    delete nextScenarioTargets[scenarioId];
+    delete nextScenarioRoles[scenarioId];
+    this.saveConfig({
+      ...config,
+      scenarioTargets: nextScenarioTargets,
+      scenarioRoles: nextScenarioRoles,
+    });
+    return this.getScenarioView(scenarioId, domain);
+  }
+
+  resetAllScenarioTargets(domain?: Domain): ScenarioStatusView[] {
+    const config = this.getConfig();
+    this.saveConfig({ ...config, scenarioTargets: {}, scenarioRoles: {} });
+    return this.listScenarios(domain);
+  }
+
+  setScenarioRole(scenario: string | LlmScenarioId, roleId: string): ScenarioStatusView {
+    const scenarioId = parseLlmScenarioIdStrict(scenario);
+    const validation = validateScenarioRoleOverride(scenarioId, roleId);
+    if (!validation.ok) {
+      throw new Error(validation.error);
+    }
+    return this.setScenarioTarget(scenarioId, { kind: 'role', roleId: validation.roleId });
   }
 
   resetScenarioRole(scenario: string | LlmScenarioId): ScenarioStatusView {
-    const scenarioId = parseLlmScenarioIdStrict(scenario);
-    const config = this.getConfig();
-    const nextScenarioRoles: Partial<Record<LlmScenarioId, SingleBindingRoleId>> = {
-      ...(config.scenarioRoles ?? {}),
-    };
-    delete nextScenarioRoles[scenarioId];
-    this.saveConfig({ ...config, scenarioRoles: nextScenarioRoles });
-    return this.getScenarioView(scenarioId);
+    return this.resetScenarioTarget(scenario);
   }
 
   resetAllScenarioRoles(): ScenarioStatusView[] {
-    const config = this.getConfig();
-    this.saveConfig({ ...config, scenarioRoles: {} });
-    return this.listScenarios();
+    return this.resetAllScenarioTargets();
   }
 
   resolveScenarioExecution(
@@ -1368,7 +1627,7 @@ export class RoleService {
   ): ResolvedScenarioExecution {
     const scenarioId = parseLlmScenarioIdStrict(scenario);
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
-    const evaluated = this.evaluateScenarioOverride(scenarioId);
+    const evaluated = this.evaluateScenarioTarget(scenarioId);
     if (evaluated.warning) {
       options.onWarning?.(evaluated.warning);
     }
@@ -1378,6 +1637,29 @@ export class RoleService {
       : (options.callerPermissionMode ??
           (isReadOnlyRole(evaluated.effectiveRole) ? 'readonly' : 'ask'));
 
+    let scenarioPreferredBinding: AgentBinding | undefined;
+    let directCandidates: readonly AgentBinding[] | undefined;
+    let activeOverridden = evaluated.overridden;
+
+    if (evaluated.targetKind === 'preset') {
+      if (evaluated.preset) {
+        const presetBinding = toAgentPresetBinding(evaluated.preset);
+        scenarioPreferredBinding = presetBinding;
+        directCandidates = [presetBinding];
+      } else {
+        // Missing preset gracefully falls back to defaultRole execution.
+        activeOverridden = false;
+      }
+    } else if (evaluated.targetKind === 'binding' && evaluated.directBinding) {
+      const sanitizedDirect: AgentBinding = spec.readonlyRequired
+        ? (({ permissionMode: _ignored, ...rest }) => rest)(evaluated.directBinding)
+        : evaluated.directBinding;
+      scenarioPreferredBinding = sanitizedDirect;
+      directCandidates = [sanitizedDirect];
+    }
+
+    const effectivePreferredBinding = options.preferredBinding ?? scenarioPreferredBinding;
+
     const resolved = this.resolveRoleExecution(evaluated.effectiveRole, {
       domain: options.domain,
       callerPermissionMode,
@@ -1385,20 +1667,23 @@ export class RoleService {
         ? { callerReasoningEffort: options.callerReasoningEffort }
         : {}),
       ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
-      ...(options.preferredBinding ? { preferredBinding: options.preferredBinding } : {}),
+      ...(effectivePreferredBinding ? { preferredBinding: effectivePreferredBinding } : {}),
       ...(options.sessionBinding ? { sessionBinding: options.sessionBinding } : {}),
     });
 
-    const candidateBindings = this.getRoleCandidateBindings(
-      evaluated.effectiveRole,
-      options.domain,
-    );
+    const candidateBindings =
+      directCandidates ??
+      this.getRoleCandidateBindings(evaluated.effectiveRole, options.domain);
 
     return {
       ...resolved,
       scenarioId,
       defaultRole: spec.defaultRole,
-      overridden: evaluated.overridden,
+      targetKind: evaluated.targetKind,
+      ...(evaluated.targetOverride ? { targetOverride: evaluated.targetOverride } : {}),
+      ...(evaluated.presetId ? { presetId: evaluated.presetId } : {}),
+      ...(evaluated.presetMissing !== undefined ? { presetMissing: evaluated.presetMissing } : {}),
+      overridden: activeOverridden,
       candidateBindings,
       ...(evaluated.warning ? { warning: evaluated.warning } : {}),
     };

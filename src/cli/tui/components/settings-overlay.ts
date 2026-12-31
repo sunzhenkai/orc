@@ -84,6 +84,7 @@ export interface SettingsOverlayData {
   readonly roleFallbackCount?: number;
   readonly scenarioTotalCount?: number;
   readonly scenarioOverrideCount?: number;
+  readonly scenarioMissingCount?: number;
   readonly presetCount: number;
   readonly activePresetId?: string;
   readonly providerCount: number;
@@ -613,19 +614,27 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
                 id: 'scenarios' as const,
                 kind: 'picker' as const,
                 label: t('tui.settings.item.scenarios.label'),
-                valueDisplay: palette.muted(
-                  t('tui.settings.item.scenarios.summary', {
-                    total: d.scenarioTotalCount,
-                    overrides: d.scenarioOverrideCount ?? 0,
-                  }),
-                ),
+                valueDisplay:
+                  (d.scenarioMissingCount ?? 0) > 0
+                    ? palette.warn(
+                        `${t('tui.settings.item.scenarios.summary', {
+                          total: d.scenarioTotalCount,
+                          overrides: d.scenarioOverrideCount ?? 0,
+                        })} · ${d.scenarioMissingCount} missing`,
+                      )
+                    : palette.muted(
+                        t('tui.settings.item.scenarios.summary', {
+                          total: d.scenarioTotalCount,
+                          overrides: d.scenarioOverrideCount ?? 0,
+                        }),
+                      ),
                 secondaryDetail: palette.info(t('tui.settings.actionOpen')),
                 description: t('tui.settings.item.scenarios.desc'),
                 optionsHint: t('tui.settings.item.scenarios.summary', {
                   total: d.scenarioTotalCount,
                   overrides: d.scenarioOverrideCount ?? 0,
                 }),
-                cliHint: '$role scenario [list|set <scenario> <role>|reset <scenario|all>]',
+                cliHint: '$role scenario [list|set <scenario> <role|preset:id|harness:id[@model]>|reset <scenario|all>]',
               } satisfies SettingsRowSpec,
             ]
           : []),

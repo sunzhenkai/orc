@@ -99,6 +99,8 @@ export interface ResolvedDecisionTarget {
   readonly bindingLabel: string;
   readonly model?: string;
   readonly roleId?: string;
+  readonly targetKind?: 'default' | 'role' | 'preset' | 'binding';
+  readonly presetId?: string;
   readonly fromRoleService?: boolean;
 }
 
@@ -1340,6 +1342,9 @@ export class DecisionService {
       const roleId = scenarioView.effectiveRole;
       const roleProfile =
         roleId !== 'council' ? this.roles.getRoleProfile(roleId) : undefined;
+      const isDirectScenarioTarget =
+        (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) ||
+        scenarioView.targetKind === 'binding';
 
       try {
         const resolved = this.roles.resolveScenarioExecution(scenario, {
@@ -1358,6 +1363,8 @@ export class DecisionService {
             bindingLabel: formatBinding(resolved.binding),
             ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
             roleId: resolved.roleId,
+            targetKind: resolved.targetKind,
+            ...(resolved.presetId && !resolved.presetMissing ? { presetId: resolved.presetId } : {}),
             fromRoleService: true,
           };
           const fallbackTargets: ResolvedDecisionTarget[] = [];
@@ -1380,6 +1387,17 @@ export class DecisionService {
           ...(warning ? { warning } : {}),
         };
       } catch {
+        // When a scenario explicitly pins a preset/direct binding, do not substitute role fallbacks.
+        if (isDirectScenarioTarget) {
+          return {
+            failedExplicit: true,
+            roleId:
+              scenarioView.targetKind === 'preset' && scenarioView.presetId
+                ? `preset:${scenarioView.presetId}`
+                : `${scenario}:binding`,
+            ...(warning ? { warning } : {}),
+          };
+        }
         // Primary binding on the role failed to resolve; try configured fallbacks in order.
         if (roleProfile?.binding || (roleProfile?.fallbacks?.length ?? 0) > 0) {
           const candidates = this.roles.getRoleCandidateBindings(roleId, domain);
@@ -1499,6 +1517,12 @@ export class DecisionService {
                 ...(fromRoles.warning ? { warning: fromRoles.warning } : {}),
               };
             }
+            if (fromRoles.warning) {
+              const target = tryInherited();
+              return target
+                ? { target, warning: fromRoles.warning }
+                : { unavailableReason: 'inherited_agent_unavailable', warning: fromRoles.warning };
+            }
           } else if (scenarioView.warning) {
             const target = tryInherited();
             return target
@@ -1574,7 +1598,11 @@ export class DecisionService {
         ? config.mode === 'dedicated'
           ? 'dedicated Decision LLM'
           : target.fromRoleService && target.roleId
-            ? `auto · Role ${target.roleId}`
+            ? target.presetId
+              ? `auto · preset:${target.presetId}`
+              : target.targetKind === 'binding'
+                ? `auto · scenario binding`
+                : `auto · Role ${target.roleId}`
             : 'auto · active provider LLM'
         : config.mode === 'inherit'
           ? 'inherited default agent'

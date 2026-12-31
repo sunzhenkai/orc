@@ -44,6 +44,7 @@ import {
   mergeLiveHarnessUsage,
   TurnDangerGrantStore,
   type AgentBinding,
+  type Domain,
   type OutputMode,
   type PermissionMode,
   type QuickActionTurnGrant,
@@ -1264,8 +1265,7 @@ export class WorkSessionRunner {
     const turnDomainForLabel = this.store.getDomainById(session.domainId)!;
     const layer2RoleIdForLabel = this.resolveLayer2RoleId(session);
     const layer2StickyOrConfiguredBinding = !options.overrideBinding
-      ? (session.roleFailoverState?.[layer2RoleIdForLabel]?.activeBinding ??
-          this.roles?.getRoleBinding(layer2RoleIdForLabel))
+      ? this.resolveLayer2EffectiveBinding(session, turnDomainForLabel)
       : undefined;
     let agentLabel = options.agentLabel;
     if (!agentLabel) {
@@ -1383,13 +1383,76 @@ export class WorkSessionRunner {
     if (transcriptBindingEffort) {
       return {};
     }
-    const roleId = this.resolveLayer2RoleId(session);
-    const activeLayer2Binding =
-      session.roleFailoverState?.[roleId]?.activeBinding ?? this.roles?.getRoleBinding(roleId);
+    const activeLayer2Binding = this.resolveLayer2EffectiveBinding(
+      session,
+      this.store.getDomainById(session.domainId),
+    );
     if (activeLayer2Binding?.reasoningEffort) {
       return {};
     }
     return options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {};
+  }
+
+  private resolveLayer2ScenarioId(session: WorkSession): 'work_session' | 'work_session_quick' {
+    return session.policy.preset === 'quick' ? 'work_session_quick' : 'work_session';
+  }
+
+  private isDirectLayer2ScenarioTarget(session: WorkSession): boolean {
+    if (!this.roles) return false;
+    try {
+      const scenarioView = this.roles.getScenarioView(this.resolveLayer2ScenarioId(session));
+      return (
+        (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) ||
+        scenarioView.targetKind === 'binding'
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveLayer2EffectiveBinding(
+    session: WorkSession,
+    domain?: Domain,
+  ): AgentBinding | undefined {
+    const roleId = this.resolveLayer2RoleId(session);
+    if (!this.roles) {
+      return session.roleFailoverState?.[roleId]?.activeBinding;
+    }
+    const scenarioId = this.resolveLayer2ScenarioId(session);
+    if (domain) {
+      try {
+        const scenarioView = this.roles.getScenarioView(scenarioId, domain);
+        const isDirect =
+          (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) ||
+          scenarioView.targetKind === 'binding';
+        if (isDirect) {
+          const scenarioExec = this.roles.resolveScenarioExecution(scenarioId, {
+            domain,
+            callerPermissionMode: 'ask',
+          });
+          const {
+            permissionMode: _ignoredPerm,
+            reasoningEffort: resolvedEffort,
+            ...rest
+          } = scenarioExec.binding;
+          const explicitEffort =
+            scenarioView.targetKind === 'preset' || scenarioView.directBinding?.reasoningEffort
+              ? resolvedEffort
+              : undefined;
+          const preserveReadonly =
+            scenarioView.targetKind === 'binding' &&
+            scenarioView.directBinding?.permissionMode === 'readonly';
+          return {
+            ...rest,
+            ...(explicitEffort ? { reasoningEffort: explicitEffort } : {}),
+            ...(preserveReadonly ? { permissionMode: 'readonly' as const } : {}),
+          };
+        }
+      } catch {
+        // Fall through to role/failover resolution.
+      }
+    }
+    return session.roleFailoverState?.[roleId]?.activeBinding ?? this.roles.getRoleBinding(roleId);
   }
 
   private resolveLayer2RoleId(session: WorkSession): Exclude<RoleId, 'council'> {
@@ -1737,7 +1800,8 @@ export class WorkSessionRunner {
                 !transcriptSession?.binding &&
                 !run.controller.signal.aborted &&
                 this.roles &&
-                turnDomain
+                turnDomain &&
+                !this.isDirectLayer2ScenarioTarget(currentSession)
                   ? classifyRoleFailoverError(turnErr)
                   : undefined;
               if (failoverReason && this.roles && turnDomain) {

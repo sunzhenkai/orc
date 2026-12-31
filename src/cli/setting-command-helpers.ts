@@ -14,13 +14,81 @@ import {
   isMainReasoningEffort,
   normalizeSessionStyle,
   parseDeliveryMode,
+  parseReasoningEffortStrict,
   parseSessionStyleStrict,
   stripBindingPermission,
   type DeliveryMode,
   type MainReasoningEffort,
+  type ReasoningEffort,
   type SessionStyle,
   type UiPreferences,
 } from '../domain/types.js';
+
+export interface ParsedScenarioSetArgs {
+  readonly rawSpec: string;
+  readonly effort?: ReasoningEffort;
+}
+
+export function parseScenarioSetArgs(tokens: readonly string[]): ParsedScenarioSetArgs {
+  let presetOpt: string | undefined;
+  let effortRaw: string | undefined;
+  let positionalSpec: string | undefined;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === '--preset') {
+      const next = tokens[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new Error('Missing value for --preset (expected <presetId>).');
+      }
+      presetOpt = next;
+      i += 1;
+    } else if (tok.startsWith('--preset=')) {
+      const val = tok.slice('--preset='.length).trim();
+      if (!val) {
+        throw new Error('Missing value for --preset= (expected <presetId>).');
+      }
+      presetOpt = val;
+    } else if (tok === '--effort') {
+      const next = tokens[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new Error(
+          'Missing value for --effort (expected off|minimal|low|medium|high|xhigh|max).',
+        );
+      }
+      effortRaw = next;
+      i += 1;
+    } else if (tok.startsWith('--effort=')) {
+      const val = tok.slice('--effort='.length).trim();
+      if (!val) {
+        throw new Error(
+          'Missing value for --effort= (expected off|minimal|low|medium|high|xhigh|max).',
+        );
+      }
+      effortRaw = val;
+    } else if (tok.startsWith('-')) {
+      throw new Error(
+        `Unknown option '${tok}'. Supported options: --preset <id>, --effort <level>.`,
+      );
+    } else if (!positionalSpec) {
+      positionalSpec = tok;
+    } else {
+      throw new Error(`Unexpected extra argument '${tok}'.`);
+    }
+  }
+
+  if (presetOpt && positionalSpec) {
+    throw new Error('Specify either a positional <spec> or --preset <id>, not both.');
+  }
+  const rawSpec = presetOpt ? `preset:${presetOpt}` : (positionalSpec ?? '').trim();
+  if (!rawSpec) {
+    throw new Error(
+      'Missing scenario target. Expected <role|preset:<id>|<native|pi|acp>:<target>[@model]> or --preset <id>.',
+    );
+  }
+  const effort = effortRaw !== undefined ? parseReasoningEffortStrict(effortRaw) : undefined;
+  return { rawSpec, ...(effort !== undefined ? { effort } : {}) };
+}
 
 export type DeliverySettingResult =
   | { readonly kind: 'show'; readonly deliveryMode: DeliveryMode }

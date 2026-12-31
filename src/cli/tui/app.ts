@@ -139,6 +139,7 @@ import {
   applyLanguageSettingCommand,
   applyMainSettingCommand,
   applyOutputSettingCommand,
+  parseScenarioSetArgs,
 } from '../setting-command-helpers.js';
 import {
   parseReviewCommandArgs,
@@ -207,6 +208,8 @@ import {
   parseBindingSpec,
   parseDangerousCategoryFromKind,
   parsePostCompletionActions,
+  BUILT_IN_SCENARIO_SPECS,
+  parseLlmScenarioIdStrict,
   parsePresetLaunchArgs,
   parsePresetReference,
   parseReasoningEffortStrict,
@@ -1505,22 +1508,55 @@ export class OrcTuiController {
     try {
       const prefs = this.app.getUiPreferences();
       const activeSession = this.currentSession();
-      const mainScenarioRole = this.app.roles.getScenarioRole('main_chat');
-      const mainBinding =
-        !this.activeWorkSession && !this.attachedTask
-          ? ((mainScenarioRole !== 'council'
-              ? this.app.roles.getRoleBinding(mainScenarioRole)
-              : undefined) ?? prefs.mainBinding)
-          : undefined;
+      let sessionDefaultBinding: AgentBinding | undefined;
+      if (!this.attachedTask) {
+        if (!this.activeWorkSession) {
+          const mainScenarioView = this.app.roles.getScenarioView('main_chat', this.domain);
+          if (mainScenarioView.targetKind === 'preset' && !mainScenarioView.presetMissing) {
+            const preset = mainScenarioView.presetId
+              ? this.app.agents.getAgentPreset(mainScenarioView.presetId)
+              : undefined;
+            sessionDefaultBinding = preset ? toAgentPresetBinding(preset) : prefs.mainBinding;
+          } else if (mainScenarioView.targetKind === 'binding' && mainScenarioView.directBinding) {
+            sessionDefaultBinding = mainScenarioView.directBinding;
+          } else {
+            const mainScenarioRole = mainScenarioView.effectiveRole;
+            sessionDefaultBinding =
+              (mainScenarioRole !== 'council'
+                ? this.app.roles.getRoleBinding(mainScenarioRole)
+                : undefined) ?? prefs.mainBinding;
+          }
+        } else if (!activeSession.binding) {
+          const isQuick = this.activeWorkSession.policy.preset === 'quick';
+          const wsScenarioView = this.app.roles.getScenarioView(
+            isQuick ? 'work_session_quick' : 'work_session',
+            this.domain,
+          );
+          if (wsScenarioView.targetKind === 'preset' && !wsScenarioView.presetMissing) {
+            const preset = wsScenarioView.presetId
+              ? this.app.agents.getAgentPreset(wsScenarioView.presetId)
+              : undefined;
+            sessionDefaultBinding = preset ? toAgentPresetBinding(preset) : undefined;
+          } else if (wsScenarioView.targetKind === 'binding' && wsScenarioView.directBinding) {
+            sessionDefaultBinding = wsScenarioView.directBinding;
+          } else if (wsScenarioView.effectiveRole !== 'council') {
+            sessionDefaultBinding =
+              this.activeWorkSession.roleFailoverState?.[wsScenarioView.effectiveRole]
+                ?.activeBinding ?? this.app.roles.getRoleBinding(wsScenarioView.effectiveRole);
+          }
+        }
+      }
       const r = this.app.agents.resolveBinding({
         domain: this.domain,
         ...(this.attachedTask?.binding
           ? { subtaskBinding: this.attachedTask.binding }
-          : mainBinding
-            ? { sessionBinding: mainBinding }
+          : !this.activeWorkSession && sessionDefaultBinding
+            ? { sessionBinding: sessionDefaultBinding }
             : activeSession.binding
               ? { sessionBinding: activeSession.binding }
-              : {}),
+              : sessionDefaultBinding
+                ? { sessionBinding: sessionDefaultBinding }
+                : {}),
         ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
         permissionModeOverride: this.permissionMode,
       });
@@ -9071,9 +9107,11 @@ export class OrcTuiController {
         ...(options?.resetFailed ? { resetFailed: true } : {}),
         originSessionId: this.mainSession.id,
         ...(wsOverrideBinding ? { overrideBinding: wsOverrideBinding } : {}),
-        agentLabel: isQuickTarget
-          ? this.app.roles.getRoleView('helper', this.domain).effectiveLabel
-          : this.resolveActiveAgentLabel(),
+        agentLabel: this.resolveWorkSessionDispatchLabel(
+          isQuickTarget,
+          this.domain,
+          wsOverrideBinding,
+        ),
         permissionMode: this.permissionMode,
         ...(wsDispatchEffort.reasoningEffort
           ? { reasoningEffort: wsDispatchEffort.reasoningEffort }
@@ -11516,6 +11554,7 @@ export class OrcTuiController {
 
   private buildCandidateBindingItems(options: {
     readonly includeInherit?: boolean;
+    readonly includePresets?: boolean;
     readonly currentBinding?: AgentBinding;
   } = {}): PickerItem<
     | { readonly kind: 'inherit' }
@@ -11539,7 +11578,7 @@ export class OrcTuiController {
     >[] = [];
 
     // Saved Agent + Model + Effort presets pinned at very top for one-click role/council binding
-    const presets = this.app.agents.listAgentPresets();
+    const presets = options.includePresets === false ? [] : this.app.agents.listAgentPresets();
     for (const preset of presets) {
       const binding = toAgentPresetBinding(preset);
       const isCurrent = Boolean(
@@ -11761,8 +11800,9 @@ export class OrcTuiController {
 
   private openRoleStudioPicker(options?: { readonly onReturn?: () => void }): void {
     const roles = this.app.roles.listRoles(this.domain);
-    const scenarios = this.app.roles.listScenarios();
+    const scenarios = this.app.roles.listScenarios(this.domain);
     const overrideCount = scenarios.filter((s) => s.overridden).length;
+    const missingCount = scenarios.filter((s) => s.presetMissing).length;
     const items: PickerItem<RoleId | '__scenarios__'>[] = [
       ...roles.map((r): PickerItem<RoleId | '__scenarios__'> => ({
         id: r.id,
@@ -11780,9 +11820,12 @@ export class OrcTuiController {
       {
         id: '__scenarios__',
         group: 'MAP',
-        label: 'Scenario Role Mappings (场景映射表)',
-        description: 'Inspect or override which role executes each LLM scenario (e.g. diagnostics_analyze → oracle)',
-        badge: `${scenarios.length} / ${overrideCount} ovr`,
+        label: 'Scenario Target Mappings (场景目标映射表)',
+        description: 'Bind each LLM scenario to a Role, saved Preset, or direct Agent+Provider+Model (+ effort)',
+        badge:
+          missingCount > 0
+            ? `${scenarios.length} / ${overrideCount} ovr / ${missingCount}!`
+            : `${scenarios.length} / ${overrideCount} ovr`,
         value: '__scenarios__',
       },
     ];
@@ -11816,25 +11859,113 @@ export class OrcTuiController {
     this.openOverlay(modal, '88%');
   }
 
+  private formatScenarioSummaryNotice(
+    updated: ReturnType<OrcApp['roles']['getScenarioView']>,
+  ): string {
+    if (updated.targetKind === 'preset') {
+      return `Scenario '${updated.id}' → preset:${updated.presetId}${updated.presetMissing ? ' [MISSING]' : ''} (${updated.bindingLabel})`;
+    }
+    if (updated.targetKind === 'binding') {
+      return `Scenario '${updated.id}' → binding ${updated.bindingLabel}`;
+    }
+    return `Scenario '${updated.id}' → @${updated.effectiveRole}${updated.overridden ? ` (default @${updated.defaultRole})` : ' (default)'}`;
+  }
+
+  private resolveMainChatScenarioExplicitEffort(): ReasoningEffort | undefined {
+    try {
+      const mainScenario = this.app.roles.getScenarioView('main_chat', this.domain);
+      if (mainScenario.targetKind === 'preset' && !mainScenario.presetMissing && mainScenario.presetId) {
+        return this.app.agents.getAgentPreset(mainScenario.presetId)?.reasoningEffort;
+      }
+      if (mainScenario.targetKind === 'binding') {
+        return mainScenario.directBinding?.reasoningEffort;
+      }
+    } catch {
+      // Ignore lookup errors and fall back to UI default effort.
+    }
+    return undefined;
+  }
+
+  private formatMainChatTargetLabel(
+    mainScenario: ReturnType<OrcApp['roles']['getScenarioView']>,
+    legacyMainBinding?: AgentBinding,
+  ): string | undefined {
+    if (mainScenario.targetKind === 'preset') {
+      return `preset:${mainScenario.presetId}${mainScenario.presetMissing ? ' [MISSING]' : ''} (${mainScenario.bindingLabel})`;
+    }
+    if (mainScenario.targetKind === 'binding') {
+      return `binding ${mainScenario.bindingLabel}`;
+    }
+    if (mainScenario.targetKind === 'role') {
+      return `@${mainScenario.effectiveRole} (${mainScenario.bindingLabel})`;
+    }
+    const effective = this.app.roles.getRoleBinding('main') ?? legacyMainBinding;
+    return effective ? formatBinding(effective) : undefined;
+  }
+
+  private resolveWorkSessionDispatchLabel(
+    isQuickTarget: boolean,
+    targetDomain: Domain,
+    overrideBinding?: AgentBinding,
+    fallbackLabel?: string,
+  ): string {
+    if (overrideBinding) {
+      return formatBinding(overrideBinding);
+    }
+    try {
+      const scenarioView = this.app.roles.getScenarioView(
+        isQuickTarget ? 'work_session_quick' : 'work_session',
+        targetDomain,
+      );
+      if (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) {
+        return `preset:${scenarioView.presetId} (${scenarioView.bindingLabel})`;
+      }
+      if (scenarioView.targetKind === 'binding') {
+        return scenarioView.bindingLabel;
+      }
+      if (isQuickTarget || scenarioView.overridden) {
+        return this.app.roles.getRoleView(scenarioView.effectiveRole, targetDomain).effectiveLabel;
+      }
+    } catch {
+      // Fall back to existing label below.
+    }
+    return isQuickTarget
+      ? this.app.roles.getRoleView('helper', targetDomain).effectiveLabel
+      : (fallbackLabel ?? this.resolveActiveAgentLabel());
+  }
+
   private openScenarioMappingsPicker(options?: { readonly onReturn?: () => void }): void {
-    const scenarios = this.app.roles.listScenarios();
-    const items: PickerItem<string>[] = scenarios.map((s) => ({
-      id: s.id,
-      group: s.readonlyRequired ? 'RO' : 'RW',
-      label: `${s.id} → @${s.effectiveRole}`,
-      description: `${s.spec.titleZh} — ${s.spec.summary}${s.overridden ? ` (default @${s.defaultRole})` : ''}${s.warning ? ` [!] ${s.warning}` : ''}`,
-      badge: s.warning
-        ? 'invalid'
-        : !s.allowOverride
-          ? 'locked'
-          : s.overridden
-            ? 'override'
-            : 'default',
-      value: s.id,
-    }));
+    const scenarios = this.app.roles.listScenarios(this.domain);
+    const items: PickerItem<string>[] = scenarios.map((s) => {
+      const targetText =
+        s.targetKind === 'preset'
+          ? `preset:${s.presetId}${s.presetMissing ? ' [MISSING]' : ''}`
+          : s.targetKind === 'binding'
+            ? `binding:${s.bindingLabel}`
+            : s.targetKind === 'role'
+              ? `role:@${s.effectiveRole}`
+              : `@${s.defaultRole}`;
+      const badge = s.presetMissing
+        ? 'missing'
+        : s.warning
+          ? 'invalid'
+          : !s.allowOverride
+            ? 'locked'
+            : s.overridden
+              ? s.targetKind
+              : 'default';
+      return {
+        id: s.id,
+        group: s.readonlyRequired ? 'RO' : 'RW',
+        label: `${s.id} → ${targetText}`,
+        description: `${s.spec.titleZh} · ${s.bindingLabel}${s.overridden ? ` (default @${s.defaultRole})` : ''}${s.warning ? ` [!] ${s.warning}` : ''}`,
+        badge,
+        value: s.id,
+      };
+    });
 
     const modal = new FuzzyPickerModal(
-      'Scenario Role Mappings (场景 → Role)',
+      'Scenario Target Mappings (场景 → Role / Preset / Binding)',
       items,
       (picked) => {
         const scenarioView = scenarios.find((s) => s.id === picked.value);
@@ -11842,69 +11973,13 @@ export class OrcTuiController {
         if (!scenarioView.allowOverride) {
           this.feed.addNotice(
             'info',
-            `Scenario '${scenarioView.id}' is locked to multi-seat @${scenarioView.defaultRole}.`,
+            `Scenario '${scenarioView.id}' is locked to multi-seat @${scenarioView.defaultRole}. Configure it in Role Studio → @council or via '$role council'.`,
           );
           this.refreshUi();
           return;
         }
         this.closeOverlay();
-        const roleChoices = this.app.roles
-          .listRoles(this.domain)
-          .filter(
-            (r) =>
-              r.id !== 'council' &&
-              (!scenarioView.readonlyRequired || r.permissionPolicy === 'readonly'),
-          );
-        const choiceItems: PickerItem<string>[] = [
-          ...roleChoices.map((r) => ({
-            id: r.id,
-            group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
-            label: `@${r.id} (${r.spec.name} · ${r.spec.titleZh})`,
-            description: `${this.formatRoleCandidateChain(r)}${r.id === scenarioView.defaultRole ? ' [default]' : ''}`,
-            badge: r.id === scenarioView.effectiveRole ? 'active' : r.id === scenarioView.defaultRole ? 'default' : 'select',
-            value: r.id,
-          })),
-          ...(scenarioView.overridden
-            ? [
-                {
-                  id: '__reset__',
-                  group: 'RESET',
-                  label: `Reset to default (@${scenarioView.defaultRole})`,
-                  description: `Remove custom override for '${scenarioView.id}'`,
-                  badge: 'reset',
-                  value: '__reset__',
-                },
-              ]
-            : []),
-        ];
-        const roleModal = new FuzzyPickerModal(
-          `Map Scenario '${scenarioView.id}' (${scenarioView.readonlyRequired ? 'readonly roles only' : 'single-binding roles'})`,
-          choiceItems,
-          (rolePick) => {
-            this.closeOverlay();
-            if (rolePick.value === '__reset__') {
-              const updated = this.app.roles.resetScenarioRole(scenarioView.id);
-              this.feed.addNotice(
-                'ok',
-                `Reset scenario '${updated.id}' → @${updated.effectiveRole} (default)`,
-              );
-            } else {
-              const updated = this.app.roles.setScenarioRole(scenarioView.id, rolePick.value);
-              this.feed.addNotice(
-                'ok',
-                `Scenario '${updated.id}' → @${updated.effectiveRole}${updated.overridden ? ` (default @${updated.defaultRole})` : ' (default)'}`,
-              );
-            }
-            this.refreshUi();
-            this.openScenarioMappingsPicker(options);
-          },
-          () => {
-            this.openScenarioMappingsPicker(options);
-          },
-          () => this.tui.requestRender(),
-          `Choose target role for '${scenarioView.id}'`,
-        );
-        this.openOverlay(roleModal, '84%');
+        this.openScenarioTargetActionPicker(scenarioView.id, options);
       },
       () => {
         if (options?.onReturn) {
@@ -11914,9 +11989,268 @@ export class OrcTuiController {
         }
       },
       () => this.tui.requestRender(),
-      'Select a scenario to inspect or override its backing role',
+      'Select a scenario to bind to a Role, Preset, or direct Agent+Provider+Model',
     );
     this.openOverlay(modal, '88%');
+  }
+
+  private openScenarioTargetActionPicker(
+    scenarioId: ReturnType<OrcApp['roles']['getScenarioView']>['id'],
+    options?: { readonly onReturn?: () => void },
+  ): void {
+    const scenarioView = this.app.roles.getScenarioView(scenarioId, this.domain);
+    const presets = this.app.agents.listAgentPresets();
+    type ActionChoice = 'role' | 'preset' | 'binding' | 'reset';
+    const currentLabel =
+      scenarioView.targetKind === 'preset'
+        ? `preset:${scenarioView.presetId}${scenarioView.presetMissing ? ' [MISSING]' : ''}`
+        : scenarioView.targetKind === 'binding'
+          ? `binding ${scenarioView.bindingLabel}`
+          : scenarioView.targetKind === 'role'
+            ? `role @${scenarioView.effectiveRole}`
+            : `default (@${scenarioView.defaultRole})`;
+
+    const items: PickerItem<ActionChoice>[] = [
+      {
+        id: 'role',
+        group: 'TARGET',
+        label: 'Bind to Role',
+        description: scenarioView.readonlyRequired
+          ? `Choose a readonly single-binding role (e.g. decider, oracle, reviewer)`
+          : 'Choose any single-binding role',
+        badge: scenarioView.targetKind === 'role' ? `@${scenarioView.effectiveRole}` : 'role',
+        value: 'role',
+      },
+      {
+        id: 'preset',
+        group: 'TARGET',
+        label: `Bind to Preset (${presets.length} available)`,
+        description:
+          presets.length > 0
+            ? 'Dynamically follow a saved Agent+Model+Effort preset'
+            : 'No saved presets yet — add one via $preset add or Settings → Presets',
+        badge:
+          scenarioView.targetKind === 'preset'
+            ? scenarioView.presetMissing
+              ? 'missing'
+              : `${scenarioView.presetId}`
+            : `${presets.length}`,
+        value: 'preset',
+      },
+      {
+        id: 'binding',
+        group: 'TARGET',
+        label: 'Bind to Direct Agent + Provider + Model',
+        description: 'Pick harness, provider/ACP agent, model, and reasoning effort directly',
+        badge: scenarioView.targetKind === 'binding' ? 'active' : 'direct',
+        value: 'binding',
+      },
+      ...(scenarioView.overridden || scenarioView.warning
+        ? [
+            {
+              id: 'reset',
+              group: 'RESET',
+              label: `Reset to Default (@${scenarioView.defaultRole})`,
+              description: `Clear custom override for '${scenarioView.id}'`,
+              badge: 'default',
+              value: 'reset' as const,
+            },
+          ]
+        : []),
+    ];
+
+    const modal = new FuzzyPickerModal(
+      `Configure '${scenarioView.id}' (${scenarioView.spec.titleZh}) — current: ${currentLabel}`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        if (picked.value === 'reset') {
+          const updated = this.app.roles.resetScenarioTarget(scenarioView.id, this.domain);
+          this.feed.addNotice(
+            'ok',
+            `Reset scenario '${updated.id}' → @${updated.effectiveRole} (default)`,
+          );
+          this.refreshUi();
+          this.openScenarioMappingsPicker(options);
+          return;
+        }
+        if (picked.value === 'role') {
+          this.openScenarioRolePicker(scenarioView.id, options);
+          return;
+        }
+        if (picked.value === 'preset') {
+          this.openScenarioPresetPicker(scenarioView.id, options);
+          return;
+        }
+        this.openScenarioDirectBindingPicker(scenarioView.id, options);
+      },
+      () => {
+        this.openScenarioMappingsPicker(options);
+      },
+      () => this.tui.requestRender(),
+      `${scenarioView.readonlyRequired ? 'Readonly enforced (RO)' : 'Workspace mode (RW)'} · Choose target kind`,
+    );
+    this.openOverlay(modal, '84%');
+  }
+
+  private openScenarioRolePicker(
+    scenarioId: ReturnType<OrcApp['roles']['getScenarioView']>['id'],
+    options?: { readonly onReturn?: () => void },
+  ): void {
+    const scenarioView = this.app.roles.getScenarioView(scenarioId, this.domain);
+    const roleChoices = this.app.roles
+      .listRoles(this.domain)
+      .filter(
+        (r) =>
+          r.id !== 'council' &&
+          (!scenarioView.readonlyRequired || r.permissionPolicy === 'readonly'),
+      );
+    const choiceItems: PickerItem<SingleBindingRoleId>[] = roleChoices.map((r) => ({
+      id: r.id,
+      group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
+      label: `@${r.id} (${r.spec.name} · ${r.spec.titleZh})`,
+      description: `${this.formatRoleCandidateChain(r)}${r.id === scenarioView.defaultRole ? ' [default]' : ''}`,
+      badge:
+        scenarioView.targetKind !== 'preset' &&
+        scenarioView.targetKind !== 'binding' &&
+        r.id === scenarioView.effectiveRole
+          ? 'active'
+          : r.id === scenarioView.defaultRole
+            ? 'default'
+            : 'select',
+      value: r.id as SingleBindingRoleId,
+    }));
+    const roleModal = new FuzzyPickerModal(
+      `Map '${scenarioView.id}' to Role (${scenarioView.readonlyRequired ? 'readonly roles only' : 'single-binding roles'})`,
+      choiceItems,
+      (rolePick) => {
+        this.closeOverlay();
+        try {
+          const updated = this.app.roles.setScenarioTarget(
+            scenarioView.id,
+            { kind: 'role', roleId: rolePick.value },
+            this.domain,
+          );
+          this.feed.addNotice('ok', this.formatScenarioSummaryNotice(updated));
+        } catch (err) {
+          this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        }
+        this.refreshUi();
+        this.openScenarioMappingsPicker(options);
+      },
+      () => {
+        this.openScenarioTargetActionPicker(scenarioId, options);
+      },
+      () => this.tui.requestRender(),
+      `Choose target role for '${scenarioView.id}'`,
+    );
+    this.openOverlay(roleModal, '84%');
+  }
+
+  private openScenarioPresetPicker(
+    scenarioId: ReturnType<OrcApp['roles']['getScenarioView']>['id'],
+    options?: { readonly onReturn?: () => void },
+  ): void {
+    const scenarioView = this.app.roles.getScenarioView(scenarioId, this.domain);
+    const presets = this.app.agents.listAgentPresets();
+    if (presets.length === 0) {
+      this.feed.addNotice(
+        'info',
+        'No saved agent presets found. Create one with `$preset add <id> <spec>` or Settings → Presets first.',
+      );
+      this.refreshUi();
+      this.openScenarioTargetActionPicker(scenarioId, options);
+      return;
+    }
+    const items: PickerItem<string>[] = presets.map((preset) => ({
+      id: preset.id,
+      group: 'PRESET',
+      label: preset.label ? `${preset.id} (${preset.label})` : preset.id,
+      description: [formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
+      badge:
+        scenarioView.targetKind === 'preset' && scenarioView.presetId === preset.id
+          ? 'active'
+          : 'select',
+      value: preset.id,
+    }));
+    const modal = new FuzzyPickerModal(
+      `Map '${scenarioView.id}' to Preset`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        try {
+          const updated = this.app.roles.setScenarioTarget(
+            scenarioView.id,
+            { kind: 'preset', presetId: picked.value },
+            this.domain,
+          );
+          this.feed.addNotice('ok', this.formatScenarioSummaryNotice(updated));
+        } catch (err) {
+          this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        }
+        this.refreshUi();
+        this.openScenarioMappingsPicker(options);
+      },
+      () => {
+        this.openScenarioTargetActionPicker(scenarioId, options);
+      },
+      () => this.tui.requestRender(),
+      `Preset changes apply dynamically to '${scenarioView.id}'${scenarioView.readonlyRequired ? ' (readonly enforced)' : ''}`,
+    );
+    this.openOverlay(modal, '84%');
+  }
+
+  private openScenarioDirectBindingPicker(
+    scenarioId: ReturnType<OrcApp['roles']['getScenarioView']>['id'],
+    options?: { readonly onReturn?: () => void },
+  ): void {
+    const scenarioView = this.app.roles.getScenarioView(scenarioId, this.domain);
+    const currentBinding = scenarioView.directBinding;
+    const items = this.buildCandidateBindingItems({
+      includeInherit: false,
+      includePresets: false,
+      ...(currentBinding ? { currentBinding } : {}),
+    });
+    const modal = new FuzzyPickerModal(
+      `Bind '${scenarioView.id}' directly (Agent → Model + Effort)`,
+      items,
+      (picked) => {
+        this.closeOverlay();
+        this.resolveCandidateBindingSelection(picked.value, {
+          targetLabel: `scenario '${scenarioView.id}'`,
+          ...(currentBinding ? { currentBinding } : {}),
+          onResolve: (resolvedBinding) => {
+            if (!resolvedBinding) {
+              this.openScenarioTargetActionPicker(scenarioId, options);
+              return;
+            }
+            try {
+              const updated = this.app.roles.setScenarioTarget(
+                scenarioView.id,
+                { kind: 'binding', binding: resolvedBinding },
+                this.domain,
+              );
+              this.feed.addNotice('ok', this.formatScenarioSummaryNotice(updated));
+              this.refreshUi();
+              this.openScenarioMappingsPicker(options);
+            } catch (err) {
+              this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+              this.refreshUi();
+              this.openScenarioDirectBindingPicker(scenarioId, options);
+            }
+          },
+          onBack: () => {
+            this.openScenarioDirectBindingPicker(scenarioId, options);
+          },
+        });
+      },
+      () => {
+        this.openScenarioTargetActionPicker(scenarioId, options);
+      },
+      () => this.tui.requestRender(),
+      `Direct binding for '${scenarioView.id}'${scenarioView.readonlyRequired ? ' (readonly enforced)' : ''}`,
+    );
+    this.openOverlay(modal, '86%');
   }
 
   private openRoleCandidateManagerPicker(
@@ -12422,7 +12756,7 @@ export class OrcTuiController {
           '  $role list | show [role] | <role>\n' +
           '  $role set <role> <preset|harness:id[@model]|inherit> [--effort <off|minimal|low|medium|high|xhigh|max>] [--fallback <spec>...]\n' +
           '  $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>\n' +
-          '  $role scenarios | scenario <list | set <scenario> <role> | reset <scenario|all>>\n' +
+          '  $role scenarios | scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>>\n' +
           '  $role reset <role|all>\n' +
           '  $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] [--effort <level>] | remove <name> | preset <name> | presets | clear]',
       );
@@ -12594,30 +12928,65 @@ export class OrcTuiController {
     if (sub === 'scenarios' || sub === 'scenario') {
       const action = sub === 'scenarios' ? 'list' : (tokens[1] ?? 'list').toLowerCase();
       if (action === 'list' || action === 'ls' || action === 'show') {
-        const scenarios = this.app.roles.listScenarios();
-        const lines = scenarios.map(
-          (s) =>
-            `  ${s.id} → @${s.effectiveRole} [${s.readonlyRequired ? 'RO' : 'RW'}${s.overridden ? `, override (default @${s.defaultRole})` : s.allowOverride ? ', default' : ', locked'}]`,
-        );
-        this.feed.addNotice('info', `Scenario Role Mappings (${scenarios.length})`, lines.join('\n'));
+        const scenarios = this.app.roles.listScenarios(this.domain);
+        const lines = scenarios.map((s) => {
+          const target =
+            s.targetKind === 'preset'
+              ? `preset:${s.presetId}${s.presetMissing ? ' [MISSING]' : ''}`
+              : s.targetKind === 'binding'
+                ? `binding:${s.bindingLabel}`
+                : `@${s.effectiveRole}`;
+          const status = s.presetMissing
+            ? 'missing→default'
+            : s.warning
+              ? 'invalid→default'
+              : !s.allowOverride
+                ? 'locked'
+                : s.overridden
+                  ? `${s.targetKind} (default @${s.defaultRole})`
+                  : 'default';
+          return `  ${s.id} → ${target} [${s.readonlyRequired ? 'RO' : 'RW'}, ${status}] · ${s.bindingLabel}`;
+        });
+        this.feed.addNotice('info', `Scenario Target Mappings (${scenarios.length})`, lines.join('\n'));
         this.refreshUi();
         return;
       }
-      if (action === 'set' && tokens[2] && tokens[3]) {
-        const updated = this.app.roles.setScenarioRole(tokens[2], tokens[3]);
-        this.feed.addNotice(
-          'ok',
-          `Scenario '${updated.id}' → @${updated.effectiveRole}${updated.overridden ? ` (default @${updated.defaultRole})` : ' (default)'}`,
-        );
+      if (action === 'set' && tokens[2]) {
+        try {
+          const { rawSpec, effort } = parseScenarioSetArgs(tokens.slice(3));
+          const scenarioId = parseLlmScenarioIdStrict(tokens[2]);
+          const target = this.app.roles.parseScenarioTargetSpec(rawSpec, {
+            scenarioId,
+            ...(effort ? { reasoningEffort: effort } : {}),
+          });
+          if (effort && target.kind !== 'binding') {
+            throw new Error(
+              '--effort only applies to direct binding targets (<native|pi|acp>:<target>[@model]).',
+            );
+          }
+          if (target.kind === 'binding') {
+            this.app.agents.resolveBinding({
+              domain: this.domain,
+              overrideBinding: target.binding,
+              ...(BUILT_IN_SCENARIO_SPECS[scenarioId].readonlyRequired
+                ? { permissionModeOverride: 'readonly' as const }
+                : {}),
+            });
+          }
+          const updated = this.app.roles.setScenarioTarget(scenarioId, target, this.domain);
+          this.feed.addNotice('ok', this.formatScenarioSummaryNotice(updated));
+        } catch (err) {
+          this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
+        }
         this.refreshUi();
         return;
       }
       if (action === 'reset' && tokens[2]) {
         if (tokens[2].toLowerCase() === 'all') {
-          this.app.roles.resetAllScenarioRoles();
-          this.feed.addNotice('ok', 'Reset all scenario role overrides to defaults.');
+          this.app.roles.resetAllScenarioTargets(this.domain);
+          this.feed.addNotice('ok', 'Reset all scenario target overrides to defaults.');
         } else {
-          const updated = this.app.roles.resetScenarioRole(tokens[2]);
+          const updated = this.app.roles.resetScenarioTarget(tokens[2], this.domain);
           this.feed.addNotice(
             'ok',
             `Reset scenario '${updated.id}' → @${updated.effectiveRole} (default)`,
@@ -12628,7 +12997,7 @@ export class OrcTuiController {
       }
       this.feed.addNotice(
         'warn',
-        'Usage: $role scenario <list | set <scenario> <role> | reset <scenario|all>>',
+        'Usage: $role scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>>',
       );
       this.refreshUi();
       return;
@@ -13546,9 +13915,12 @@ export class OrcTuiController {
       attachedFiles,
       activatedSkills: mentionedSkills,
       ...(wsOverrideBinding ? { overrideBinding: wsOverrideBinding } : {}),
-      agentLabel: isQuickTarget
-        ? this.app.roles.getRoleView('helper', targetDomain).effectiveLabel
-        : activeInfo.label,
+      agentLabel: this.resolveWorkSessionDispatchLabel(
+        isQuickTarget,
+        targetDomain,
+        wsOverrideBinding,
+        activeInfo.label,
+      ),
       permissionMode: this.permissionMode,
       ...(wsDispatchEffort.reasoningEffort
         ? { reasoningEffort: wsDispatchEffort.reasoningEffort }
@@ -14706,9 +15078,11 @@ export class OrcTuiController {
     const roles = this.app.roles.listRoles(this.domain);
     const roleCustomCount = roles.filter((r) => !r.inherited).length;
     const roleFallbackCount = roles.reduce((sum, r) => sum + r.configuredFallbacks.length, 0);
-    const scenarios = this.app.roles.listScenarios();
+    const scenarios = this.app.roles.listScenarios(this.domain);
     const scenarioOverrideCount = scenarios.filter((s) => s.overridden).length;
-    const effectiveMainBinding = this.app.roles.getRoleBinding('main') ?? prefs.mainBinding;
+    const scenarioMissingCount = scenarios.filter((s) => s.presetMissing).length;
+    const mainScenario = this.app.roles.getScenarioView('main_chat', this.domain);
+    const mainBindingLabel = this.formatMainChatTargetLabel(mainScenario, prefs.mainBinding);
     const presetCount = this.app.agents.listAgentPresets().length;
     const activePreset = this.resolveActivePreset();
     const activeProvider = this.app.agents.getActiveProvider()?.id;
@@ -14736,7 +15110,7 @@ export class OrcTuiController {
       autoWorktree: wtPrefEnabled,
       ...(wtEnvOverride !== undefined ? { worktreeEnvOverride: wtEnvOverride } : {}),
       ...(wtDomainOverride !== undefined ? { worktreeDomainOverride: wtDomainOverride } : {}),
-      ...(effectiveMainBinding ? { mainBindingLabel: formatBinding(effectiveMainBinding) } : {}),
+      ...(mainBindingLabel ? { mainBindingLabel } : {}),
       mainReasoningEffort: prefs.mainReasoningEffort,
       defaultSessionStyle: prefs.defaultSessionStyle,
       roleTotalCount: roles.length,
@@ -14744,6 +15118,7 @@ export class OrcTuiController {
       roleFallbackCount,
       scenarioTotalCount: scenarios.length,
       scenarioOverrideCount,
+      scenarioMissingCount,
       presetCount,
       ...(activePreset ? { activePresetId: activePreset.id } : {}),
       providerCount,
@@ -15721,8 +16096,12 @@ export class OrcTuiController {
         : contextHandoffs.length > 0 && ambientDigestIds.length === 0
           ? contextHandoffs.map((h) => ({ code: h.sessionCode, title: h.sessionTitle }))
           : [];
+    const scenarioExplicitEffort = !this.bindingOverride
+      ? this.resolveMainChatScenarioExplicitEffort()
+      : undefined;
     const effectiveMainEffort: ReasoningEffort =
       this.bindingOverride?.reasoningEffort ??
+      scenarioExplicitEffort ??
       (this.mainReasoningEffort === 'inherit' ? this.reasoningEffort : this.mainReasoningEffort);
 
     if (turnOptions?.autoSummary && this.autoSummaryYielded) {
@@ -15743,17 +16122,23 @@ export class OrcTuiController {
       reasoningEffort: effectiveMainEffort,
       outputMode: this.outputMode,
       injectWorkspaceContext: this.injectWorkspaceContext,
-      resolveLiveTurnOptions: () => ({
-        ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
-        permissionMode: this.permissionMode,
-        reasoningEffort:
-          this.bindingOverride?.reasoningEffort ??
-          (this.mainReasoningEffort === 'inherit'
-            ? this.reasoningEffort
-            : this.mainReasoningEffort),
-        outputMode: this.outputMode,
-        injectWorkspaceContext: this.injectWorkspaceContext,
-      }),
+      resolveLiveTurnOptions: () => {
+        const liveScenarioEffort = !this.bindingOverride
+          ? this.resolveMainChatScenarioExplicitEffort()
+          : undefined;
+        return {
+          ...(this.bindingOverride ? { overrideBinding: this.bindingOverride } : {}),
+          permissionMode: this.permissionMode,
+          reasoningEffort:
+            this.bindingOverride?.reasoningEffort ??
+            liveScenarioEffort ??
+            (this.mainReasoningEffort === 'inherit'
+              ? this.reasoningEffort
+              : this.mainReasoningEffort),
+          outputMode: this.outputMode,
+          injectWorkspaceContext: this.injectWorkspaceContext,
+        };
+      },
       ...(mergedSystemPromptOverride ? { systemPromptOverride: mergedSystemPromptOverride } : {}),
       ...(turnOptions?.disableAutoOffload ? { disableAutoOffload: true } : {}),
       processControl: this.buildProcessControlPort(),
@@ -15938,13 +16323,16 @@ export class OrcTuiController {
           const res = applyMainSettingCommand(this.app, rest, { allowEffortAlias: true });
           if (res.kind === 'empty' || res.kind === 'show') {
             const prefs = res.prefs;
-            const effectiveMainBinding =
-              this.app.roles.getRoleBinding('main') ?? prefs.mainBinding;
+            const mainScenario = this.app.roles.getScenarioView('main_chat', this.domain);
+            const mainBindingLabel = this.formatMainChatTargetLabel(
+              mainScenario,
+              prefs.mainBinding,
+            );
             const lines = [
               `Session: ${this.mainSession.id} (single-active Main · workspace readonly)`,
               `Reasoning effort: ${prefs.mainReasoningEffort}`,
               `Default WorkSession style: ${prefs.defaultSessionStyle}`,
-              `Dedicated Main agent: ${effectiveMainBinding ? formatBinding(effectiveMainBinding) : '(inherit domain default)'}`,
+              `Dedicated Main agent: ${mainBindingLabel ?? '(inherit domain default)'}`,
               `Auto-offload budget: ${prefs.mainOffloadMaxReadonlySteps} readonly steps / ${Math.round(prefs.mainOffloadMaxElapsedMs / 1000)}s`,
             ];
             this.feed.addNotice('info', 'Main Session Configuration', lines.join('\n'));

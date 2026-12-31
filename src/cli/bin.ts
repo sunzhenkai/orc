@@ -2032,7 +2032,32 @@ export function buildCli(appFactory?: CliAppFactory): Command {
         const domain = app.domains.resolve(opts.domain);
         const mainSession = app.chat.getOrCreateMainSession(domain);
         const prefs = app.getUiPreferences();
-        const effectiveMainBinding = app.roles.getRoleBinding('main') ?? prefs.mainBinding;
+        const mainScenario = app.roles.getScenarioView('main_chat', domain);
+        const effectiveMainBinding =
+          mainScenario.targetKind === 'preset' && !mainScenario.presetMissing
+            ? (() => {
+                const preset = mainScenario.presetId
+                  ? app.agents.getAgentPreset(mainScenario.presetId)
+                  : undefined;
+                return preset
+                  ? { ...preset.binding, reasoningEffort: preset.reasoningEffort }
+                  : (app.roles.getRoleBinding('main') ?? prefs.mainBinding);
+              })()
+            : mainScenario.targetKind === 'binding' && mainScenario.directBinding
+              ? mainScenario.directBinding
+              : (mainScenario.effectiveRole !== 'council'
+                  ? app.roles.getRoleBinding(mainScenario.effectiveRole)
+                  : undefined) ?? prefs.mainBinding;
+        const mainTargetDisplay =
+          mainScenario.targetKind === 'preset'
+            ? `preset:${mainScenario.presetId}${mainScenario.presetMissing ? ' (MISSING)' : ''} (${mainScenario.bindingLabel})`
+            : mainScenario.targetKind === 'binding'
+              ? `binding ${mainScenario.bindingLabel}`
+              : mainScenario.targetKind === 'role'
+                ? `@${mainScenario.effectiveRole} (${mainScenario.bindingLabel})`
+                : effectiveMainBinding
+                  ? formatBinding(effectiveMainBinding)
+                  : '(inherit domain default)';
         if (opts.json) {
           printJson({
             domain: domain.slug,
@@ -2040,6 +2065,15 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             mainReasoningEffort: prefs.mainReasoningEffort,
             defaultSessionStyle: prefs.defaultSessionStyle,
             mainBinding: effectiveMainBinding ?? null,
+            mainScenario: {
+              targetKind: mainScenario.targetKind,
+              effectiveRole: mainScenario.effectiveRole,
+              ...(mainScenario.presetId ? { presetId: mainScenario.presetId } : {}),
+              ...(mainScenario.presetMissing !== undefined
+                ? { presetMissing: mainScenario.presetMissing }
+                : {}),
+              bindingLabel: mainScenario.bindingLabel,
+            },
             mainOffloadMaxReadonlySteps: prefs.mainOffloadMaxReadonlySteps,
             mainOffloadMaxElapsedMs: prefs.mainOffloadMaxElapsedMs,
           });
@@ -2050,7 +2084,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             `  workspace: readonly (auto-offloads writes & long work to WorkSession)\n` +
             `  think: ${prefs.mainReasoningEffort}\n` +
             `  default session style: ${prefs.defaultSessionStyle}\n` +
-            `  agent: ${effectiveMainBinding ? formatBinding(effectiveMainBinding) : '(inherit domain default)'}\n` +
+            `  agent: ${mainTargetDisplay}\n` +
             `  budgets: maxReadonlySteps=${prefs.mainOffloadMaxReadonlySteps}, maxElapsedMs=${prefs.mainOffloadMaxElapsedMs}\n`,
         );
       });
@@ -4122,35 +4156,63 @@ export function buildCli(appFactory?: CliAppFactory): Command {
       });
     });
 
+  const formatScenarioTableRows = (
+    scenarios: ReturnType<OrcApp['roles']['listScenarios']>,
+  ): string[][] =>
+    scenarios.map((s) => {
+      const target =
+        s.targetKind === 'preset'
+          ? s.presetMissing
+            ? `preset:${s.presetId} (MISSING)`
+            : `preset:${s.presetId}`
+          : s.targetKind === 'binding'
+            ? 'binding'
+            : `@${s.effectiveRole}`;
+      const effective = s.presetMissing
+        ? `${s.bindingLabel} (fallback @${s.defaultRole})`
+        : s.bindingLabel;
+      const status = s.presetMissing
+        ? 'missing→default'
+        : s.warning
+          ? 'invalid→default'
+          : !s.allowOverride
+            ? 'locked'
+            : s.overridden
+              ? s.targetKind
+              : 'default';
+      return [s.id, target, effective, status, s.readonlyRequired ? 'RO' : 'RW', s.spec.titleZh];
+    });
+
+  const formatScenarioTargetLabel = (
+    updated: ReturnType<OrcApp['roles']['getScenarioView']>,
+  ): string => {
+    if (updated.targetKind === 'preset') {
+      return `preset:${updated.presetId}${updated.presetMissing ? ' (MISSING)' : ''} (${updated.bindingLabel})`;
+    }
+    if (updated.targetKind === 'binding') {
+      return `binding ${updated.bindingLabel}`;
+    }
+    return `@${updated.effectiveRole}${updated.overridden ? ` (override; default @${updated.defaultRole})` : ' (default)'}`;
+  };
+
   roleCmd
     .command('scenarios')
-    .description('List all LLM scenarios with default role, effective role, and override status')
+    .description('List all LLM scenarios with target kind (default|role|preset|binding), effective binding, and status')
+    .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
       const { renderTable } = await loadRender();
       await withApp(async (app) => {
-        const scenarios = app.roles.listScenarios();
+        const domain = app.domains.resolve(opts.domain);
+        const scenarios = app.roles.listScenarios(domain);
         if (opts.json) {
           printJson({ scenarios });
           return;
         }
         process.stdout.write(
           `${renderTable(
-            ['Scenario', 'Default Role', 'Effective Role', 'Status', 'Policy', 'Summary'],
-            scenarios.map((s) => [
-              s.id,
-              `@${s.defaultRole}`,
-              `@${s.effectiveRole}`,
-              s.warning
-                ? 'invalid→default'
-                : !s.allowOverride
-                  ? 'locked'
-                  : s.overridden
-                    ? 'override'
-                    : 'default',
-              s.readonlyRequired ? 'RO' : 'RW',
-              s.spec.titleZh,
-            ]),
+            ['Scenario', 'Target', 'Effective', 'Status', 'Policy', 'Summary'],
+            formatScenarioTableRows(scenarios),
           )}\n`,
         );
       });
@@ -4158,75 +4220,104 @@ export function buildCli(appFactory?: CliAppFactory): Command {
 
   const roleScenarioCmd = roleCmd
     .command('scenario')
-    .description('Inspect, override, or reset LLM scenario-to-role mappings');
+    .description('Inspect, override (role | preset | binding), or reset LLM scenario targets');
 
   roleScenarioCmd
     .command('list')
-    .description('List all LLM scenario-to-role mappings')
+    .description('List all LLM scenario targets')
+    .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
       const { renderTable } = await loadRender();
       await withApp(async (app) => {
-        const scenarios = app.roles.listScenarios();
+        const domain = app.domains.resolve(opts.domain);
+        const scenarios = app.roles.listScenarios(domain);
         if (opts.json) {
           printJson({ scenarios });
           return;
         }
         process.stdout.write(
           `${renderTable(
-            ['Scenario', 'Default Role', 'Effective Role', 'Status', 'Policy', 'Summary'],
-            scenarios.map((s) => [
-              s.id,
-              `@${s.defaultRole}`,
-              `@${s.effectiveRole}`,
-              s.warning
-                ? 'invalid→default'
-                : !s.allowOverride
-                  ? 'locked'
-                  : s.overridden
-                    ? 'override'
-                    : 'default',
-              s.readonlyRequired ? 'RO' : 'RW',
-              s.spec.titleZh,
-            ]),
+            ['Scenario', 'Target', 'Effective', 'Status', 'Policy', 'Summary'],
+            formatScenarioTableRows(scenarios),
           )}\n`,
         );
       });
     });
 
   roleScenarioCmd
-    .command('set <scenario> <role>')
-    .description('Override the role bound to an LLM scenario (readonly scenarios require a readonly single-binding role)')
+    .command('set <scenario> [spec]')
+    .description(
+      'Set an LLM scenario target: role (@role|role:<id>), preset (preset:<id>|--preset <id>), or direct binding (<native|pi|acp>:<target>[@model])',
+    )
+    .option('--preset <id>', 'Bind scenario to a saved agent preset id')
+    .option('--effort <level>', 'Reasoning effort for direct binding targets (off|minimal|low|medium|high|xhigh|max)')
+    .option('-d, --domain <slug>', 'Domain context for validating binding specs')
     .option('--json', 'Output JSON')
-    .action(async (scenarioArg: string, roleArg: string, opts) => {
+    .action(async (scenarioArg: string, specArg: string | undefined, opts) => {
+      const { BUILT_IN_SCENARIO_SPECS, parseLlmScenarioIdStrict, parseReasoningEffortStrict } =
+        await loadDomainTypes();
       await withApp(async (app) => {
-        const updated = app.roles.setScenarioRole(scenarioArg, roleArg);
+        const domain = app.domains.resolve(opts.domain);
+        const scenarioId = parseLlmScenarioIdStrict(scenarioArg);
+        const presetOpt = typeof opts.preset === 'string' ? opts.preset.trim() : '';
+        if (presetOpt && specArg?.trim()) {
+          throw new Error('Specify either a positional <spec> or --preset <id>, not both.');
+        }
+        const rawSpec = presetOpt ? `preset:${presetOpt}` : (specArg ?? '').trim();
+        if (!rawSpec) {
+          throw new Error(
+            "Missing scenario target. Usage: orc role scenario set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] OR --preset <id>",
+          );
+        }
+        const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
+        const target = app.roles.parseScenarioTargetSpec(rawSpec, {
+          scenarioId,
+          ...(effort ? { reasoningEffort: effort } : {}),
+        });
+        if (effort && target.kind !== 'binding') {
+          throw new Error(
+            '--effort only applies to direct binding targets (<native|pi|acp>:<target>[@model]).',
+          );
+        }
+        if (target.kind === 'binding') {
+          app.agents.resolveBinding({
+            domain,
+            overrideBinding: target.binding,
+            ...(BUILT_IN_SCENARIO_SPECS[scenarioId].readonlyRequired
+              ? { permissionModeOverride: 'readonly' as const }
+              : {}),
+          });
+        }
+        const updated = app.roles.setScenarioTarget(scenarioId, target, domain);
         if (opts.json) {
           printJson(updated);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Scenario ${updated.id}`)} -> @${updated.effectiveRole}${updated.overridden ? ` (override; default @${updated.defaultRole})` : ' (default)'}\n`,
+          `${fmt.green(`Scenario ${updated.id}`)} -> ${formatScenarioTargetLabel(updated)}\n`,
         );
       });
     });
 
   roleScenarioCmd
     .command('reset <scenario>')
-    .description('Reset a scenario override (or `all`) back to its built-in default role')
+    .description('Reset a scenario target override (or `all`) back to its built-in default role')
+    .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
     .option('--json', 'Output JSON')
     .action(async (scenarioArg: string, opts) => {
       await withApp(async (app) => {
+        const domain = app.domains.resolve(opts.domain);
         if (scenarioArg.trim().toLowerCase() === 'all') {
-          const scenarios = app.roles.resetAllScenarioRoles();
+          const scenarios = app.roles.resetAllScenarioTargets(domain);
           if (opts.json) {
             printJson({ scenarios });
             return;
           }
-          process.stdout.write(`${fmt.green('Reset all scenario role overrides to defaults.')}\n`);
+          process.stdout.write(`${fmt.green('Reset all scenario target overrides to defaults.')}\n`);
           return;
         }
-        const updated = app.roles.resetScenarioRole(scenarioArg);
+        const updated = app.roles.resetScenarioTarget(scenarioArg, domain);
         if (opts.json) {
           printJson(updated);
           return;

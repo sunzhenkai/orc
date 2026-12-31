@@ -1,5 +1,10 @@
 import { getActiveLocale, type Locale } from './i18n.js';
-import { normalizeScenarioRoles, type LlmScenarioId } from './scenarios.js';
+import {
+  LLM_SCENARIO_IDS,
+  normalizeScenarioTargets,
+  type LlmScenarioId,
+  type ScenarioTargetOverride,
+} from './scenarios.js';
 import type { AgentBinding, PermissionMode, ReasoningEffort } from './types.js';
 
 export const ROLE_IDS = [
@@ -84,6 +89,7 @@ export interface RoleProfilesConfig {
   readonly roles: Readonly<Partial<Record<SingleBindingRoleId, RoleBindingProfile>>>;
   readonly council: CouncilConfig;
   readonly scenarioRoles?: Readonly<Partial<Record<LlmScenarioId, SingleBindingRoleId>>>;
+  readonly scenarioTargets?: Readonly<Partial<Record<LlmScenarioId, ScenarioTargetOverride>>>;
 }
 
 export type RoleDelegationMode = 'sync' | 'background' | 'direct' | 'council';
@@ -144,6 +150,7 @@ export const DEFAULT_ROLE_PROFILES_CONFIG: RoleProfilesConfig = {
     },
   },
   scenarioRoles: {},
+  scenarioTargets: {},
 };
 
 export const BUILT_IN_ROLE_SPECS: Readonly<Record<RoleId, RoleSpec>> = {
@@ -622,7 +629,14 @@ export function normalizeRoleProfilesConfig(raw: unknown): RoleProfilesConfig {
       : DEFAULT_COUNCIL_PRESET;
   const activePreset = presets[rawActivePreset] ? rawActivePreset : DEFAULT_COUNCIL_PRESET;
 
-  const scenarioRoles = normalizeScenarioRoles(raw['scenarioRoles']);
+  const scenarioTargets = normalizeScenarioTargets(raw['scenarioTargets'], raw['scenarioRoles']);
+  const scenarioRoles: Partial<Record<LlmScenarioId, SingleBindingRoleId>> = {};
+  for (const scenarioId of LLM_SCENARIO_IDS) {
+    const target = scenarioTargets[scenarioId];
+    if (target?.kind === 'role') {
+      scenarioRoles[scenarioId] = target.roleId;
+    }
+  }
 
   return {
     roles,
@@ -632,5 +646,6 @@ export function normalizeRoleProfilesConfig(raw: unknown): RoleProfilesConfig {
       presets,
     },
     scenarioRoles,
+    scenarioTargets,
   };
 }

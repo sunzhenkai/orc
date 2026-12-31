@@ -757,9 +757,36 @@ export class ChatService {
     let effectiveRoleId: Exclude<ReturnType<RoleService['getScenarioRole']>, 'council'> =
       defaultRoleId;
     try {
-      const scenarioRole = this.roles.getScenarioRole(scenarioId);
-      if (scenarioRole !== 'council') {
-        effectiveRoleId = scenarioRole;
+      const scenarioView = this.roles.getScenarioView(scenarioId, domain);
+      const isDirectScenarioTarget =
+        (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) ||
+        scenarioView.targetKind === 'binding';
+      if (isDirectScenarioTarget) {
+        const scenarioExec = this.roles.resolveScenarioExecution(scenarioId, {
+          domain,
+          callerPermissionMode: isReadOnlyRole(scenarioView.effectiveRole) ? 'readonly' : 'ask',
+        });
+        const {
+          permissionMode: _ignoredPerm,
+          reasoningEffort: resolvedEffort,
+          ...rest
+        } = scenarioExec.binding;
+        const explicitEffort =
+          scenarioView.targetKind === 'preset' || scenarioView.directBinding?.reasoningEffort
+            ? resolvedEffort
+            : undefined;
+        const preserveReadonly =
+          isReadOnlyRole(scenarioExec.roleId) ||
+          (scenarioView.targetKind === 'binding' &&
+            scenarioView.directBinding?.permissionMode === 'readonly');
+        return {
+          ...rest,
+          ...(explicitEffort ? { reasoningEffort: explicitEffort } : {}),
+          ...(preserveReadonly ? { permissionMode: 'readonly' as const } : {}),
+        };
+      }
+      if (scenarioView.effectiveRole !== 'council') {
+        effectiveRoleId = scenarioView.effectiveRole;
       }
     } catch {
       effectiveRoleId = defaultRoleId;
@@ -785,16 +812,35 @@ export class ChatService {
   private resolveMainChatRoleBinding(domain: Domain): AgentBinding | undefined {
     if (!this.roles) return undefined;
     try {
-      const scenarioRole = this.roles.getScenarioRole('main_chat');
+      const scenarioView = this.roles.getScenarioView('main_chat', domain);
       const scenarioExec = this.roles.resolveScenarioExecution('main_chat', {
         domain,
-        callerPermissionMode: isReadOnlyRole(scenarioRole) ? 'readonly' : 'ask',
+        callerPermissionMode: isReadOnlyRole(scenarioView.effectiveRole) ? 'readonly' : 'ask',
       });
       if (scenarioExec.inherited) return undefined;
-      const { permissionMode: _ignoredPerm, ...rest } = scenarioExec.binding;
-      return isReadOnlyRole(scenarioExec.roleId)
-        ? { ...rest, permissionMode: 'readonly' }
-        : rest;
+      const {
+        permissionMode: _ignoredPerm,
+        reasoningEffort: resolvedEffort,
+        ...rest
+      } = scenarioExec.binding;
+      const isDirectBinding = scenarioView.targetKind === 'binding';
+      const isActivePreset =
+        scenarioView.targetKind === 'preset' && !scenarioView.presetMissing;
+      const explicitEffort = isActivePreset
+        ? resolvedEffort
+        : isDirectBinding
+          ? scenarioView.directBinding?.reasoningEffort
+          : scenarioExec.roleId !== 'council'
+            ? this.roles.getRoleBinding(scenarioExec.roleId)?.reasoningEffort
+            : undefined;
+      const preserveReadonly =
+        isReadOnlyRole(scenarioExec.roleId) ||
+        (isDirectBinding && scenarioView.directBinding?.permissionMode === 'readonly');
+      return {
+        ...rest,
+        ...(explicitEffort ? { reasoningEffort: explicitEffort } : {}),
+        ...(preserveReadonly ? { permissionMode: 'readonly' as const } : {}),
+      };
     } catch {
       return undefined;
     }
@@ -913,11 +959,38 @@ export class ChatService {
       }
     }
 
-    const inheritedPermissionMode =
-      options.permissionMode ??
-      options.overrideBinding?.permissionMode ??
-      session.binding?.permissionMode ??
-      this.resolveFallbackPermissionMode(resolvedWorkSessionId, domain);
+    let scenarioForcesReadonly = false;
+    if (this.roles && !options.overrideBinding) {
+      try {
+        const scenarioId =
+          effectiveAgentMode === 'main'
+            ? 'main_chat'
+            : effectiveAgentMode === 'work_session'
+              ? isQuickWorkSession
+                ? 'work_session_quick'
+                : 'work_session'
+              : undefined;
+        if (scenarioId) {
+          const scenarioView = this.roles.getScenarioView(scenarioId, domain);
+          scenarioForcesReadonly =
+            isReadOnlyRole(scenarioView.effectiveRole) ||
+            (scenarioView.targetKind === 'binding' &&
+              scenarioView.directBinding?.permissionMode === 'readonly');
+        }
+      } catch {
+        // Ignore scenario lookup errors.
+      }
+    }
+    const forceReadonly =
+      scenarioForcesReadonly ||
+      defaultRoleBinding?.permissionMode === 'readonly' ||
+      options.overrideBinding?.permissionMode === 'readonly';
+    const inheritedPermissionMode: PermissionMode = forceReadonly
+      ? 'readonly'
+      : (options.permissionMode ??
+          options.overrideBinding?.permissionMode ??
+          session.binding?.permissionMode ??
+          this.resolveFallbackPermissionMode(resolvedWorkSessionId, domain));
 
     const resolved = this.agents.resolveBinding({
       domain,
@@ -1400,13 +1473,35 @@ export class ChatService {
             domain,
           )?.reasoningEffort
         : undefined;
+    const mainScenarioExplicitEffort = (() => {
+      if (effectiveAgentMode !== 'main' || options.overrideBinding || !this.roles) {
+        return undefined;
+      }
+      try {
+        const scenarioView = this.roles.getScenarioView('main_chat', domain);
+        if (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) {
+          return defaultRoleBinding?.reasoningEffort;
+        }
+        if (scenarioView.targetKind === 'binding') {
+          return scenarioView.directBinding?.reasoningEffort;
+        }
+      } catch {
+        // Ignore lookup error and fall back to caller reasoningEffort.
+      }
+      return undefined;
+    })();
     // Note: resolved.binding.reasoningEffort may come from fallbackPreset/domain default,
     // so only use it after explicit override, session/role bindings, and caller options.reasoningEffort.
     const fallbackBindingEffort = resolved.binding.reasoningEffort;
 
     const effectiveReasoningEffort =
       effectiveAgentMode === 'main'
-        ? overrideEffort ?? options.reasoningEffort ?? fallbackBindingEffort
+        ? overrideEffort ??
+          explicitOptionEffort ??
+          sessionBindingEffort ??
+          mainScenarioExplicitEffort ??
+          options.reasoningEffort ??
+          fallbackBindingEffort
         : isQuickWorkSession
           ? overrideEffort ??
             explicitOptionEffort ??

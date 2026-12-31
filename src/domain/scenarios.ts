@@ -3,9 +3,11 @@ import {
   READONLY_ROLE_IDS,
   SINGLE_BINDING_ROLE_IDS,
   isSingleBindingRoleId,
+  sanitizeRoleBinding,
   type RoleId,
   type SingleBindingRoleId,
 } from './roles.js';
+import type { AgentBinding } from './types.js';
 
 export const LLM_SCENARIO_IDS = [
   'main_chat',
@@ -42,8 +44,19 @@ export interface ScenarioSpec {
   readonly summary: string;
 }
 
+export type ScenarioTargetKind = 'default' | 'role' | 'preset' | 'binding';
+
+export type ScenarioTargetOverride =
+  | { readonly kind: 'role'; readonly roleId: SingleBindingRoleId }
+  | { readonly kind: 'preset'; readonly presetId: string }
+  | { readonly kind: 'binding'; readonly binding: AgentBinding };
+
 export type ScenarioRoleOverrideValidation =
   | { readonly ok: true; readonly roleId: SingleBindingRoleId }
+  | { readonly ok: false; readonly error: string };
+
+export type ScenarioTargetOverrideValidation =
+  | { readonly ok: true; readonly target: ScenarioTargetOverride }
   | { readonly ok: false; readonly error: string };
 
 export const BUILT_IN_SCENARIO_SPECS: Readonly<Record<LlmScenarioId, ScenarioSpec>> = {
@@ -215,6 +228,113 @@ export function validateScenarioRoleOverride(
   return { ok: true, roleId: cleaned };
 }
 
+export function validateScenarioTargetOverride(
+  scenarioId: LlmScenarioId,
+  target: unknown,
+): ScenarioTargetOverrideValidation {
+  const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
+  if (!spec.allowOverride) {
+    return {
+      ok: false,
+      error: `Scenario '${scenarioId}' uses multi-seat role '${spec.defaultRole}' and does not allow target overrides.`,
+    };
+  }
+
+  if (!target || typeof target !== 'object' || Array.isArray(target)) {
+    return {
+      ok: false,
+      error: `Invalid target override for scenario '${scenarioId}': expected an object with kind 'role', 'preset', or 'binding'.`,
+    };
+  }
+
+  const record = target as Record<string, unknown>;
+  const kind = record['kind'];
+
+  if (kind === 'role') {
+    if (typeof record['roleId'] !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid role target override for scenario '${scenarioId}': roleId must be a string.`,
+      };
+    }
+    const validation = validateScenarioRoleOverride(scenarioId, record['roleId']);
+    if (!validation.ok) {
+      return validation;
+    }
+    return {
+      ok: true,
+      target: { kind: 'role', roleId: validation.roleId },
+    };
+  }
+
+  if (kind === 'preset') {
+    const rawPresetId = record['presetId'];
+    if (typeof rawPresetId !== 'string' || !rawPresetId.trim()) {
+      return {
+        ok: false,
+        error: `Invalid preset target override for scenario '${scenarioId}': presetId must be a non-empty string.`,
+      };
+    }
+    return {
+      ok: true,
+      target: { kind: 'preset', presetId: rawPresetId.trim().toLowerCase() },
+    };
+  }
+
+  if (kind === 'binding') {
+    const sanitized = sanitizeRoleBinding(record['binding']);
+    if (!sanitized) {
+      return {
+        ok: false,
+        error: `Invalid binding target override for scenario '${scenarioId}': expected a valid AgentBinding.`,
+      };
+    }
+    let normalizedBinding: AgentBinding;
+    if (sanitized.harnessKind === 'acp') {
+      if (!sanitized.acpAgentId) {
+        return {
+          ok: false,
+          error: `Invalid ACP binding target override for scenario '${scenarioId}': acpAgentId is required.`,
+        };
+      }
+      normalizedBinding = {
+        harnessKind: 'acp',
+        acpAgentId: sanitized.acpAgentId,
+        ...(sanitized.model ? { model: sanitized.model } : {}),
+        ...(sanitized.reasoningEffort ? { reasoningEffort: sanitized.reasoningEffort } : {}),
+        ...(!spec.readonlyRequired && sanitized.permissionMode
+          ? { permissionMode: sanitized.permissionMode }
+          : {}),
+      };
+    } else {
+      if (!sanitized.providerId) {
+        return {
+          ok: false,
+          error: `Invalid '${sanitized.harnessKind}' binding target override for scenario '${scenarioId}': providerId is required.`,
+        };
+      }
+      normalizedBinding = {
+        harnessKind: sanitized.harnessKind,
+        providerId: sanitized.providerId,
+        ...(sanitized.model ? { model: sanitized.model } : {}),
+        ...(sanitized.reasoningEffort ? { reasoningEffort: sanitized.reasoningEffort } : {}),
+        ...(!spec.readonlyRequired && sanitized.permissionMode
+          ? { permissionMode: sanitized.permissionMode }
+          : {}),
+      };
+    }
+    return {
+      ok: true,
+      target: { kind: 'binding', binding: normalizedBinding },
+    };
+  }
+
+  return {
+    ok: false,
+    error: `Invalid target kind '${String(kind)}' for scenario '${scenarioId}'. Expected 'role', 'preset', or 'binding'.`,
+  };
+}
+
 export function normalizeScenarioRoles(
   raw: unknown,
 ): Partial<Record<LlmScenarioId, SingleBindingRoleId>> {
@@ -229,6 +349,43 @@ export function normalizeScenarioRoles(
     const validation = validateScenarioRoleOverride(scenarioId, value);
     if (!validation.ok) continue;
     out[scenarioId] = validation.roleId;
+  }
+  return out;
+}
+
+export function normalizeScenarioTargets(
+  rawTargets: unknown,
+  legacyScenarioRoles?: unknown,
+): Partial<Record<LlmScenarioId, ScenarioTargetOverride>> {
+  const targetsInput =
+    rawTargets && typeof rawTargets === 'object' && !Array.isArray(rawTargets)
+      ? (rawTargets as Record<string, unknown>)
+      : {};
+  const legacyInput =
+    legacyScenarioRoles && typeof legacyScenarioRoles === 'object' && !Array.isArray(legacyScenarioRoles)
+      ? (legacyScenarioRoles as Record<string, unknown>)
+      : {};
+  const out: Partial<Record<LlmScenarioId, ScenarioTargetOverride>> = {};
+
+  for (const scenarioId of LLM_SCENARIO_IDS) {
+    const hasExplicitTarget =
+      Object.prototype.hasOwnProperty.call(targetsInput, scenarioId) &&
+      targetsInput[scenarioId] !== undefined &&
+      targetsInput[scenarioId] !== null;
+    if (hasExplicitTarget) {
+      const validation = validateScenarioTargetOverride(scenarioId, targetsInput[scenarioId]);
+      if (validation.ok) {
+        out[scenarioId] = validation.target;
+      }
+      continue;
+    }
+
+    const legacyRole = legacyInput[scenarioId];
+    if (typeof legacyRole !== 'string') continue;
+    const validation = validateScenarioRoleOverride(scenarioId, legacyRole);
+    if (validation.ok) {
+      out[scenarioId] = { kind: 'role', roleId: validation.roleId };
+    }
   }
   return out;
 }

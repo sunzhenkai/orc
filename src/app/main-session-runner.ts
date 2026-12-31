@@ -114,11 +114,17 @@ export interface DispatchMainTurnOptions {
   readonly resolveLiveTurnOptions?: () => Partial<
     Pick<
       DispatchMainTurnOptions,
-      'overrideBinding' | 'permissionMode' | 'reasoningEffort' | 'outputMode' | 'injectWorkspaceContext'
+      | 'overrideBinding'
+      | 'permissionMode'
+      | 'reasoningEffort'
+      | 'explicitReasoningEffort'
+      | 'outputMode'
+      | 'injectWorkspaceContext'
     >
   >;
   readonly permissionMode?: PermissionMode;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly explicitReasoningEffort?: boolean;
   readonly outputMode?: OutputMode;
   readonly injectWorkspaceContext?: boolean;
   readonly systemPromptOverride?: string;
@@ -288,11 +294,25 @@ export class MainSessionRunner {
     if (this.roles) {
       try {
         const scenarioView = this.roles.getScenarioView('main_chat');
-        const roleId = scenarioView.effectiveRole;
-        const roleBinding =
-          roleId !== 'council' ? this.roles.getRoleBinding(roleId) : undefined;
-        if (roleBinding) {
-          mainBinding = roleBinding;
+        const isDirect =
+          (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) ||
+          scenarioView.targetKind === 'binding';
+        if (isDirect) {
+          const domain = this.store.getActiveDomain() ?? this.store.listDomains()[0];
+          if (domain) {
+            const scenarioExec = this.roles.resolveScenarioExecution('main_chat', { domain });
+            const { permissionMode: _ignoredPerm, ...rest } = scenarioExec.binding;
+            mainBinding = rest;
+          } else if (scenarioView.directBinding) {
+            mainBinding = scenarioView.directBinding;
+          }
+        } else {
+          const roleId = scenarioView.effectiveRole;
+          const roleBinding =
+            roleId !== 'council' ? this.roles.getRoleBinding(roleId) : undefined;
+          if (roleBinding) {
+            mainBinding = roleBinding;
+          }
         }
       } catch {
         // Preserve legacy ui_preferences.mainBinding fallback on unexpected errors.
@@ -427,6 +447,7 @@ export class MainSessionRunner {
     const domain = this.store.getDomainById(domainId)!;
     let effectiveBinding: AgentBinding | undefined = options.overrideBinding;
     let effectiveReasoningEffort: ReasoningEffort | undefined = options.reasoningEffort;
+    let forceReadonly = options.overrideBinding?.permissionMode === 'readonly';
     let resolved: ReturnType<AgentService['resolveBinding']>;
 
     if (this.roles) {
@@ -453,17 +474,30 @@ export class MainSessionRunner {
           sessionId: session.id,
         });
       }
+      forceReadonly =
+        forceReadonly ||
+        isReadOnlyRole(scenarioExec.roleId) ||
+        (scenarioExec.targetOverride?.kind === 'binding' &&
+          scenarioExec.targetOverride.binding.permissionMode === 'readonly');
       if (!effectiveBinding && !scenarioExec.inherited) {
         const {
           reasoningEffort: _ignoredEffort,
           permissionMode: _ignoredPerm,
           ...rest
         } = scenarioExec.binding;
-        effectiveBinding = isReadOnlyRole(scenarioExec.roleId)
+        effectiveBinding = forceReadonly
           ? { ...rest, permissionMode: 'readonly' }
           : rest;
       }
-      if (effectiveReasoningEffort === undefined) {
+      const hasDirectScenarioEffort =
+        !options.overrideBinding &&
+        ((scenarioExec.targetKind === 'preset' && !scenarioExec.presetMissing) ||
+          (scenarioExec.targetKind === 'binding' &&
+            scenarioExec.targetOverride?.kind === 'binding' &&
+            Boolean(scenarioExec.targetOverride.binding.reasoningEffort)));
+      if (hasDirectScenarioEffort && !options.explicitReasoningEffort) {
+        effectiveReasoningEffort = scenarioExec.effectiveReasoningEffort;
+      } else if (effectiveReasoningEffort === undefined) {
         effectiveReasoningEffort = !scenarioExec.inherited
           ? scenarioExec.effectiveReasoningEffort
           : prefs.mainReasoningEffort === 'inherit'
@@ -680,7 +714,13 @@ export class MainSessionRunner {
     this.activeByDomain.set(domainId, run);
     this.emit({ kind: 'started', view: this.snapshotView(run) });
 
-    return this.executeMainRun(run, domainSlug, effectiveBinding, effectiveReasoningEffort);
+    return this.executeMainRun(
+      run,
+      domainSlug,
+      effectiveBinding,
+      effectiveReasoningEffort,
+      forceReadonly,
+    );
   }
 
   private async executeMainRun(
@@ -688,6 +728,7 @@ export class MainSessionRunner {
     domainSlug: string,
     effectiveBinding: AgentBinding | undefined,
     effectiveReasoningEffort: ReasoningEffort | undefined,
+    forceReadonly = false,
   ): Promise<MainTurnFinishedEvent> {
     const { options, session, domainId } = run;
     const mcp = options.buildMainMcpBridge?.(session);
@@ -855,14 +896,18 @@ export class MainSessionRunner {
       }
 
       if (!run.offloadTriggered) {
+        const effectivePermissionMode: PermissionMode | undefined = forceReadonly
+          ? 'readonly'
+          : options.permissionMode;
         const res = await this.chat.sendMessage({
           sessionId: session.id,
           agentMode: 'main',
           input: options.input,
           ...(options.displayInput ? { displayInput: options.displayInput } : {}),
           ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
-          ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
           ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+          ...(options.explicitReasoningEffort ? { explicitReasoningEffort: true } : {}),
           ...(options.outputMode ? { outputMode: options.outputMode } : {}),
           ...(options.injectWorkspaceContext !== undefined
             ? { injectWorkspaceContext: options.injectWorkspaceContext }

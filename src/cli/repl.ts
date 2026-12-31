@@ -96,6 +96,7 @@ import {
   applyLanguageSettingCommand,
   applyMainSettingCommand,
   applyOutputSettingCommand,
+  parseScenarioSetArgs,
 } from './setting-command-helpers.js';
 import {
   parseReviewCommandArgs,
@@ -130,6 +131,8 @@ import {
   parseBindingSpec,
   parseDangerousCategoryFromKind,
   parsePermissionModeStrict,
+  BUILT_IN_SCENARIO_SPECS,
+  parseLlmScenarioIdStrict,
   parsePostCompletionActions,
   parsePresetLaunchArgs,
   parseReasoningEffortStrict,
@@ -464,14 +467,70 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     }
   };
 
+  const resolveReplMainBindingInfo = (): {
+    readonly binding?: AgentBinding;
+    readonly label: string;
+    readonly explicitEffort?: ReasoningEffort;
+  } => {
+    const curPrefs = app.getUiPreferences();
+    const mainScenario = app.roles.getScenarioView('main_chat', domain);
+    if (mainScenario.targetKind === 'preset' && !mainScenario.presetMissing) {
+      const preset = mainScenario.presetId
+        ? app.agents.getAgentPreset(mainScenario.presetId)
+        : undefined;
+      if (preset) {
+        return {
+          binding: { ...preset.binding, reasoningEffort: preset.reasoningEffort },
+          label: `preset:${preset.id} (${mainScenario.bindingLabel})`,
+          explicitEffort: preset.reasoningEffort,
+        };
+      }
+    }
+    if (mainScenario.targetKind === 'binding' && mainScenario.directBinding) {
+      return {
+        binding: mainScenario.directBinding,
+        label: `binding ${mainScenario.bindingLabel}`,
+        ...(mainScenario.directBinding.reasoningEffort
+          ? { explicitEffort: mainScenario.directBinding.reasoningEffort }
+          : {}),
+      };
+    }
+    const roleBinding =
+      mainScenario.effectiveRole !== 'council'
+        ? app.roles.getRoleBinding(mainScenario.effectiveRole)
+        : undefined;
+    const effective = roleBinding ?? curPrefs.mainBinding;
+    return {
+      ...(effective ? { binding: effective } : {}),
+      label:
+        mainScenario.targetKind === 'role'
+          ? `@${mainScenario.effectiveRole} (${mainScenario.bindingLabel})`
+          : effective
+            ? formatBinding(effective)
+            : '(inherit domain default)',
+    };
+  };
+
+  const resolveReplMainEffectiveEffort = (): ReasoningEffort | undefined => {
+    if (bindingOverride?.reasoningEffort) {
+      return bindingOverride.reasoningEffort;
+    }
+    if (!bindingOverride) {
+      const info = resolveReplMainBindingInfo();
+      if (info.explicitEffort) {
+        return info.explicitEffort;
+      }
+    }
+    return mainReasoningEffort === 'inherit' ? reasoningEffort : mainReasoningEffort;
+  };
+
   const buildReplProcessControl = (): OrcProcessControlPort => ({
     getState(): LiveOrcStateSnapshot {
       const scope = currentTaskScope();
       const taskSnap = app.sessionTasks.getTree(scope.scopeType, scope.scopeId);
       let activeAgentLabel = '(unconfigured)';
       try {
-        const prefMainBinding =
-          app.roles.getRoleBinding('main') ?? app.getUiPreferences().mainBinding;
+        const prefMainBinding = resolveReplMainBindingInfo().binding;
         const resolved = app.agents.resolveBinding({
           domain,
           ...(attachedTask?.binding
@@ -832,8 +891,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   const printBanner = () => {
     const resolvedPreview = (() => {
       try {
-        const prefMainBinding =
-          app.roles.getRoleBinding('main') ?? app.getUiPreferences().mainBinding;
+        const prefMainBinding = resolveReplMainBindingInfo().binding;
         const r = app.agents.resolveBinding({
           domain,
           ...(attachedTask?.binding
@@ -956,7 +1014,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         displayInput: packet.displayInput,
         agentMode: 'main',
         permissionMode: 'readonly',
-        reasoningEffort: mainReasoningEffort === 'inherit' ? reasoningEffort : mainReasoningEffort,
+        ...(resolveReplMainEffectiveEffort()
+          ? { reasoningEffort: resolveReplMainEffectiveEffort()! }
+          : {}),
         outputMode,
         injectWorkspaceContext,
         ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
@@ -1400,11 +1460,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const localeInfo = app.getLocaleInfo(options.language);
               const wtEnabled = app.worktrees.isAutoWorktreeEnabled();
               const decisionStatus = app.decisions.getEffectiveStatus(domain.slug);
-              const effectiveMainBinding =
-                app.roles.getRoleBinding('main') ?? curPrefs.mainBinding;
-              const mainAgentLabel = effectiveMainBinding
-                ? formatBinding(effectiveMainBinding)
-                : 'inherit';
+              const mainAgentLabel = resolveReplMainBindingInfo().label;
               process.stdout.write(
                 `${[
                   fmt.bold('Settings Overview ($setting)'),
@@ -1491,14 +1547,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               }
               if (res.kind === 'show') {
                 const curPrefs = res.prefs;
-                const effectiveMainBinding =
-                  app.roles.getRoleBinding('main') ?? curPrefs.mainBinding;
+                const mainInfo = resolveReplMainBindingInfo();
                 process.stdout.write(
                   `${fmt.bold('Main Session')} id=${mainSession.id} domain=${domain.slug} cwd=${mainSession.cwd}\n` +
                     `  workspace: readonly (auto-offloads writes & long work to WorkSession)\n` +
                     `  think: ${curPrefs.mainReasoningEffort}\n` +
                     `  default session style: ${curPrefs.defaultSessionStyle}\n` +
-                    `  agent: ${effectiveMainBinding ? formatBinding(effectiveMainBinding) : '(inherit domain default)'}\n` +
+                    `  agent: ${mainInfo.label}\n` +
                     `  budgets: maxReadonlySteps=${curPrefs.mainOffloadMaxReadonlySteps}, maxElapsedMs=${curPrefs.mainOffloadMaxElapsedMs}\n\n`,
                 );
                 continue;
@@ -4203,7 +4258,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   : r.effectiveLabel;
               if (sub === 'help' || sub === '--help' || sub === '-h') {
                 process.stdout.write(
-                  `${fmt.cyan('Usage: $role [list | show <role> | set <role> <spec|inherit> [--effort <level>] [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | scenarios | scenario <list|set <scenario> <role>|reset <scenario|all>> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
+                  `${fmt.cyan('Usage: $role [list | show <role> | set <role> <spec|inherit> [--effort <level>] [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | scenarios | scenario <list|set <scenario> <role|preset:id|harness:id[@model]> [--effort <level>]|reset <scenario|all>> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
                 );
               } else if (sub === 'list' || sub === 'ls') {
                 const roles = app.roles.listRoles(domain);
@@ -4338,46 +4393,86 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               } else if (sub === 'scenarios' || sub === 'scenario') {
                 const action = sub === 'scenarios' ? 'list' : (tokens[1] ?? 'list').toLowerCase();
                 if (action === 'list' || action === 'ls' || action === 'show') {
-                  const scenarios = app.roles.listScenarios();
+                  const scenarios = app.roles.listScenarios(domain);
                   process.stdout.write(
                     `${renderTable(
-                      ['Scenario', 'Default', 'Effective', 'Status', 'Policy', 'Summary'],
-                      scenarios.map((s) => [
-                        s.id,
-                        `@${s.defaultRole}`,
-                        `@${s.effectiveRole}`,
-                        s.warning
-                          ? 'invalid→default'
-                          : !s.allowOverride
-                            ? 'locked'
-                            : s.overridden
-                              ? 'override'
-                              : 'default',
-                        s.readonlyRequired ? 'RO' : 'RW',
-                        s.spec.titleZh,
-                      ]),
+                      ['Scenario', 'Target', 'Effective', 'Status', 'Policy', 'Summary'],
+                      scenarios.map((s) => {
+                        const target =
+                          s.targetKind === 'preset'
+                            ? s.presetMissing
+                              ? `preset:${s.presetId} (MISSING)`
+                              : `preset:${s.presetId}`
+                            : s.targetKind === 'binding'
+                              ? 'binding'
+                              : `@${s.effectiveRole}`;
+                        const effective = s.presetMissing
+                          ? `${s.bindingLabel} (fallback @${s.defaultRole})`
+                          : s.bindingLabel;
+                        const status = s.presetMissing
+                          ? 'missing→default'
+                          : s.warning
+                            ? 'invalid→default'
+                            : !s.allowOverride
+                              ? 'locked'
+                              : s.overridden
+                                ? s.targetKind
+                                : 'default';
+                        return [
+                          s.id,
+                          target,
+                          effective,
+                          status,
+                          s.readonlyRequired ? 'RO' : 'RW',
+                          s.spec.titleZh,
+                        ];
+                      }),
                     )}\n\n`,
                   );
-                } else if (action === 'set' && tokens[2] && tokens[3]) {
-                  const updated = app.roles.setScenarioRole(tokens[2], tokens[3]);
-                  process.stdout.write(
-                    `${fmt.green(`Scenario ${updated.id} -> @${updated.effectiveRole}`)}${updated.overridden ? ` (default @${updated.defaultRole})` : ' (default)'}\n\n`,
-                  );
+                } else if (action === 'set' && tokens[2]) {
+                  const { rawSpec, effort } = parseScenarioSetArgs(tokens.slice(3));
+                  const scenarioId = parseLlmScenarioIdStrict(tokens[2]);
+                  const target = app.roles.parseScenarioTargetSpec(rawSpec, {
+                    scenarioId,
+                    ...(effort ? { reasoningEffort: effort } : {}),
+                  });
+                  if (effort && target.kind !== 'binding') {
+                    throw new Error(
+                      '--effort only applies to direct binding targets (<native|pi|acp>:<target>[@model]).',
+                    );
+                  }
+                  if (target.kind === 'binding') {
+                    app.agents.resolveBinding({
+                      domain,
+                      overrideBinding: target.binding,
+                      ...(BUILT_IN_SCENARIO_SPECS[scenarioId].readonlyRequired
+                        ? { permissionModeOverride: 'readonly' as const }
+                        : {}),
+                    });
+                  }
+                  const updated = app.roles.setScenarioTarget(scenarioId, target, domain);
+                  const detail =
+                    updated.targetKind === 'preset'
+                      ? `preset:${updated.presetId} (${updated.bindingLabel})`
+                      : updated.targetKind === 'binding'
+                        ? `binding ${updated.bindingLabel}`
+                        : `@${updated.effectiveRole}${updated.overridden ? ` (default @${updated.defaultRole})` : ' (default)'}`;
+                  process.stdout.write(`${fmt.green(`Scenario ${updated.id} -> ${detail}`)}\n\n`);
                 } else if (action === 'reset' && tokens[2]) {
                   if (tokens[2].toLowerCase() === 'all') {
-                    app.roles.resetAllScenarioRoles();
+                    app.roles.resetAllScenarioTargets(domain);
                     process.stdout.write(
-                      `${fmt.green('Reset all scenario role overrides to defaults')}\n\n`,
+                      `${fmt.green('Reset all scenario target overrides to defaults')}\n\n`,
                     );
                   } else {
-                    const updated = app.roles.resetScenarioRole(tokens[2]);
+                    const updated = app.roles.resetScenarioTarget(tokens[2], domain);
                     process.stdout.write(
                       `${fmt.green(`Reset scenario ${updated.id} -> @${updated.effectiveRole} (default)`)}\n\n`,
                     );
                   }
                 } else {
                   process.stdout.write(
-                    `${fmt.yellow('Usage: $role scenario <list | set <scenario> <role> | reset <scenario|all>>')}\n\n`,
+                    `${fmt.yellow('Usage: $role scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>>')}\n\n`,
                   );
                 }
               } else if (sub === 'reset' && tokens[1]) {
@@ -4958,8 +5053,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   ...(acpEnvOverrides ? { extraEnvOverrides: acpEnvOverrides } : {}),
                   ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                   permissionMode,
-                  reasoningEffort:
-                    mainReasoningEffort === 'inherit' ? reasoningEffort : mainReasoningEffort,
+                  ...(resolveReplMainEffectiveEffort()
+                    ? { reasoningEffort: resolveReplMainEffectiveEffort()! }
+                    : {}),
                   outputMode,
                   injectWorkspaceContext,
                   signal,

@@ -544,11 +544,16 @@ export {
   isLlmScenarioId,
   LLM_SCENARIO_IDS,
   normalizeScenarioRoles,
+  normalizeScenarioTargets,
   parseLlmScenarioIdStrict,
   validateScenarioRoleOverride,
+  validateScenarioTargetOverride,
   type LlmScenarioId,
   type ScenarioRoleOverrideValidation,
   type ScenarioSpec,
+  type ScenarioTargetKind,
+  type ScenarioTargetOverride,
+  type ScenarioTargetOverrideValidation,
 } from './scenarios.js';
 
 export const PERMISSION_MODES = ['readonly', 'ask', 'auto'] as const;
