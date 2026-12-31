@@ -470,7 +470,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       const taskSnap = app.sessionTasks.getTree(scope.scopeType, scope.scopeId);
       let activeAgentLabel = '(unconfigured)';
       try {
-        const prefMainBinding = app.getUiPreferences().mainBinding;
+        const prefMainBinding =
+          app.roles.getRoleBinding('main') ?? app.getUiPreferences().mainBinding;
         const resolved = app.agents.resolveBinding({
           domain,
           ...(attachedTask?.binding
@@ -831,7 +832,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   const printBanner = () => {
     const resolvedPreview = (() => {
       try {
-        const prefMainBinding = app.getUiPreferences().mainBinding;
+        const prefMainBinding =
+          app.roles.getRoleBinding('main') ?? app.getUiPreferences().mainBinding;
         const r = app.agents.resolveBinding({
           domain,
           ...(attachedTask?.binding
@@ -1398,8 +1400,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const localeInfo = app.getLocaleInfo(options.language);
               const wtEnabled = app.worktrees.isAutoWorktreeEnabled();
               const decisionStatus = app.decisions.getEffectiveStatus(domain.slug);
-              const mainAgentLabel = curPrefs.mainBinding
-                ? formatBinding(curPrefs.mainBinding)
+              const effectiveMainBinding =
+                app.roles.getRoleBinding('main') ?? curPrefs.mainBinding;
+              const mainAgentLabel = effectiveMainBinding
+                ? formatBinding(effectiveMainBinding)
                 : 'inherit';
               process.stdout.write(
                 `${[
@@ -1487,12 +1491,14 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               }
               if (res.kind === 'show') {
                 const curPrefs = res.prefs;
+                const effectiveMainBinding =
+                  app.roles.getRoleBinding('main') ?? curPrefs.mainBinding;
                 process.stdout.write(
                   `${fmt.bold('Main Session')} id=${mainSession.id} domain=${domain.slug} cwd=${mainSession.cwd}\n` +
                     `  workspace: readonly (auto-offloads writes & long work to WorkSession)\n` +
                     `  think: ${curPrefs.mainReasoningEffort}\n` +
                     `  default session style: ${curPrefs.defaultSessionStyle}\n` +
-                    `  agent: ${curPrefs.mainBinding ? formatBinding(curPrefs.mainBinding) : '(inherit domain default)'}\n` +
+                    `  agent: ${effectiveMainBinding ? formatBinding(effectiveMainBinding) : '(inherit domain default)'}\n` +
                     `  budgets: maxReadonlySteps=${curPrefs.mainOffloadMaxReadonlySteps}, maxElapsedMs=${curPrefs.mainOffloadMaxElapsedMs}\n\n`,
                 );
                 continue;
@@ -4197,7 +4203,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   : r.effectiveLabel;
               if (sub === 'help' || sub === '--help' || sub === '-h') {
                 process.stdout.write(
-                  `${fmt.cyan('Usage: $role [list | show <role> | set <role> <spec|inherit> [--effort <level>] [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
+                  `${fmt.cyan('Usage: $role [list | show <role> | set <role> <spec|inherit> [--effort <level>] [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | scenarios | scenario <list|set <scenario> <role>|reset <scenario|all>> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
                 );
               } else if (sub === 'list' || sub === 'ls') {
                 const roles = app.roles.listRoles(domain);
@@ -4327,6 +4333,51 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 } else {
                   process.stdout.write(
                     `${fmt.yellow('Usage: $role fallback <role> <add <spec> | remove <index|spec> | clear | set <specs...>>')}\n\n`,
+                  );
+                }
+              } else if (sub === 'scenarios' || sub === 'scenario') {
+                const action = sub === 'scenarios' ? 'list' : (tokens[1] ?? 'list').toLowerCase();
+                if (action === 'list' || action === 'ls' || action === 'show') {
+                  const scenarios = app.roles.listScenarios();
+                  process.stdout.write(
+                    `${renderTable(
+                      ['Scenario', 'Default', 'Effective', 'Status', 'Policy', 'Summary'],
+                      scenarios.map((s) => [
+                        s.id,
+                        `@${s.defaultRole}`,
+                        `@${s.effectiveRole}`,
+                        s.warning
+                          ? 'invalid→default'
+                          : !s.allowOverride
+                            ? 'locked'
+                            : s.overridden
+                              ? 'override'
+                              : 'default',
+                        s.readonlyRequired ? 'RO' : 'RW',
+                        s.spec.titleZh,
+                      ]),
+                    )}\n\n`,
+                  );
+                } else if (action === 'set' && tokens[2] && tokens[3]) {
+                  const updated = app.roles.setScenarioRole(tokens[2], tokens[3]);
+                  process.stdout.write(
+                    `${fmt.green(`Scenario ${updated.id} -> @${updated.effectiveRole}`)}${updated.overridden ? ` (default @${updated.defaultRole})` : ' (default)'}\n\n`,
+                  );
+                } else if (action === 'reset' && tokens[2]) {
+                  if (tokens[2].toLowerCase() === 'all') {
+                    app.roles.resetAllScenarioRoles();
+                    process.stdout.write(
+                      `${fmt.green('Reset all scenario role overrides to defaults')}\n\n`,
+                    );
+                  } else {
+                    const updated = app.roles.resetScenarioRole(tokens[2]);
+                    process.stdout.write(
+                      `${fmt.green(`Reset scenario ${updated.id} -> @${updated.effectiveRole} (default)`)}\n\n`,
+                    );
+                  }
+                } else {
+                  process.stdout.write(
+                    `${fmt.yellow('Usage: $role scenario <list | set <scenario> <role> | reset <scenario|all>>')}\n\n`,
                   );
                 }
               } else if (sub === 'reset' && tokens[1]) {

@@ -98,8 +98,8 @@ const SETTING_SUBCOMMAND_ENTRIES = [
     id: 'role',
     group: 'Agents',
     aliases: ['roles'],
-    argumentHint: '[list|set|fallback|reset|council ...]',
-    description: 'Configure 8 specialist roles & Council seats',
+    argumentHint: '[list|set|fallback|scenarios|scenario|reset|council ...]',
+    description: 'Configure 10 built-in roles, scenario mappings & Council seats',
   },
   {
     id: 'preset',

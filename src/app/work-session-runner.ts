@@ -48,6 +48,7 @@ import {
   type PermissionMode,
   type QuickActionTurnGrant,
   type ReasoningEffort,
+  type RoleId,
   type SessionHandoffView,
   type SessionPlan,
   type SessionStyle,
@@ -1261,7 +1262,7 @@ export class WorkSessionRunner {
     const controller = new AbortController();
     const now = Date.now();
     const turnDomainForLabel = this.store.getDomainById(session.domainId)!;
-    const layer2RoleIdForLabel = session.policy.preset === 'quick' ? 'helper' : 'orchestrator';
+    const layer2RoleIdForLabel = this.resolveLayer2RoleId(session);
     const layer2StickyOrConfiguredBinding = !options.overrideBinding
       ? (session.roleFailoverState?.[layer2RoleIdForLabel]?.activeBinding ??
           this.roles?.getRoleBinding(layer2RoleIdForLabel))
@@ -1382,13 +1383,27 @@ export class WorkSessionRunner {
     if (transcriptBindingEffort) {
       return {};
     }
-    const roleId = session.policy.preset === 'quick' ? 'helper' : 'orchestrator';
+    const roleId = this.resolveLayer2RoleId(session);
     const activeLayer2Binding =
       session.roleFailoverState?.[roleId]?.activeBinding ?? this.roles?.getRoleBinding(roleId);
     if (activeLayer2Binding?.reasoningEffort) {
       return {};
     }
     return options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {};
+  }
+
+  private resolveLayer2RoleId(session: WorkSession): Exclude<RoleId, 'council'> {
+    const defaultRoleId: 'helper' | 'orchestrator' =
+      session.policy.preset === 'quick' ? 'helper' : 'orchestrator';
+    if (!this.roles) return defaultRoleId;
+    const scenarioId =
+      session.policy.preset === 'quick' ? 'work_session_quick' : 'work_session';
+    try {
+      const roleId = this.roles.getScenarioRole(scenarioId);
+      return roleId === 'council' ? defaultRoleId : roleId;
+    } catch {
+      return defaultRoleId;
+    }
   }
 
   private resolveTaskCallerReasoningEffort(
@@ -1664,7 +1679,7 @@ export class WorkSessionRunner {
 
         try {
           while (true) {
-            const layer2RoleId = currentSession.policy.preset === 'quick' ? 'helper' : 'orchestrator';
+            const layer2RoleId = this.resolveLayer2RoleId(currentSession);
             const msgCountBeforeTurn = this.store.listMessages(
               currentSession.transcriptSessionId,
             ).length;

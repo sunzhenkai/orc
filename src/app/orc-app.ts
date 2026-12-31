@@ -266,9 +266,12 @@ export class OrcApp {
       this.domains,
       this.agents,
       this.bridge,
-      ...(options.decisionTimeoutMs !== undefined
-        ? [{ defaultTimeoutMs: options.decisionTimeoutMs }]
-        : []),
+      {
+        roles: this.roles,
+        ...(options.decisionTimeoutMs !== undefined
+          ? { defaultTimeoutMs: options.decisionTimeoutMs }
+          : {}),
+      },
     );
     this.knowledgeRetrieval = new KnowledgeRetrievalService(
       this.store,
@@ -404,6 +407,7 @@ export class OrcApp {
       this.checkpoints,
       {
         decisions: this.decisions,
+        roles: this.roles,
         efficiencyFlags: this.efficiencyFlags,
         ...(options.handoffDistillTimeoutMs !== undefined
           ? { distillTimeoutMs: options.handoffDistillTimeoutMs }
@@ -419,9 +423,12 @@ export class OrcApp {
       this.domains,
       this.agents,
       this.bridge,
-      ...(options.userMessageSummaryTimeoutMs !== undefined
-        ? [{ timeoutMs: options.userMessageSummaryTimeoutMs }]
-        : []),
+      {
+        roles: this.roles,
+        ...(options.userMessageSummaryTimeoutMs !== undefined
+          ? { timeoutMs: options.userMessageSummaryTimeoutMs }
+          : {}),
+      },
     );
     this.notifications = new NotificationService(this.domains, this.handoffs);
     this.healthObserver = new TaskHealthObserver(
@@ -431,6 +438,7 @@ export class OrcApp {
       this.bridge,
       {
         decisions: this.decisions,
+        roles: this.roles,
         ...(options.healthInspectTimeoutMs !== undefined
           ? { inspectTimeoutMs: options.healthInspectTimeoutMs }
           : {}),
@@ -475,6 +483,7 @@ export class OrcApp {
       this.workSessionRunner,
       this.decisions,
       this.issueLog,
+      this.roles,
     );
     this.postCompletion = new PostCompletionService(
       this.store,
@@ -498,6 +507,7 @@ export class OrcApp {
       decisions: this.decisions,
       issueLog: this.issueLog,
       bridge: this.bridge,
+      roles: this.roles,
       ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
     });
     const mergedUsageAdapterDeps: UsageAdapterDeps | undefined =
@@ -834,6 +844,30 @@ export class OrcApp {
       language: normalizeLanguagePreference(merged['language'] as string | undefined),
     };
     this.store.setSetting(UI_PREFERENCES_KEY, next);
+    if ('mainBinding' in patch) {
+      if (patch.mainBinding === undefined) {
+        this.roles.setRoleBinding('main', null, { skipValidation: true });
+      } else {
+        const { permissionMode: _ignoredPerm, ...rest } = patch.mainBinding;
+        const syncedBinding: AgentBinding = {
+          ...rest,
+          ...(next.mainReasoningEffort !== 'inherit' && !rest.reasoningEffort
+            ? { reasoningEffort: next.mainReasoningEffort }
+            : {}),
+        };
+        this.roles.setRoleBinding('main', syncedBinding, { skipValidation: true });
+      }
+    } else if (patch.mainReasoningEffort !== undefined) {
+      const existingMain = this.roles.getRoleProfile('main');
+      if (existingMain?.binding) {
+        const { reasoningEffort: _ignoredEffort, ...rest } = existingMain.binding;
+        const syncedBinding: AgentBinding =
+          next.mainReasoningEffort === 'inherit'
+            ? rest
+            : { ...rest, reasoningEffort: next.mainReasoningEffort };
+        this.roles.setRoleBinding('main', syncedBinding, { skipValidation: true });
+      }
+    }
     if (patch.language !== undefined) {
       this.syncActiveLocale();
     }

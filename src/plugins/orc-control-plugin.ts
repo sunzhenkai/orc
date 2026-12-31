@@ -243,10 +243,14 @@ export async function buildOrcConfigSnapshot(
   if (include('decision')) {
     const domain = app.domains.getActive();
     const status = app.decisions.getEffectiveStatus(domain.slug);
+    const effectiveDeciderBinding =
+      app.roles.getRoleBinding('decider') ?? status.config.binding;
     out['decision'] = {
       enabled: status.config.enabled,
       mode: status.config.mode,
-      configuredBinding: status.config.binding ? formatBinding(status.config.binding) : null,
+      configuredBinding: effectiveDeciderBinding
+        ? formatBinding(effectiveDeciderBinding)
+        : null,
       effectiveSource: status.effectiveSource,
       effectiveLabel: status.effectiveLabel,
       effectiveModel: status.effectiveModel ?? null,

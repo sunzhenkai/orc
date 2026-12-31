@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
-import type { AgentBinding, UiPreferences } from '../domain/types.js';
+import type { AgentBinding, ReasoningEffort, UiPreferences } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
+import type { RoleService } from './role-service.js';
 import { isAutoSummaryDisplayInput } from './session-handoff-service.js';
 
 export const ORC_USER_MESSAGE_SUMMARIZER_MARKER = '[orc:user-message-summarizer]';
@@ -19,6 +20,7 @@ const TAIL_CLIP_CHARS = 3200;
 
 export interface UserMessageSummarizerOptions {
   readonly timeoutMs?: number;
+  readonly roles?: RoleService;
 }
 
 export interface SummarizeUserMessageInput {
@@ -152,6 +154,7 @@ function hashMessageText(text: string): string {
  */
 export class UserMessageSummarizer {
   private readonly timeoutMs: number;
+  private roles: RoleService | undefined;
   private readonly cache = new Map<string, string>();
   private cacheLoaded = false;
   private readonly inFlight = new Map<string, Promise<UserMessageSummaryResult>>();
@@ -166,6 +169,11 @@ export class UserMessageSummarizer {
     options: UserMessageSummarizerOptions = {},
   ) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS;
+    this.roles = options.roles;
+  }
+
+  setRoleService(roles: RoleService): void {
+    this.roles = roles;
   }
 
   private ensureCacheLoaded(): void {
@@ -240,32 +248,52 @@ export class UserMessageSummarizer {
     input: SummarizeUserMessageInput,
   ): Promise<UserMessageSummaryResult> {
     const domain = this.store.getDomainById(input.domainId) ?? this.domains.resolve();
-    const activeProvider = this.agents.getActiveProvider();
 
-    let resolved: ReturnType<AgentService['resolveBinding']>;
-    try {
-      if (activeProvider && activeProvider.enabled) {
-        resolved = this.agents.resolveBinding({
+    let resolved: ReturnType<AgentService['resolveBinding']> | undefined;
+    let effectiveReasoningEffort: ReasoningEffort = 'low';
+    if (this.roles) {
+      try {
+        const scenarioExec = this.roles.resolveScenarioExecution('user_message_summary', {
           domain,
-          overrideBinding: {
-            harnessKind: 'native',
-            providerId: activeProvider.id,
-            model: activeProvider.defaultModel,
-            permissionMode: 'readonly',
-          },
-          permissionModeOverride: 'readonly',
+          callerPermissionMode: 'readonly',
+          callerReasoningEffort: 'low',
+          ...(input.sessionBinding ? { sessionBinding: input.sessionBinding } : {}),
         });
-      } else {
-        const prefs = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
-        const preferredBinding = prefs?.mainBinding ?? input.sessionBinding;
-        resolved = this.agents.resolveBinding({
-          domain,
-          ...(preferredBinding ? { sessionBinding: preferredBinding } : {}),
-          permissionModeOverride: 'readonly',
-        });
+        if (!scenarioExec.inherited) {
+          resolved = scenarioExec;
+          effectiveReasoningEffort = scenarioExec.effectiveReasoningEffort;
+        }
+      } catch {
+        // Fall through to legacy activeProvider -> main -> sessionBinding -> domain fallback.
       }
-    } catch {
-      return { summary: fallback, source: 'heuristic' };
+    }
+
+    if (!resolved) {
+      const activeProvider = this.agents.getActiveProvider();
+      try {
+        if (activeProvider && activeProvider.enabled) {
+          resolved = this.agents.resolveBinding({
+            domain,
+            overrideBinding: {
+              harnessKind: 'native',
+              providerId: activeProvider.id,
+              model: activeProvider.defaultModel,
+              permissionMode: 'readonly',
+            },
+            permissionModeOverride: 'readonly',
+          });
+        } else {
+          const prefs = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+          const preferredBinding = prefs?.mainBinding ?? input.sessionBinding;
+          resolved = this.agents.resolveBinding({
+            domain,
+            ...(preferredBinding ? { sessionBinding: preferredBinding } : {}),
+            permissionModeOverride: 'readonly',
+          });
+        }
+      } catch {
+        return { summary: fallback, source: 'heuristic' };
+      }
     }
 
     const ephemeralSessionId = `user_msg_sum_${key}_${Date.now()}`;
@@ -299,7 +327,7 @@ export class UserMessageSummarizer {
         },
         settings: resolved.settings,
         ...(resolved.provider ? { provider: resolved.provider } : {}),
-        reasoningEffort: 'low',
+        reasoningEffort: effectiveReasoningEffort,
         signal: controller.signal,
       });
 

@@ -14,6 +14,7 @@ import {
   normalizeRoleProfilesConfig,
   resolveEffectiveRolePermission,
   ROLE_IDS,
+  sanitizeRoleBinding,
   type CouncilConfig,
   type CouncilSeat,
   type RoleBindingProfile,
@@ -24,7 +25,16 @@ import {
   type SingleBindingRoleId,
 } from '../domain/roles.js';
 import {
+  BUILT_IN_SCENARIO_SPECS,
+  LLM_SCENARIO_IDS,
+  parseLlmScenarioIdStrict,
+  validateScenarioRoleOverride,
+  type LlmScenarioId,
+  type ScenarioSpec,
+} from '../domain/scenarios.js';
+import {
   formatBinding,
+  isReasoningEffort,
   parseBindingSpec,
   type AgentBinding,
   type Domain,
@@ -35,6 +45,38 @@ import {
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
 
 const ROLE_PROFILES_KEY = 'role_profiles';
+const UI_PREFERENCES_KEY = 'ui_preferences';
+const DECISION_CONFIG_KEY = 'decision_config';
+
+export interface ScenarioStatusView {
+  readonly id: LlmScenarioId;
+  readonly spec: ScenarioSpec;
+  readonly defaultRole: RoleId;
+  readonly effectiveRole: RoleId;
+  readonly overrideRole?: SingleBindingRoleId;
+  readonly overridden: boolean;
+  readonly readonlyRequired: boolean;
+  readonly allowOverride: boolean;
+  readonly warning?: string;
+}
+
+export interface ResolveScenarioExecutionOptions {
+  readonly domain: Domain;
+  readonly callerPermissionMode?: PermissionMode;
+  readonly callerReasoningEffort?: ReasoningEffort;
+  readonly overrideBinding?: AgentBinding;
+  readonly preferredBinding?: AgentBinding;
+  readonly sessionBinding?: AgentBinding;
+  readonly onWarning?: (message: string) => void;
+}
+
+export interface ResolvedScenarioExecution extends ResolvedRoleExecution {
+  readonly scenarioId: LlmScenarioId;
+  readonly defaultRole: RoleId;
+  readonly overridden: boolean;
+  readonly candidateBindings: readonly AgentBinding[];
+  readonly warning?: string;
+}
 
 export interface RoleStatusView {
   readonly id: RoleId;
@@ -103,8 +145,74 @@ export class RoleService {
 
   getConfig(): RoleProfilesConfig {
     const raw = this.store.getSetting<unknown>(ROLE_PROFILES_KEY);
-    if (!raw) return DEFAULT_ROLE_PROFILES_CONFIG;
-    return normalizeRoleProfilesConfig(raw);
+    const normalized = raw ? normalizeRoleProfilesConfig(raw) : DEFAULT_ROLE_PROFILES_CONFIG;
+    return this.applyLegacyRoleMigrations(normalized);
+  }
+
+  private applyLegacyRoleMigrations(config: RoleProfilesConfig): RoleProfilesConfig {
+    let nextRoles: Partial<Record<SingleBindingRoleId, RoleBindingProfile>> | undefined;
+
+    if (!config.roles.main?.binding) {
+      const uiPrefs = this.store.getSetting<unknown>(UI_PREFERENCES_KEY);
+      if (uiPrefs && typeof uiPrefs === 'object' && !Array.isArray(uiPrefs)) {
+        const rec = uiPrefs as Record<string, unknown>;
+        const rawMainBinding = sanitizeRoleBinding(rec['mainBinding']);
+        if (rawMainBinding) {
+          const rawEffort = rec['mainReasoningEffort'];
+          const migratedEffort =
+            rawMainBinding.reasoningEffort ??
+            (typeof rawEffort === 'string' &&
+            rawEffort !== 'inherit' &&
+            isReasoningEffort(rawEffort)
+              ? rawEffort
+              : undefined);
+          const migratedBinding: AgentBinding = {
+            ...rawMainBinding,
+            ...(migratedEffort ? { reasoningEffort: migratedEffort } : {}),
+          };
+          nextRoles = {
+            ...(nextRoles ?? config.roles),
+            main: {
+              ...config.roles.main,
+              binding: migratedBinding,
+            },
+          };
+        }
+      }
+    }
+
+    if (!config.roles.decider?.binding) {
+      const decisionCfg = this.store.getSetting<unknown>(DECISION_CONFIG_KEY);
+      if (decisionCfg && typeof decisionCfg === 'object' && !Array.isArray(decisionCfg)) {
+        const rec = decisionCfg as Record<string, unknown>;
+        const rawDeciderBinding = sanitizeRoleBinding(rec['binding']);
+        if (rawDeciderBinding) {
+          const rawEffort = rec['reasoningEffort'];
+          const migratedEffort =
+            rawDeciderBinding.reasoningEffort ??
+            (typeof rawEffort === 'string' && isReasoningEffort(rawEffort)
+              ? rawEffort
+              : undefined);
+          const migratedBinding: AgentBinding = {
+            ...rawDeciderBinding,
+            ...(migratedEffort ? { reasoningEffort: migratedEffort } : {}),
+          };
+          nextRoles = {
+            ...(nextRoles ?? config.roles),
+            decider: {
+              ...config.roles.decider,
+              binding: migratedBinding,
+            },
+          };
+        }
+      }
+    }
+
+    if (!nextRoles) return config;
+    return {
+      ...config,
+      roles: nextRoles,
+    };
   }
 
   private saveConfig(config: RoleProfilesConfig): RoleProfilesConfig {
@@ -383,6 +491,57 @@ export class RoleService {
     return deduped;
   }
 
+  private syncLegacySettingForRole(
+    roleId: SingleBindingRoleId,
+    binding: AgentBinding | undefined,
+  ): void {
+    if (roleId === 'main') {
+      const raw = this.store.getSetting<unknown>(UI_PREFERENCES_KEY);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        if (!binding) return;
+      }
+      const next: Record<string, unknown> =
+        raw && typeof raw === 'object' && !Array.isArray(raw)
+          ? { ...(raw as Record<string, unknown>) }
+          : {};
+      if (binding) {
+        const { permissionMode: _ignoredPerm, ...rest } = binding;
+        next['mainBinding'] = rest;
+        if (binding.reasoningEffort) {
+          next['mainReasoningEffort'] = binding.reasoningEffort;
+        }
+      } else {
+        delete next['mainBinding'];
+      }
+      this.store.setSetting(UI_PREFERENCES_KEY, next);
+      return;
+    }
+
+    if (roleId === 'decider') {
+      const raw = this.store.getSetting<unknown>(DECISION_CONFIG_KEY);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        if (!binding) return;
+      }
+      const next: Record<string, unknown> =
+        raw && typeof raw === 'object' && !Array.isArray(raw)
+          ? { ...(raw as Record<string, unknown>) }
+          : {};
+      if (binding) {
+        const { permissionMode: _ignoredPerm, ...rest } = binding;
+        next['binding'] = rest;
+        if (binding.reasoningEffort) {
+          next['reasoningEffort'] = binding.reasoningEffort;
+        }
+      } else {
+        delete next['binding'];
+        if (next['mode'] === 'dedicated') {
+          next['mode'] = 'auto';
+        }
+      }
+      this.store.setSetting(DECISION_CONFIG_KEY, next);
+    }
+  }
+
   private saveSingleRoleProfile(
     roleId: SingleBindingRoleId,
     nextProfile: {
@@ -414,6 +573,9 @@ export class RoleService {
     }
 
     this.saveConfig({ ...config, roles: nextRoles });
+    if (roleId === 'main' || roleId === 'decider') {
+      this.syncLegacySettingForRole(roleId, nextProfile.binding);
+    }
     return this.getRoleView(roleId, domain);
   }
 
@@ -685,11 +847,16 @@ export class RoleService {
     };
     delete nextRoles[roleId];
     this.saveConfig({ ...config, roles: nextRoles });
+    if (roleId === 'main' || roleId === 'decider') {
+      this.syncLegacySettingForRole(roleId, undefined);
+    }
     return this.getRoleView(roleId, domain);
   }
 
   resetAllRoles(domain?: Domain): RoleStatusView[] {
     this.saveConfig(DEFAULT_ROLE_PROFILES_CONFIG);
+    this.syncLegacySettingForRole('main', undefined);
+    this.syncLegacySettingForRole('decider', undefined);
     return this.listRoles(domain);
   }
 
@@ -1073,5 +1240,167 @@ export class RoleService {
 
   isReadOnly(roleId: RoleId): boolean {
     return isReadOnlyRole(roleId);
+  }
+
+  private evaluateScenarioOverride(scenarioId: LlmScenarioId): {
+    readonly effectiveRole: RoleId;
+    readonly overrideRole?: SingleBindingRoleId;
+    readonly overridden: boolean;
+    readonly warning?: string;
+  } {
+    const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
+    const raw = this.store.getSetting<unknown>(ROLE_PROFILES_KEY);
+    const rawScenarioRoles =
+      raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)['scenarioRoles']
+        : undefined;
+    if (
+      !rawScenarioRoles ||
+      typeof rawScenarioRoles !== 'object' ||
+      Array.isArray(rawScenarioRoles) ||
+      !Object.prototype.hasOwnProperty.call(rawScenarioRoles, scenarioId)
+    ) {
+      return {
+        effectiveRole: spec.defaultRole,
+        overridden: false,
+      };
+    }
+
+    const rawOverride = (rawScenarioRoles as Record<string, unknown>)[scenarioId];
+    if (rawOverride === undefined || rawOverride === null) {
+      return {
+        effectiveRole: spec.defaultRole,
+        overridden: false,
+      };
+    }
+    if (typeof rawOverride !== 'string') {
+      return {
+        effectiveRole: spec.defaultRole,
+        overridden: false,
+        warning: `Invalid scenario role override for '${scenarioId}': expected string role id. Falling back to default role '${spec.defaultRole}'.`,
+      };
+    }
+
+    const validation = validateScenarioRoleOverride(scenarioId, rawOverride);
+    if (!validation.ok) {
+      return {
+        effectiveRole: spec.defaultRole,
+        overridden: false,
+        warning: `Invalid scenario role override for '${scenarioId}': ${validation.error} Falling back to default role '${spec.defaultRole}'.`,
+      };
+    }
+
+    const overridden = validation.roleId !== spec.defaultRole;
+    return {
+      effectiveRole: validation.roleId,
+      ...(overridden ? { overrideRole: validation.roleId } : {}),
+      overridden,
+    };
+  }
+
+  getScenarioView(scenario: string | LlmScenarioId): ScenarioStatusView {
+    const scenarioId = parseLlmScenarioIdStrict(scenario);
+    const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
+    const evaluated = this.evaluateScenarioOverride(scenarioId);
+    return {
+      id: scenarioId,
+      spec,
+      defaultRole: spec.defaultRole,
+      effectiveRole: evaluated.effectiveRole,
+      ...(evaluated.overrideRole ? { overrideRole: evaluated.overrideRole } : {}),
+      overridden: evaluated.overridden,
+      readonlyRequired: spec.readonlyRequired,
+      allowOverride: spec.allowOverride,
+      ...(evaluated.warning ? { warning: evaluated.warning } : {}),
+    };
+  }
+
+  listScenarios(): ScenarioStatusView[] {
+    return LLM_SCENARIO_IDS.map((scenarioId) => this.getScenarioView(scenarioId));
+  }
+
+  getScenarioRole(scenario: string | LlmScenarioId): RoleId {
+    return this.getScenarioView(scenario).effectiveRole;
+  }
+
+  setScenarioRole(scenario: string | LlmScenarioId, roleId: string): ScenarioStatusView {
+    const scenarioId = parseLlmScenarioIdStrict(scenario);
+    const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
+    const validation = validateScenarioRoleOverride(scenarioId, roleId);
+    if (!validation.ok) {
+      throw new Error(validation.error);
+    }
+
+    const config = this.getConfig();
+    const nextScenarioRoles: Partial<Record<LlmScenarioId, SingleBindingRoleId>> = {
+      ...(config.scenarioRoles ?? {}),
+    };
+    if (validation.roleId === spec.defaultRole) {
+      delete nextScenarioRoles[scenarioId];
+    } else {
+      nextScenarioRoles[scenarioId] = validation.roleId;
+    }
+
+    this.saveConfig({ ...config, scenarioRoles: nextScenarioRoles });
+    return this.getScenarioView(scenarioId);
+  }
+
+  resetScenarioRole(scenario: string | LlmScenarioId): ScenarioStatusView {
+    const scenarioId = parseLlmScenarioIdStrict(scenario);
+    const config = this.getConfig();
+    const nextScenarioRoles: Partial<Record<LlmScenarioId, SingleBindingRoleId>> = {
+      ...(config.scenarioRoles ?? {}),
+    };
+    delete nextScenarioRoles[scenarioId];
+    this.saveConfig({ ...config, scenarioRoles: nextScenarioRoles });
+    return this.getScenarioView(scenarioId);
+  }
+
+  resetAllScenarioRoles(): ScenarioStatusView[] {
+    const config = this.getConfig();
+    this.saveConfig({ ...config, scenarioRoles: {} });
+    return this.listScenarios();
+  }
+
+  resolveScenarioExecution(
+    scenario: string | LlmScenarioId,
+    options: ResolveScenarioExecutionOptions,
+  ): ResolvedScenarioExecution {
+    const scenarioId = parseLlmScenarioIdStrict(scenario);
+    const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
+    const evaluated = this.evaluateScenarioOverride(scenarioId);
+    if (evaluated.warning) {
+      options.onWarning?.(evaluated.warning);
+    }
+
+    const callerPermissionMode: PermissionMode = spec.readonlyRequired
+      ? 'readonly'
+      : (options.callerPermissionMode ??
+          (isReadOnlyRole(evaluated.effectiveRole) ? 'readonly' : 'ask'));
+
+    const resolved = this.resolveRoleExecution(evaluated.effectiveRole, {
+      domain: options.domain,
+      callerPermissionMode,
+      ...(options.callerReasoningEffort !== undefined
+        ? { callerReasoningEffort: options.callerReasoningEffort }
+        : {}),
+      ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+      ...(options.preferredBinding ? { preferredBinding: options.preferredBinding } : {}),
+      ...(options.sessionBinding ? { sessionBinding: options.sessionBinding } : {}),
+    });
+
+    const candidateBindings = this.getRoleCandidateBindings(
+      evaluated.effectiveRole,
+      options.domain,
+    );
+
+    return {
+      ...resolved,
+      scenarioId,
+      defaultRole: spec.defaultRole,
+      overridden: evaluated.overridden,
+      candidateBindings,
+      ...(evaluated.warning ? { warning: evaluated.warning } : {}),
+    };
   }
 }

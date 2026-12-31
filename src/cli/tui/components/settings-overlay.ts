@@ -47,6 +47,7 @@ export type SettingsItemId =
   | 'role'
   | 'preset'
   | 'provider'
+  | 'scenarios'
   // Workflows
   | 'review_engine'
   | 'review_save'
@@ -81,6 +82,8 @@ export interface SettingsOverlayData {
   readonly roleTotalCount: number;
   readonly roleCustomCount: number;
   readonly roleFallbackCount?: number;
+  readonly scenarioTotalCount?: number;
+  readonly scenarioOverrideCount?: number;
   readonly presetCount: number;
   readonly activePresetId?: string;
   readonly providerCount: number;
@@ -582,7 +585,7 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
           secondaryDetail: palette.info(t('tui.settings.actionOpen')),
           description: t('tui.settings.item.role.desc'),
           optionsHint: roleSummary,
-          cliHint: '$setting role [list|set|fallback|reset|council ...]',
+          cliHint: '$setting role [list|set|fallback|scenarios|reset|council ...]',
         },
         {
           id: 'preset',
@@ -604,6 +607,28 @@ export class SettingsOverlayComponent implements Component, HeightAwareOverlay {
           optionsHint: providerSummary,
           cliHint: '$setting provider [list|use|catalog|senv]',
         },
+        ...(d.scenarioTotalCount !== undefined
+          ? [
+              {
+                id: 'scenarios' as const,
+                kind: 'picker' as const,
+                label: t('tui.settings.item.scenarios.label'),
+                valueDisplay: palette.muted(
+                  t('tui.settings.item.scenarios.summary', {
+                    total: d.scenarioTotalCount,
+                    overrides: d.scenarioOverrideCount ?? 0,
+                  }),
+                ),
+                secondaryDetail: palette.info(t('tui.settings.actionOpen')),
+                description: t('tui.settings.item.scenarios.desc'),
+                optionsHint: t('tui.settings.item.scenarios.summary', {
+                  total: d.scenarioTotalCount,
+                  overrides: d.scenarioOverrideCount ?? 0,
+                }),
+                cliHint: '$role scenario [list|set <scenario> <role>|reset <scenario|all>]',
+              } satisfies SettingsRowSpec,
+            ]
+          : []),
       ];
     }
 

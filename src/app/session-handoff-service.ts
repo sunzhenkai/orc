@@ -58,6 +58,7 @@ import type { AgentService } from './agent-service.js';
 import type { DeniedPermissionRecord } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DecisionService } from './decision-service.js';
+import type { RoleService } from './role-service.js';
 import type { DomainService } from './domain-service.js';
 import type { WorkSessionService } from './work-session-service.js';
 import { t } from '../i18n/index.js';
@@ -170,6 +171,7 @@ export interface SessionHandoffServiceOptions {
   readonly distillTimeoutMs?: number;
   readonly immediateHandoffGraceMs?: number;
   readonly decisions?: DecisionService;
+  readonly roles?: RoleService;
   readonly efficiencyFlags?: EfficiencyFlags;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly immediateHandoffEnabled?: boolean;
@@ -2384,6 +2386,7 @@ export class SessionHandoffService {
   private readonly hasExplicitDistillTimeout: boolean;
   private readonly immediateHandoffGraceMs: number;
   private readonly decisions: DecisionService | undefined;
+  private readonly roles: RoleService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
   private readonly immediateHandoffEnabledOverride: boolean | undefined;
@@ -2425,6 +2428,7 @@ export class SessionHandoffService {
         ? Math.max(0, Math.trunc(options.immediateHandoffGraceMs))
         : 50;
     this.decisions = options.decisions;
+    this.roles = options.roles;
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
     this.envOverride = options.env;
     this.immediateHandoffEnabledOverride = options.immediateHandoffEnabled;
@@ -3017,28 +3021,43 @@ export class SessionHandoffService {
       }
     } else {
       const domain = this.store.getDomainById(session.domainId) ?? this.domains.resolve();
-      const activeProvider = this.agents.getActiveProvider();
+      const transcript = this.store.getSession(session.transcriptSessionId);
 
-      let resolved: ReturnType<AgentService['resolveBinding']>;
+      let resolved: ReturnType<AgentService['resolveBinding']> | undefined;
+      let effectiveReasoningEffort: NonNullable<ReturnType<AgentService['resolveBinding']>['binding']['reasoningEffort']> = 'low';
       try {
-        if (activeProvider && activeProvider.enabled) {
-          resolved = this.agents.resolveBinding({
+        if (this.roles) {
+          const scenarioExec = this.roles.resolveScenarioExecution('handoff_distill', {
             domain,
-            overrideBinding: {
-              harnessKind: 'native',
-              providerId: activeProvider.id,
-              model: activeProvider.defaultModel,
-              permissionMode: 'readonly',
-            },
-            permissionModeOverride: 'readonly',
-          });
-        } else {
-          const transcript = this.store.getSession(session.transcriptSessionId);
-          resolved = this.agents.resolveBinding({
-            domain,
+            callerPermissionMode: 'readonly',
+            callerReasoningEffort: 'low',
             ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
-            permissionModeOverride: 'readonly',
           });
+          if (!scenarioExec.inherited) {
+            resolved = scenarioExec;
+            effectiveReasoningEffort = scenarioExec.effectiveReasoningEffort;
+          }
+        }
+        if (!resolved) {
+          const activeProvider = this.agents.getActiveProvider();
+          if (activeProvider && activeProvider.enabled) {
+            resolved = this.agents.resolveBinding({
+              domain,
+              overrideBinding: {
+                harnessKind: 'native',
+                providerId: activeProvider.id,
+                model: activeProvider.defaultModel,
+                permissionMode: 'readonly',
+              },
+              permissionModeOverride: 'readonly',
+            });
+          } else {
+            resolved = this.agents.resolveBinding({
+              domain,
+              ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
+              permissionModeOverride: 'readonly',
+            });
+          }
         }
       } catch {
         return { result: null, failureReason: 'failed' };
@@ -3072,7 +3091,7 @@ export class SessionHandoffService {
           },
           settings: resolved.settings,
           ...(resolved.provider ? { provider: resolved.provider } : {}),
-          reasoningEffort: 'low',
+          reasoningEffort: effectiveReasoningEffort,
           signal: controller.signal,
         });
         parsed = parseLlmDistillationResponse(response.result.text);

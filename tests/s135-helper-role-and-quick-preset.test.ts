@@ -65,7 +65,7 @@ function seedProviders(app: OrcApp): void {
 describe('S-135: Helper specialist role & $quick single-layer preset', () => {
   it('registers @helper metadata, RoleService binding/reset/resolve, role_delegations persistence, and CLI commands', async () => {
     expect(ROLE_IDS).toContain('helper');
-    expect(ROLE_IDS).toHaveLength(8);
+    expect(ROLE_IDS).toHaveLength(10);
     expect(SPECIALIST_ROLE_IDS).toContain('helper');
     expect(SINGLE_BINDING_ROLE_IDS).toContain('helper');
     expect(BUILT_IN_ROLE_SPECS.helper.permissionPolicy).toBe('workspace');
@@ -150,7 +150,7 @@ describe('S-135: Helper specialist role & $quick single-layer preset', () => {
       const cli1 = buildCli(() => createOrcApp({ orcHome: cliHome, bridge }));
       await cli1.parseAsync(['node', 'orc', 'role', 'list', '--json']);
       const listJson = JSON.parse(stdout) as { roles: Array<{ id: string; permissionPolicy: string }> };
-      expect(listJson.roles).toHaveLength(8);
+      expect(listJson.roles).toHaveLength(10);
       expect(listJson.roles.find((r) => r.id === 'helper')?.permissionPolicy).toBe('workspace');
 
       stdout = '';

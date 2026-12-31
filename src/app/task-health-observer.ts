@@ -4,6 +4,7 @@ import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
+import type { RoleService } from './role-service.js';
 
 export const ORC_HEALTH_OBSERVER_MARKER = '[orc:health-observer]';
 
@@ -50,6 +51,7 @@ export interface TaskHealthSnapshot {
 export interface TaskHealthObserverOptions {
   readonly inspectTimeoutMs?: number;
   readonly decisions?: DecisionService;
+  readonly roles?: RoleService;
 }
 
 function formatDurationZh(ms: number): string {
@@ -266,6 +268,7 @@ function parseObserverLlmResponse(
 export class TaskHealthObserver {
   private readonly inspectTimeoutMs: number;
   private readonly decisions: DecisionService | undefined;
+  private readonly roles: RoleService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -276,6 +279,7 @@ export class TaskHealthObserver {
   ) {
     this.inspectTimeoutMs = options.inspectTimeoutMs ?? DEFAULT_INSPECT_TIMEOUT_MS;
     this.decisions = options.decisions;
+    this.roles = options.roles;
   }
 
   async inspect(snapshot: TaskHealthSnapshot, signal?: AbortSignal): Promise<TaskStuckAssessment> {
@@ -357,24 +361,37 @@ export class TaskHealthObserver {
       };
     }
 
-    const activeProvider = this.agents.getActiveProvider();
-    if (!activeProvider || !activeProvider.enabled) {
-      return heuristic;
-    }
-
     const domain = this.store.getDomainById(snapshot.domainId) ?? this.domains.resolve();
-    let resolved: ReturnType<AgentService['resolveBinding']>;
+    let resolved: ReturnType<AgentService['resolveBinding']> | undefined;
+    let effectiveReasoningEffort: NonNullable<ReturnType<AgentService['resolveBinding']>['binding']['reasoningEffort']> = 'low';
     try {
-      resolved = this.agents.resolveBinding({
-        domain,
-        overrideBinding: {
-          harnessKind: 'native',
-          providerId: activeProvider.id,
-          model: activeProvider.defaultModel,
-          permissionMode: 'readonly',
-        },
-        permissionModeOverride: 'readonly',
-      });
+      if (this.roles) {
+        const scenarioExec = this.roles.resolveScenarioExecution('task_health', {
+          domain,
+          callerPermissionMode: 'readonly',
+          callerReasoningEffort: 'low',
+        });
+        if (!scenarioExec.inherited) {
+          resolved = scenarioExec;
+          effectiveReasoningEffort = scenarioExec.effectiveReasoningEffort;
+        }
+      }
+      if (!resolved) {
+        const activeProvider = this.agents.getActiveProvider();
+        if (!activeProvider || !activeProvider.enabled) {
+          return heuristic;
+        }
+        resolved = this.agents.resolveBinding({
+          domain,
+          overrideBinding: {
+            harnessKind: 'native',
+            providerId: activeProvider.id,
+            model: activeProvider.defaultModel,
+            permissionMode: 'readonly',
+          },
+          permissionModeOverride: 'readonly',
+        });
+      }
     } catch {
       return heuristic;
     }
@@ -409,7 +426,7 @@ export class TaskHealthObserver {
         },
         settings: resolved.settings,
         ...(resolved.provider ? { provider: resolved.provider } : {}),
-        reasoningEffort: 'low',
+        reasoningEffort: effectiveReasoningEffort,
         signal: controller.signal,
       });
 

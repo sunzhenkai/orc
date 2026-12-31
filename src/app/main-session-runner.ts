@@ -6,6 +6,7 @@ import type {
 } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { extractRawOrcPrompt } from '../domain/orc-command.js';
+import { isReadOnlyRole } from '../domain/roles.js';
 import {
   clampMainOffloadElapsedMs,
   clampMainOffloadSteps,
@@ -31,6 +32,7 @@ import type { ChatService } from './chat-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
+import type { RoleService } from './role-service.js';
 import {
   applyUsageToLiveStream,
   type SessionMcpBridgePayload,
@@ -254,6 +256,7 @@ export class MainSessionRunner {
     private readonly workSessionRunner: WorkSessionRunner,
     private readonly decisions?: DecisionService,
     private readonly issueLog?: IssueLogService,
+    private readonly roles?: RoleService,
   ) {}
 
   subscribe(listener: (event: MainRunnerEvent) => void): () => void {
@@ -281,11 +284,25 @@ export class MainSessionRunner {
     readonly maxElapsedMs: number;
   } {
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    let mainBinding = raw?.mainBinding;
+    if (this.roles) {
+      try {
+        const scenarioView = this.roles.getScenarioView('main_chat');
+        const roleId = scenarioView.effectiveRole;
+        const roleBinding =
+          roleId !== 'council' ? this.roles.getRoleBinding(roleId) : undefined;
+        if (roleBinding) {
+          mainBinding = roleBinding;
+        }
+      } catch {
+        // Preserve legacy ui_preferences.mainBinding fallback on unexpected errors.
+      }
+    }
     return {
       mainReasoningEffort: isMainReasoningEffort(raw?.mainReasoningEffort)
         ? raw.mainReasoningEffort
         : DEFAULT_UI_PREFERENCES.mainReasoningEffort,
-      ...(raw?.mainBinding ? { mainBinding: raw.mainBinding } : {}),
+      ...(mainBinding ? { mainBinding } : {}),
       fullReasoningEffort: raw?.reasoningEffort ?? DEFAULT_UI_PREFERENCES.reasoningEffort,
       maxReadonlySteps: clampMainOffloadSteps(
         raw?.mainOffloadMaxReadonlySteps,
@@ -407,16 +424,64 @@ export class MainSessionRunner {
     options: DispatchMainTurnOptions,
   ): Promise<MainTurnFinishedEvent> {
     const prefs = this.readMainPrefs();
-    const effectiveBinding = options.overrideBinding ?? prefs.mainBinding;
-    const effectiveReasoningEffort: ReasoningEffort | undefined =
-      options.reasoningEffort ??
-      (prefs.mainReasoningEffort === 'inherit' ? undefined : prefs.mainReasoningEffort);
     const domain = this.store.getDomainById(domainId)!;
-    const resolved = this.agents.resolveBinding({
-      domain,
-      ...(session.binding ? { sessionBinding: session.binding } : {}),
-      ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
-    });
+    let effectiveBinding: AgentBinding | undefined = options.overrideBinding;
+    let effectiveReasoningEffort: ReasoningEffort | undefined = options.reasoningEffort;
+    let resolved: ReturnType<AgentService['resolveBinding']>;
+
+    if (this.roles) {
+      let roleWarning: string | undefined;
+      const scenarioExec = this.roles.resolveScenarioExecution('main_chat', {
+        domain,
+        ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+        ...(session.binding ? { sessionBinding: session.binding } : {}),
+        callerReasoningEffort:
+          prefs.mainReasoningEffort === 'inherit'
+            ? prefs.fullReasoningEffort
+            : prefs.mainReasoningEffort,
+        onWarning: (msg) => {
+          roleWarning = msg;
+        },
+      });
+      if (roleWarning) {
+        this.issueLog?.recordRuntimeError({
+          level: 'warn',
+          source: 'other',
+          code: 'MAIN_INVALID_SCENARIO_ROLE',
+          message: roleWarning,
+          domainSlug,
+          sessionId: session.id,
+        });
+      }
+      if (!effectiveBinding && !scenarioExec.inherited) {
+        const {
+          reasoningEffort: _ignoredEffort,
+          permissionMode: _ignoredPerm,
+          ...rest
+        } = scenarioExec.binding;
+        effectiveBinding = isReadOnlyRole(scenarioExec.roleId)
+          ? { ...rest, permissionMode: 'readonly' }
+          : rest;
+      }
+      if (effectiveReasoningEffort === undefined) {
+        effectiveReasoningEffort = !scenarioExec.inherited
+          ? scenarioExec.effectiveReasoningEffort
+          : prefs.mainReasoningEffort === 'inherit'
+            ? undefined
+            : prefs.mainReasoningEffort;
+      }
+      resolved = scenarioExec;
+    } else {
+      effectiveBinding = options.overrideBinding ?? prefs.mainBinding;
+      effectiveReasoningEffort =
+        options.reasoningEffort ??
+        (prefs.mainReasoningEffort === 'inherit' ? undefined : prefs.mainReasoningEffort);
+      resolved = this.agents.resolveBinding({
+        domain,
+        ...(session.binding ? { sessionBinding: session.binding } : {}),
+        ...(effectiveBinding ? { overrideBinding: effectiveBinding } : {}),
+      });
+    }
 
     const controller = new AbortController();
     const now = Date.now();

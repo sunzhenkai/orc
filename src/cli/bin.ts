@@ -2032,13 +2032,14 @@ export function buildCli(appFactory?: CliAppFactory): Command {
         const domain = app.domains.resolve(opts.domain);
         const mainSession = app.chat.getOrCreateMainSession(domain);
         const prefs = app.getUiPreferences();
+        const effectiveMainBinding = app.roles.getRoleBinding('main') ?? prefs.mainBinding;
         if (opts.json) {
           printJson({
             domain: domain.slug,
             mainSession,
             mainReasoningEffort: prefs.mainReasoningEffort,
             defaultSessionStyle: prefs.defaultSessionStyle,
-            mainBinding: prefs.mainBinding ?? null,
+            mainBinding: effectiveMainBinding ?? null,
             mainOffloadMaxReadonlySteps: prefs.mainOffloadMaxReadonlySteps,
             mainOffloadMaxElapsedMs: prefs.mainOffloadMaxElapsedMs,
           });
@@ -2049,7 +2050,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             `  workspace: readonly (auto-offloads writes & long work to WorkSession)\n` +
             `  think: ${prefs.mainReasoningEffort}\n` +
             `  default session style: ${prefs.defaultSessionStyle}\n` +
-            `  agent: ${prefs.mainBinding ? formatBinding(prefs.mainBinding) : '(inherit domain default)'}\n` +
+            `  agent: ${effectiveMainBinding ? formatBinding(effectiveMainBinding) : '(inherit domain default)'}\n` +
             `  budgets: maxReadonlySteps=${prefs.mainOffloadMaxReadonlySteps}, maxElapsedMs=${prefs.mainOffloadMaxElapsedMs}\n`,
         );
       });
@@ -3879,14 +3880,14 @@ export function buildCli(appFactory?: CliAppFactory): Command {
       });
     });
 
-  // ---- role (7-Role Pantheon & Council Configuration) ----
+  // ---- role (10-Role Unified Base, Scenario Mappings & Council) ----
   const roleCmd = program
     .command('role')
     .description(t('cli.cmd.role'));
 
   roleCmd
     .command('list')
-    .description('List all 8 specialist roles and their harness+model bindings')
+    .description('List all 10 built-in roles and their harness+model bindings')
     .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
     .option('--json', t('cli.opt.json'))
     .action(async (opts) => {
@@ -4122,6 +4123,121 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     });
 
   roleCmd
+    .command('scenarios')
+    .description('List all LLM scenarios with default role, effective role, and override status')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts) => {
+      const { renderTable } = await loadRender();
+      await withApp(async (app) => {
+        const scenarios = app.roles.listScenarios();
+        if (opts.json) {
+          printJson({ scenarios });
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Scenario', 'Default Role', 'Effective Role', 'Status', 'Policy', 'Summary'],
+            scenarios.map((s) => [
+              s.id,
+              `@${s.defaultRole}`,
+              `@${s.effectiveRole}`,
+              s.warning
+                ? 'invalid→default'
+                : !s.allowOverride
+                  ? 'locked'
+                  : s.overridden
+                    ? 'override'
+                    : 'default',
+              s.readonlyRequired ? 'RO' : 'RW',
+              s.spec.titleZh,
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  const roleScenarioCmd = roleCmd
+    .command('scenario')
+    .description('Inspect, override, or reset LLM scenario-to-role mappings');
+
+  roleScenarioCmd
+    .command('list')
+    .description('List all LLM scenario-to-role mappings')
+    .option('--json', t('cli.opt.json'))
+    .action(async (opts) => {
+      const { renderTable } = await loadRender();
+      await withApp(async (app) => {
+        const scenarios = app.roles.listScenarios();
+        if (opts.json) {
+          printJson({ scenarios });
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Scenario', 'Default Role', 'Effective Role', 'Status', 'Policy', 'Summary'],
+            scenarios.map((s) => [
+              s.id,
+              `@${s.defaultRole}`,
+              `@${s.effectiveRole}`,
+              s.warning
+                ? 'invalid→default'
+                : !s.allowOverride
+                  ? 'locked'
+                  : s.overridden
+                    ? 'override'
+                    : 'default',
+              s.readonlyRequired ? 'RO' : 'RW',
+              s.spec.titleZh,
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  roleScenarioCmd
+    .command('set <scenario> <role>')
+    .description('Override the role bound to an LLM scenario (readonly scenarios require a readonly single-binding role)')
+    .option('--json', 'Output JSON')
+    .action(async (scenarioArg: string, roleArg: string, opts) => {
+      await withApp(async (app) => {
+        const updated = app.roles.setScenarioRole(scenarioArg, roleArg);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Scenario ${updated.id}`)} -> @${updated.effectiveRole}${updated.overridden ? ` (override; default @${updated.defaultRole})` : ' (default)'}\n`,
+        );
+      });
+    });
+
+  roleScenarioCmd
+    .command('reset <scenario>')
+    .description('Reset a scenario override (or `all`) back to its built-in default role')
+    .option('--json', 'Output JSON')
+    .action(async (scenarioArg: string, opts) => {
+      await withApp(async (app) => {
+        if (scenarioArg.trim().toLowerCase() === 'all') {
+          const scenarios = app.roles.resetAllScenarioRoles();
+          if (opts.json) {
+            printJson({ scenarios });
+            return;
+          }
+          process.stdout.write(`${fmt.green('Reset all scenario role overrides to defaults.')}\n`);
+          return;
+        }
+        const updated = app.roles.resetScenarioRole(scenarioArg);
+        if (opts.json) {
+          printJson(updated);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(`Reset scenario ${updated.id}`)} -> @${updated.effectiveRole} (default)\n`,
+        );
+      });
+    });
+
+  roleCmd
     .command('reset <role>')
     .description('Reset a role (or `all`) back to default inheritance')
     .option('-d, --domain <slug>', 'Domain context')
@@ -4135,7 +4251,9 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             printJson({ roles });
             return;
           }
-          process.stdout.write(`${fmt.green('Reset all 8 specialist roles and Council seats.')}\n`);
+          process.stdout.write(
+            `${fmt.green('Reset all 10 built-in roles, scenario overrides, and Council seats.')}\n`,
+          );
           return;
         }
         const updated = app.roles.resetRole(roleArg, domain);

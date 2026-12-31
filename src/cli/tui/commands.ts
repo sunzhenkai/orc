@@ -1583,7 +1583,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       }
       return filterItems(
         [
-          { value: 'list', label: 'list', description: 'List all 8 specialist roles & harness+model bindings' },
+          { value: 'list', label: 'list', description: 'List all 10 built-in roles & harness+model bindings' },
+          { value: 'scenarios', label: 'scenarios', description: 'List LLM scenario-to-role mappings & overrides' },
+          { value: 'scenario set', label: 'scenario set', description: 'Override role for a scenario (e.g. diagnostics_analyze oracle)' },
+          { value: 'scenario reset', label: 'scenario reset', description: 'Reset a scenario override (or all) to default role' },
           { value: 'council', label: 'council', description: 'Manage Council master, seats & presets' },
           ...ROLE_IDS.filter((r) => r !== 'council').map((r) => ({
             value: `set ${r}`,

@@ -39,7 +39,12 @@ import {
   type ReviewSavedFiles,
   type ReviewScopeMode,
 } from '../domain/review.js';
-import { parseRoleAssignReference, type RoleId } from '../domain/roles.js';
+import {
+  isReadOnlyRole,
+  isSingleBindingRoleId,
+  parseRoleAssignReference,
+  type RoleId,
+} from '../domain/roles.js';
 import type { RuntimeErrorLogger } from './issue-log-service.js';
 import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
 import {
@@ -380,7 +385,19 @@ export class ReviewService {
 
     if (options.agentSpec?.trim()) {
       const spec = options.agentSpec.trim();
-      const roleRef = parseRoleAssignReference(spec);
+      const cleanedSpec = spec.toLowerCase();
+      const rawRoleCandidate = cleanedSpec.startsWith('role:')
+        ? cleanedSpec.slice(5).trim()
+        : cleanedSpec.startsWith('@')
+          ? cleanedSpec.slice(1).trim()
+          : undefined;
+      const roleRef =
+        parseRoleAssignReference(spec) ??
+        (rawRoleCandidate &&
+        isSingleBindingRoleId(rawRoleCandidate) &&
+        isReadOnlyRole(rawRoleCandidate)
+          ? rawRoleCandidate
+          : undefined);
       if (roleRef) {
         const roleExec = this.roles.resolveRoleExecution(roleRef, {
           domain,
@@ -400,33 +417,44 @@ export class ReviewService {
         });
         overrideBinding = parsed.binding;
       }
-    } else if (this.roles.getRoleBinding('reviewer')) {
-      const roleExec = this.roles.resolveRoleExecution('reviewer', {
+    } else {
+      const scenarioExec = this.roles.resolveScenarioExecution('review', {
         domain,
         callerPermissionMode: 'readonly',
+        onWarning: (msg) => {
+          this.issueLog?.recordRuntimeError({
+            level: 'warn',
+            source: 'other',
+            code: 'REVIEW_INVALID_SCENARIO_ROLE',
+            message: msg,
+            domainSlug: domain.slug,
+          });
+        },
       });
-      overrideBinding = {
-        ...roleExec.binding,
-        ...(options.model?.trim() ? { model: options.model.trim() } : {}),
-        permissionMode: 'readonly',
-      };
-      roleReasoningEffort = roleExec.effectiveReasoningEffort;
-    } else if (options.activeBinding) {
-      overrideBinding = {
-        ...options.activeBinding,
-        ...(options.model?.trim() ? { model: options.model.trim() } : {}),
-        permissionMode: 'readonly',
-      };
-    } else if (options.model?.trim()) {
-      const fallback = this.agents.resolveBinding({
-        domain,
-        permissionModeOverride: 'readonly',
-      });
-      overrideBinding = {
-        ...fallback.binding,
-        model: options.model.trim(),
-        permissionMode: 'readonly',
-      };
+      if (!scenarioExec.inherited) {
+        overrideBinding = {
+          ...scenarioExec.binding,
+          ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+          permissionMode: 'readonly',
+        };
+        roleReasoningEffort = scenarioExec.effectiveReasoningEffort;
+      } else if (options.activeBinding) {
+        overrideBinding = {
+          ...options.activeBinding,
+          ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+          permissionMode: 'readonly',
+        };
+      } else if (options.model?.trim()) {
+        const fallback = this.agents.resolveBinding({
+          domain,
+          permissionModeOverride: 'readonly',
+        });
+        overrideBinding = {
+          ...fallback.binding,
+          model: options.model.trim(),
+          permissionMode: 'readonly',
+        };
+      }
     }
 
     const resolved = this.agents.resolveBinding({

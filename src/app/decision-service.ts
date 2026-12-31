@@ -55,6 +55,7 @@ import {
   type HandoffDistillDecision,
   type HandoffDistillDeliverable,
   type KnowledgeQueryDecision,
+  type LlmScenarioId,
   type MainOffloadDecision,
   type MainRouteDecision,
   type ReasoningEffort,
@@ -67,6 +68,7 @@ import {
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
 import { redactSensitiveText, type IssueLogService } from './issue-log-service.js';
+import type { RoleService } from './role-service.js';
 
 const DECISION_CONFIG_KEY = 'decision_config';
 
@@ -74,6 +76,7 @@ export interface DecisionServiceOptions {
   readonly defaultTimeoutMs?: number;
   readonly circuitCooldownMs?: number;
   readonly issueLog?: IssueLogService;
+  readonly roles?: RoleService;
 }
 
 export interface DecisionExecutionContext {
@@ -95,6 +98,8 @@ export interface ResolvedDecisionTarget {
   readonly resolved: ResolvedExecutionConfig;
   readonly bindingLabel: string;
   readonly model?: string;
+  readonly roleId?: string;
+  readonly fromRoleService?: boolean;
 }
 
 export interface EffectiveDecisionStatus {
@@ -871,6 +876,7 @@ export class DecisionService {
   private readonly defaultTimeoutMs: number | undefined;
   private readonly circuitCooldownMs: number;
   private issueLog: IssueLogService | undefined;
+  private roles: RoleService | undefined;
   private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot[]>();
   private readonly dangerGuardCache = new Map<string, DangerGuardCacheEntry>();
   private readonly circuitBreakers = new Map<string, DecisionCircuitEntry>();
@@ -891,10 +897,15 @@ export class DecisionService {
       options.circuitCooldownMs ?? DECISION_CIRCUIT_COOLDOWN_MS,
     );
     this.issueLog = options.issueLog;
+    this.roles = options.roles;
   }
 
   setIssueLog(issueLog: IssueLogService): void {
     this.issueLog = issueLog;
+  }
+
+  setRoleService(roles: RoleService): void {
+    this.roles = roles;
   }
 
   clearDangerGuardCache(): void {
@@ -1198,6 +1209,28 @@ export class DecisionService {
     });
 
     this.store.setSetting(DECISION_CONFIG_KEY, next);
+    if (this.roles && (patch.binding !== undefined || patch.reasoningEffort !== undefined)) {
+      if (patch.binding === null) {
+        this.roles.setRoleBinding('decider', null, { skipValidation: true });
+      } else {
+        const existingDecider = this.roles.getRoleProfile('decider');
+        const baseBinding =
+          patch.binding !== undefined
+            ? stripBindingPermission(patch.binding)
+            : existingDecider?.binding;
+        if (baseBinding) {
+          const syncedBinding: AgentBinding = {
+            ...baseBinding,
+            ...(patch.reasoningEffort !== undefined
+              ? { reasoningEffort: patch.reasoningEffort }
+              : {}),
+          };
+          this.roles.setRoleBinding('decider', syncedBinding, {
+            skipValidation: true,
+          });
+        }
+      }
+    }
     if (
       patch.binding !== undefined ||
       patch.mode !== undefined ||
@@ -1256,10 +1289,19 @@ export class DecisionService {
     domain: Domain,
     sessionBinding?: AgentBinding,
     configOverride?: DecisionConfig,
-  ): { readonly target?: ResolvedDecisionTarget; readonly unavailableReason?: string } {
+    scenario: LlmScenarioId = 'main_route',
+  ): {
+    readonly target?: ResolvedDecisionTarget;
+    readonly fallbackTargets?: readonly ResolvedDecisionTarget[];
+    readonly unavailableReason?: string;
+    readonly warning?: string;
+  } {
     const config = configOverride ?? this.getConfig();
 
-    const tryDedicated = (binding: AgentBinding): ResolvedDecisionTarget | null => {
+    const tryDedicated = (
+      binding: AgentBinding,
+      meta?: { readonly roleId?: string; readonly fromRoleService?: boolean },
+    ): ResolvedDecisionTarget | null => {
       try {
         const resolved = this.agents.resolveBinding({
           domain,
@@ -1271,9 +1313,103 @@ export class DecisionService {
           resolved,
           bindingLabel: formatBinding(resolved.binding),
           ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+          ...(meta?.roleId ? { roleId: meta.roleId } : {}),
+          ...(meta?.fromRoleService ? { fromRoleService: true } : {}),
         };
       } catch {
         return null;
+      }
+    };
+
+    const tryRoleService = (): {
+      readonly target?: ResolvedDecisionTarget;
+      readonly fallbackTargets?: readonly ResolvedDecisionTarget[];
+      readonly failedExplicit?: boolean;
+      readonly roleId?: string;
+      readonly warning?: string;
+    } => {
+      if (!this.roles) return {};
+      let warning: string | undefined;
+      let scenarioView: ReturnType<RoleService['getScenarioView']>;
+      try {
+        scenarioView = this.roles.getScenarioView(scenario);
+        warning = scenarioView.warning;
+      } catch {
+        return {};
+      }
+      const roleId = scenarioView.effectiveRole;
+      const roleProfile =
+        roleId !== 'council' ? this.roles.getRoleProfile(roleId) : undefined;
+
+      try {
+        const resolved = this.roles.resolveScenarioExecution(scenario, {
+          domain,
+          callerPermissionMode: 'readonly',
+          callerReasoningEffort: config.reasoningEffort,
+          ...(sessionBinding ? { sessionBinding } : {}),
+          onWarning: (msg) => {
+            warning = msg;
+          },
+        });
+        if (!resolved.inherited) {
+          const primary: ResolvedDecisionTarget = {
+            source: 'decision_llm',
+            resolved,
+            bindingLabel: formatBinding(resolved.binding),
+            ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+            roleId: resolved.roleId,
+            fromRoleService: true,
+          };
+          const fallbackTargets: ResolvedDecisionTarget[] = [];
+          for (const candidate of resolved.candidateBindings.slice(1)) {
+            const fb = tryDedicated(candidate, {
+              roleId: resolved.roleId,
+              fromRoleService: true,
+            });
+            if (fb) fallbackTargets.push(fb);
+          }
+          return {
+            target: primary,
+            ...(fallbackTargets.length > 0 ? { fallbackTargets } : {}),
+            roleId: resolved.roleId,
+            ...(warning ? { warning } : {}),
+          };
+        }
+        return {
+          roleId: resolved.roleId,
+          ...(warning ? { warning } : {}),
+        };
+      } catch {
+        // Primary binding on the role failed to resolve; try configured fallbacks in order.
+        if (roleProfile?.binding || (roleProfile?.fallbacks?.length ?? 0) > 0) {
+          const candidates = this.roles.getRoleCandidateBindings(roleId, domain);
+          const resolvedCandidates: ResolvedDecisionTarget[] = [];
+          for (const candidate of candidates) {
+            const t = tryDedicated(candidate, {
+              roleId,
+              fromRoleService: true,
+            });
+            if (t) resolvedCandidates.push(t);
+          }
+          if (resolvedCandidates.length > 0) {
+            const [primary, ...rest] = resolvedCandidates;
+            return {
+              target: primary!,
+              ...(rest.length > 0 ? { fallbackTargets: rest } : {}),
+              roleId,
+              ...(warning ? { warning } : {}),
+            };
+          }
+          return {
+            failedExplicit: true,
+            roleId,
+            ...(warning ? { warning } : {}),
+          };
+        }
+        return {
+          roleId,
+          ...(warning ? { warning } : {}),
+        };
       }
     };
 
@@ -1321,33 +1457,95 @@ export class DecisionService {
     };
 
     if (config.mode === 'dedicated') {
+      const fromRoles = tryRoleService();
+      if (fromRoles.target) {
+        return {
+          target: fromRoles.target,
+          ...(fromRoles.fallbackTargets ? { fallbackTargets: fromRoles.fallbackTargets } : {}),
+          ...(fromRoles.warning ? { warning: fromRoles.warning } : {}),
+        };
+      }
+      if (fromRoles.failedExplicit) {
+        return {
+          unavailableReason: `role_binding_unavailable:${fromRoles.roleId ?? 'decider'}`,
+          ...(fromRoles.warning ? { warning: fromRoles.warning } : {}),
+        };
+      }
       if (!config.binding) {
-        return { unavailableReason: 'dedicated_binding_missing' };
+        return {
+          unavailableReason: 'dedicated_binding_missing',
+          ...(fromRoles.warning ? { warning: fromRoles.warning } : {}),
+        };
       }
       const target = tryDedicated(config.binding);
       return target
-        ? { target }
-        : { unavailableReason: `dedicated_binding_unavailable:${formatBinding(config.binding)}` };
+        ? { target, ...(fromRoles.warning ? { warning: fromRoles.warning } : {}) }
+        : {
+            unavailableReason: `dedicated_binding_unavailable:${formatBinding(config.binding)}`,
+            ...(fromRoles.warning ? { warning: fromRoles.warning } : {}),
+          };
     }
 
     if (config.mode === 'inherit') {
+      if (this.roles) {
+        try {
+          const scenarioView = this.roles.getScenarioView(scenario);
+          if (scenarioView.overridden) {
+            const fromRoles = tryRoleService();
+            if (fromRoles.target) {
+              return {
+                target: fromRoles.target,
+                ...(fromRoles.fallbackTargets ? { fallbackTargets: fromRoles.fallbackTargets } : {}),
+                ...(fromRoles.warning ? { warning: fromRoles.warning } : {}),
+              };
+            }
+          } else if (scenarioView.warning) {
+            const target = tryInherited();
+            return target
+              ? { target, warning: scenarioView.warning }
+              : { unavailableReason: 'inherited_agent_unavailable', warning: scenarioView.warning };
+          }
+        } catch {
+          // Fall through to inherited target.
+        }
+      }
       const target = tryInherited();
       return target ? { target } : { unavailableReason: 'inherited_agent_unavailable' };
     }
 
-    // mode === 'auto': explicit binding -> active fast LLM provider -> inherited default agent
+    // mode === 'auto': RoleService scenario/decider -> explicit binding -> active fast LLM provider -> inherited default agent
+    const fromRoles = tryRoleService();
+    if (fromRoles.target) {
+      return {
+        target: fromRoles.target,
+        ...(fromRoles.fallbackTargets ? { fallbackTargets: fromRoles.fallbackTargets } : {}),
+        ...(fromRoles.warning ? { warning: fromRoles.warning } : {}),
+      };
+    }
     if (config.binding) {
       const dedicated = tryDedicated(config.binding);
-      if (dedicated) return { target: dedicated };
+      if (dedicated) {
+        return { target: dedicated, ...(fromRoles.warning ? { warning: fromRoles.warning } : {}) };
+      }
     }
     const providerTarget = tryActiveProvider();
-    if (providerTarget) return { target: providerTarget };
+    if (providerTarget) {
+      return { target: providerTarget, ...(fromRoles.warning ? { warning: fromRoles.warning } : {}) };
+    }
     const inherited = tryInherited();
-    if (inherited) return { target: inherited };
-    return { unavailableReason: 'no_decision_model_available' };
+    if (inherited) {
+      return { target: inherited, ...(fromRoles.warning ? { warning: fromRoles.warning } : {}) };
+    }
+    return {
+      unavailableReason: 'no_decision_model_available',
+      ...(fromRoles.warning ? { warning: fromRoles.warning } : {}),
+    };
   }
 
-  getEffectiveStatus(domainSlug?: string): EffectiveDecisionStatus {
+  getEffectiveStatus(
+    domainSlug?: string,
+    scenario: LlmScenarioId = 'main_route',
+  ): EffectiveDecisionStatus {
     const config = this.getConfig();
     const domain = this.domains.resolve(domainSlug);
     if (!config.enabled) {
@@ -1357,7 +1555,12 @@ export class DecisionService {
         effectiveLabel: 'disabled (fast-path & heuristic only)',
       };
     }
-    const { target, unavailableReason } = this.resolveExecutionTarget(domain, undefined, config);
+    const { target, unavailableReason } = this.resolveExecutionTarget(
+      domain,
+      undefined,
+      config,
+      scenario,
+    );
     if (!target) {
       return {
         config,
@@ -1370,7 +1573,9 @@ export class DecisionService {
       target.source === 'decision_llm'
         ? config.mode === 'dedicated'
           ? 'dedicated Decision LLM'
-          : 'auto · active provider LLM'
+          : target.fromRoleService && target.roleId
+            ? `auto · Role ${target.roleId}`
+            : 'auto · active provider LLM'
         : config.mode === 'inherit'
           ? 'inherited default agent'
           : 'auto · inherited default agent';
@@ -1566,15 +1771,28 @@ export class DecisionService {
       });
     }
 
-    // 3. Target resolution (Decision LLM vs Inherited Default Agent)
+    // 3. Target resolution (RoleService / Decision LLM vs Inherited Default Agent)
     const domain =
       (ctx.domainId ? this.store.getDomainById(ctx.domainId) : undefined) ??
       this.domains.resolve(ctx.domainSlug);
-    const { target, unavailableReason } = this.resolveExecutionTarget(
-      domain,
-      ctx.sessionBinding,
-      config,
-    );
+    const {
+      target,
+      fallbackTargets,
+      unavailableReason,
+      warning: scenarioWarning,
+    } = this.resolveExecutionTarget(domain, ctx.sessionBinding, config, spec.scenario);
+    if (scenarioWarning) {
+      this.issueLog?.recordRuntimeError({
+        level: 'warn',
+        source: 'decision',
+        code: 'DECISION_INVALID_SCENARIO_ROLE',
+        message: scenarioWarning,
+        ...(ctx.domainSlug ? { domainSlug: ctx.domainSlug } : {}),
+        ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+        ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+        metadata: { scenario: spec.scenario },
+      });
+    }
     if (!target) {
       const reason = unavailableReason ?? 'no_decision_model_available';
       const fb = spec.fallback(input, reason);
@@ -1588,319 +1806,339 @@ export class DecisionService {
       });
     }
 
-    // 3b. Target-scoped circuit breaker for permanent auth/billing errors (401/403/quota)
-    // and consecutive main_route timeouts.
-    // Bypassed when ctx.forceLlm is set (e.g. `$decision test`) so users can probe recovery.
-    const circuitTargetKey = this.buildCircuitTargetKey(target);
-    const openCircuit = ctx.forceLlm ? undefined : this.getOpenCircuit(circuitTargetKey);
-    if (openCircuit) {
-      const remainingSec = Math.max(1, Math.ceil((openCircuit.openUntil - Date.now()) / 1000));
-      const reason = `decision_circuit_open:${openCircuit.errorKind}:${remainingSec}s`;
-      const fb = spec.fallback(input, reason);
-      return finish({
-        result: fb.result,
-        source: 'fallback',
-        confidence: fb.confidence,
-        rationale: fb.rationale,
-        ...(fb.signals ? { signals: fb.signals } : {}),
-        bindingLabel: target.bindingLabel,
-        ...(target.model ? { model: target.model } : {}),
-        fallbackReason: reason,
-      });
-    }
-    const openMainRouteTimeoutCircuit =
-      !ctx.forceLlm && spec.scenario === 'main_route'
-        ? this.getOpenMainRouteTimeoutCircuit(circuitTargetKey)
-        : undefined;
-    if (openMainRouteTimeoutCircuit) {
-      const remainingSec = Math.max(
-        1,
-        Math.ceil((openMainRouteTimeoutCircuit.openUntil - Date.now()) / 1000),
-      );
-      const reason = `main_route_timeout_circuit_open:${remainingSec}s`;
-      const fb = spec.fallback(input, reason);
-      return finish({
-        result: fb.result,
-        source: 'fallback',
-        confidence: fb.confidence,
-        rationale: fb.rationale,
-        ...(fb.signals ? { signals: fb.signals } : {}),
-        bindingLabel: target.bindingLabel,
-        ...(target.model ? { model: target.model } : {}),
-        fallbackReason: reason,
-      });
-    }
-
-    // 4. Execute isolated read-only LLM call with adaptive ACP timeout & warm session keep-alive
-    const isAcpTarget = target.resolved.binding.harnessKind === 'acp';
-    const scenarioDefaultMs =
-      spec.scenario === 'handoff_distill' &&
-      config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
-        ? isAcpTarget
-          ? DEFAULT_ACP_HANDOFF_DISTILL_TIMEOUT_MS
-          : DEFAULT_NON_ACP_HANDOFF_DISTILL_TIMEOUT_MS
-        : isAcpTarget && config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
-          ? DEFAULT_ACP_DECISION_TIMEOUT_MS
-          : config.timeoutMs;
-    const baseTimeoutMs =
-      ctx.timeoutMsOverride ??
-      config.scenarioTimeouts?.[spec.scenario] ??
-      this.defaultTimeoutMs ??
-      scenarioDefaultMs;
-    const timeoutMs = clampDecisionTimeoutMs(baseTimeoutMs, config.timeoutMs);
-    const controller = new AbortController();
-    let resolveTimeoutReject!: (err: Error) => void;
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      resolveTimeoutReject = reject;
-    });
-    const timer = setTimeout(() => {
-      controller.abort();
-      resolveTimeoutReject(new Error(`Decision timeout after ${timeoutMs}ms`));
-    }, timeoutMs);
-    timer.unref?.();
-    const onParentAbort = () => {
-      controller.abort();
-      resolveTimeoutReject(new Error('Decision aborted by caller'));
-    };
-    ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
-
+    const candidates: ResolvedDecisionTarget[] = [target, ...(fallbackTargets ?? [])];
     const effectiveCwd = ctx.cwd ?? domain.defaultCwd ?? process.cwd();
-    const acpAcquired = isAcpTarget
-      ? this.acquireAcpSession(
-          target.resolved.binding.acpAgentId ?? 'default',
-          target.model,
-          effectiveCwd,
-          spec.scenario,
-        )
-      : undefined;
-    const ephemeralSessionId =
-      acpAcquired?.sessionId ??
-      `dec_${spec.scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const effectiveEffort = spec.reasoningEffort ?? config.reasoningEffort;
-
     const scenarioSystemPrompt = spec.systemPrompt(input);
     const scenarioUserPrompt = spec.userPrompt(input);
-    // On reused warm ACP sessions, AcpHarness skips systemPrompt on Turn 2+, so embed the
-    // scenario rubric directly in input with a stateless-reset header to prevent cross-turn bleed.
-    const effectiveSystemPrompt = isAcpTarget
-      ? [
-          'You are orc’s stateless JSON decision evaluator. Treat every user message as a completely independent decision request and ignore all earlier turns.',
-          scenarioSystemPrompt,
-        ].join('\n\n')
-      : scenarioSystemPrompt;
-    const effectiveUserPrompt =
-      acpAcquired?.reused
-        ? [
-            '[Stateless Decision Request — ignore all previous turns; follow ONLY the instructions below and output ONLY one valid JSON object]',
-            scenarioSystemPrompt,
-            '---',
-            scenarioUserPrompt,
-          ].join('\n\n')
-        : scenarioUserPrompt;
-    const maxAttempts = spec.scenario === 'handoff_distill' ? 2 : 1;
 
-    let shouldInvalidateAcpSlot = false;
-    try {
-      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        const attemptUserPrompt =
-          isAcpTarget && attempt > 1 && !acpAcquired?.reused
-            ? [
-                '[Stateless Decision Request — ignore all previous turns; follow ONLY the instructions below and output ONLY one valid JSON object]',
-                scenarioSystemPrompt,
-                '---',
-                scenarioUserPrompt,
-              ].join('\n\n')
-            : effectiveUserPrompt;
-        const executePromise = this.bridge.execute({
-          sessionId: ephemeralSessionId,
-          cwd: effectiveCwd,
-          input: attemptUserPrompt,
-          systemPrompt: effectiveSystemPrompt,
-          history: [],
-          tools: [],
-          binding: {
-            ...target.resolved.binding,
-            permissionMode: 'readonly',
-          },
-          settings: target.resolved.settings,
-          ...(target.resolved.provider ? { provider: target.resolved.provider } : {}),
-          reasoningEffort: effectiveEffort,
-          ...(spec.maxTokens !== undefined ? { maxTokens: spec.maxTokens } : {}),
-          signal: controller.signal,
-        });
-        // Prevent unhandled rejection if executePromise rejects after timeout wins the race
-        executePromise.catch(() => {});
-        const response = await Promise.race([executePromise, timeoutPromise]);
-        this.circuitBreakers.delete(circuitTargetKey);
-        if (spec.scenario === 'main_route') {
-          this.resetMainRouteTimeoutState(circuitTargetKey);
+    let lastFailure:
+      | {
+          readonly reason: string;
+          readonly bindingLabel: string;
+          readonly model?: string;
         }
+      | undefined;
 
-        const rawText = response.result.text ?? '';
-        const jsonObj = extractJsonObjectFromText(rawText);
-        let validated: TOutput | null = null;
-        let schemaError: string | undefined;
-        if (jsonObj) {
-          const parsed = spec.schema.safeParse(jsonObj);
-          if (parsed.success) {
-            validated = parsed.data;
-          } else {
-            const summary = parsed.error.issues
-              .slice(0, 3)
-              .map(
-                (issue) =>
-                  `${issue.path.length > 0 ? issue.path.join('.') : '<root>'}: ${issue.message}`,
-              )
-              .join('; ');
-            if (summary) {
-              schemaError = clipInline(summary, 240);
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      const candidate = candidates[idx]!;
+      const hasNextCandidate = idx < candidates.length - 1;
+      // 3b. Target-scoped circuit breaker for permanent auth/billing errors (401/403/quota)
+      // and consecutive main_route timeouts.
+      // Bypassed when ctx.forceLlm is set (e.g. `$decision test`) so users can probe recovery.
+      const circuitTargetKey = this.buildCircuitTargetKey(candidate);
+      const openCircuit = ctx.forceLlm ? undefined : this.getOpenCircuit(circuitTargetKey);
+      if (openCircuit) {
+        const remainingSec = Math.max(1, Math.ceil((openCircuit.openUntil - Date.now()) / 1000));
+        const reason = `decision_circuit_open:${openCircuit.errorKind}:${remainingSec}s`;
+        lastFailure = {
+          reason,
+          bindingLabel: candidate.bindingLabel,
+          ...(candidate.model ? { model: candidate.model } : {}),
+        };
+        if (hasNextCandidate) continue;
+        break;
+      }
+      const openMainRouteTimeoutCircuit =
+        !ctx.forceLlm && spec.scenario === 'main_route'
+          ? this.getOpenMainRouteTimeoutCircuit(circuitTargetKey)
+          : undefined;
+      if (openMainRouteTimeoutCircuit) {
+        const remainingSec = Math.max(
+          1,
+          Math.ceil((openMainRouteTimeoutCircuit.openUntil - Date.now()) / 1000),
+        );
+        const reason = `main_route_timeout_circuit_open:${remainingSec}s`;
+        lastFailure = {
+          reason,
+          bindingLabel: candidate.bindingLabel,
+          ...(candidate.model ? { model: candidate.model } : {}),
+        };
+        if (hasNextCandidate) continue;
+        break;
+      }
+
+      // 4. Execute isolated read-only LLM call with adaptive ACP timeout & warm session keep-alive
+      const isAcpTarget = candidate.resolved.binding.harnessKind === 'acp';
+      const scenarioDefaultMs =
+        spec.scenario === 'handoff_distill' &&
+        config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
+          ? isAcpTarget
+            ? DEFAULT_ACP_HANDOFF_DISTILL_TIMEOUT_MS
+            : DEFAULT_NON_ACP_HANDOFF_DISTILL_TIMEOUT_MS
+          : isAcpTarget && config.timeoutMs === DEFAULT_DECISION_TIMEOUT_MS
+            ? DEFAULT_ACP_DECISION_TIMEOUT_MS
+            : config.timeoutMs;
+      const baseTimeoutMs =
+        ctx.timeoutMsOverride ??
+        config.scenarioTimeouts?.[spec.scenario] ??
+        this.defaultTimeoutMs ??
+        scenarioDefaultMs;
+      const timeoutMs = clampDecisionTimeoutMs(baseTimeoutMs, config.timeoutMs);
+      const controller = new AbortController();
+      let resolveTimeoutReject!: (err: Error) => void;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        resolveTimeoutReject = reject;
+      });
+      const timer = setTimeout(() => {
+        controller.abort();
+        resolveTimeoutReject(new Error(`Decision timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+      const onParentAbort = () => {
+        controller.abort();
+        resolveTimeoutReject(new Error('Decision aborted by caller'));
+      };
+      ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+      const acpAcquired = isAcpTarget
+        ? this.acquireAcpSession(
+            candidate.resolved.binding.acpAgentId ?? 'default',
+            candidate.model,
+            effectiveCwd,
+            spec.scenario,
+          )
+        : undefined;
+      const ephemeralSessionId =
+        acpAcquired?.sessionId ??
+        `dec_${spec.scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const effectiveEffort =
+        spec.reasoningEffort ??
+        (candidate.fromRoleService ? candidate.resolved.binding.reasoningEffort : undefined) ??
+        config.reasoningEffort;
+
+      // On reused warm ACP sessions, AcpHarness skips systemPrompt on Turn 2+, so embed the
+      // scenario rubric directly in input with a stateless-reset header to prevent cross-turn bleed.
+      const effectiveSystemPrompt = isAcpTarget
+        ? [
+            'You are orc’s stateless JSON decision evaluator. Treat every user message as a completely independent decision request and ignore all earlier turns.',
+            scenarioSystemPrompt,
+          ].join('\n\n')
+        : scenarioSystemPrompt;
+      const effectiveUserPrompt =
+        acpAcquired?.reused
+          ? [
+              '[Stateless Decision Request — ignore all previous turns; follow ONLY the instructions below and output ONLY one valid JSON object]',
+              scenarioSystemPrompt,
+              '---',
+              scenarioUserPrompt,
+            ].join('\n\n')
+          : scenarioUserPrompt;
+
+      const maxAttempts = spec.scenario === 'handoff_distill' ? 2 : 1;
+      let shouldInvalidateAcpSlot = false;
+      try {
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          const attemptUserPrompt =
+            isAcpTarget && attempt > 1 && !acpAcquired?.reused
+              ? [
+                  '[Stateless Decision Request — ignore all previous turns; follow ONLY the instructions below and output ONLY one valid JSON object]',
+                  scenarioSystemPrompt,
+                  '---',
+                  scenarioUserPrompt,
+                ].join('\n\n')
+              : effectiveUserPrompt;
+          const executePromise = this.bridge.execute({
+            sessionId: ephemeralSessionId,
+            cwd: effectiveCwd,
+            input: attemptUserPrompt,
+            systemPrompt: effectiveSystemPrompt,
+            history: [],
+            tools: [],
+            binding: {
+              ...candidate.resolved.binding,
+              permissionMode: 'readonly',
+            },
+            settings: candidate.resolved.settings,
+            ...(candidate.resolved.provider ? { provider: candidate.resolved.provider } : {}),
+            reasoningEffort: effectiveEffort,
+            ...(spec.maxTokens !== undefined ? { maxTokens: spec.maxTokens } : {}),
+            signal: controller.signal,
+          });
+          // Prevent unhandled rejection if executePromise rejects after timeout wins the race
+          executePromise.catch(() => {});
+          const response = await Promise.race([executePromise, timeoutPromise]);
+          this.circuitBreakers.delete(circuitTargetKey);
+          if (spec.scenario === 'main_route') {
+            this.resetMainRouteTimeoutState(circuitTargetKey);
+          }
+
+          const rawText = response.result.text ?? '';
+          const jsonObj = extractJsonObjectFromText(rawText);
+          let validated: TOutput | null = null;
+          let schemaError: string | undefined;
+          if (jsonObj) {
+            const parsed = spec.schema.safeParse(jsonObj);
+            if (parsed.success) {
+              validated = parsed.data;
+            } else {
+              const summary = parsed.error.issues
+                .slice(0, 3)
+                .map(
+                  (issue) =>
+                    `${issue.path.length > 0 ? issue.path.join('.') : '<root>'}: ${issue.message}`,
+                )
+                .join('; ');
+              if (summary) {
+                schemaError = clipInline(summary, 240);
+              }
             }
           }
-        }
-        if (!validated && spec.parseRawFallback) {
-          validated = spec.parseRawFallback(rawText, input);
+          if (!validated && spec.parseRawFallback) {
+            validated = spec.parseRawFallback(rawText, input);
+          }
+
+          if (!validated) {
+            const willRetry =
+              attempt < maxAttempts && !controller.signal.aborted && !ctx.signal?.aborted;
+            const redactedRawText = redactSensitiveText(rawText);
+            const rawTextSnippet =
+              redactedRawText.length > DECISION_INVALID_OUTPUT_RAW_TEXT_MAX_CHARS
+                ? `${redactedRawText.slice(0, DECISION_INVALID_OUTPUT_RAW_TEXT_MAX_CHARS - 1)}…`
+                : redactedRawText;
+            this.issueLog?.recordRuntimeError({
+              level: 'warn',
+              source: 'decision',
+              code: 'DECISION_INVALID_OUTPUT',
+              message: `Decision scenario '${spec.scenario}' invalid_decision_output (attempt ${attempt}/${maxAttempts})`,
+              ...(ctx.domainSlug ? { domainSlug: ctx.domainSlug } : {}),
+              ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+              ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+              agentRef: candidate.bindingLabel,
+              ...(candidate.model ? { model: candidate.model } : {}),
+              metadata: {
+                scenario: spec.scenario,
+                rawText: rawTextSnippet,
+                rawTextLength: rawText.length,
+                hasJsonObject: Boolean(jsonObj),
+                ...(schemaError ? { schemaError } : {}),
+                attempt,
+                maxAttempts,
+              },
+            });
+            if (willRetry) {
+              continue;
+            }
+            break;
+          }
+
+          const processed = spec.postProcess
+            ? spec.postProcess(validated, input, config.minConfidence)
+            : {
+                result: validated,
+                confidence: 'high' as DecisionConfidence,
+                rationale: `${spec.scenario} decided`,
+              };
+
+          return finish({
+            result: processed.result,
+            source: processed.downgradedReason ? 'fallback' : candidate.source,
+            confidence: processed.confidence,
+            rationale: processed.rationale,
+            ...(processed.signals ? { signals: processed.signals } : {}),
+            bindingLabel: candidate.bindingLabel,
+            ...(candidate.model ? { model: candidate.model } : {}),
+            ...(processed.downgradedReason ? { fallbackReason: processed.downgradedReason } : {}),
+          });
         }
 
-        if (!validated) {
-          const willRetry =
-            attempt < maxAttempts && !controller.signal.aborted && !ctx.signal?.aborted;
-          const redactedRawText = redactSensitiveText(rawText);
-          const rawTextSnippet =
-            redactedRawText.length > DECISION_INVALID_OUTPUT_RAW_TEXT_MAX_CHARS
-              ? `${redactedRawText.slice(0, DECISION_INVALID_OUTPUT_RAW_TEXT_MAX_CHARS - 1)}…`
-              : redactedRawText;
+        const reason = 'invalid_decision_output';
+        const fb = spec.fallback(input, reason);
+        return finish({
+          result: fb.result,
+          source: 'fallback',
+          confidence: fb.confidence,
+          rationale: fb.rationale,
+          ...(fb.signals ? { signals: fb.signals } : {}),
+          bindingLabel: candidate.bindingLabel,
+          ...(candidate.model ? { model: candidate.model } : {}),
+          fallbackReason: reason,
+        });
+      } catch (err) {
+        shouldInvalidateAcpSlot = true;
+        const isCallerAbort = Boolean(controller.signal.aborted && ctx.signal?.aborted);
+        const isTimeout = Boolean(controller.signal.aborted && !ctx.signal?.aborted);
+        const errMessage = err instanceof Error ? err.message : String(err);
+        const permanentErrorKind =
+          !isCallerAbort && !isTimeout ? classifyPermanentDecisionError(err) : undefined;
+        if (permanentErrorKind) {
+          this.openCircuit(circuitTargetKey, permanentErrorKind, errMessage);
+        }
+        const openedTimeoutCircuit =
+          isTimeout && spec.scenario === 'main_route'
+            ? this.recordMainRouteTimeout(circuitTargetKey, timeoutMs)
+            : undefined;
+        const reason = controller.signal.aborted
+          ? ctx.signal?.aborted
+            ? 'aborted_by_caller'
+            : `timeout_${timeoutMs}ms`
+          : permanentErrorKind
+            ? `permanent_auth_error:${permanentErrorKind}:${clipInline(errMessage, 64)}`
+            : `execution_error:${clipInline(errMessage, 80)}`;
+        if (!isCallerAbort) {
           this.issueLog?.recordRuntimeError({
-            level: 'warn',
+            level: isTimeout ? 'warn' : 'error',
             source: 'decision',
-            code: 'DECISION_INVALID_OUTPUT',
-            message: `Decision scenario '${spec.scenario}' invalid_decision_output (attempt ${attempt}/${maxAttempts})`,
+            code: isTimeout
+              ? 'DECISION_TIMEOUT'
+              : permanentErrorKind
+                ? 'DECISION_AUTH_CIRCUIT_OPEN'
+                : 'DECISION_EXECUTION_ERROR',
+            error: isTimeout ? undefined : err,
+            message: `Decision scenario '${spec.scenario}' fallback: ${reason}`,
             ...(ctx.domainSlug ? { domainSlug: ctx.domainSlug } : {}),
             ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
             ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
-            agentRef: target.bindingLabel,
-            ...(target.model ? { model: target.model } : {}),
+            agentRef: candidate.bindingLabel,
+            ...(candidate.model ? { model: candidate.model } : {}),
             metadata: {
               scenario: spec.scenario,
-              rawText: rawTextSnippet,
-              rawTextLength: rawText.length,
-              hasJsonObject: Boolean(jsonObj),
-              ...(schemaError ? { schemaError } : {}),
-              attempt,
-              maxAttempts,
+              timeoutMs,
+              reason,
+              ...(permanentErrorKind
+                ? {
+                    permanentErrorKind,
+                    circuitCooldownMs: this.circuitCooldownMs,
+                  }
+                : {}),
+              ...(openedTimeoutCircuit
+                ? {
+                    timeoutCircuitOpened: true,
+                    circuitCooldownMs: this.circuitCooldownMs,
+                  }
+                : {}),
             },
           });
-          if (willRetry) {
-            continue;
-          }
-          break;
         }
-
-        const processed = spec.postProcess
-          ? spec.postProcess(validated, input, config.minConfidence)
-          : {
-              result: validated,
-              confidence: 'high' as DecisionConfidence,
-              rationale: `${spec.scenario} decided`,
-            };
-
-        return finish({
-          result: processed.result,
-          source: processed.downgradedReason ? 'fallback' : target.source,
-          confidence: processed.confidence,
-          rationale: processed.rationale,
-          ...(processed.signals ? { signals: processed.signals } : {}),
-          bindingLabel: target.bindingLabel,
-          ...(target.model ? { model: target.model } : {}),
-          ...(processed.downgradedReason ? { fallbackReason: processed.downgradedReason } : {}),
-        });
-      }
-
-      const reason = 'invalid_decision_output';
-      const fb = spec.fallback(input, reason);
-      return finish({
-        result: fb.result,
-        source: 'fallback',
-        confidence: fb.confidence,
-        rationale: fb.rationale,
-        ...(fb.signals ? { signals: fb.signals } : {}),
-        bindingLabel: target.bindingLabel,
-        ...(target.model ? { model: target.model } : {}),
-        fallbackReason: reason,
-      });
-    } catch (err) {
-      shouldInvalidateAcpSlot = true;
-      const isCallerAbort = Boolean(controller.signal.aborted && ctx.signal?.aborted);
-      const isTimeout = Boolean(controller.signal.aborted && !ctx.signal?.aborted);
-      const errMessage = err instanceof Error ? err.message : String(err);
-      const permanentErrorKind =
-        !isCallerAbort && !isTimeout ? classifyPermanentDecisionError(err) : undefined;
-      if (permanentErrorKind) {
-        this.openCircuit(circuitTargetKey, permanentErrorKind, errMessage);
-      }
-      const openedTimeoutCircuit =
-        isTimeout && spec.scenario === 'main_route'
-          ? this.recordMainRouteTimeout(circuitTargetKey, timeoutMs)
-          : undefined;
-      const reason = controller.signal.aborted
-        ? ctx.signal?.aborted
-          ? 'aborted_by_caller'
-          : `timeout_${timeoutMs}ms`
-        : permanentErrorKind
-          ? `permanent_auth_error:${permanentErrorKind}:${clipInline(errMessage, 64)}`
-          : `execution_error:${clipInline(errMessage, 80)}`;
-      if (!isCallerAbort) {
-        this.issueLog?.recordRuntimeError({
-          level: isTimeout ? 'warn' : 'error',
-          source: 'decision',
-          code: isTimeout
-            ? 'DECISION_TIMEOUT'
-            : permanentErrorKind
-              ? 'DECISION_AUTH_CIRCUIT_OPEN'
-              : 'DECISION_EXECUTION_ERROR',
-          error: isTimeout ? undefined : err,
-          message: `Decision scenario '${spec.scenario}' fallback: ${reason}`,
-          ...(ctx.domainSlug ? { domainSlug: ctx.domainSlug } : {}),
-          ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
-          ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
-          agentRef: target.bindingLabel,
-          ...(target.model ? { model: target.model } : {}),
-          metadata: {
-            scenario: spec.scenario,
-            timeoutMs,
-            reason,
-            ...(permanentErrorKind
-              ? {
-                  permanentErrorKind,
-                  circuitCooldownMs: this.circuitCooldownMs,
-                }
-              : {}),
-            ...(openedTimeoutCircuit
-              ? {
-                  timeoutCircuitOpened: true,
-                  circuitCooldownMs: this.circuitCooldownMs,
-                }
-              : {}),
-          },
-        });
-      }
-      const fb = spec.fallback(input, reason);
-      return finish({
-        result: fb.result,
-        source: 'fallback',
-        confidence: fb.confidence,
-        rationale: fb.rationale,
-        ...(fb.signals ? { signals: fb.signals } : {}),
-        bindingLabel: target.bindingLabel,
-        ...(target.model ? { model: target.model } : {}),
-        fallbackReason: reason,
-      });
-    } finally {
-      clearTimeout(timer);
-      ctx.signal?.removeEventListener('abort', onParentAbort);
-      if (acpAcquired) {
-        await this.releaseAcpSession(acpAcquired, shouldInvalidateAcpSlot);
+        lastFailure = {
+          reason,
+          bindingLabel: candidate.bindingLabel,
+          ...(candidate.model ? { model: candidate.model } : {}),
+        };
+        if (!isCallerAbort && hasNextCandidate) {
+          continue;
+        }
+        break;
+      } finally {
+        clearTimeout(timer);
+        ctx.signal?.removeEventListener('abort', onParentAbort);
+        if (acpAcquired) {
+          await this.releaseAcpSession(acpAcquired, shouldInvalidateAcpSlot);
+        }
       }
     }
+
+    const reason = lastFailure?.reason ?? 'no_decision_model_available';
+    const fb = spec.fallback(input, reason);
+    return finish({
+      result: fb.result,
+      source: 'fallback',
+      confidence: fb.confidence,
+      rationale: fb.rationale,
+      ...(fb.signals ? { signals: fb.signals } : {}),
+      ...(lastFailure?.bindingLabel ? { bindingLabel: lastFailure.bindingLabel } : {}),
+      ...(lastFailure?.model ? { model: lastFailure.model } : {}),
+      fallbackReason: reason,
+    });
   }
 
   // ---- Scenario 1 (P0): Main Pre-Turn Routing ----
@@ -2311,7 +2549,7 @@ export class DecisionService {
       return buildZeroLatencySkip('no_planning_signal', '未命中规划信号，按默认轻量后台会话启动');
     }
 
-    const { target } = this.resolveExecutionTarget(domain, ctx.sessionBinding, config);
+    const { target } = this.resolveExecutionTarget(domain, ctx.sessionBinding, config, 'main_route');
     if (!target || target.source !== 'decision_llm' || target.resolved.binding.harnessKind === 'acp') {
       return buildZeroLatencySkip(
         'skip_slow_acp_launch_classify',
@@ -3134,9 +3372,14 @@ export function formatDecisionStatusReport(
     (entry): entry is [string, number] =>
       typeof entry[1] === 'number' && Number.isFinite(entry[1]),
   );
+  const configuredBindingLabel = cfg.binding
+    ? formatBinding(cfg.binding)
+    : status.effectiveSource === 'decision_llm' && status.effectiveBinding
+      ? formatBinding(status.effectiveBinding)
+      : `(${cfg.mode})`;
   const lines = [
     `Decision Engine: ${cfg.enabled ? 'on' : 'off'}  mode=${cfg.mode}  think=${cfg.reasoningEffort}  timeout=${timeoutLabel}  minConfidence=${cfg.minConfidence}  audit=${cfg.auditEnabled ? 'on' : 'off'}`,
-    `Configured Binding: ${cfg.binding ? formatBinding(cfg.binding) : `(${cfg.mode})`}`,
+    `Configured Binding: ${configuredBindingLabel}`,
     `Effective Model: ${status.effectiveLabel}`,
     `Scenarios: ${scenarioFlags}`,
     ...(scenarioTimeoutEntries.length > 0

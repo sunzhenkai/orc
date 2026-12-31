@@ -1,8 +1,11 @@
 import { getActiveLocale, type Locale } from './i18n.js';
+import { normalizeScenarioRoles, type LlmScenarioId } from './scenarios.js';
 import type { AgentBinding, PermissionMode, ReasoningEffort } from './types.js';
 
 export const ROLE_IDS = [
+  'main',
   'orchestrator',
+  'decider',
   'explorer',
   'oracle',
   'reviewer',
@@ -25,7 +28,9 @@ export const SPECIALIST_ROLE_IDS = [
 export type SpecialistRoleId = (typeof SPECIALIST_ROLE_IDS)[number];
 
 export const SINGLE_BINDING_ROLE_IDS = [
+  'main',
   'orchestrator',
+  'decider',
   'explorer',
   'oracle',
   'reviewer',
@@ -36,6 +41,7 @@ export const SINGLE_BINDING_ROLE_IDS = [
 export type SingleBindingRoleId = (typeof SINGLE_BINDING_ROLE_IDS)[number];
 
 export const READONLY_ROLE_IDS: ReadonlySet<RoleId> = new Set<RoleId>([
+  'decider',
   'explorer',
   'oracle',
   'reviewer',
@@ -77,6 +83,7 @@ export interface CouncilConfig {
 export interface RoleProfilesConfig {
   readonly roles: Readonly<Partial<Record<SingleBindingRoleId, RoleBindingProfile>>>;
   readonly council: CouncilConfig;
+  readonly scenarioRoles?: Readonly<Partial<Record<LlmScenarioId, SingleBindingRoleId>>>;
 }
 
 export type RoleDelegationMode = 'sync' | 'background' | 'direct' | 'council';
@@ -136,9 +143,25 @@ export const DEFAULT_ROLE_PROFILES_CONFIG: RoleProfilesConfig = {
       [DEFAULT_COUNCIL_PRESET]: [],
     },
   },
+  scenarioRoles: {},
 };
 
 export const BUILT_IN_ROLE_SPECS: Readonly<Record<RoleId, RoleSpec>> = {
+  main: {
+    id: 'main',
+    name: 'Main',
+    titleZh: '主对话',
+    summary: 'Layer 1 前台主对话：澄清意图、直答简单问题并调度后台 WorkSession（工作区读写）',
+    permissionPolicy: 'workspace',
+    defaultReasoningEffort: 'medium',
+    supportsMultipleSeats: false,
+    systemPrompt: [
+      '## Role: Main (前台主对话)',
+      'You are the Layer 1 front-desk conversational assistant.',
+      '- Answer concise, straightforward questions directly, clarify ambiguous intent, and offload multi-step engineering or long-running tasks to background WorkSessions cleanly.',
+      '- Preserve verified facts and surface concrete status, risks, and actionable next steps with minimal fluff.',
+    ].join('\n'),
+  },
   orchestrator: {
     id: 'orchestrator',
     name: 'Orchestrator',
@@ -150,6 +173,21 @@ export const BUILT_IN_ROLE_SPECS: Readonly<Record<RoleId, RoleSpec>> = {
     systemPrompt: [
       '## Role: Orchestrator (主编排器)',
       'Coordinate complex work cleanly: clarify intent, scout with Explorer, consult Oracle or convene Council for key tradeoffs, delegate scoped implementation to Designer/Fixer, validate with Reviewer, and synthesize verified results.',
+    ].join('\n'),
+  },
+  decider: {
+    id: 'decider',
+    name: 'Decider',
+    titleZh: '轻量决策',
+    summary: '路由、脱手定性、汇报提炼、健康观察、灰区风控、标题/检索词生成、消息摘要与诊断默认底座（只读，低思考）',
+    permissionPolicy: 'readonly',
+    defaultReasoningEffort: 'low',
+    supportsMultipleSeats: false,
+    systemPrompt: [
+      '## Role: Decider (轻量决策与分类引擎 · 只读)',
+      'You are the fast, low-overhead, strictly read-only decision and distillation engine.',
+      '- **Strict Read-Only**: Never edit files or execute mutating commands; base every judgment solely on the supplied context and evidence.',
+      '- **Structured & Concise**: Follow the requested output schema strictly, keep reasoning compact, avoid speculation, and prefer conservative choices when confidence is low.',
     ].join('\n'),
   },
   explorer: {
@@ -584,6 +622,8 @@ export function normalizeRoleProfilesConfig(raw: unknown): RoleProfilesConfig {
       : DEFAULT_COUNCIL_PRESET;
   const activePreset = presets[rawActivePreset] ? rawActivePreset : DEFAULT_COUNCIL_PRESET;
 
+  const scenarioRoles = normalizeScenarioRoles(raw['scenarioRoles']);
+
   return {
     roles,
     council: {
@@ -591,5 +631,6 @@ export function normalizeRoleProfilesConfig(raw: unknown): RoleProfilesConfig {
       activePreset,
       presets,
     },
+    scenarioRoles,
   };
 }

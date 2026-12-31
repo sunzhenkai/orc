@@ -1,6 +1,7 @@
 import { isRoleId, ROLE_IDS, type RoleId } from './roles.js';
 
 export const ROLE_MENTION_NAMES: ReadonlySet<string> = new Set<string>(ROLE_IDS);
+const NON_INVOCABLE_MENTION_ROLES: ReadonlySet<RoleId> = new Set<RoleId>(['main', 'decider']);
 
 export interface RoleInvocation {
   readonly roleId: RoleId;
@@ -42,7 +43,7 @@ export function parseRoleInvocation(rawInput: string): RoleInvocation | null {
   if (leading?.[1]) {
     const candidate = leading[1].toLowerCase();
     const presetRaw = leading[2]?.trim().toLowerCase();
-    if (isRoleId(candidate)) {
+    if (isRoleId(candidate) && !NON_INVOCABLE_MENTION_ROLES.has(candidate)) {
       if (presetRaw && candidate !== 'council') {
         return null;
       }

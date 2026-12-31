@@ -539,6 +539,17 @@ export {
   type SingleBindingRoleId,
   type SpecialistRoleId,
 } from './roles.js';
+export {
+  BUILT_IN_SCENARIO_SPECS,
+  isLlmScenarioId,
+  LLM_SCENARIO_IDS,
+  normalizeScenarioRoles,
+  parseLlmScenarioIdStrict,
+  validateScenarioRoleOverride,
+  type LlmScenarioId,
+  type ScenarioRoleOverrideValidation,
+  type ScenarioSpec,
+} from './scenarios.js';
 
 export const PERMISSION_MODES = ['readonly', 'ask', 'auto'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];

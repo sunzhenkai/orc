@@ -30,7 +30,7 @@ import {
   normalizeOutputMode,
   type OutputMode,
 } from '../domain/output-mode.js';
-import { BUILT_IN_ROLE_SPECS } from '../domain/roles.js';
+import { BUILT_IN_ROLE_SPECS, isReadOnlyRole } from '../domain/roles.js';
 import {
   classifyReadOnlyShellCommand,
   extractShellCommandFromRequest,
@@ -749,13 +749,24 @@ export class ChatService {
 
   private resolveLayer2RoleBinding(
     workSession: WorkSession | undefined,
-    roleId: 'orchestrator' | 'helper',
+    defaultRoleId: 'orchestrator' | 'helper',
     domain: Domain,
   ): AgentBinding | undefined {
     if (!this.roles) return undefined;
-    const failoverState = workSession?.roleFailoverState?.[roleId];
+    const scenarioId = defaultRoleId === 'helper' ? 'work_session_quick' : 'work_session';
+    let effectiveRoleId: Exclude<ReturnType<RoleService['getScenarioRole']>, 'council'> =
+      defaultRoleId;
+    try {
+      const scenarioRole = this.roles.getScenarioRole(scenarioId);
+      if (scenarioRole !== 'council') {
+        effectiveRoleId = scenarioRole;
+      }
+    } catch {
+      effectiveRoleId = defaultRoleId;
+    }
+    const failoverState = workSession?.roleFailoverState?.[effectiveRoleId];
     if (failoverState) {
-      const candidates = this.roles.getRoleCandidateBindings(roleId, domain);
+      const candidates = this.roles.getRoleCandidateBindings(effectiveRoleId, domain);
       const stickyId = this.roles.getCanonicalRoleBindingIdentity(
         failoverState.activeBinding,
         domain,
@@ -768,7 +779,25 @@ export class ChatService {
         return failoverState.activeBinding;
       }
     }
-    return this.roles.getRoleBinding(roleId);
+    return this.roles.getRoleBinding(effectiveRoleId);
+  }
+
+  private resolveMainChatRoleBinding(domain: Domain): AgentBinding | undefined {
+    if (!this.roles) return undefined;
+    try {
+      const scenarioRole = this.roles.getScenarioRole('main_chat');
+      const scenarioExec = this.roles.resolveScenarioExecution('main_chat', {
+        domain,
+        callerPermissionMode: isReadOnlyRole(scenarioRole) ? 'readonly' : 'ask',
+      });
+      if (scenarioExec.inherited) return undefined;
+      const { permissionMode: _ignoredPerm, ...rest } = scenarioExec.binding;
+      return isReadOnlyRole(scenarioExec.roleId)
+        ? { ...rest, permissionMode: 'readonly' }
+        : rest;
+    } catch {
+      return undefined;
+    }
   }
 
   canAttemptSafeAcpSwitch(
@@ -787,14 +816,18 @@ export class ChatService {
       ? this.store.getWorkSessionById(session.workSessionId)
       : undefined;
     const isQuickWorkSession = workSession?.policy.preset === 'quick';
-    const defaultRoleBinding =
-      session.kind !== 'task_worker' && !overrideBinding && !session.binding
-        ? this.resolveLayer2RoleBinding(
-            workSession,
-            isQuickWorkSession ? 'helper' : 'orchestrator',
-            domain,
-          )
-        : undefined;
+    let defaultRoleBinding: AgentBinding | undefined;
+    if (!overrideBinding && !session.binding) {
+      if (session.kind === 'work') {
+        defaultRoleBinding = this.resolveLayer2RoleBinding(
+          workSession,
+          isQuickWorkSession ? 'helper' : 'orchestrator',
+          domain,
+        );
+      } else if (session.kind === 'main') {
+        defaultRoleBinding = this.resolveMainChatRoleBinding(domain);
+      }
+    }
     const resolved = this.agents.resolveBinding({
       domain,
       ...(session.binding
@@ -867,14 +900,18 @@ export class ChatService {
     const isQuickWorkSession =
       effectiveAgentMode === 'work_session' && workSession?.policy.preset === 'quick';
 
-    const defaultRoleBinding =
-      effectiveAgentMode !== 'task_worker' && !options.overrideBinding && !session.binding
-        ? this.resolveLayer2RoleBinding(
-            workSession,
-            isQuickWorkSession ? 'helper' : 'orchestrator',
-            domain,
-          )
-        : undefined;
+    let defaultRoleBinding: AgentBinding | undefined;
+    if (!options.overrideBinding && !session.binding) {
+      if (effectiveAgentMode === 'work_session') {
+        defaultRoleBinding = this.resolveLayer2RoleBinding(
+          workSession,
+          isQuickWorkSession ? 'helper' : 'orchestrator',
+          domain,
+        );
+      } else if (effectiveAgentMode === 'main') {
+        defaultRoleBinding = this.resolveMainChatRoleBinding(domain);
+      }
+    }
 
     const inheritedPermissionMode =
       options.permissionMode ??

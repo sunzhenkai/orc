@@ -1454,6 +1454,6 @@ describe('S-206 (DemoApp #373): Specialist role ordered primary + fallback candi
 
     // P3-1: $setting help includes fallback in role argumentHint
     const usage = formatSettingUsage();
-    expect(usage).toContain('$setting role [list|set|fallback|reset|council ...]');
+    expect(usage).toContain('$setting role [list|set|fallback|scenarios|scenario|reset|council ...]');
   });
 });

@@ -25,6 +25,7 @@ import {
   type IssueRecord,
   type RuntimeErrorRecord,
 } from './issue-log-service.js';
+import type { RoleService } from './role-service.js';
 
 export type DiagnosticSeverity = 'info' | 'warn' | 'error';
 
@@ -144,6 +145,7 @@ export interface DiagnosticsServiceDeps {
   readonly issueLog?: IssueLogService;
   readonly bridge?: AgentExecutionPort;
   readonly orcHome?: string;
+  readonly roles?: RoleService;
 }
 
 function commandExistsOnPath(command: string): boolean {
@@ -217,6 +219,7 @@ export class DiagnosticsService {
   private readonly issueLog: IssueLogService | undefined;
   private readonly bridge: AgentExecutionPort | undefined;
   private readonly orcHomeOverride: string | undefined;
+  private readonly roles: RoleService | undefined;
 
   constructor(
     private readonly agents: AgentService,
@@ -228,6 +231,7 @@ export class DiagnosticsService {
     this.issueLog = deps?.issueLog;
     this.bridge = deps?.bridge;
     this.orcHomeOverride = deps?.orcHome;
+    this.roles = deps?.roles;
   }
 
   private getDoctorDirPaths(): { readonly doctorDir: string; readonly historyPath: string } {
@@ -557,13 +561,40 @@ export class DiagnosticsService {
 
     if (requestedMode !== 'heuristic' && this.bridge) {
       let resolved: ReturnType<AgentService['resolveBinding']> | undefined;
+      let roleReasoningEffort: AgentBinding['reasoningEffort'];
       try {
-        resolved = this.agents.resolveBinding({
-          domain: options.domain,
-          ...(options.sessionBinding ? { sessionBinding: options.sessionBinding } : {}),
-          ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
-          permissionModeOverride: 'readonly',
-        });
+        if (this.roles) {
+          let scenarioWarning: string | undefined;
+          const scenarioExec = this.roles.resolveScenarioExecution('diagnostics_analyze', {
+            domain: options.domain,
+            callerPermissionMode: 'readonly',
+            ...(options.sessionBinding ? { sessionBinding: options.sessionBinding } : {}),
+            ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+            onWarning: (msg) => {
+              scenarioWarning = msg;
+            },
+          });
+          if (scenarioWarning) {
+            this.issueLog?.recordRuntimeError({
+              level: 'warn',
+              source: 'other',
+              code: 'DIAGNOSTICS_INVALID_SCENARIO_ROLE',
+              message: scenarioWarning,
+              domainSlug: options.domain.slug,
+            });
+          }
+          resolved = scenarioExec;
+          if (!scenarioExec.inherited) {
+            roleReasoningEffort = scenarioExec.effectiveReasoningEffort;
+          }
+        } else {
+          resolved = this.agents.resolveBinding({
+            domain: options.domain,
+            ...(options.sessionBinding ? { sessionBinding: options.sessionBinding } : {}),
+            ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
+            permissionModeOverride: 'readonly',
+          });
+        }
       } catch (err) {
         fallbackReason = `no_ready_agent:${err instanceof Error ? err.message : String(err)}`;
       }
@@ -583,6 +614,7 @@ export class DiagnosticsService {
             binding: { ...resolved.binding, permissionMode: 'readonly' },
             settings: resolved.settings,
             ...(resolved.provider ? { provider: resolved.provider } : {}),
+            ...(roleReasoningEffort ? { reasoningEffort: roleReasoningEffort } : {}),
             ...(options.domain.envPassthrough
               ? { extraEnvPassthrough: options.domain.envPassthrough }
               : {}),

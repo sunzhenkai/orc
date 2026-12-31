@@ -153,7 +153,7 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
       const listRes = await byName.get('orch_list_roles')!.execute({}, toolCtx);
       expect(listRes.isError).toBe(false);
       const listPayload = JSON.parse(listRes.content);
-      expect(listPayload.roles).toHaveLength(8);
+      expect(listPayload.roles).toHaveLength(10);
 
       // 2. Consult role + convene council + background delegation + orch_list_delegations
       const expRes = await byName
@@ -397,7 +397,7 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
     const listJson = (await runCliJson(['role', 'list', '--json'])) as {
       roles: Array<{ id: string; effectiveLabel: string }>;
     };
-    expect(listJson.roles).toHaveLength(8);
+    expect(listJson.roles).toHaveLength(10);
 
     const setJson = (await runCliJson([
       'role',
