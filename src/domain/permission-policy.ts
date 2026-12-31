@@ -676,20 +676,43 @@ export class TurnDangerGrantStore {
   }
 }
 
+const TURN_FORCE_PUSH_PROHIBITION_RE =
+  /(?:(?:禁止|严禁|切勿|不要|不用|不必|不需要|不需|不能|不可|不得|不应|不许|不准|暂不|先不|别(?!名|人|处|的|样|致)|勿|无需)\s*(?:强制\s*推送|强推|(?:使用\s*)?(?:force(?:[\s-]+push)?|--force(?:-with-lease)?\b))|\b(?:no|never|don'?t|do\s+not|without|avoid|forbid)\s+(?:use\s+|using\s+|run\s+|running\s+)?(?:force(?:d)?[\s-]+push(?:ing)?|--force(?:-with-lease)?(?:\s+push)?|force(?:\s+push)?)\b)/giu;
+
 const TURN_PUSH_EN_NEGATION_RE =
-  /\b(?:(?:without|no|never|not|avoid|cancel|forbid|defer|skip|hold\s+off(?:\s+on)?|manual(?:ly)?|don'?t|do\s+not)\s+(?:run(?:ning)?\s+)?(?:git\s+|grepom\s+|remote\s+)?push(?:ing)?|push(?:ing)?\s+manually|local[\s-]+only|commit[\s-]+only|only\s+commit)\b/iu;
+  /\b(?:(?:without|never|not|avoid|cancel|forbid|defer|skip|hold\s+off(?:\s+on)?|manual(?:ly)?|don'?t|do\s+not)\s+(?:[^,.;:!?\n()]{0,40}\s+)?(?:run(?:ning)?\s+)?(?:git\s+|grepom\s+|remote\s+)?push(?:ing)?|no\s+(?!(?:regressions?|errors?|failures?|issues?|changes?|warnings?|conflicts?|bugs?|problems?|blockers?)\b)(?:[^,.;:!?\n()]{0,40}\s+)?(?:run(?:ning)?\s+)?(?:git\s+|grepom\s+|remote\s+)?push(?:ing)?|push(?:ing)?\s+manually|local[\s-]+only|commit[\s-]+only|only\s+commit)\b/iu;
 
 const TURN_PUSH_ZH_NEGATION_RE =
-  /(?:(?:禁止|严禁|切勿|拒绝|取消|推迟|暂缓|手动|自行|(?:暂)?不(?:要|用|必|需)?|别|勿|无需|免)[^，,。；;！？!?\n]{0,8}(?:推送|推远端|推到远端|推上去|推(?=$|[，,。；;！？!?\s、])|\b(?:git\s+|grepom\s+)?push\b)|(?:仅|只)[^，,。；;！？!?\n]{0,6}(?:本地|提交|合入|合并))/iu;
+  /(?:(?:禁止|严禁|切勿|拒绝|推迟|暂缓|勿|无需|不要|不用|不必|不需|不需要|不能|不可|不得|不应|不许|不准|暂不|先不|不推|不发|不提|不开|别(?!名|人|处|的|样|致))[^，,。；;！？!?\n()（）]*(?:推送|推(?:到|至)\s*(?:远端|远程|origin|upstream|remote|main|master|github|gitlab|主分支|分支|仓库)|推远端|推远程|推上去|推(?=$|[，,。；;！？!?\s、]|(?:了|吧|呢|啦|哈|哦|呀|嘛)(?=$|[，,。；;！？!?\s、])|代码|分支|改动|提交)|\b(?:git\s+|grepom\s+)?push\b)|(?:取消|手动|自行)\s*(?:本次|这次|当前|后续|自动|远端|远程|执行|进行|再|去|稍后)?\s*(?:推送|推(?:到|至)\s*(?:远端|远程|origin|upstream|remote|main|master|github|gitlab|主分支|分支|仓库)|推远端|推远程|推上去|推(?=$|[，,。；;！？!?\s、]|(?:了|吧|呢|啦|哈|哦|呀|嘛)(?=$|[，,。；;！？!?\s、])|代码|分支|改动|提交)|\b(?:git\s+|grepom\s+)?push\b)|(?:仅|只)[^，,。；;！？!?\n()（）]{0,6}(?:本地|提交|合入|合并))/iu;
 
-const TURN_PUSH_POSITIVE_RE =
-  /(?:\b(?:git\s+push|grepom\s+push|push)\b|推送|推到远端|推远端|推上去|提交并推|合入并推)/iu;
+const TURN_PUSH_NON_GIT_OBJECT_FOLLOW_RE =
+  '(?!\\s*(?:消息|通知|邮件|短信|告警|事件|数据|服务|通道|接口|逻辑|配置|策略|模板|客户端|用户|前端))';
+
+const TURN_EXPLICIT_GIT_REMOTE_PUSH_RE =
+  /\b(?:git\s+push|grepom\s+push)\b|推(?:送)?(?:到|至)\s*(?:远端|远程|origin|upstream|remote|main|master|github|gitlab|主分支|分支|仓库)|推远端|推远程/iu;
+
+const TURN_PUSH_POSITIVE_RE = new RegExp(
+  [
+    '\\b(?:git|grepom)\\s+push\\b',
+    '\\bpush\\s+(?:to\\s+(?:origin|upstream|remote|main|master|github|gitlab)\\b|origin\\b|upstream\\b|remote\\b|changes?\\b|commits?\\b|branch\\b|main\\b|master\\b|it\\b|now\\b)',
+    '\\b(?:commit|merge|scan|rebase|confirm(?:ed)?|approved?|yes|ok|okay|please)\\s+(?:and\\s+)?push\\b',
+    '(?:确认|同意|批准|执行|直接|立即|继续|请)\\s*push\\b',
+    '^\\s*(?:(?:yes|ok|okay|sure|confirm(?:ed)?|please)[,，\\s]*)?push\\s*[!！.。]*$',
+    '推(?:送)?(?:到|至)\\s*(?:远端|远程|origin|upstream|remote|main|master|github|gitlab|主分支|分支|仓库)',
+    '推远端|推远程|推上去',
+    '推送\\s*(?:主分支|分支|改动|提交|代码|本地|远端|远程|main|master|origin)',
+    `(?:提交|合入|合并|扫描|连带|一并|并|再|后|确认|同意|批准|执行|直接|立即|继续)\\s*推送${TURN_PUSH_NON_GIT_OBJECT_FOLLOW_RE}`,
+    '(?:提交|合入|合并)并推',
+    '^\\s*(?:(?:好|行|可以|嗯|确认|同意|ok|yes)[，,。\\s]*)?推送(?:吧|一下)?\\s*[!！.。]*$',
+  ].join('|'),
+  'iu',
+);
 
 const TURN_ISSUE_NEGATION_RE =
-  /(?:仅沉淀知识|只沉淀知识|仅知识|只知识|仅记录本地|只记录本地|只记本地|仅记本地|仅本地|只本地|(?:禁止|严禁|切勿|拒绝|取消|推迟|暂缓|跳过|(?:暂)?不(?:要|用|必|需)?|别|勿)[^，,。；;！？!?\n]{0,8}(?:提(?:交)?|创建|发|上报|开)?\s*(?:github\s*|orc\s*)?issue|\b(?:skip|no|never|without|avoid|cancel|forbid|don'?t|do\s+not)\s+(?:(?:filing|creating|submitting|opening)\s+)?(?:github\s+|orc\s+)?issues?\b|\b(?:only\s+memory|memory[\s-]+only|local[\s-]+only)\b)/iu;
+  /(?:仅沉淀知识|只沉淀知识|仅知识|只知识|仅记录本地|只记录本地|只记本地|仅记本地|仅本地|只本地|(?:禁止|严禁|切勿|拒绝|推迟|暂缓|跳过|勿|无需|不要|不用|不必|不需|不需要|不能|不可|不得|不应|不许|不准|暂不|先不|不提|不发|不开|别(?!名|人|处|的|样|致))[^，,。；;！？!?\n()（）]*(?:提(?:交)?|创建|发|上报|开)?\s*(?:(?:github|orc)\s+){0,2}issue|取消\s*(?:本次|这次|当前|后续|自动)?\s*(?:提(?:交)?|创建|发|上报|开)?\s*(?:(?:github|orc)\s+){0,2}issue|\b(?:skip|never|without|avoid|cancel|forbid|don'?t|do\s+not)\s+(?:[^,.;:!?\n()]{0,40}\s+)?(?:(?:filing|creating|submitting|opening)\s+)?(?:(?:github|orc)\s+){0,2}issues?\b|\bno\s+(?!(?:regressions?|errors?|failures?|changes?|warnings?|conflicts?|bugs?|problems?|blockers?)\b)(?:[^,.;:!?\n()]{0,40}\s+)?(?:(?:filing|creating|submitting|opening)\s+)?(?:(?:github|orc)\s+){0,2}issues?\b|\b(?:only\s+memory|memory[\s-]+only|local[\s-]+only)\b)/iu;
 
 const TURN_ISSUE_POSITIVE_RE =
-  /(?:(?:提交|创建|提|发|上报|开)\s*(?:github\s*|orc\s*)?issue|\b(?:submit|create|file|open)\s+(?:a\s+|the\s+)?(?:github\s+|orc\s+)?issues?\b|\borc_github_issue\b|(?:执行|落实|应用|提交|确认|批准)(?:全部|所有|上述|以上)?(?:确认项|三合一|三轨|统一收尾)|(?:execute|apply|submit|confirm)\s+(?:all\s+)?(?:confirmed|approved)\s+(?:items|wrap))/iu;
+  /(?:(?:提交|创建|上报|(?:(?<![\p{Script=Han}])|(?<=请|确认|同意|直接|并|后|再|去|一并|顺便))提(?:一个)?)\s*(?:(?:github|orc)\s+){0,2}issues?\b|\b(?:(?:submit|create|file)\s+(?:a\s+|the\s+)?(?:(?:github|orc)\s+){0,2}issues?\b|open\s+(?:a\s+|the\s+)?(?:(?:github|orc)\s+){0,2}issues?\b(?!\s+(?:modal|link|page|tab|panel|drawer|dialog|list|url)\b))|\borc_github_issue\b|(?:执行|落实|应用|提交|确认|批准)(?:全部|所有|上述|以上)?(?:确认项|三合一|三轨|统一收尾)|(?:execute|apply|submit|confirm)\s+(?:all\s+)?(?:confirmed|approved)\s+(?:items|wrap))/iu;
 
 const TURN_NON_GIT_PUBLISH_RE =
   /\b(?:docker\s+push|npm\s+publish|pnpm\s+publish|yarn\s+publish|cargo\s+publish|twine\s+upload|gh\s+release)\b/iu;
@@ -729,15 +752,19 @@ export function inferTurnDangerGrantsFromUserConfirmation(
   const specs: TurnDangerGrantSpec[] = [];
 
   // 1. Git / grepom push grant (strictly blocked on any EN/ZH negation or non-git publish)
-  const hasPushNegation = allTexts.some(
+  // Strip force-push-only prohibitions so confirming normal fast-forward push still grants.
+  const pushCheckTexts = allTexts.map((txt) =>
+    txt.replace(TURN_FORCE_PUSH_PROHIBITION_RE, ' '),
+  );
+  const hasPushNegation = pushCheckTexts.some(
     (txt) => TURN_PUSH_EN_NEGATION_RE.test(txt) || TURN_PUSH_ZH_NEGATION_RE.test(txt),
   );
   if (!hasPushNegation) {
-    const withoutDockerPush = combined.replace(/\bdocker\s+push\b/giu, ' ');
+    const pushTexts = pushCheckTexts.map((txt) => txt.replace(/\bdocker\s+push\b/giu, ' '));
     const hasNonGitPublishOnly =
       TURN_NON_GIT_PUBLISH_RE.test(combined) &&
-      !/\b(?:git\s+push|grepom\s+push)\b|推送|推到远端|推远端/iu.test(withoutDockerPush);
-    if (TURN_PUSH_POSITIVE_RE.test(withoutDockerPush) && !hasNonGitPublishOnly) {
+      !pushTexts.some((txt) => TURN_EXPLICIT_GIT_REMOTE_PUSH_RE.test(txt));
+    if (pushTexts.some((txt) => TURN_PUSH_POSITIVE_RE.test(txt)) && !hasNonGitPublishOnly) {
       specs.push({
         category: 'remote_publish',
         allowedMatchers: ['git_push', 'grepom_push'],
@@ -752,7 +779,7 @@ export function inferTurnDangerGrantsFromUserConfirmation(
 
   // 2. Isolated orc_github_issue(action="create") grant for Round 2 confirmation
   const hasIssueNegation = allTexts.some((txt) => TURN_ISSUE_NEGATION_RE.test(txt));
-  if (!hasIssueNegation && TURN_ISSUE_POSITIVE_RE.test(combined)) {
+  if (!hasIssueNegation && allTexts.some((txt) => TURN_ISSUE_POSITIVE_RE.test(txt))) {
     specs.push({
       category: 'remote_publish',
       allowedMatchers: ['orc_github_issue_create'],

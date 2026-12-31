@@ -20,6 +20,7 @@ import type {
   TaskWaitResult,
 } from '../src/app/task-dispatch-manager.js';
 import {
+  classifyCheckFamilies,
   detectStandaloneErrorEnvelope,
   evaluateWorkerOutcome,
   extractReviewVerdictAndFindings,
@@ -282,6 +283,165 @@ describe('S-199 Phase 5 Q1 (G1): pure Worker outcome evaluator', () => {
     expect(decision.errorCategory).toBe('remote_mismatch');
     expect(decision.hasExternalSideEffect).toBe(true);
     expect(decision.missingItems).toContain('verified_remote_state');
+  });
+
+  it('P1-3: classifyCheckFamilies inspects executable/runner tokens, preserves #378 clause semantics, ignores rg/grep/echo/cat/git args, and skips check failure inference on read-only tasks', () => {
+    // Non-check commands whose arguments mention test/build/lint tool names MUST return []
+    for (const nonCheck of [
+      'rg "vitest" src/foo',
+      'grep -rn "tsc" src/',
+      'echo "vitest"',
+      'echo "pnpm test && tsc"',
+      'cat tests/foo.test.ts',
+      'git commit -m "fix vitest failure"',
+      'git log --grep=vitest',
+      'command -v vitest',
+      'node -e "console.log(\'vitest --test\')"',
+      'cd /repo && rg "vitest" src/foo',
+      "bash -lc 'rg \"vitest\" src/'",
+      'pnpm echo vitest',
+      'pnpm run docs',
+      'rg "vitest" src/ | tail -n 10',
+      'npx tsc --noEmit || true',
+      'npx tsc --noEmit; echo done',
+      'sh -c "tsc --noEmit || true"',
+    ]) {
+      expect(classifyCheckFamilies(nonCheck), `expected [] for: ${nonCheck}`).toEqual([]);
+    }
+
+    // Genuine executable / runner invocations (including shell chains & flags) MUST classify accurately
+    expect(classifyCheckFamilies('vitest run')).toEqual(['test']);
+    expect(classifyCheckFamilies('./node_modules/.bin/vitest run tests/a.test.ts')).toEqual(['test']);
+    expect(classifyCheckFamilies('cd /repo && pnpm exec vitest run tests/a.test.ts')).toEqual(['test']);
+    expect(classifyCheckFamilies('pnpm -C apps/web test')).toEqual(['test']);
+    expect(classifyCheckFamilies('pnpm -w test:unit')).toEqual(['test']);
+    expect(classifyCheckFamilies('npm run test')).toEqual(['test']);
+    expect(classifyCheckFamilies('npm -w pkg test')).toEqual(['test']);
+    expect(classifyCheckFamilies('npx --no-install vitest run')).toEqual(['test']);
+    expect(classifyCheckFamilies('yarn test')).toEqual(['test']);
+    expect(classifyCheckFamilies('bun test')).toEqual(['test']);
+    expect(classifyCheckFamilies('bun x vitest run')).toEqual(['test']);
+    expect(classifyCheckFamilies('go test ./...')).toEqual(['test']);
+    expect(classifyCheckFamilies('cargo test')).toEqual(['test']);
+    expect(classifyCheckFamilies('pytest tests/')).toEqual(['test']);
+    expect(classifyCheckFamilies('python3 -m pytest tests/')).toEqual(['test']);
+    expect(classifyCheckFamilies('node --test tests/a.test.mjs')).toEqual(['test']);
+    expect(classifyCheckFamilies('env CI=1 pnpm exec vitest run | tail -n 20')).toEqual(['test']);
+    expect(classifyCheckFamilies('sh -c "cd pkg && pnpm test"')).toEqual(['test']);
+    expect(new Set(classifyCheckFamilies('pnpm typecheck && pnpm exec vitest run'))).toEqual(
+      new Set(['typecheck', 'test']),
+    );
+
+    expect(classifyCheckFamilies('tsc --noEmit')).toEqual(['typecheck']);
+    expect(classifyCheckFamilies('pnpm -C apps/web exec tsc --noEmit')).toEqual(['typecheck']);
+    expect(classifyCheckFamilies('pnpm typecheck')).toEqual(['typecheck']);
+    expect(classifyCheckFamilies('yarn tsc --noEmit')).toEqual(['typecheck']);
+
+    expect(classifyCheckFamilies('pnpm run build')).toEqual(['build']);
+    expect(classifyCheckFamilies('go build ./...')).toEqual(['build']);
+    expect(classifyCheckFamilies('cargo build')).toEqual(['build']);
+
+    expect(classifyCheckFamilies('eslint src/')).toEqual(['lint']);
+    expect(classifyCheckFamilies('biome check src/')).toEqual(['lint']);
+    expect(classifyCheckFamilies('ruff check .')).toEqual(['lint']);
+    expect(classifyCheckFamilies('golangci-lint run')).toEqual(['lint']);
+    expect(classifyCheckFamilies('go vet ./...')).toEqual(['lint']);
+    expect(classifyCheckFamilies('pnpm lint')).toEqual(['lint']);
+
+    // rg "vitest" exiting 1 MUST NOT fail the task as "final test check failed"
+    const rgNoMatch = evaluateWorkerOutcome({
+      taskKey: 'P1-3-RG',
+      roleId: 'fixer',
+      taskObjective: 'Remove unused helper and report findings',
+      replyText: '## Summary\nNo references remain.\n\n## Artifacts\n- 无',
+      stopReason: 'completed',
+      toolExecutions: [
+        {
+          toolCallId: 't1',
+          toolName: 'run_command',
+          command: 'rg "vitest" src/foo',
+          started: true,
+          completed: true,
+          exitCode: 1,
+        },
+      ],
+    });
+    expect(rgNoMatch.outcome).toBe('done');
+
+    // echo "vitest" exiting 0 MUST NOT forge a passing test gate
+    const echoForge = evaluateWorkerOutcome({
+      taskKey: 'P1-3-ECHO',
+      roleId: 'fixer',
+      taskObjective: 'Fix bug and verify',
+      taskAcceptance: 'vitest 通过',
+      replyText: '## Summary\n已通过。\n\n## Artifacts\n- 无',
+      stopReason: 'completed',
+      toolExecutions: [
+        {
+          toolCallId: 't1',
+          toolName: 'run_command',
+          command: 'echo "vitest"',
+          started: true,
+          completed: true,
+          exitCode: 0,
+          output: 'vitest',
+        },
+      ],
+    });
+    expect(echoForge.outcome).toBe('blocked');
+    expect(echoForge.errorCategory).toBe('missing_verification_evidence');
+
+    // Under #378 semantics, failing test check when acceptance requires vitest blocks with missing_verification_evidence
+    const realTestFail = evaluateWorkerOutcome({
+      taskKey: 'P1-3-REAL-FAIL',
+      roleId: 'fixer',
+      taskObjective: 'Fix bug',
+      taskAcceptance: 'vitest 通过',
+      replyText: '## Summary\nDone.\n\n## Artifacts\n- src/a.ts',
+      stopReason: 'completed',
+      toolExecutions: [
+        {
+          toolCallId: 't1',
+          toolName: 'run_command',
+          command: 'cd /repo && pnpm exec vitest run tests/a.test.ts',
+          started: true,
+          completed: true,
+          exitCode: 1,
+        },
+      ],
+    });
+    expect(realTestFail.outcome).toBe('blocked');
+    expect(realTestFail.errorCategory).toBe('missing_verification_evidence');
+
+    // Read-only roles (explorer/oracle) MUST skip final test/build failure inference
+    for (const roRole of ['explorer', 'oracle'] as const) {
+      const roOutcome = evaluateWorkerOutcome({
+        taskKey: `P1-3-RO-${roRole.toUpperCase()}`,
+        roleId: roRole,
+        taskObjective: 'Inspect codebase and diagnose failing build',
+        replyText: '## Summary\nRoot cause identified.\n\n## Artifacts\n- 无',
+        stopReason: 'completed',
+        toolExecutions: [
+          {
+            toolCallId: 't1',
+            toolName: 'run_command',
+            command: 'go build ./...',
+            started: true,
+            completed: true,
+            exitCode: 1,
+          },
+          {
+            toolCallId: 't2',
+            toolName: 'run_command',
+            command: 'pnpm exec vitest run tests/a.test.ts',
+            started: true,
+            completed: true,
+            exitCode: 1,
+          },
+        ],
+      });
+      expect(roOutcome.outcome, `expected done for read-only role ${roRole}`).toBe('done');
+    }
   });
 });
 

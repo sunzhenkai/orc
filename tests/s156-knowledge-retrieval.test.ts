@@ -1091,4 +1091,75 @@ describe('S156: WorkSession automatic knowledge & prior experience retrieval', (
     expect(isReadOnlyOrcSlashCommand('$kb retrieval off')).toBe(false);
     expect(isReadOnlyOrcSlashCommand('$setting kb retrieval off')).toBe(false);
   });
+
+  it('preserves core 2-char CJK technical terms during query extraction and wrap-up scoring (P1-4)', () => {
+    const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+    const makeWrapup = (id: string, title: string, lesson: string): SessionWrapupRecord => ({
+      id,
+      workSessionId: `ws_${id}`,
+      sessionCode: `S-${id}`,
+      sessionTitle: title,
+      domainId: 'dom_1',
+      deliverySummary: '',
+      knowledgeAdded: [],
+      knowledgeCorrected: [],
+      lessonsLearned: [lesson],
+      followUps: [],
+      externalSyncNotes: [],
+      createdAt: '2026-12-29T10:00:00.000Z',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    });
+
+    const wrapups: SessionWrapupRecord[] = [
+      makeWrapup('fe-be', '接口契约', '前端和后端对齐字段类型并统一空值约定'),
+      makeWrapup('deploy', '发布流程', '灰度上线/下线期间保持旧版本双跑'),
+      makeWrapup('stream', '链路排查', '上游超时会导致下游队列堆积'),
+      makeWrapup('cache', '缓存命中率', '热点键命中率下降触发回源'),
+      makeWrapup('dedup', '消息消费', '消费者必须按 eventId 执行去重'),
+      makeWrapup('recon', '财务结算', '日终对账需核实手续费四舍五入差异'),
+      makeWrapup('pitfall', '脚本踩坑', '批量回填任务有坑，先跑只读预览'),
+      makeWrapup('behavior', '兼容说明', '新旧版本在空参数下的行为不一致'),
+      makeWrapup('unrelated', '样式微调', '修改按钮圆角与卡片阴影配色'),
+    ];
+
+    // Pure grammatical particles still skip retrieval
+    const particlesOnly = extractHeuristicRetrievalQueries({ input: '的了吗呢吧啊哦呀嘛' });
+    expect(particlesOnly.shouldRetrieve).toBe(false);
+    expect(particlesOnly.skipReason).toBe('insufficient_signal');
+
+    const cases: Array<{ query: string; expectedSession: string; expectedTerms: string[] }> = [
+      { query: '前端和后端对齐', expectedSession: 'S-fe-be', expectedTerms: ['前端', '后端', '对齐'] },
+      { query: '上线/下线', expectedSession: 'S-deploy', expectedTerms: ['上线', '下线'] },
+      { query: '去重', expectedSession: 'S-dedup', expectedTerms: ['去重'] },
+      { query: '对账', expectedSession: 'S-recon', expectedTerms: ['对账'] },
+      { query: '有坑', expectedSession: 'S-pitfall', expectedTerms: ['有坑'] },
+      { query: '上游', expectedSession: 'S-stream', expectedTerms: ['上游'] },
+      { query: '下游', expectedSession: 'S-stream', expectedTerms: ['下游'] },
+      { query: '命中', expectedSession: 'S-cache', expectedTerms: ['命中'] },
+      { query: '行为', expectedSession: 'S-behavior', expectedTerms: ['行为'] },
+    ];
+
+    for (const c of cases) {
+      const extracted = extractHeuristicRetrievalQueries({ input: c.query });
+      expect(extracted.shouldRetrieve, `shouldRetrieve for "${c.query}"`).toBe(true);
+      expect(extracted.skipReason).toBeUndefined();
+      const joined = extracted.queries.join(' ');
+      for (const term of c.expectedTerms) {
+        expect(joined, `queries for "${c.query}" should include "${term}"`).toContain(term);
+      }
+
+      const hits = scoreWrapupRelevance(wrapups, c.query, { maxHits: 5, nowMs });
+      expect(hits.length, `hits for "${c.query}"`).toBeGreaterThanOrEqual(1);
+      expect(hits[0]!.sessionCode, `top hit for "${c.query}"`).toBe(c.expectedSession);
+      expect(hits[0]!.score).toBeGreaterThan(0);
+      expect(hits.some((h) => h.sessionCode === 'S-unrelated')).toBe(false);
+    }
+
+    // Compound terms with 后台 / 会话 / 请求 also produce retrieval signal
+    for (const extra of ['后台', '会话', '排查请求超时']) {
+      const res = extractHeuristicRetrievalQueries({ input: extra });
+      expect(res.shouldRetrieve, `shouldRetrieve for "${extra}"`).toBe(true);
+      expect(res.queries.join(' ')).toContain(extra === '排查请求超时' ? '请求' : extra);
+    }
+  });
 });

@@ -468,7 +468,10 @@ const DOC_OR_PROSE_ONLY_OBJECTIVE_RE =
 const EXPECTED_FAILURE_OBJECTIVE_RE =
   /(?:expected\s+fail(?:ure)?|failing\s+(?:test|repro|reproducer|baseline)|confirm\s+(?:the\s+)?test\s+fails|tdd\s+red|预期失败|复现失败用例|红灯复现)/iu;
 
-function splitTopLevelShellClauses(command: string, delimiter: ';' | '&&' | '||'): string[] {
+function splitTopLevelShellClauses(
+  command: string,
+  delimiter: ';' | '&&' | '||' | '|',
+): string[] {
   const parts: string[] = [];
   let buf = '';
   let quote: '"' | "'" | null = null;
@@ -494,7 +497,7 @@ function splitTopLevelShellClauses(command: string, delimiter: ';' | '&&' | '||'
       buf += ch;
       continue;
     }
-    if (delimiter === ';' && (ch === ';' || ch === '\n')) {
+    if (delimiter === ';' && (ch === ';' || ch === '\n' || ch === '\r')) {
       parts.push(buf);
       buf = '';
       continue;
@@ -511,10 +514,315 @@ function splitTopLevelShellClauses(command: string, delimiter: ';' | '&&' | '||'
       i += 1;
       continue;
     }
+    if (delimiter === '|' && ch === '|') {
+      if (command[i + 1] === '|') {
+        buf += '||';
+        i += 1;
+        continue;
+      }
+      parts.push(buf);
+      buf = '';
+      continue;
+    }
     buf += ch;
   }
   parts.push(buf);
   return parts;
+}
+
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let hasToken = false;
+  let inSingle = false;
+  let inDouble = false;
+
+  const flush = (): void => {
+    if (hasToken) {
+      tokens.push(current);
+      current = '';
+      hasToken = false;
+    }
+  };
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else current += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < segment.length) {
+        current += segment[i + 1]!;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      flush();
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      current += segment[i + 1]!;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  flush();
+  return tokens;
+}
+
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;
+
+const RUNNER_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  pnpm: new Set(['-C', '--dir', '--filter', '-F', '--config', '--reporter', '--loglevel', '--prefix']),
+  npm: new Set(['-C', '--prefix', '--workspace', '-w', '--loglevel']),
+  yarn: new Set(['--cwd', '--workspace']),
+  bun: new Set(['--cwd', '--config', '-c']),
+  npx: new Set(['-p', '--package']),
+  pnpx: new Set(['-p', '--package']),
+  bunx: new Set(['-p', '--package']),
+  go: new Set(['-C']),
+  cargo: new Set(['--manifest-path', '-p', '--package', '--target-dir', '--color']),
+};
+
+const NODE_VALUE_FLAGS = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--conditions',
+  '-C',
+]);
+
+function executableBaseName(token: string): string {
+  const norm = token.replace(/\\/gu, '/');
+  const slashIdx = norm.lastIndexOf('/');
+  return (slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm).toLowerCase();
+}
+
+function classifyDirectCheckBinary(bin: string): string | undefined {
+  if (
+    bin === 'vitest' ||
+    bin === 'jest' ||
+    bin === 'pytest' ||
+    bin === 'py.test' ||
+    bin === 'mocha' ||
+    bin === 'ava' ||
+    bin === 'tap'
+  ) {
+    return 'test';
+  }
+  if (bin === 'tsc') return 'typecheck';
+  if (bin === 'eslint' || bin === 'biome' || bin === 'ruff' || bin === 'golangci-lint') {
+    return 'lint';
+  }
+  return undefined;
+}
+
+function classifyScriptName(script: string): string | undefined {
+  const s = script.toLowerCase();
+  if (s === 'test' || s.startsWith('test:')) return 'test';
+  if (s === 'typecheck' || s === 'type-check' || s.startsWith('typecheck:')) return 'typecheck';
+  if (s === 'build' || s.startsWith('build:')) return 'build';
+  if (s === 'lint' || s.startsWith('lint:')) return 'lint';
+  return undefined;
+}
+
+function skipLeadingFlags(
+  tokens: readonly string[],
+  startIndex: number,
+  valueFlags: ReadonlySet<string>,
+): number {
+  let i = startIndex;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok === '--') {
+      i += 1;
+      break;
+    }
+    if (!tok.startsWith('-') || tok === '-') break;
+    if (tok.includes('=')) {
+      i += 1;
+      continue;
+    }
+    if (valueFlags.has(tok)) {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function classifyCheckTokens(tokens: readonly string[], depth: number): readonly string[] {
+  if (depth > 4 || tokens.length === 0) return [];
+
+  let i = 0;
+  // Strip leading VAR=val assignments and bare `env` wrapper
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (ENV_ASSIGN_RE.test(tok)) {
+      i += 1;
+      continue;
+    }
+    if (executableBaseName(tok) === 'env') {
+      i += 1;
+      while (i < tokens.length) {
+        const envTok = tokens[i]!;
+        if (ENV_ASSIGN_RE.test(envTok)) {
+          i += 1;
+          continue;
+        }
+        if (envTok === '-u' || envTok === '--unset') {
+          i += 2;
+          continue;
+        }
+        if (envTok.startsWith('--unset=')) {
+          i += 1;
+          continue;
+        }
+        if (envTok.startsWith('-')) return [];
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+
+  if (i >= tokens.length) return [];
+  const bin = executableBaseName(tokens[i]!);
+
+  // Unwrap `sh -c <cmd>` / `bash -lc <cmd>` / `zsh -c <cmd>`
+  if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
+    let j = i + 1;
+    while (j < tokens.length && tokens[j]!.startsWith('-')) {
+      const flag = tokens[j]!;
+      if (/^-[a-z]*c[a-z]*$/u.test(flag)) {
+        const inner = tokens[j + 1];
+        return inner ? classifyCheckFamilies(inner, depth + 1) : [];
+      }
+      j += 1;
+    }
+    return [];
+  }
+
+  const direct = classifyDirectCheckBinary(bin);
+  if (direct) return [direct];
+
+  if (bin === 'node') {
+    let j = i + 1;
+    while (j < tokens.length) {
+      const tok = tokens[j]!;
+      if (tok === '--test') return ['test'];
+      if (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print' || tok === '--') {
+        return [];
+      }
+      if (!tok.startsWith('-')) return [];
+      if (!tok.includes('=') && NODE_VALUE_FLAGS.has(tok)) {
+        j += 2;
+        continue;
+      }
+      j += 1;
+    }
+    return [];
+  }
+
+  if (bin === 'python' || bin === 'python3') {
+    if (tokens[i + 1] === '-m' && tokens[i + 2]) {
+      const mod = tokens[i + 2]!.toLowerCase();
+      if (mod === 'pytest' || mod === 'py.test') return ['test'];
+      if (mod === 'ruff') return ['lint'];
+    }
+    return [];
+  }
+
+  if (bin === 'go') {
+    const nextIdx = skipLeadingFlags(tokens, i + 1, RUNNER_VALUE_FLAGS['go']!);
+    const sub = tokens[nextIdx]?.toLowerCase();
+    if (sub === 'test') return ['test'];
+    if (sub === 'build') return ['build'];
+    if (sub === 'vet') return ['lint'];
+    return [];
+  }
+
+  if (bin === 'cargo') {
+    const nextIdx = skipLeadingFlags(tokens, i + 1, RUNNER_VALUE_FLAGS['cargo']!);
+    const sub = tokens[nextIdx]?.toLowerCase();
+    if (sub === 'test') return ['test'];
+    if (sub === 'build') return ['build'];
+    return [];
+  }
+
+  if (bin === 'npx' || bin === 'pnpx' || bin === 'bunx') {
+    let j = i + 1;
+    const valueFlags = RUNNER_VALUE_FLAGS[bin]!;
+    while (j < tokens.length) {
+      const tok = tokens[j]!;
+      if (tok === '--') {
+        j += 1;
+        break;
+      }
+      if (tok === '-c' || tok === '--call') return [];
+      if (!tok.startsWith('-')) break;
+      if (!tok.includes('=') && valueFlags.has(tok)) {
+        j += 2;
+        continue;
+      }
+      j += 1;
+    }
+    return classifyCheckTokens(tokens.slice(j), depth + 1);
+  }
+
+  if (bin === 'pnpm' || bin === 'npm' || bin === 'yarn' || bin === 'bun') {
+    const subIdx = skipLeadingFlags(tokens, i + 1, RUNNER_VALUE_FLAGS[bin]!);
+    const subRaw = tokens[subIdx];
+    if (!subRaw) return [];
+    const sub = subRaw.toLowerCase();
+
+    if (sub === 'exec' || sub === 'dlx' || (bin === 'bun' && sub === 'x')) {
+      const restIdx = skipLeadingFlags(tokens, subIdx + 1, new Set());
+      return classifyCheckTokens(tokens.slice(restIdx), depth + 1);
+    }
+    if (sub === 'run' || sub === 'run-script') {
+      const scriptIdx = skipLeadingFlags(tokens, subIdx + 1, new Set());
+      const script = tokens[scriptIdx];
+      const family = script ? classifyScriptName(script) : undefined;
+      return family ? [family] : [];
+    }
+    if (sub === 't') return ['test'];
+
+    const scriptFamily = classifyScriptName(sub);
+    if (scriptFamily) return [scriptFamily];
+    if (bin === 'pnpm' || bin === 'yarn') {
+      const directRunner = classifyDirectCheckBinary(executableBaseName(subRaw));
+      return directRunner ? [directRunner] : [];
+    }
+    return [];
+  }
+
+  return [];
 }
 
 /**
@@ -523,9 +831,11 @@ function splitTopLevelShellClauses(command: string, delimiter: ';' | '&&' | '||'
  * - For `&&` chains, every segment must exit 0 for the whole clause to exit 0.
  * - Any segment containing top-level `||` (e.g. `tsc --noEmit || true`) is excluded because
  *   a fallback can mask a failing check.
+ * - Each pipe stage is matched by executable/runner token(s), never by arguments of
+ *   non-check commands such as `echo`, `rg`, `grep`, `cat`, or `git`.
  */
-export function classifyCheckFamilies(command: string | undefined): readonly string[] {
-  if (!command) return [];
+export function classifyCheckFamilies(command: string | undefined, depth = 0): readonly string[] {
+  if (!command || depth > 4) return [];
   const trimmed = command.trim();
   if (!trimmed) return [];
   const seqClauses = splitTopLevelShellClauses(trimmed, ';')
@@ -541,18 +851,11 @@ export function classifyCheckFamilies(command: string | undefined): readonly str
     if (!seg) continue;
     // Top-level `||` can swallow a non-zero exit code (e.g. `tsc --noEmit || true`)
     if (splitTopLevelShellClauses(seg, '||').length > 1) continue;
-    const c = seg.toLowerCase();
-    if (/\b(?:vitest|jest|pytest|go\s+test|cargo\s+test|node\s+--test|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?test)\b/u.test(c)) {
-      families.add('test');
-    }
-    if (/\b(?:tsc\b|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?typecheck)\b/u.test(c)) {
-      families.add('typecheck');
-    }
-    if (/\b(?:(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?build|go\s+build|cargo\s+build)\b/u.test(c)) {
-      families.add('build');
-    }
-    if (/\b(?:eslint|biome|ruff|golangci-lint|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?lint)\b/u.test(c)) {
-      families.add('lint');
+    for (const stage of splitTopLevelShellClauses(seg, '|')) {
+      const tokens = tokenizeShellSegment(stage.trim());
+      for (const fam of classifyCheckTokens(tokens, depth)) {
+        families.add(fam);
+      }
     }
   }
   return [...families];

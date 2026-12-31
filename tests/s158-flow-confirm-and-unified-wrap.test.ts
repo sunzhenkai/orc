@@ -1376,6 +1376,103 @@ describe('S-158: Confirmation Reduction & Unified Wrap-up', () => {
       }
     });
 
+    it('[P1-1] rejects ordinary issue/push dev phrases and long-distance clause negations while preserving explicit grants', () => {
+      const deniedPhrases = [
+        '继续开发 github issue 列表',
+        '打开 issue 弹窗',
+        '提取 issue 编号',
+        '触发 github issue 通知',
+        '转发 issue 链接',
+        '展开 issue 详情',
+        '修改提 github issue 的正则',
+        '修复 array.push',
+        '修复 array.push / 消息推送',
+        '优化消息推送逻辑',
+        '确认修复消息推送',
+        '请推送消息',
+        'fix push notification',
+        'npm publish 并修复消息推送',
+        '不要在这个分支随便自动推到远端',
+        '别在这个分支随便自动推',
+        '禁止在未经评审前推送到 origin/main',
+        'don\'t automatically push to remote on this branch',
+        '不要在这个会话里直接创建 github issue',
+        'don\'t automatically create a github issue',
+        '先提交，暂不推了',
+        '先别推吧',
+        '不要推代码',
+        '先不要提交并推了',
+        '别合入并推吧',
+        '不要 force push',
+        '不要 force push，也不要 push',
+        '禁止强推也别推',
+        'open issue modal',
+        'open the github issue page',
+        'open issue drawer',
+        'open issue list',
+      ];
+      for (const phrase of deniedPhrases) {
+        expect(
+          inferTurnDangerGrantsFromUserConfirmation({
+            userMessage: phrase,
+            sessionStatus: 'waiting',
+          }),
+          `must not grant for: ${phrase}`,
+        ).toEqual([]);
+      }
+
+      const pushAllowed = [
+        { userMessage: '提交并推送到远端', sessionStatus: 'waiting' as const },
+        { userMessage: '将改动 commit（不包含无关文件）后推送到远端', sessionStatus: 'waiting' as const },
+        { userMessage: '选 1：密钥扫描并推送到 origin/main', sessionStatus: 'waiting' as const },
+        { userMessage: '直接推送到 origin/main 吧', sessionStatus: 'waiting' as const },
+        { userMessage: '推送', sessionStatus: 'waiting' as const },
+        { selectedActionLabel: '推送', userMessage: '1', sessionStatus: 'waiting' as const },
+        { userMessage: 'push', sessionStatus: 'waiting' as const },
+        { userMessage: 'commit and push', sessionStatus: 'waiting' as const },
+        { userMessage: 'push to origin/main', sessionStatus: 'waiting' as const },
+        { userMessage: '合入主分支并推送', sessionStatus: 'waiting' as const },
+        { userMessage: '连带推送 main', sessionStatus: 'waiting' as const },
+        { userMessage: 'npm publish 并推送到 origin/main', sessionStatus: 'waiting' as const },
+        { userMessage: '将修复状态不一致的改动提交并推送到远端', sessionStatus: 'waiting' as const },
+        { userMessage: '修复免登录与别名问题并推送到远端', sessionStatus: 'waiting' as const },
+        { userMessage: '取消订单异常修复后提交并推送到远端', sessionStatus: 'waiting' as const },
+        { userMessage: '正常推送到远端，不要 force push', sessionStatus: 'waiting' as const },
+        { userMessage: '推送到 origin/main，禁止 force', sessionStatus: 'waiting' as const },
+        { userMessage: '推送到 origin/main，禁止强推', sessionStatus: 'waiting' as const },
+        { userMessage: 'push to origin/main, no --force', sessionStatus: 'waiting' as const },
+        { userMessage: 'verified no regressions so please push', sessionStatus: 'waiting' as const },
+        { userMessage: 'no errors found, push to origin/main', sessionStatus: 'waiting' as const },
+      ];
+      for (const input of pushAllowed) {
+        expect(
+          inferTurnDangerGrantsFromUserConfirmation(input).map((g) => g.allowedMatchers),
+          `expected git push grant for: ${JSON.stringify(input)}`,
+        ).toEqual([['git_push', 'grepom_push']]);
+      }
+
+      const issueAllowed = [
+        { userMessage: '确认提 GitHub Issue', sessionStatus: 'waiting' as const },
+        { userMessage: '脱敏查重后提 GitHub Issue', sessionStatus: 'waiting' as const },
+        { userMessage: '提 orc Issue', sessionStatus: 'waiting' as const },
+        { userMessage: '同意提 github issue', sessionStatus: 'waiting' as const },
+        { userMessage: '直接提 orc issue', sessionStatus: 'waiting' as const },
+        { userMessage: '提一个 github issue', sessionStatus: 'waiting' as const },
+        { userMessage: '提交 github issue', sessionStatus: 'waiting' as const },
+        { userMessage: '创建 issue', sessionStatus: 'waiting' as const },
+        { userMessage: '上报 orc issue', sessionStatus: 'waiting' as const },
+        { userMessage: '针对空参数行为不一致问题创建 orc GitHub Issue', sessionStatus: 'waiting' as const },
+        { userMessage: 'open a github issue', sessionStatus: 'waiting' as const },
+        { userMessage: 'no regressions, create github issue', sessionStatus: 'waiting' as const },
+      ];
+      for (const input of issueAllowed) {
+        expect(
+          inferTurnDangerGrantsFromUserConfirmation(input).map((g) => g.allowedMatchers),
+          `expected issue grant for: ${JSON.stringify(input)}`,
+        ).toEqual([['orc_github_issue_create']]);
+      }
+    });
+
     it('[P1-2] prevents $wrap / Inbox w from auto-triggering a second wrap turn on completion', async () => {
       expect(isAutoWrapRequestedFromReply('统一收尾')).toBe(false);
       expect(isAutoWrapRequestedFromReply('$wrap S-1')).toBe(false);

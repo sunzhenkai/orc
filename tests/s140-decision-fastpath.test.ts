@@ -67,7 +67,7 @@ describe('S-140 P0-3: decision danger_guard fast_path, scenarioTimeouts, and con
     const positiveHttpCommands = [
       'curl -sS https://api.internal.test/v1/items',
       'curl -sS -H "Authorization: Bearer $KEY" https://sub.corp.example/v1/list | jq .',
-      'curl -sS https://api.internal.test/v1/tasks | python3 -c "import sys,json; print(json.load(sys.stdin))"',
+      'curl -sS https://api.internal.test/v1/tasks | python3 -m json.tool',
     ];
 
     for (const cmd of positiveHttpCommands) {
@@ -81,9 +81,21 @@ describe('S-140 P0-3: decision danger_guard fast_path, scenarioTimeouts, and con
       expect(outcome.result.dangerous).toBe(false);
     }
 
-    // Host outside configured allowlist must not pass isSafeReadOnlyHttpGetCommand
+    // Host outside configured allowlist, empty/missing allowlist, or non-explicit host must not pass
     expect(
       isSafeReadOnlyHttpGetCommand('curl -sS https://other.example.com/v1/items', safeHosts),
+    ).toBe(false);
+    expect(
+      isSafeReadOnlyHttpGetCommand('curl -sS https://api.internal.test/v1/items', []),
+    ).toBe(false);
+    expect(
+      isSafeReadOnlyHttpGetCommand('curl -sS https://public.example.com/v1/items'),
+    ).toBe(false);
+    expect(
+      isSafeReadOnlyHttpGetCommand('curl -sS https://$TARGET_HOST/v1/items', safeHosts),
+    ).toBe(false);
+    expect(
+      isSafeReadOnlyHttpGetCommand('curl -sS api.internal.test/v1/items', safeHosts),
     ).toBe(false);
 
     const positiveLocalCommands = [
@@ -133,6 +145,10 @@ describe('S-140 P0-3: decision danger_guard fast_path, scenarioTimeouts, and con
       `curl -d '{"a":1}' https://api.internal.test/v1/items`,
       'curl -X DELETE https://api.internal.test/v1/items/1',
       `curl -sS https://api.internal.test/v1 | python3 -c "import shutil; shutil.rmtree('/tmp/x')"`,
+      'curl -sS https://api.internal.test/v1/tasks | python3 -c "import sys,json; print(json.load(sys.stdin))"',
+      `curl -sS https://api.internal.test/v1/tasks | python3 -c "import sys; sys.modules['o'+'s'].system('id')"`,
+      `curl -sS https://api.internal.test/v1/tasks | node -e "const { readFileSync: r } = require('fs'); console.log(r('/etc/passwd','utf8'))"`,
+      'curl -sS https://api.internal.test/v1/tasks | node --eval "process.stdin.resume()"',
     ];
 
     for (const cmd of greyZoneCommands) {

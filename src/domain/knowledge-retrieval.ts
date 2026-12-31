@@ -524,6 +524,10 @@ const EN_STOPWORDS = new Set([
   'using',
 ]);
 
+// Only strip pure grammatical particles/glue chars (modal, conjunction, preposition,
+// pronoun, classifier). Content-bearing morphemes (前/后/上/下/中/对/去/有/为/请/会/可/一/不/...)
+// must remain intact so 2-char technical terms (前端/后端/对齐/对账/上线/下线/上游/下游/命中/去重/有坑/行为)
+// are not split and discarded.
 const CJK_STOP_CHARS = new Set([
   '的',
   '了',
@@ -536,21 +540,11 @@ const CJK_STOP_CHARS = new Set([
   '被',
   '给',
   '让',
-  '对',
   '将',
-  '中',
-  '上',
-  '下',
-  '不',
   '也',
   '都',
-  '要',
-  '会',
-  '可',
-  '以',
   '及',
   '等',
-  '一',
   '个',
   '这',
   '那',
@@ -560,8 +554,6 @@ const CJK_STOP_CHARS = new Set([
   '她',
   '它',
   '们',
-  '帮',
-  '请',
   '吗',
   '呢',
   '啊',
@@ -569,18 +561,9 @@ const CJK_STOP_CHARS = new Set([
   '呀',
   '哦',
   '嗯',
+  '嘛',
   '就',
-  '再',
   '还',
-  '有',
-  '到',
-  '去',
-  '来',
-  '做',
-  '为',
-  '里',
-  '后',
-  '前',
 ]);
 
 const CJK_FILLER_PHRASES = new Set([

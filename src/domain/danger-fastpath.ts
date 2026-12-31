@@ -80,18 +80,6 @@ const WGET_VALUE_FLAGS = new Set([
   '--ca-certificate', '--certificate', '--private-key', '--max-redirect',
 ]);
 
-const SAFE_PYTHON_IMPORTS = new Set([
-  'json', 'sys', 're', 'math', 'datetime', 'collections', 'itertools',
-  'functools', 'operator', 'statistics', 'textwrap', 'pprint', 'csv',
-  'base64', 'decimal', 'typing',
-]);
-
-const FORBIDDEN_PYTHON_RE =
-  /\b(?:shutil|subprocess|popen|pathlib|requests|httpx|aiohttp|urllib|socket|ftplib|smtplib|paramiko|ctypes|sqlite3|psycopg\w*|pymysql|redis|pickle|marshal|importlib|builtins|__import__|__subclasses__|__builtins__|__class__|__globals__|__loader__|__spec__)\b|\bhttp\s*\.\s*client\b|\bos\s*\.\s*(?:remove|unlink|system|popen|rmdir|removedirs|rename|replace|chmod|chown|kill|exec\w*|spawn\w*|fork|mkdir|makedirs|truncate|write|open)\b|\b(?:exec|eval|compile|getattr|setattr|delattr|globals|locals)\s*\(|\.(?:unlink|rmtree|rmdir|write_text|write_bytes)\s*\(|\bfs\s*\.\s*(?:rm|unlink|write)\w*\b/iu;
-
-const FORBIDDEN_NODE_RE =
-  /\b(?:child_process|execSync|execFile|execFileSync|spawn|spawnSync|fork|worker_threads|cluster|vm|dgram|tls|dns|http2|XMLHttpRequest|WebSocket|shutil|subprocess|popen|urllib|__import__|rmSync|rmdirSync|unlinkSync|writeFileSync|writeFile|appendFileSync|appendFile|mkdirSync|renameSync|copyFileSync|cpSync|chmodSync|chownSync|truncateSync|openSync|createWriteStream)\b|\b(?:http|https|net)\s*\.\s*(?:request|get|createServer|connect)\b|\bhttp\s*\.\s*client\b|\brequests\s*\.\s*(?:post|put|delete|patch|request)\b|\bfetch\s*\(|\b(?:eval|exec|Function)\s*\(|\bimport\s*\(|\bprocess\s*\.\s*(?:kill|chdir|dlopen|binding)\b|\bfs\s*\.\s*(?:rm|rmdir|unlink|write|append|mkdir|mkdtemp|rename|copyFile|cp|chmod|chown|lchmod|lchown|truncate|ftruncate|open|createWriteStream|link|symlink|utimes|lutimes|promises)\w*\b/iu;
-
 interface ParsedToken {
   readonly value: string;
   readonly commandSubs: readonly string[];
@@ -477,50 +465,6 @@ function isSafeReadOnlyFilterStage(
   return true;
 }
 
-function isSafeStdinJsonPythonCode(code: string): boolean {
-  const trimmed = code.trim();
-  if (!trimmed || FORBIDDEN_PYTHON_RE.test(trimmed)) return false;
-  if (/\bopen\s*\(/u.test(trimmed)) return false;
-
-  const importRe = /(?:^|[;:\n])\s*(?:from\s+([A-Za-z_][\w.]*)\s+import\b|import\s+([^;\n]+))/gu;
-  for (const match of trimmed.matchAll(importRe)) {
-    if (match[1]) {
-      const rootMod = match[1].split('.')[0]!;
-      if (!SAFE_PYTHON_IMPORTS.has(rootMod)) return false;
-    } else if (match[2]) {
-      for (const part of match[2].split(',')) {
-        const mod = part.trim().split(/\s+/u)[0]?.split('.')[0];
-        if (!mod || !SAFE_PYTHON_IMPORTS.has(mod)) return false;
-      }
-    }
-  }
-
-  return /\bsys\s*\.\s*stdin\b/u.test(trimmed);
-}
-
-function isSafeStdinJsonNodeCode(code: string): boolean {
-  const trimmed = code.trim();
-  if (!trimmed || FORBIDDEN_NODE_RE.test(trimmed)) return false;
-
-  for (const match of trimmed.matchAll(/\brequire\s*\(\s*(['"])([^'"]+)\1\s*\)/gu)) {
-    const mod = match[2]!;
-    if (mod !== 'fs' && mod !== 'node:fs') return false;
-  }
-  if (/\brequire\s*\((?!\s*['"](?:node:)?fs['"]\s*\))/u.test(trimmed)) return false;
-
-  for (const match of trimmed.matchAll(/\breadFileSync\s*\(([^)]*)\)/gu)) {
-    const firstArg = match[1]!.split(',')[0]?.trim() ?? '';
-    if (firstArg !== '0' && firstArg !== "'/dev/stdin'" && firstArg !== '"/dev/stdin"') {
-      return false;
-    }
-  }
-
-  const readsStdin =
-    /\bprocess\s*\.\s*stdin\b/u.test(trimmed) ||
-    /\breadFileSync\s*\(\s*(?:0|['"]\/dev\/stdin['"])/u.test(trimmed);
-  return readsStdin;
-}
-
 function isSafeReadOnlyHttpPostStage(stage: readonly ParsedToken[]): boolean {
   if (stage.length === 0 || stage.some((t) => t.commandSubs.length > 0)) return false;
   const tokens = stage.map((t) => t.value);
@@ -528,19 +472,7 @@ function isSafeReadOnlyHttpPostStage(stage: readonly ParsedToken[]): boolean {
   if (isSafeReadOnlyFilterStage(tokens, SAFE_PIPE_FILTER_CMDS)) return true;
 
   if (cmd === 'python3' || cmd === 'python') {
-    if (tokens.length === 3 && tokens[1] === '-m' && tokens[2] === 'json.tool') return true;
-    const cIdx = tokens[1] === '-u' ? 2 : 1;
-    if (tokens.length === cIdx + 2 && tokens[cIdx] === '-c') {
-      return isSafeStdinJsonPythonCode(tokens[cIdx + 1]!);
-    }
-    return false;
-  }
-
-  if (cmd === 'node') {
-    if (tokens.length === 3 && (tokens[1] === '-e' || tokens[1] === '--eval')) {
-      return isSafeStdinJsonNodeCode(tokens[2]!);
-    }
-    return false;
+    return tokens.length === 3 && tokens[1] === '-m' && tokens[2] === 'json.tool';
   }
 
   return false;
@@ -784,10 +716,14 @@ export function isSafeReadOnlyHttpGetCommand(
   if (!targets) return false;
 
   const normalizedHosts = normalizeSafeHttpGetHosts(safeHttpGetHosts);
+  if (normalizedHosts.length === 0) return false;
   for (const target of targets) {
     const parsed = extractExplicitHttpHost(target);
-    if (!parsed.allowedScheme) return false;
-    if (parsed.host && normalizedHosts.length > 0 && !hostMatchesSafeList(parsed.host, normalizedHosts)) {
+    if (
+      !parsed.allowedScheme ||
+      !parsed.host ||
+      !hostMatchesSafeList(parsed.host, normalizedHosts)
+    ) {
       return false;
     }
   }

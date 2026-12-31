@@ -416,15 +416,88 @@ export interface TaskAcceptanceRequirements {
 }
 
 const TEXT_TYPECHECK_RE =
-  /(?:\bpnpm\s+(?:run\s+)?typecheck\b|\btsc\b(?:\s+--noemit)?|\bnpm\s+run\s+typecheck\b|类型检查)/iu;
+  /(?:\bpnpm\s+(?:run\s+)?typecheck\b|\btsc\b(?:\s+--noemit)?|\bnpm\s+run\s+typecheck\b|类型检查)/giu;
 const TEXT_TEST_RE =
-  /(?:\bvitest\b|\bpnpm\s+(?:run\s+)?test\b|\bnpm\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bjest\b|回归测试|单元测试|测试(?:通过|全部通过|套件))/iu;
-const TEXT_LINT_RE = /(?:\beslint\b|\bpnpm\s+(?:run\s+)?lint\b|\bgo\s+vet\b)/iu;
-const TEXT_BUILD_RE = /(?:\bpnpm\s+(?:run\s+)?build\b|\bnpm\s+run\s+build\b)/iu;
-const UNSUPPORTED_TEXT_CHECK_RE =
-  /(?:\b(?:playwright|cypress|k6|locust|jmeter|selenium|detox)\b|压测(?:报告|通过)|人工点击验证|手工冒烟)/iu;
-const UNPROVABLE_COUNT_CLAIM_RE =
-  /\b(\d+)\s*\/\s*(\d+)\s*(?:passed|tests?\s+passed|通过|用例通过)\b/iu;
+  /(?:\bvitest\b|\bpnpm\s+(?:run\s+)?test\b|\bnpm\s+(?:run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bjest\b|回归测试|单元测试|测试(?:通过|全部通过|套件))/giu;
+const TEXT_LINT_RE = /(?:\beslint\b|\bpnpm\s+(?:run\s+)?lint\b|\bgo\s+vet\b)/giu;
+const TEXT_BUILD_RE = /(?:\bpnpm\s+(?:run\s+)?build\b|\bnpm\s+run\s+build\b)/giu;
+const UNSUPPORTED_TOOL_CHECK_RE =
+  /\b(?:playwright|cypress|k6|locust|jmeter|selenium|detox)\b/giu;
+const UNSUPPORTED_PHRASE_CHECK_RE =
+  /(?:压测(?:报告|通过)|人工点击验证|手工冒烟)/giu;
+
+const CLAUSE_SPLIT_RE = /[。；;\n，,]+/u;
+const REVERSAL_BOUNDARY_RE =
+  /.*(?:但(?:是|要|需|必须)?|不过|然而|且需|并需|并执行|并运行|并跑|后执行|后运行|后跑|后验证|后通过|\bbut\b|\bhowever\b|\bexcept\b|\bthen\b)/iu;
+const NEGATION_PREFIX_ZH_RE =
+  /(?:无需|无须|不需要|不需|不要求|不必|不用|不得|不应|不要|不再|禁止|跳过|省略|暂不|不跑|不运行|不执行|不补充|不新增|不添加|不写|不涉及|未要求|免除|免于|免测|免写|免跑)/u;
+const NEGATION_PREFIX_EN_RE =
+  /\b(?:no\s+need(?:\s+(?:to|for))?|not\s+required|unnecessary|don't|do\s+not|doesn't|does\s+not|without|skip(?:ping)?|omit|exclude|excluding|never)\b/iu;
+const NEGATION_NO_NOUN_EN_RE =
+  /\bno\s+(?:unit\s+|e2e\s+|integration\s+|automated\s+|regression\s+)?(?:tests?|typecheck|lint|build|playwright|cypress|vitest|jest|pytest|k6|locust|jmeter|selenium|detox)\b(?!\s+(?:failures?|errors?|warnings?|issues?|regressions?|failed))/iu;
+const NEGATION_SUFFIX_RE =
+  /^\s*(?:(?:is|are)\s+)?(?:not\s+required|not\s+needed|unnecessary|optional|skipped?|exempt|out\s+of\s+scope|excluded|n\/a\b|并非必需|非必需|非必须|可选|跳过|忽略|不在范围|暂不执行|暂不需要|无需执行|不需要|不必|已废弃|废弃|已移除|已清理|已删除)/iu;
+const NON_CHECK_PREFIX_RE =
+  /(?:清理|删除|移除|废弃|废除|下线|卸载|归档|替换|整理|补充说明|更新说明|编写说明|记录|说明|注释|文档|clean\s*up|cleanup|remove|delete|deprecat(?:e|ed|ion)|legacy|unused|obsolete|drop|uninstall|archive|replace|document(?:ation)?|readme|comment|config\s+doc)/iu;
+const NON_CHECK_SUFFIX_RE =
+  /^\s*(?:(?:的)?(?:配置说明|配置文档|配置文件|配置|说明文档|说明|文档|注释|依赖|残留|遗留|脚本说明|指南|手册|示例|历史|迁移说明|已废弃|已移除|已删除|已清理|已下线)|config(?:uration)?\s*(?:docs?|notes?|guide|file)?\b|docs?\b|documentation\b|readme\b|comments?\b|references?\b|deps?\b|dependencies\b|legacy\b|deprecated\b|unused\b|notes?\b)/iu;
+
+function getLocalBeforeSlice(clause: string, matchStart: number): string {
+  const windowStart = Math.max(0, matchStart - 28);
+  const rawBefore = clause.slice(windowStart, matchStart);
+  const reversal = REVERSAL_BOUNDARY_RE.exec(rawBefore);
+  return reversal ? rawBefore.slice(reversal[0].length) : rawBefore;
+}
+
+function isNegatedOrNonCheckMatch(
+  clause: string,
+  matchStart: number,
+  matchEnd: number,
+  isUnsupportedTool: boolean,
+): boolean {
+  const before = getLocalBeforeSlice(clause, matchStart);
+  const after = clause.slice(matchEnd, Math.min(clause.length, matchEnd + 24));
+  const around = `${before}${clause.slice(matchStart, matchEnd)}${after}`;
+
+  if (
+    NEGATION_PREFIX_ZH_RE.test(before) ||
+    NEGATION_PREFIX_EN_RE.test(before) ||
+    NEGATION_NO_NOUN_EN_RE.test(around) ||
+    NEGATION_SUFFIX_RE.test(after)
+  ) {
+    return true;
+  }
+
+  if (
+    isUnsupportedTool &&
+    (NON_CHECK_PREFIX_RE.test(before) || NON_CHECK_SUFFIX_RE.test(after))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function findFirstPositiveMatch(
+  clauses: readonly string[],
+  pattern: RegExp,
+  options?: { readonly isUnsupportedTool?: boolean },
+): string | undefined {
+  const isUnsupportedTool = options?.isUnsupportedTool === true;
+  for (const clause of clauses) {
+    const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+    const re = new RegExp(pattern.source, flags);
+    for (let m = re.exec(clause); m !== null; m = re.exec(clause)) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (!isNegatedOrNonCheckMatch(clause, start, end, isUnsupportedTool)) {
+        return m[0];
+      }
+      if (m[0].length === 0) break;
+    }
+  }
+  return undefined;
+}
 
 /**
  * Resolves the effective machine-verifiable check requirements for a task.
@@ -437,7 +510,7 @@ export function resolveTaskAcceptanceRequirements(input: {
   readonly task: Pick<SessionTask, 'title' | 'objective' | 'acceptance' | 'acceptanceSpec' | 'roleId' | 'stepId'>;
   readonly replyText?: string;
 }): TaskAcceptanceRequirements {
-  const { task, replyText } = input;
+  const { task } = input;
   const spec = task.acceptanceSpec;
 
   if (task.roleId && isReadOnlyRole(task.roleId) && (!spec?.checks || spec.checks.length === 0)) {
@@ -485,29 +558,34 @@ export function resolveTaskAcceptanceRequirements(input: {
     };
   }
 
+  const clauses = acceptanceText
+    .split(CLAUSE_SPLIT_RE)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
   const textReqs: InferredTextCheckRequirement[] = [];
-  if (TEXT_TYPECHECK_RE.test(acceptanceText)) {
+  if (findFirstPositiveMatch(clauses, TEXT_TYPECHECK_RE)) {
     textReqs.push({
       id: 'acceptance:typecheck',
       family: 'typecheck',
       description: 'TypeScript typecheck (tsc --noEmit / pnpm typecheck)',
     });
   }
-  if (TEXT_TEST_RE.test(acceptanceText)) {
+  if (findFirstPositiveMatch(clauses, TEXT_TEST_RE)) {
     textReqs.push({
       id: 'acceptance:test',
       family: 'test',
       description: 'Automated test suite execution (vitest / test runner)',
     });
   }
-  if (TEXT_LINT_RE.test(acceptanceText)) {
+  if (findFirstPositiveMatch(clauses, TEXT_LINT_RE)) {
     textReqs.push({
       id: 'acceptance:lint',
       family: 'lint',
       description: 'Static lint check (eslint / go vet)',
     });
   }
-  if (TEXT_BUILD_RE.test(acceptanceText)) {
+  if (findFirstPositiveMatch(clauses, TEXT_BUILD_RE)) {
     textReqs.push({
       id: 'acceptance:build',
       family: 'build',
@@ -516,15 +594,13 @@ export function resolveTaskAcceptanceRequirements(input: {
   }
 
   const unprovable: string[] = [];
-  const unsupportedMatch = UNSUPPORTED_TEXT_CHECK_RE.exec(acceptanceText);
-  if (unsupportedMatch?.[0]) {
-    unprovable.push(`unsupported_check_requirement:${unsupportedMatch[0]}`);
-  }
-  if (replyText) {
-    const countClaim = UNPROVABLE_COUNT_CLAIM_RE.exec(replyText);
-    if (countClaim && textReqs.length > 0) {
-      // Flagged only if caller has zero real test tool outputs matching the claim (checked in evaluator)
-    }
+  const unsupportedTool = findFirstPositiveMatch(clauses, UNSUPPORTED_TOOL_CHECK_RE, {
+    isUnsupportedTool: true,
+  });
+  const unsupportedPhrase = findFirstPositiveMatch(clauses, UNSUPPORTED_PHRASE_CHECK_RE);
+  const unsupportedMatch = unsupportedTool ?? unsupportedPhrase;
+  if (unsupportedMatch) {
+    unprovable.push(`unsupported_check_requirement:${unsupportedMatch}`);
   }
 
   const missingCheckSpecReason =

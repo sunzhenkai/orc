@@ -13,6 +13,7 @@ import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import { VerificationGateError } from '../src/app/work-session-service.js';
 import {
   MAX_ACCEPTANCE_CHECKS_PER_TASK,
+  resolveTaskAcceptanceRequirements,
   validateAcceptanceSpec,
 } from '../src/domain/acceptance-spec.js';
 import {
@@ -792,6 +793,108 @@ describe('S-376 P2 A4: managed fixer acceptance evidence enforcement & check-onl
     });
     expect(unsupportedDec.outcome).toBe('blocked');
     expect(unsupportedDec.errorCategory).toBe('missing_check_spec');
+
+    // P1-5: non-check/cleanup mentions of unsupported tools & negated test clauses MUST NOT falsely block
+    for (const benignAcceptance of [
+      '清理废弃的 cypress 配置说明',
+      '移除旧的 playwright 文档',
+      '更新 cypress 说明文档，无需运行 playwright',
+      'clean up deprecated cypress config docs',
+      '无需补充单元测试',
+      '不要求回归测试通过',
+      '无须运行 pnpm build',
+      'no unit tests required; skip eslint',
+      'do not run pytest',
+      '无需人工点击验证',
+    ]) {
+      const reqs = resolveTaskAcceptanceRequirements({
+        task: {
+          title: 'Doc/cleanup task',
+          objective: 'Update docs or cleanup config',
+          acceptance: benignAcceptance,
+          roleId: 'fixer',
+        },
+        replyText: '## Summary\n已更新 12/12 passed。',
+      });
+      expect(reqs.missingCheckSpecReason, `unexpected missingCheckSpecReason for: ${benignAcceptance}`).toBeUndefined();
+      expect(reqs.unprovableTextRequirements, `unexpected unprovable for: ${benignAcceptance}`).toEqual([]);
+      expect(reqs.textCheckRequirements, `unexpected textCheckRequirements for: ${benignAcceptance}`).toEqual([]);
+      expect(reqs.hasMachineCheckRequirement, `expected false for: ${benignAcceptance}`).toBe(false);
+
+      const dec = evaluateWorkerOutcome({
+        taskKey: 'P1-5-BENIGN',
+        roleId: 'fixer',
+        taskObjective: 'Update docs',
+        taskAcceptance: benignAcceptance,
+        replyText: '## Summary\n已完成。\n\n## Artifacts\n- README.md',
+        stopReason: 'completed',
+      });
+      expect(dec.outcome, `expected done for: ${benignAcceptance}`).toBe('done');
+    }
+
+    // Mixed clauses: keep positive checks while ignoring negated/cleanup clauses
+    const mixedTypecheck = resolveTaskAcceptanceRequirements({
+      task: {
+        title: 'Refactor',
+        objective: 'Update code',
+        acceptance: 'pnpm typecheck 通过，无需补充单元测试',
+        roleId: 'fixer',
+      },
+    });
+    expect(mixedTypecheck.textCheckRequirements.map((r) => r.family)).toEqual(['typecheck']);
+
+    const reversalTest = resolveTaskAcceptanceRequirements({
+      task: {
+        title: 'Fix',
+        objective: 'Update code',
+        acceptance: '无需补充单元测试，但必须运行 vitest',
+        roleId: 'fixer',
+      },
+    });
+    expect(reversalTest.textCheckRequirements.map((r) => r.family)).toEqual(['test']);
+
+    // Guard against false negation from "no test failures" / "避免回归测试失败"
+    const noTestFailures = resolveTaskAcceptanceRequirements({
+      task: {
+        title: 'Fix',
+        objective: 'Update code',
+        acceptance: 'no test failures in vitest',
+        roleId: 'fixer',
+      },
+    });
+    expect(noTestFailures.textCheckRequirements.map((r) => r.family)).toEqual(['test']);
+
+    const avoidRegression = resolveTaskAcceptanceRequirements({
+      task: {
+        title: 'Fix',
+        objective: 'Update code',
+        acceptance: '避免回归测试失败',
+        roleId: 'fixer',
+      },
+    });
+    expect(avoidRegression.textCheckRequirements.map((r) => r.family)).toEqual(['test']);
+
+    // Mixed unsupported: cleanup mention ignored, genuine later check still blocked
+    const mixedUnsup = resolveTaskAcceptanceRequirements({
+      task: {
+        title: 'Migrate',
+        objective: 'Migrate e2e',
+        acceptance: '清理废弃的 cypress 配置说明，并运行 playwright 测试',
+        roleId: 'fixer',
+      },
+    });
+    expect(mixedUnsup.missingCheckSpecReason).toContain('unsupported_check_requirement:playwright');
+
+    // Transition after cleanup into execution MUST still be flagged
+    const cleanupThenRun = resolveTaskAcceptanceRequirements({
+      task: {
+        title: 'Migrate',
+        objective: 'Run e2e after cleanup',
+        acceptance: '清理旧配置后执行 cypress e2e',
+        roleId: 'fixer',
+      },
+    });
+    expect(cleanupThenRun.missingCheckSpecReason).toContain('unsupported_check_requirement:cypress');
 
     const staleSnapDec = evaluateWorkerOutcome({
       taskKey: 'A4-STALE-SNAP',
