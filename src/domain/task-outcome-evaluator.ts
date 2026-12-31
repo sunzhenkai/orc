@@ -8,7 +8,6 @@ import {
 } from './delivery-preflight.js';
 import { classifyReviewPriority } from './review.js';
 import { isReadOnlyRole } from './roles.js';
-import { tokenizeQuotedArgs } from './shell-lexer.js';
 import { detectExternalSideEffect } from './tool-error-summary.js';
 import type {
   ReviewFindingSeverity,
@@ -73,18 +72,6 @@ export interface WorkerDeniedPermissionInput {
   readonly commandSummary?: string | undefined;
 }
 
-export type MissingEvidenceCause =
-  | 'stale_after_write'
-  | 'masked_exit_code'
-  | 'failed_last_run'
-  | 'never_run';
-
-export interface MissingEvidenceDiagnostic {
-  readonly checkId: string;
-  readonly family: string;
-  readonly cause: MissingEvidenceCause;
-}
-
 export interface EvaluateWorkerOutcomeInput {
   readonly taskKey: string;
   readonly taskTitle?: string;
@@ -100,7 +87,6 @@ export interface EvaluateWorkerOutcomeInput {
   readonly deniedPermissions?: readonly WorkerDeniedPermissionInput[];
   readonly hasPendingApproval?: boolean;
   readonly prematureProgressContinuationAttempted?: boolean;
-  readonly verificationContinuationAttempted?: boolean;
   readonly declaredArtifacts?: readonly string[];
   readonly preflight?: DeliveryPreflightCheckResult;
 }
@@ -110,15 +96,29 @@ export interface WorkerOutcomeDecision {
   readonly errorCategory?: WorkerOutcomeErrorCategory;
   readonly reason?: string;
   readonly missingItems?: readonly string[];
-  readonly missingEvidenceDiagnostics?: readonly MissingEvidenceDiagnostic[];
   readonly hasExternalSideEffect: boolean;
   readonly sideEffectReason?: string;
   readonly reviewVerdict?: ReviewVerdict;
-  readonly verdictConflict?: boolean;
   readonly blockingFindings?: readonly string[];
   readonly structuredFindings?: readonly ParsedReviewFinding[];
+  readonly verifiesFindingIds?: readonly string[];
+  readonly advisoryWarnings?: readonly string[];
   readonly eligibleForReadOnlyContinuation?: boolean;
-  readonly eligibleForVerificationContinuation?: boolean;
+}
+
+/**
+ * Shared reviewer task detector used across outcome evaluation, verification gates,
+ * and task orchestration services.
+ */
+export function isReviewerRoleOrStep(task: {
+  readonly roleId?: string | undefined;
+  readonly stepId?: string | undefined;
+}): boolean {
+  if (task.roleId === 'reviewer') return true;
+  if (task.roleId === 'fixer' || task.roleId === 'designer' || task.roleId === 'helper') {
+    return false;
+  }
+  return task.stepId?.trim().toLowerCase() === 'review';
 }
 
 export interface StandaloneErrorEnvelopeMatch {
@@ -253,111 +253,6 @@ export function detectStandaloneErrorEnvelope(replyText: string): StandaloneErro
   return { matched: false };
 }
 
-// Split English (word-boundary) and Chinese (CJK-safe trailing boundary) verdict tokens,
-// allowing optional bold/backticks/quotes around verdicts and Chinese/ASCII parenthetical notes
-// (e.g. `**评审结论：通过（原 5 项 P1 已闭环）**`, `Verdict: PASS(all green)`, `评审结论：\`FAIL\``).
-const VERDICT_LINE_PREFIX = String.raw`(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?`;
-const VERDICT_HEADERS_FULL = String.raw`Verdict|Review\s+Verdict|Conclusion|Decision|审查结论|评审结论|放行结论|结论`;
-const VERDICT_HEADERS_WARN = String.raw`Verdict|Review\s+Verdict|审查结论|评审结论`;
-const VERDICT_WRAP = '(?:(?:\\*\\*)|[`"\'])*';
-const VERDICT_TRAILING_BOUNDARY = '(?=$|[\\s*`"\'（(）)【[\\]】。，、；！？:：·/—-])';
-const STANDALONE_VERDICT_PREFIX = String.raw`(?:^|\n)[ \t]*(?:#{1,4}[ \t]+)?(?:[✅❌⚠️🟢🔴🟡✔✗][ \t]*)?${VERDICT_WRAP}`;
-// Require an explicit clause/line delimiter after standalone uppercase English verdicts so prose
-// like "PASS values into ..." or "FAIL fast when ..." never triggers a false verdict.
-const STANDALONE_EN_TRAILING = String.raw`${VERDICT_WRAP}(?=$|[ \t]*(?:\n|$|[—–:：|]|-[ \t]+|[（(\[【。，、；！？!.,]))`;
-
-function buildReviewVerdictRegex(options: {
-  readonly headers: string;
-  readonly enTokens: string;
-  readonly zhTokens: string;
-  readonly allowEqualsToken?: string;
-}): RegExp {
-  const tokenAlt = `(?:(?:${options.enTokens})${VERDICT_TRAILING_BOUNDARY}|(?:${options.zhTokens})${VERDICT_TRAILING_BOUNDARY})`;
-  const headerPattern = `${VERDICT_LINE_PREFIX}(?:${options.headers})(?:\\*\\*)?\\s*(?:[:：]|[—–]|-(?=\\s))\\s*${VERDICT_WRAP}${tokenAlt}${VERDICT_WRAP}`;
-  if (!options.allowEqualsToken) {
-    return new RegExp(headerPattern, 'iu');
-  }
-  const eqPattern = `${VERDICT_LINE_PREFIX}verdict\\s*=\\s*\`?${options.allowEqualsToken}\`?(?=$|[\\s*\`"'（(）)])`;
-  return new RegExp(`(?:${headerPattern}|${eqPattern})`, 'iu');
-}
-
-function buildStandaloneReviewVerdictRegex(options: {
-  readonly enTokens: string;
-  readonly zhTokens: string;
-}): RegExp {
-  // Case-sensitive for English standalone verdicts (must be ALL-CAPS like `**PASS / LGTM** — ...`,
-  // `**FAIL**`, `APPROVED`, `REQUEST CHANGES`) to prevent matching ordinary sentence openers.
-  const enPattern = `${STANDALONE_VERDICT_PREFIX}(?:${options.enTokens})${STANDALONE_EN_TRAILING}`;
-  const zhPattern = `${STANDALONE_VERDICT_PREFIX}(?:${options.zhTokens})${VERDICT_WRAP}${VERDICT_TRAILING_BOUNDARY}`;
-  return new RegExp(`(?:${enPattern}|${zhPattern})`, 'u');
-}
-
-const REVIEW_FAIL_VERDICT_RE = buildReviewVerdictRegex({
-  headers: VERDICT_HEADERS_FULL,
-  enTokens: String.raw`FAIL(?:ED)?|NO[- ]?GO|REJECT(?:ED)?|REQUEST[- ]?CHANGES`,
-  zhTokens: String.raw`不通过|拒绝放行|打回`,
-  allowEqualsToken: 'fail',
-});
-
-const REVIEW_FAIL_STANDALONE_VERDICT_RE = buildStandaloneReviewVerdictRegex({
-  enTokens: String.raw`FAIL(?:ED)?|NO[- ]?GO|REJECT(?:ED)?|REQUEST[- ]?CHANGES`,
-  zhTokens: String.raw`审查不通过|评审不通过|复核不通过|复审不通过|拒绝放行`,
-});
-
-const REVIEW_PASS_VERDICT_RE = buildReviewVerdictRegex({
-  headers: VERDICT_HEADERS_FULL,
-  enTokens: String.raw`PASS(?:\s*\/\s*LGTM)?(?!\s+WITH\s+WARNINGS\b)|PASSED|APPROVE(?:D)?|GO|LGTM`,
-  zhTokens: String.raw`审查通过|评审通过|复核通过|复审通过|建议放行|可以放行|通过`,
-  allowEqualsToken: 'pass',
-});
-
-const REVIEW_PASS_STANDALONE_VERDICT_RE = buildStandaloneReviewVerdictRegex({
-  enTokens: String.raw`PASS(?:\s*\/\s*LGTM)?(?!\s+WITH\s+WARNINGS\b)|PASSED|LGTM|APPROVE(?:D)?`,
-  zhTokens: String.raw`审查通过|评审通过|复核通过|复审通过|建议放行|可以放行`,
-});
-
-const REVIEW_WARN_VERDICT_RE = buildReviewVerdictRegex({
-  headers: VERDICT_HEADERS_WARN,
-  enTokens: String.raw`PASS\s+WITH\s+WARNINGS|WARN(?:ING)?`,
-  zhTokens: String.raw`有条件通过`,
-});
-
-const REVIEW_WARN_STANDALONE_VERDICT_RE = buildStandaloneReviewVerdictRegex({
-  enTokens: String.raw`PASS\s+WITH\s+WARNINGS|WARN(?:ING)?`,
-  zhTokens: String.raw`有条件通过`,
-});
-
-const BLOCKING_FINDING_LINE_RE =
-  /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?\*\*|\[(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]|(?:P[01](?:-\d+)?(?![\d-])|BLOCKER|CRITICAL|FAIL|阻断|严重)(?!\s*[、,，/]\s*P[0-3](?:-\d+)?\b))[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
-
-const P2_FINDING_LINE_RE =
-  /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?P2(?:-\d+)?\]?\*\*|\[P2(?:-\d+)?\]|P2(?:-\d+)?(?![\d-])(?!\s*[、,，/]\s*P[0-3](?:-\d+)?\b))[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?P2(?:-\d+)?\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
-
-const FINDINGS_SECTION_HEADER_RE =
-  /^#{1,4}\s*(?:Blocking\s+Findings|Findings|Issues|Defects|Review\s+Findings|阻塞发现|问题清单|审查发现)\b/iu;
-
-const NON_FINDINGS_SECTION_HEADER_RE =
-  /^#{1,4}\s*(?:Summary|Artifacts|Changed\s+Files|Resolved(?:\s+Findings)?|Fixed(?:\s+Findings)?|Verified(?:\s+Findings)?|Closed\s+Findings|Remediated|总结|摘要|产物|制品|变更文件|已修复(?:项|清单|问题)?|已解决(?:项|清单|问题)?|已闭环(?:项|清单|问题)?|复核通过(?:项|清单)?|复核清单|复核明细)\b/iu;
-
-const NESTED_METADATA_BULLET_RE =
-  /^(?:\*\*)?(?:位置|文件|行号|根因|原因|影响|证据|建议|修复建议|整改建议|复现|说明|location|file|line|root\s*cause|cause|impact|evidence|suggestion|recommendation|fix|repro)(?:\*\*)?\s*[:：]/iu;
-
-const TABLE_SEPARATOR_ROW_RE = /^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/u;
-
-function stripFencedCodeBlocks(text: string): string {
-  const lines = text.split('\n');
-  const out: string[] = [];
-  let inFence = false;
-  for (const line of lines) {
-    if (/^\s*```/u.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (!inFence) out.push(line);
-  }
-  return out.join('\n');
-}
-
 function inferFindingSeverity(text: string): ReviewFindingSeverity {
   if (/(?:\bP0(?:-\d+)?\b|\bBLOCKER\b|\bCRITICAL\b|阻断)/iu.test(text)) return 'P0';
   if (/(?:\bP2(?:-\d+)?\b)/iu.test(text)) return 'P2';
@@ -380,6 +275,7 @@ export function extractStructuredReviewResultBlock(replyText?: string):
       readonly reviewVerdict?: ReviewVerdict;
       readonly blockingFindings: readonly string[];
       readonly structuredFindings: readonly ParsedReviewFinding[];
+      readonly verifiesFindingIds?: readonly string[];
     }
   | undefined {
   if (!replyText || !replyText.trim()) return undefined;
@@ -441,11 +337,21 @@ export function extractStructuredReviewResultBlock(replyText?: string):
           blockingFindings.push(summary);
         }
       }
-      if (reviewVerdict || structuredFindings.length > 0) {
+      const verifiesFindingIds = Array.isArray(rec['verifiesFindingIds'])
+        ? Array.from(
+            new Set(
+              rec['verifiesFindingIds']
+                .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+                .map((id) => id.trim()),
+            ),
+          ).slice(0, 64)
+        : [];
+      if (reviewVerdict || structuredFindings.length > 0 || verifiesFindingIds.length > 0) {
         return {
           ...(reviewVerdict ? { reviewVerdict } : {}),
           blockingFindings,
           structuredFindings,
+          ...(verifiesFindingIds.length > 0 ? { verifiesFindingIds } : {}),
         };
       }
     } catch {
@@ -455,186 +361,24 @@ export function extractStructuredReviewResultBlock(replyText?: string):
   return undefined;
 }
 
-function extractTargetKeysFromFinding(text: string): string[] {
-  const targets = new Set<string>();
-  const targetMatch =
-    /(?:Target|目标|针对)\s*[:：]?\s*([A-Z][A-Z0-9_-]{1,24}(?:\s*[,，/、]\s*[A-Z][A-Z0-9_-]{1,24})*)/gu;
-  for (const m of text.matchAll(targetMatch)) {
-    const rawList = m[1] ?? '';
-    for (const part of rawList.split(/[,，/、\s]+/u)) {
-      const k = part.trim().toUpperCase();
-      if (k && !/^P[012]$/.test(k)) targets.add(k);
-    }
-  }
-  return [...targets].slice(0, 32);
-}
-
 /**
- * Extracts structured review verdict (`PASS` / `FAIL` / `WARN`) and blocking/P2 findings from
- * a reviewer task's output so review tasks can finish as `done` while keeping blocking
- * findings traceable for Q2 verification gates and remediation follow-ups.
+ * Extracts structured review verdict (`PASS` / `FAIL` / `WARN`), findings, and optional
+ * `verifiesFindingIds` exclusively from an explicit machine-readable ```` ```orc-review-result ````
+ * JSON fence or `<!-- orc-review-result: {...} -->` HTML comment.
  *
- * Hardened for S2/F2:
- * - Ignores fenced code examples
- * - Supports EN/ZH verdicts, backticks, bold, and parenthetical notes (`PASS(...)`, `通过（...）`)
- * - Detects conflicting top-level PASS + FAIL verdicts (fails closed with conflict finding)
- * - Supports Markdown headings, bullets, and 1st/2nd-column severity tables
- * - Never double-counts nested sub-bullets or metadata lines (`位置`/`根因`/`修复建议`)
+ * Legacy Markdown prose regex scraping and verdict-conflict fabrication have been removed.
  */
 export function extractReviewVerdictAndFindings(replyText: string): {
   readonly reviewVerdict?: ReviewVerdict;
-  readonly verdictConflict?: boolean;
   readonly blockingFindings: readonly string[];
   readonly structuredFindings: readonly ParsedReviewFinding[];
+  readonly verifiesFindingIds?: readonly string[];
 } {
   const normalized = (replyText ?? '').replace(/\r\n/gu, '\n').trim();
   if (!normalized) return { blockingFindings: [], structuredFindings: [] };
-
-  // Prefer explicit structured ```orc-review-result / <!-- orc-review-result: {...} --> payloads
-  // over prose regex scraping so code examples or prose discussions never cause verdict conflicts.
-  const structuredBlock = extractStructuredReviewResultBlock(normalized);
-  if (structuredBlock) {
-    return structuredBlock;
-  }
-
-  const unscopedText = stripFencedCodeBlocks(normalized);
-  const hasFail =
-    REVIEW_FAIL_VERDICT_RE.test(unscopedText) ||
-    REVIEW_FAIL_STANDALONE_VERDICT_RE.test(unscopedText);
-  const hasPass =
-    REVIEW_PASS_VERDICT_RE.test(unscopedText) ||
-    REVIEW_PASS_STANDALONE_VERDICT_RE.test(unscopedText);
-  const hasWarn =
-    REVIEW_WARN_VERDICT_RE.test(unscopedText) ||
-    REVIEW_WARN_STANDALONE_VERDICT_RE.test(unscopedText);
-
-  let reviewVerdict: ReviewVerdict | undefined;
-  let verdictConflict = false;
-  if (hasFail && hasPass) {
-    reviewVerdict = 'FAIL';
-    verdictConflict = true;
-  } else if (hasFail) {
-    reviewVerdict = 'FAIL';
-  } else if (hasWarn) {
-    reviewVerdict = 'WARN';
-  } else if (hasPass) {
-    reviewVerdict = 'PASS';
-  }
-
-  const findings: string[] = [];
-  const structuredFindings: ParsedReviewFinding[] = [];
-  const seen = new Set<string>();
-  let findingSeq = 0;
-
-  const addFinding = (raw: string, explicitSeverity?: ReviewFindingSeverity): void => {
-    if (structuredFindings.length >= MAX_REVIEW_FINDINGS_PER_REVIEW) return;
-    const cleaned = raw.trim().replace(/\s+/gu, ' ').slice(0, 240);
-    if (!cleaned) return;
-    const key = cleaned.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    findingSeq += 1;
-    const severity = explicitSeverity ?? inferFindingSeverity(cleaned);
-    const localIdMatch = /\b((?:P[012]|RF|F|D|S)-?\d+)\b/u.exec(cleaned);
-    const localId = localIdMatch?.[1] ?? `F-${findingSeq}`;
-    const targetKeys = extractTargetKeysFromFinding(cleaned);
-    structuredFindings.push({
-      localId: `${localId}-${findingSeq}`,
-      severity,
-      summary: cleaned,
-      ...(targetKeys.length > 0 ? { targetKeys } : {}),
-    });
-    if (severity === 'P0' || severity === 'P1') {
-      findings.push(cleaned);
-    }
-  };
-
-  if (verdictConflict) {
-    addFinding(
-      '[P1] Conflicting review verdicts detected (both PASS and FAIL present); explicit structured re-review required.',
-      'P1',
-    );
-  }
-
-  const lines = unscopedText.split('\n');
-  let sectionKind: 'neutral' | 'findings' | 'non_findings' = 'neutral';
-  const isCleanPassReport = reviewVerdict === 'PASS' && !verdictConflict;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (TABLE_SEPARATOR_ROW_RE.test(trimmed)) continue;
-
-    // Ignore indented nested sub-bullets (2+ leading spaces or tab) to avoid double-counting sub-items
-    const leadingIndent = /^([ \t]*)/u.exec(line)?.[1] ?? '';
-    const isNestedSubBullet =
-      (leadingIndent.includes('\t') || leadingIndent.length >= 2) &&
-      /^(?:[-*•]|\d+[.)、])\s+/u.test(trimmed);
-    if (isNestedSubBullet) continue;
-
-    const blockingMatch = BLOCKING_FINDING_LINE_RE.exec(line);
-    const p2Match = !blockingMatch ? P2_FINDING_LINE_RE.exec(line) : null;
-
-    // Track Markdown section headers first unless the heading itself is a severity-tagged finding
-    // (e.g. `### [P1] Missing guard`) outside non-finding sections.
-    if (/^#{1,4}\s+/u.test(trimmed) && !blockingMatch && !p2Match) {
-      if (FINDINGS_SECTION_HEADER_RE.test(trimmed)) {
-        sectionKind = 'findings';
-      } else if (NON_FINDINGS_SECTION_HEADER_RE.test(trimmed)) {
-        sectionKind = 'non_findings';
-      } else {
-        sectionKind = 'neutral';
-      }
-      continue;
-    }
-
-    // Never scrape new open findings from Summary / Artifacts / Resolved sections.
-    if (sectionKind === 'non_findings') continue;
-
-    // In an unambiguous PASS re-review report, numbered/bulleted itemizations outside an explicit
-    // Findings section recap previously remediated IDs (e.g. `1. **[P1-1]** ...`, `2. **[P1-2]** ...`)
-    // rather than reporting new blocking defects.
-    if (isCleanPassReport && sectionKind !== 'findings') continue;
-
-    if (blockingMatch) {
-      const cleaned = trimmed
-        .replace(/^(?:[-*•]|\d+[.)、]|#{2,5})\s*/u, '')
-        .replace(/^\|\s*|\s*\|$/gu, '')
-        .replace(/\s*\|\s*/gu, ' · ');
-      addFinding(cleaned, inferFindingSeverity(cleaned) === 'P0' ? 'P0' : 'P1');
-      continue;
-    }
-
-    if (p2Match) {
-      const cleaned = trimmed
-        .replace(/^(?:[-*•]|\d+[.)、]|#{2,5})\s*/u, '')
-        .replace(/^\|\s*|\s*\|$/gu, '')
-        .replace(/\s*\|\s*/gu, ' · ');
-      addFinding(cleaned, 'P2');
-      continue;
-    }
-
-    if (sectionKind === 'findings' && reviewVerdict === 'FAIL') {
-      const bullet = /^(?:[-*•]|\d+[.)、])\s+(.+)$/u.exec(trimmed);
-      if (
-        bullet?.[1] &&
-        !/^(?:none|无|no\s+issues?)$/iu.test(bullet[1].trim()) &&
-        !NESTED_METADATA_BULLET_RE.test(bullet[1].trim())
-      ) {
-        addFinding(bullet[1], 'P1');
-      }
-    }
-  }
-
-  // If explicit P0/P1 findings were present even without a formal "Verdict:" header, infer FAIL.
-  if (!reviewVerdict && findings.length > 0) {
-    reviewVerdict = 'FAIL';
-  }
-
-  return {
-    ...(reviewVerdict ? { reviewVerdict } : {}),
-    ...(verdictConflict ? { verdictConflict: true } : {}),
-    blockingFindings: findings.slice(0, MAX_REVIEW_FINDINGS_PER_REVIEW),
-    structuredFindings,
+  return extractStructuredReviewResultBlock(normalized) ?? {
+    blockingFindings: [],
+    structuredFindings: [],
   };
 }
 
@@ -649,561 +393,20 @@ const WRITE_TOOL_NAMES = new Set([
   'create_file',
 ]);
 
-const MUTATING_SHELL_CMD_RE =
-  /(?:\b(?:git\s+(?:push|commit|merge|rebase|reset|checkout|cherry-pick|tag|clean)|rm\s+|mv\s+|cp\s+|chmod\s+|chown\s+|sudo\s+|sed\s+(?:[^\n]*\s)?(?:-[^\s]*i|--in-place\b)|tee\b|sqlite3\b|docker\s+(?:push|compose\s+up|rm)|kubectl\s+(?:apply|delete|rollout)|pnpm\s+publish|npm\s+publish|curl\s+[^|\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s))|(?:^|[^-=<>])(?:[0-9]?>|>>)\s*[^\s=>])/iu;
-
 const HARMLESS_FD_OR_DEVNULL_REDIR_RE =
   /(^|[\s;|&])(?:[0-9]?>&[0-9-]+|&>[0-9-]+|(?:[0-9]?>|>>|&>)\s*\/dev\/null)(?=$|[\s;|&>])/gu;
 
-const TMP_LOG_REDIR_RE =
-  /(^|[\s;|&])(?:[0-9]?>|>>|&>)\s*((?:\/tmp\/|\.tmp\/)[^\s;|&><]+)(?=$|[\s;|&>])/gu;
+const MUTATING_DENIAL_CMD_RE =
+  /(?:\b(?:git\s+(?:push|commit|merge|rebase|reset|checkout|cherry-pick|tag|clean)|rm\s+|mv\s+|cp\s+|chmod\s+|chown\s+|sudo\s+|sed\s+(?:[^\n]*\s)?(?:-[^\s]*i|--in-place\b)|tee\b|sqlite3\b|docker\s+(?:push|compose\s+up|rm)|kubectl\s+(?:apply|delete|rollout)|pnpm\s+publish|npm\s+publish|curl\s+[^|\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s))|(?:^|[^-=<>])(?:[0-9]?>|>>)\s*[^\s=>])/iu;
 
-/**
- * Strips harmless fd duplications (`2>&1`, `1>&2`, `>&2`, `2>&-`) and `/dev/null`
- * redirections so read-only / verification commands are never misclassified as file writes.
- */
 function stripHarmlessRedirections(command: string): string {
   return command.replace(HARMLESS_FD_OR_DEVNULL_REDIR_RE, '$1');
-}
-
-/**
- * Strips redirections targeting `/tmp/...` or `.tmp/...` (without `..` traversal) so
- * writing verification logs to temp files does not invalidate workspace freshness (`lastWriteIdx`).
- */
-function stripTempLogRedirections(command: string): string {
-  return command.replace(TMP_LOG_REDIR_RE, (full, prefix: string, targetPath: string) => {
-    if (targetPath.includes('..')) return full;
-    return prefix;
-  });
 }
 
 const GIT_PUSH_CMD_RE = /\bgit\s+(?:-[A-Za-z]\s+\S+\s+)*push\b/iu;
 
 const GIT_PUSH_REJECTION_RE =
   /(?:!\s*\[rejected\][^\n]*(?:non-fast-forward|fetch\s+first|stale\s+info|rejected)|error:\s*failed\s+to\s+push\s+some\s+refs\b|updates\s+were\s+rejected\s+because\s+the\s+(?:tip\s+of\s+your\s+current\s+branch\s+is\s+behind|remote\s+contains\s+work))/iu;
-
-const GIT_PUSH_RECOVERED_RE =
-  /(?:(?:re-?pushed|push(?:ed)?\s+successfully|everything\s+up-to-date|fast-forward\s+push\s+succeeded|推送成功|已成功推送|重新推送成功))/iu;
-
-const REMOTE_MISMATCH_FAILED_RE =
-  /(?:remote\s+(?:sha|tip|head|ref|state|commit)\s+(?:mismatch|does\s+not\s+match|diverged)|expected\s+remote\s+\S+[^.\n]{0,60}got\s+\S+|远端(?:结果|SHA|提交|分支|状态)与期望不符)/iu;
-
-const REMOTE_STATE_UNKNOWN_RE =
-  /(?:remote\s+(?:state|result|push|outcome)\s+(?:is\s+)?(?:unknown|unconfirmed|indeterminate)|unable\s+to\s+verify\s+remote\s+(?:state|sha|tip|result)|远端(?:状态|结果|提交)(?:未知|未确认|无法确认))/iu;
-
-const DOC_OR_PROSE_ONLY_OBJECTIVE_RE =
-  /(?:(?:write|update|edit|document|draft|explain|summarize)\s+(?:docs?|documentation|readme|guide|changelog|troubleshooting|runbook|notes?)|更新文档|编写文档|补充文档|说明文档|记录错误码)/iu;
-
-const EXPECTED_FAILURE_OBJECTIVE_RE =
-  /(?:expected\s+fail(?:ure)?|failing\s+(?:test|repro|reproducer|baseline)|confirm\s+(?:the\s+)?test\s+fails|tdd\s+red|预期失败|复现失败用例|红灯复现)/iu;
-
-function splitTopLevelShellClauses(
-  command: string,
-  delimiter: ';' | '&&' | '||' | '|',
-): string[] {
-  const parts: string[] = [];
-  let buf = '';
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
-    if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
-        buf += ch + command[i + 1]!;
-        i += 1;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      buf += ch;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < command.length) {
-      buf += ch + command[i + 1]!;
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      buf += ch;
-      continue;
-    }
-    if (delimiter === ';' && (ch === ';' || ch === '\n' || ch === '\r')) {
-      parts.push(buf);
-      buf = '';
-      continue;
-    }
-    if (delimiter === '&&' && ch === '&' && command[i + 1] === '&') {
-      parts.push(buf);
-      buf = '';
-      i += 1;
-      continue;
-    }
-    if (delimiter === '||' && ch === '|' && command[i + 1] === '|') {
-      parts.push(buf);
-      buf = '';
-      i += 1;
-      continue;
-    }
-    if (delimiter === '|' && ch === '|') {
-      if (command[i + 1] === '|') {
-        buf += '||';
-        i += 1;
-        continue;
-      }
-      parts.push(buf);
-      buf = '';
-      continue;
-    }
-    buf += ch;
-  }
-  parts.push(buf);
-  return parts;
-}
-
-function tokenizeShellSegment(segment: string): string[] {
-  return tokenizeQuotedArgs(segment, {
-    whitespace: 'horizontal',
-    keepEmptyQuotes: true,
-    doubleQuoteEscape: 'any',
-    singleQuoteEscape: 'none',
-    unquotedEscape: true,
-    failOnUnclosedQuote: false,
-  });
-}
-
-const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;
-
-const RUNNER_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
-  pnpm: new Set(['-C', '--dir', '--filter', '-F', '--config', '--reporter', '--loglevel', '--prefix']),
-  npm: new Set(['-C', '--prefix', '--workspace', '-w', '--loglevel']),
-  yarn: new Set(['--cwd', '--workspace']),
-  bun: new Set(['--cwd', '--config', '-c']),
-  npx: new Set(['-p', '--package']),
-  pnpx: new Set(['-p', '--package']),
-  bunx: new Set(['-p', '--package']),
-  go: new Set(['-C']),
-  cargo: new Set(['--manifest-path', '-p', '--package', '--target-dir', '--color']),
-};
-
-const NODE_VALUE_FLAGS = new Set([
-  '-r',
-  '--require',
-  '--import',
-  '--loader',
-  '--experimental-loader',
-  '--conditions',
-  '-C',
-]);
-
-function executableBaseName(token: string): string {
-  const norm = token.replace(/\\/gu, '/');
-  const slashIdx = norm.lastIndexOf('/');
-  return (slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm).toLowerCase();
-}
-
-function classifyDirectCheckBinary(bin: string): string | undefined {
-  if (
-    bin === 'vitest' ||
-    bin === 'jest' ||
-    bin === 'pytest' ||
-    bin === 'py.test' ||
-    bin === 'mocha' ||
-    bin === 'ava' ||
-    bin === 'tap'
-  ) {
-    return 'test';
-  }
-  if (bin === 'tsc') return 'typecheck';
-  if (bin === 'eslint' || bin === 'biome' || bin === 'ruff' || bin === 'golangci-lint') {
-    return 'lint';
-  }
-  return undefined;
-}
-
-function classifyScriptName(script: string): string | undefined {
-  const s = script.toLowerCase();
-  if (s === 'test' || s.startsWith('test:')) return 'test';
-  if (s === 'typecheck' || s === 'type-check' || s.startsWith('typecheck:')) return 'typecheck';
-  if (s === 'build' || s.startsWith('build:')) return 'build';
-  if (s === 'lint' || s.startsWith('lint:')) return 'lint';
-  return undefined;
-}
-
-function skipLeadingFlags(
-  tokens: readonly string[],
-  startIndex: number,
-  valueFlags: ReadonlySet<string>,
-): number {
-  let i = startIndex;
-  while (i < tokens.length) {
-    const tok = tokens[i]!;
-    if (tok === '--') {
-      i += 1;
-      break;
-    }
-    if (!tok.startsWith('-') || tok === '-') break;
-    if (tok.includes('=')) {
-      i += 1;
-      continue;
-    }
-    if (valueFlags.has(tok)) {
-      i += 2;
-      continue;
-    }
-    i += 1;
-  }
-  return i;
-}
-
-function classifyCheckTokens(tokens: readonly string[], depth: number): readonly string[] {
-  if (depth > 4 || tokens.length === 0) return [];
-
-  let i = 0;
-  // Strip leading VAR=val assignments and bare `env` wrapper
-  while (i < tokens.length) {
-    const tok = tokens[i]!;
-    if (ENV_ASSIGN_RE.test(tok)) {
-      i += 1;
-      continue;
-    }
-    if (executableBaseName(tok) === 'env') {
-      i += 1;
-      while (i < tokens.length) {
-        const envTok = tokens[i]!;
-        if (ENV_ASSIGN_RE.test(envTok)) {
-          i += 1;
-          continue;
-        }
-        if (envTok === '-u' || envTok === '--unset') {
-          i += 2;
-          continue;
-        }
-        if (envTok.startsWith('--unset=')) {
-          i += 1;
-          continue;
-        }
-        if (envTok.startsWith('-')) return [];
-        break;
-      }
-      continue;
-    }
-    break;
-  }
-
-  if (i >= tokens.length) return [];
-  const bin = executableBaseName(tokens[i]!);
-
-  // Unwrap `sh -c <cmd>` / `bash -lc <cmd>` / `zsh -c <cmd>` (preserving `-o pipefail`)
-  if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
-    let j = i + 1;
-    let shellPipefail = false;
-    while (j < tokens.length && tokens[j]!.startsWith('-')) {
-      const flag = tokens[j]!;
-      if (/^-[a-z]*o$/u.test(flag)) {
-        if (tokens[j + 1]?.toLowerCase() === 'pipefail') {
-          shellPipefail = true;
-        }
-        j += 2;
-        continue;
-      }
-      if (/^-[a-z]*c[a-z]*$/u.test(flag)) {
-        const inner = tokens[j + 1];
-        return inner ? classifyCheckFamilies(inner, depth + 1, shellPipefail) : [];
-      }
-      j += 1;
-    }
-    return [];
-  }
-
-  const direct = classifyDirectCheckBinary(bin);
-  if (direct) return [direct];
-
-  if (bin === 'node') {
-    let j = i + 1;
-    while (j < tokens.length) {
-      const tok = tokens[j]!;
-      if (tok === '--test') return ['test'];
-      if (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print' || tok === '--') {
-        return [];
-      }
-      if (!tok.startsWith('-')) return [];
-      if (!tok.includes('=') && NODE_VALUE_FLAGS.has(tok)) {
-        j += 2;
-        continue;
-      }
-      j += 1;
-    }
-    return [];
-  }
-
-  if (bin === 'python' || bin === 'python3') {
-    if (tokens[i + 1] === '-m' && tokens[i + 2]) {
-      const mod = tokens[i + 2]!.toLowerCase();
-      if (mod === 'pytest' || mod === 'py.test') return ['test'];
-      if (mod === 'ruff') return ['lint'];
-    }
-    return [];
-  }
-
-  if (bin === 'go') {
-    const nextIdx = skipLeadingFlags(tokens, i + 1, RUNNER_VALUE_FLAGS['go']!);
-    const sub = tokens[nextIdx]?.toLowerCase();
-    if (sub === 'test') return ['test'];
-    if (sub === 'build') return ['build'];
-    if (sub === 'vet') return ['lint'];
-    return [];
-  }
-
-  if (bin === 'cargo') {
-    const nextIdx = skipLeadingFlags(tokens, i + 1, RUNNER_VALUE_FLAGS['cargo']!);
-    const sub = tokens[nextIdx]?.toLowerCase();
-    if (sub === 'test') return ['test'];
-    if (sub === 'build') return ['build'];
-    return [];
-  }
-
-  if (bin === 'npx' || bin === 'pnpx' || bin === 'bunx') {
-    let j = i + 1;
-    const valueFlags = RUNNER_VALUE_FLAGS[bin]!;
-    while (j < tokens.length) {
-      const tok = tokens[j]!;
-      if (tok === '--') {
-        j += 1;
-        break;
-      }
-      if (tok === '-c' || tok === '--call') return [];
-      if (!tok.startsWith('-')) break;
-      if (!tok.includes('=') && valueFlags.has(tok)) {
-        j += 2;
-        continue;
-      }
-      j += 1;
-    }
-    return classifyCheckTokens(tokens.slice(j), depth + 1);
-  }
-
-  if (bin === 'pnpm' || bin === 'npm' || bin === 'yarn' || bin === 'bun') {
-    const subIdx = skipLeadingFlags(tokens, i + 1, RUNNER_VALUE_FLAGS[bin]!);
-    const subRaw = tokens[subIdx];
-    if (!subRaw) return [];
-    const sub = subRaw.toLowerCase();
-
-    if (sub === 'exec' || sub === 'dlx' || (bin === 'bun' && sub === 'x')) {
-      const restIdx = skipLeadingFlags(tokens, subIdx + 1, new Set());
-      return classifyCheckTokens(tokens.slice(restIdx), depth + 1);
-    }
-    if (sub === 'run' || sub === 'run-script') {
-      const scriptIdx = skipLeadingFlags(tokens, subIdx + 1, new Set());
-      const script = tokens[scriptIdx];
-      const family = script ? classifyScriptName(script) : undefined;
-      return family ? [family] : [];
-    }
-    if (sub === 't') return ['test'];
-
-    const scriptFamily = classifyScriptName(sub);
-    if (scriptFamily) return [scriptFamily];
-    if (bin === 'pnpm' || bin === 'yarn') {
-      const directRunner = classifyDirectCheckBinary(executableBaseName(subRaw));
-      return directRunner ? [directRunner] : [];
-    }
-    return [];
-  }
-
-  return [];
-}
-
-function detectPipefailToggle(segment: string): 'on' | 'off' | undefined {
-  const tokens = tokenizeShellSegment(segment.trim());
-  if (tokens.length < 3 || executableBaseName(tokens[0]!) !== 'set') {
-    return undefined;
-  }
-  let state: 'on' | 'off' | undefined;
-  for (let i = 1; i < tokens.length - 1; i += 1) {
-    const tok = tokens[i]!;
-    const next = tokens[i + 1]?.toLowerCase();
-    if (next !== 'pipefail') continue;
-    if (/^-[a-z]*o$/u.test(tok)) {
-      state = 'on';
-      i += 1;
-    } else if (/^\+[a-z]*o$/u.test(tok)) {
-      state = 'off';
-      i += 1;
-    }
-  }
-  return state;
-}
-
-/**
- * Classifies all verification check families whose pass is proven by an exit-0 shell command.
- * - For `;` / newline chains, only the final non-empty clause's exit status determines exit 0.
- * - For `&&` chains, every segment must exit 0 for the whole clause to exit 0.
- * - Any segment containing top-level `||` (e.g. `tsc --noEmit || true`) is excluded because
- *   a fallback can mask a failing check.
- * - For `|` pipes, unless `set -o pipefail` (or `bash -o pipefail -c`) is active, only the
- *   final pipe stage determines exit status — earlier stages like `vitest | grep FAIL` or
- *   `vitest | tail -n 20` can mask a non-zero test exit code and are excluded.
- * - Each stage is matched by executable/runner token(s), never by arguments of
- *   non-check commands such as `echo`, `rg`, `grep`, `cat`, or `git`.
- */
-export function classifyCheckFamilies(
-  command: string | undefined,
-  depth = 0,
-  pipefailInherited = false,
-): readonly string[] {
-  if (!command || depth > 4) return [];
-  const trimmed = command.trim();
-  if (!trimmed) return [];
-  const seqClauses = splitTopLevelShellClauses(trimmed, ';')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (seqClauses.length === 0) return [];
-
-  let pipefailActive = pipefailInherited;
-  for (let idx = 0; idx < seqClauses.length - 1; idx += 1) {
-    for (const seg of splitTopLevelShellClauses(seqClauses[idx]!, '&&')) {
-      const toggled = detectPipefailToggle(seg);
-      if (toggled === 'on') pipefailActive = true;
-      else if (toggled === 'off') pipefailActive = false;
-    }
-  }
-
-  const finalClause = seqClauses[seqClauses.length - 1]!;
-  const families = new Set<string>();
-  const andSegments = splitTopLevelShellClauses(finalClause, '&&');
-  for (const rawSeg of andSegments) {
-    const seg = rawSeg.trim();
-    if (!seg) continue;
-    const toggled = detectPipefailToggle(seg);
-    if (toggled === 'on') {
-      pipefailActive = true;
-      continue;
-    }
-    if (toggled === 'off') {
-      pipefailActive = false;
-      continue;
-    }
-    // Top-level `||` can swallow a non-zero exit code (e.g. `tsc --noEmit || true`)
-    if (splitTopLevelShellClauses(seg, '||').length > 1) continue;
-    const stages = splitTopLevelShellClauses(seg, '|')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (stages.length === 0) continue;
-    // Without `pipefail`, only the final stage determines exit status of a pipeline.
-    const effectiveStages =
-      stages.length > 1 && !pipefailActive ? [stages[stages.length - 1]!] : stages;
-    for (const stage of effectiveStages) {
-      const tokens = tokenizeShellSegment(stage);
-      for (const fam of classifyCheckTokens(tokens, depth)) {
-        families.add(fam);
-      }
-    }
-  }
-  return [...families];
-}
-
-/**
- * Diagnostic-only classifier: finds check families invoked anywhere in a shell command
- * (including masked `;`, `||`, or non-pipefail `|` segments) so `missing_verification_evidence`
- * can explain whether a check was masked, stale, failed, or never run.
- */
-function classifyCheckFamiliesDiagnostic(
-  command: string | undefined,
-  depth = 0,
-): readonly string[] {
-  if (!command || depth > 4) return [];
-  const trimmed = command.trim();
-  if (!trimmed) return [];
-  const families = new Set<string>();
-  for (const seq of splitTopLevelShellClauses(trimmed, ';')) {
-    for (const andSeg of splitTopLevelShellClauses(seq, '&&')) {
-      for (const orSeg of splitTopLevelShellClauses(andSeg, '||')) {
-        for (const stage of splitTopLevelShellClauses(orSeg, '|')) {
-          const tokens = tokenizeShellSegment(stage.trim());
-          if (tokens.length === 0) continue;
-          const bin = executableBaseName(tokens[0]!);
-          if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
-            let j = 1;
-            while (j < tokens.length && tokens[j]!.startsWith('-')) {
-              const flag = tokens[j]!;
-              if (/^-[a-z]*o$/u.test(flag)) {
-                j += 2;
-                continue;
-              }
-              if (/^-[a-z]*c[a-z]*$/u.test(flag)) {
-                const inner = tokens[j + 1];
-                if (inner) {
-                  for (const f of classifyCheckFamiliesDiagnostic(inner, depth + 1)) {
-                    families.add(f);
-                  }
-                }
-                break;
-              }
-              j += 1;
-            }
-            continue;
-          }
-          for (const fam of classifyCheckTokens(tokens, depth)) {
-            families.add(fam);
-          }
-        }
-      }
-    }
-  }
-  return [...families];
-}
-
-function isToolWriteOrSideEffect(
-  exec: WorkerToolExecutionRecord,
-  options?: { readonly ignoreTmpLogRedir?: boolean },
-): {
-  readonly isWrite: boolean;
-  readonly isExternalSideEffect: boolean;
-  readonly reason?: string;
-} {
-  const name = exec.toolName.trim().toLowerCase();
-  if (WRITE_TOOL_NAMES.has(name)) {
-    return { isWrite: true, isExternalSideEffect: false };
-  }
-  const cmd = exec.command?.trim() || exec.title?.trim() || '';
-  if (cmd) {
-    const ext = detectExternalSideEffect({ command: cmd });
-    if (ext.hasSideEffect) {
-      return {
-        isWrite: true,
-        isExternalSideEffect: true,
-        ...(ext.reason ? { reason: ext.reason } : {}),
-      };
-    }
-    const sanitizedForMutation = options?.ignoreTmpLogRedir
-      ? stripTempLogRedirections(stripHarmlessRedirections(cmd))
-      : stripHarmlessRedirections(cmd);
-    if (MUTATING_SHELL_CMD_RE.test(sanitizedForMutation)) {
-      return { isWrite: true, isExternalSideEffect: GIT_PUSH_CMD_RE.test(cmd) };
-    }
-  }
-  if (exec.output) {
-    const extOut = detectExternalSideEffect({ rawOutput: exec.output });
-    if (extOut.hasSideEffect) {
-      return {
-        isWrite: true,
-        isExternalSideEffect: true,
-        ...(extOut.reason ? { reason: extOut.reason } : {}),
-      };
-    }
-  }
-  return { isWrite: false, isExternalSideEffect: false };
-}
-
-function hasExplicitPushOrRemoteContext(
-  replyText: string,
-  taskObjective?: string,
-  taskTitle?: string,
-): boolean {
-  const scopeText = `${taskTitle ?? ''}\n${taskObjective ?? ''}`;
-  if (/\b(?:git\s+push|push\b|remote\b|deploy\b|publish\b|release\b)|推送|远端|发布|部署/iu.test(scopeText)) {
-    return true;
-  }
-  return /\bgit\s+push\b|^To\s+\S+\.git\b/imu.test(replyText);
-}
 
 /**
  * Determines whether a denied permission corresponds to a mutating, destructive,
@@ -1214,7 +417,7 @@ export function isMutatingDeniedPermission(denial: WorkerDeniedPermissionInput):
   if (WRITE_TOOL_NAMES.has(toolLower)) return true;
   const summary = `${denial.commandSummary ?? ''} ${denial.title ?? ''} ${denial.reason ?? ''}`;
   return (
-    MUTATING_SHELL_CMD_RE.test(stripHarmlessRedirections(summary)) ||
+    MUTATING_DENIAL_CMD_RE.test(stripHarmlessRedirections(summary)) ||
     detectExternalSideEffect({ command: summary }).hasSideEffect ||
     /write|mutat|push|deploy|danger|privilege/iu.test(summary)
   );
@@ -1237,7 +440,7 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
   const toolExecutions = input.toolExecutions ?? [];
   const deniedPermissions = input.deniedPermissions ?? [];
   const isReadOnlyTask = Boolean(input.roleId && isReadOnlyRole(input.roleId));
-  const isReviewer = input.roleId === 'reviewer';
+  const isReviewer = isReviewerRoleOrStep({ roleId: input.roleId, stepId: input.stepId });
 
   // Inspect tool executions for active commands, writes, external side effects, push rejections, and red-then-green checks.
   let hasActiveCommands = false;
@@ -1251,21 +454,25 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
     if (exec.started && !exec.completed) {
       hasActiveCommands = true;
     }
-    const writeInfo = isToolWriteOrSideEffect(exec);
-    if (writeInfo.isWrite) hasAnyWriteTool = true;
-    if (writeInfo.isExternalSideEffect) {
-      hasExternalSideEffect = true;
-      sideEffectReason = sideEffectReason ?? writeInfo.reason;
+    if (WRITE_TOOL_NAMES.has(exec.toolName.trim().toLowerCase())) {
+      hasAnyWriteTool = true;
     }
-
     const cmdText = exec.command?.trim() || exec.title?.trim() || '';
+    if (cmdText) {
+      const ext = detectExternalSideEffect({ command: cmdText });
+      if (ext.hasSideEffect) {
+        hasAnyWriteTool = true;
+        hasExternalSideEffect = true;
+        sideEffectReason = sideEffectReason ?? ext.reason;
+      }
+    }
     const outText = exec.output ?? '';
     const execFailed =
       exec.completed &&
       (exec.isError === true ||
         (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0));
 
-    // Track git push failure vs later successful push (red-then-green)
+    // Track structured git push tool failure vs later successful push
     if (GIT_PUSH_CMD_RE.test(cmdText) || GIT_PUSH_REJECTION_RE.test(outText)) {
       const explicitRejection = GIT_PUSH_REJECTION_RE.test(outText);
       const isCompoundCmd = /(?:&&|\|\||;|\n)/u.test(cmdText);
@@ -1291,16 +498,6 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
         unresolvedPushRejection = undefined;
       }
     }
-  }
-
-  // Objective-level external side effect detection (for non-read-only tasks)
-  const objectiveSideEffect = detectExternalSideEffect({
-    ...(input.taskObjective ? { taskObjective: input.taskObjective } : {}),
-    isReadOnly: isReadOnlyTask,
-  });
-  if (objectiveSideEffect.hasSideEffect) {
-    hasExternalSideEffect = true;
-    sideEffectReason = sideEffectReason ?? objectiveSideEffect.reason;
   }
 
   // 1) Active pending human approval MUST preserve `waiting_approval`
@@ -1343,8 +540,15 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
   //    A reviewer reporting FAIL with findings completes the review task (`done`) while
   //    preserving blocking findings for Q2 acceptance gates & remediation proposals.
   if (isReviewer) {
-    const review = extractReviewVerdictAndFindings(replyText);
-    const premature = detectPrematureProgressReply(replyText, { roleId: input.roleId });
+    const structured = extractStructuredReviewResultBlock(replyText);
+    const review = structured ?? {
+      blockingFindings: [] as readonly string[],
+      structuredFindings: [] as readonly ParsedReviewFinding[],
+    };
+    const premature = detectPrematureProgressReply(
+      replyText,
+      input.roleId ? { roleId: input.roleId } : {},
+    );
     if (premature.isPremature && !review.reviewVerdict && review.blockingFindings.length === 0) {
       if (hasActiveCommands) {
         return {
@@ -1368,15 +572,24 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
       };
     }
 
+    const advisoryWarnings = !structured
+      ? [
+          `[advisory:missing_structured_review_result] Reviewer task '${taskKey}' completed without a structured \`orc-review-result\` JSON block; verdict/findings were not parsed.`,
+        ]
+      : undefined;
+
     return {
       outcome: 'done',
       hasExternalSideEffect: false,
       ...(review.reviewVerdict ? { reviewVerdict: review.reviewVerdict } : {}),
-      ...(review.verdictConflict ? { verdictConflict: true } : {}),
       ...(review.blockingFindings.length > 0 ? { blockingFindings: review.blockingFindings } : {}),
       ...(review.structuredFindings.length > 0
         ? { structuredFindings: review.structuredFindings }
         : {}),
+      ...(review.verifiesFindingIds && review.verifiesFindingIds.length > 0
+        ? { verifiesFindingIds: review.verifiesFindingIds }
+        : {}),
+      ...(advisoryWarnings ? { advisoryWarnings } : {}),
     };
   }
 
@@ -1431,65 +644,7 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
     };
   }
 
-  const isExpectedFailureTask = Boolean(
-    input.taskObjective && EXPECTED_FAILURE_OBJECTIVE_RE.test(input.taskObjective),
-  );
-
-  // 6) Compatibility check for explicit git push rejection or remote mismatch/unknown in worker text
-  //    (strictly guarded against documentation/prose quotes and red-then-green recoveries).
-  const isDocOnlyObjective = Boolean(
-    input.taskObjective && DOC_OR_PROSE_ONLY_OBJECTIVE_RE.test(input.taskObjective),
-  );
-  if (!isDocOnlyObjective && !isReadOnlyTask) {
-    const pushOrRemoteCtx = hasExplicitPushOrRemoteContext(
-      replyText,
-      input.taskObjective,
-      input.taskTitle,
-    );
-    if (
-      pushOrRemoteCtx &&
-      GIT_PUSH_REJECTION_RE.test(replyText) &&
-      !GIT_PUSH_RECOVERED_RE.test(replyText)
-    ) {
-      return {
-        outcome: 'failed',
-        errorCategory: 'git_push_rejected',
-        reason: `[git_push_rejected] Task '${taskKey}' reported non-fast-forward / rejected git push; refusing to mark done or auto-replay.`,
-        hasExternalSideEffect: true,
-        sideEffectReason:
-          sideEffectReason ?? 'Git push non-fast-forward rejection; inspect remote state before acting.',
-      };
-    }
-    if (
-      pushOrRemoteCtx &&
-      REMOTE_MISMATCH_FAILED_RE.test(replyText) &&
-      !GIT_PUSH_RECOVERED_RE.test(replyText)
-    ) {
-      return {
-        outcome: 'failed',
-        errorCategory: 'remote_mismatch',
-        reason: `[remote_mismatch] Task '${taskKey}' reported remote state/SHA mismatch; refusing to mark done or auto-replay.`,
-        hasExternalSideEffect: true,
-        sideEffectReason: sideEffectReason ?? 'Remote state mismatch; inspect remote state read-only first.',
-      };
-    }
-    if (
-      pushOrRemoteCtx &&
-      REMOTE_STATE_UNKNOWN_RE.test(replyText) &&
-      !GIT_PUSH_RECOVERED_RE.test(replyText)
-    ) {
-      return {
-        outcome: 'blocked',
-        errorCategory: 'remote_mismatch',
-        reason: `[remote_mismatch] Task '${taskKey}' left remote write outcome unknown/unconfirmed; marking blocked and forbidding automatic replay.`,
-        missingItems: ['verified_remote_state'],
-        hasExternalSideEffect: true,
-        sideEffectReason: sideEffectReason ?? 'Unknown remote write outcome; inspect remote state read-only first.',
-      };
-    }
-  }
-
-  // 7) Active commands or premature intermediate-progress reply without terminal verification result
+  // 6) Active commands or premature intermediate-progress reply without terminal verification result
   const premature = detectPrematureProgressReply(replyText, {
     ...(input.roleId ? { roleId: input.roleId } : {}),
   });
@@ -1522,9 +677,9 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
     };
   }
 
-  // 7.5) P2 A4: Enforce explicit acceptanceSpec / taskAcceptance check evidence on managed write tasks.
-  // Never accept text-only "已通过" claims with zero valid execution records.
-  if (!isReadOnlyTask && !isDocOnlyObjective && !isExpectedFailureTask) {
+  // 7) Enforce ONLY explicit acceptanceSpec.checks on managed write tasks.
+  // Free-text task.acceptance is never parsed or blocked via heuristic regexes.
+  if (!isReadOnlyTask) {
     const reqs = resolveTaskAcceptanceRequirements({
       task: {
         title: input.taskTitle ?? '',
@@ -1542,10 +697,7 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
         outcome: 'blocked',
         errorCategory: 'missing_check_spec',
         reason: `[missing_check_spec] Task '${taskKey}': ${reqs.missingCheckSpecReason}`,
-        missingItems:
-          reqs.unprovableTextRequirements.length > 0
-            ? reqs.unprovableTextRequirements
-            : ['acceptance_check_spec'],
+        missingItems: ['acceptance_check_spec'],
         hasExternalSideEffect,
         ...(sideEffectReason ? { sideEffectReason } : {}),
       };
@@ -1602,156 +754,6 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
           missingItems: missingOrInvalidChecks,
           hasExternalSideEffect,
           ...(sideEffectReason ? { sideEffectReason } : {}),
-        };
-      }
-    } else if (reqs.textCheckRequirements.length > 0) {
-      // Find index of last workspace-mutating tool call so checks run BEFORE a later edit do not
-      // count as fresh evidence (temp log redirections like `> /tmp/*.log` do not mutate workspace).
-      let lastWriteIdx = -1;
-      for (let i = 0; i < toolExecutions.length; i += 1) {
-        const w = isToolWriteOrSideEffect(toolExecutions[i]!, { ignoreTmpLogRedir: true });
-        if (w.isWrite) lastWriteIdx = i;
-      }
-      const passingFamiliesAfterWrite = new Set<string>();
-      for (let i = lastWriteIdx + 1; i < toolExecutions.length; i += 1) {
-        const exec = toolExecutions[i]!;
-        if (!exec.started || !exec.completed || exec.isError) continue;
-        if (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0) continue;
-        for (const fam of classifyCheckFamilies(exec.command ?? exec.title)) {
-          passingFamiliesAfterWrite.add(fam);
-        }
-      }
-      // Also accept passing verified standard check results matching required families
-      for (const sc of input.verifiedStandardCheckResults ?? []) {
-        if (
-          sc.executed &&
-          sc.status === 'passed' &&
-          sc.exitCode === 0 &&
-          !sc.timedOut &&
-          sc.snapshotMatch &&
-          sc.taskIdMatch !== false
-        ) {
-          if (sc.templateId === 'tsc_noemit') passingFamiliesAfterWrite.add('typecheck');
-          else if (sc.templateId === 'vitest_run' || sc.templateId === 'go_test_vet') {
-            passingFamiliesAfterWrite.add('test');
-          } else if (sc.templateId === 'eslint_readonly') {
-            passingFamiliesAfterWrite.add('lint');
-          }
-        }
-      }
-
-      const missingReqs = reqs.textCheckRequirements.filter(
-        (r) => !passingFamiliesAfterWrite.has(r.family),
-      );
-      const missingFamilies = missingReqs.map((r) => r.id);
-      if (reqs.unprovableTextRequirements.length > 0) {
-        missingFamilies.push(...reqs.unprovableTextRequirements);
-      }
-      if (missingFamilies.length > 0) {
-        // Diagnose exact cause for each missing text check requirement so orchestrator/worker
-        // know whether to re-run after edits, remove exit-code masking, or fix a failing check.
-        const diagnoseMissingFamily = (family: string): MissingEvidenceCause => {
-          let sawFailedAfterWrite = false;
-          let sawMaskedAfterWrite = false;
-          for (let i = lastWriteIdx + 1; i < toolExecutions.length; i += 1) {
-            const exec = toolExecutions[i]!;
-            if (!exec.started || !exec.completed) continue;
-            const cmdText = exec.command ?? exec.title;
-            const mentioned = classifyCheckFamiliesDiagnostic(cmdText);
-            if (!mentioned.includes(family)) continue;
-            const failed =
-              exec.isError === true ||
-              (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0);
-            if (failed) {
-              sawFailedAfterWrite = true;
-            } else {
-              sawMaskedAfterWrite = true;
-            }
-          }
-          if (sawFailedAfterWrite) return 'failed_last_run';
-          if (sawMaskedAfterWrite) return 'masked_exit_code';
-
-          let sawPassedBeforeWrite = false;
-          let sawMaskedBeforeWrite = false;
-          let sawFailedBeforeWrite = false;
-          for (let i = 0; i <= lastWriteIdx && i < toolExecutions.length; i += 1) {
-            const exec = toolExecutions[i]!;
-            if (!exec.started || !exec.completed) continue;
-            const cmdText = exec.command ?? exec.title;
-            const mentioned = classifyCheckFamiliesDiagnostic(cmdText);
-            if (!mentioned.includes(family)) continue;
-            const failed =
-              exec.isError === true ||
-              (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0);
-            if (failed) {
-              sawFailedBeforeWrite = true;
-            } else if (classifyCheckFamilies(cmdText).includes(family)) {
-              sawPassedBeforeWrite = true;
-            } else {
-              sawMaskedBeforeWrite = true;
-            }
-          }
-          if (sawPassedBeforeWrite || (sawMaskedBeforeWrite && lastWriteIdx >= 0)) {
-            return 'stale_after_write';
-          }
-          if (sawFailedBeforeWrite) return 'failed_last_run';
-          return 'never_run';
-        };
-
-        const missingEvidenceDiagnostics: MissingEvidenceDiagnostic[] = missingReqs.map((r) => ({
-          checkId: r.id,
-          family: r.family,
-          cause: diagnoseMissingFamily(r.family),
-        }));
-
-        const detailedItems = [
-          ...missingEvidenceDiagnostics.map((d) => `${d.checkId}[${d.cause}]`),
-          ...reqs.unprovableTextRequirements,
-        ];
-        const hasMaskingCause = missingEvidenceDiagnostics.some(
-          (d) => d.cause === 'masked_exit_code',
-        );
-        const hasStaleCause = missingEvidenceDiagnostics.some(
-          (d) => d.cause === 'stale_after_write',
-        );
-        const guidanceParts: string[] = [];
-        if (hasStaleCause) {
-          guidanceParts.push('re-run verification after the final file edit');
-        }
-        if (hasMaskingCause) {
-          guidanceParts.push(
-            "run check commands directly or chained with '&&' (avoid trailing ';', '||', or '|' without 'set -o pipefail')",
-          );
-        }
-        const guidanceSuffix =
-          guidanceParts.length > 0 ? ` Remediation: ${guidanceParts.join('; ')}.` : '';
-
-        const hasRecoverableEvidenceGap =
-          missingEvidenceDiagnostics.length > 0 &&
-          reqs.unprovableTextRequirements.length === 0 &&
-          missingEvidenceDiagnostics.every((d) => d.cause !== 'failed_last_run') &&
-          (hasAnyWriteTool ||
-            missingEvidenceDiagnostics.some(
-              (d) => d.cause === 'stale_after_write' || d.cause === 'masked_exit_code',
-            ));
-        const eligibleForVerificationContinuation =
-          hasRecoverableEvidenceGap &&
-          !hasExternalSideEffect &&
-          !hasActiveCommands &&
-          deniedPermissions.length === 0 &&
-          !input.verificationContinuationAttempted;
-
-        return {
-          outcome: 'blocked',
-          errorCategory: 'missing_verification_evidence',
-          reason: `[missing_verification_evidence] Task '${taskKey}' declares required verification in acceptance without valid passing execution evidence (${detailedItems.join(', ')}).${guidanceSuffix} Text-only pass claims are rejected.`,
-          missingItems: missingFamilies,
-          ...(missingEvidenceDiagnostics.length > 0 ? { missingEvidenceDiagnostics } : {}),
-          hasExternalSideEffect,
-          ...(sideEffectReason ? { sideEffectReason } : {}),
-          ...(eligibleForVerificationContinuation
-            ? { eligibleForVerificationContinuation: true }
-            : {}),
         };
       }
     }

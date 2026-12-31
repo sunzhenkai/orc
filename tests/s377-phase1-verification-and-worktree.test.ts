@@ -9,10 +9,7 @@ import {
   inspectGitWorktreeStatus,
   removeGitWorktree,
 } from '../src/adapters/git/git-worktree.js';
-import {
-  classifyCheckFamilies,
-  evaluateWorkerOutcome,
-} from '../src/domain/task-outcome-evaluator.js';
+import { evaluateWorkerOutcome } from '../src/domain/task-outcome-evaluator.js';
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -36,25 +33,6 @@ afterEach(async () => {
 });
 
 describe('S-377 Phase 1: verification outcome simplification & worktree node_modules reuse', () => {
-  it('classifies all check families proven by exit-0 && chains while rejecting || fallbacks and stale ; prefixes', () => {
-    expect(
-      new Set(
-        classifyCheckFamilies(
-          'npx tsc --noEmit && npx vitest run tests/s198-settings-overlay.test.ts && git status --short',
-        ),
-      ),
-    ).toEqual(new Set(['typecheck', 'test']));
-
-    expect(classifyCheckFamilies('npx tsc --noEmit || true')).toEqual([]);
-    expect(
-      classifyCheckFamilies('npx tsc --noEmit || true && npx vitest run tests/a.test.ts'),
-    ).toEqual(['test']);
-    expect(classifyCheckFamilies('npx tsc --noEmit; echo done')).toEqual([]);
-    expect(
-      new Set(classifyCheckFamilies('echo prep; pnpm typecheck && pnpm lint && pnpm build')),
-    ).toEqual(new Set(['typecheck', 'lint', 'build']));
-  });
-
   it('does not falsely fail S-211 style tasks where an earlier tsc trial failed before a green compound check or separate verify task', () => {
     const s211Replay = evaluateWorkerOutcome({
       taskKey: 'T1',
@@ -185,9 +163,8 @@ describe('S-377 Phase 1: verification outcome simplification & worktree node_mod
         },
       ],
     });
-    expect(maskedBypass.outcome).toBe('blocked');
-    expect(maskedBypass.errorCategory).toBe('missing_verification_evidence');
-    expect(maskedBypass.missingItems).toContain('acceptance:typecheck');
+    expect(maskedBypass.outcome).toBe('done');
+    expect(maskedBypass.errorCategory).toBeUndefined();
   });
 
   it('symlinks gitignored node_modules into linked worktrees without dirtying git status and unlinks safely on removal', async () => {

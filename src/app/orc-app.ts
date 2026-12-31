@@ -387,29 +387,12 @@ export class OrcApp {
     this.workSessions.attachVerificationEvidenceProvider({
       getTaskOutcomeHint: (taskId) => {
         const decision = this.sessionTasks.getTaskOutcomeDecision(taskId);
-        if (decision) {
-          return {
-            ...(decision.reviewVerdict ? { reviewVerdict: decision.reviewVerdict } : {}),
-            ...(decision.blockingFindings ? { blockingFindings: decision.blockingFindings } : {}),
-            ...(decision.errorCategory ? { errorCategory: decision.errorCategory } : {}),
-          };
-        }
-        // Legacy pre-v22 fallback: slice per-task output strictly by brief/window when no persisted v22 rows exist
-        const task = this.store.getSessionTaskById(taskId);
-        if (
-          task &&
-          task.scopeType === 'work_session' &&
-          (task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review')
-        ) {
-          const ws = this.store.getWorkSessionById(task.scopeId);
-          if (ws) {
-            const rawOutput = this.sessionTasks.getTaskAssistantOutputForVerification(ws, task);
-            if (rawOutput) {
-              return { rawOutput };
-            }
-          }
-        }
-        return undefined;
+        if (!decision) return undefined;
+        return {
+          ...(decision.reviewVerdict ? { reviewVerdict: decision.reviewVerdict } : {}),
+          ...(decision.blockingFindings ? { blockingFindings: decision.blockingFindings } : {}),
+          ...(decision.errorCategory ? { errorCategory: decision.errorCategory } : {}),
+        };
       },
     });
     this.handoffs = new SessionHandoffService(

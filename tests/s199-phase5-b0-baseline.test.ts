@@ -364,10 +364,35 @@ describe('S-199 Phase 5 B0/Q1 (G0 -> G1): 3 false-completion modes intercepted &
   for (const scenario of FALSE_COMPLETION_BASELINE_FIXTURES) {
     it(`intercepts false-completion fixture [${scenario.id}] (baseline was '${scenario.legacyObservedTaskStatus}', Q1 enforces '${scenario.targetG1TaskStatus}')`, async () => {
       const dir = await makeTempDir(`orc-s199-b0-${scenario.id}-`);
-      const bridge = new FakeBridge(async (_req: ExecuteAgentRequest) => ({
-        text: scenario.workerReply,
-        stopReason: 'completed',
-      }));
+      const bridge = new FakeBridge(async (req: ExecuteAgentRequest) => {
+        if (scenario.id === 'git_push_non_fast_forward' && req.onEvent) {
+          const ts = new Date().toISOString();
+          await req.onEvent({
+            type: 'tool.started',
+            runId: 'b0_push',
+            sequence: 1,
+            timestamp: ts,
+            toolCallId: 'push_1',
+            toolName: 'run_command',
+            title: 'git push origin synthetic-head:refs/heads/main',
+            input: { CommandLine: 'git push origin synthetic-head:refs/heads/main' },
+          });
+          await req.onEvent({
+            type: 'tool.completed',
+            runId: 'b0_push',
+            sequence: 2,
+            timestamp: ts,
+            toolCallId: 'push_1',
+            toolName: 'run_command',
+            isError: true,
+            content: JSON.stringify({ exit_code: 1, output: scenario.workerReply }),
+          });
+        }
+        return {
+          text: scenario.workerReply,
+          stopReason: 'completed',
+        };
+      });
 
       const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge, env: {} });
       openApps.push(app);

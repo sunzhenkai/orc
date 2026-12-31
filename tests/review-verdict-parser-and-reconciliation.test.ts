@@ -7,6 +7,7 @@ import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import {
   evaluateWorkerOutcome,
   extractReviewVerdictAndFindings,
+  isReviewerRoleOrStep,
 } from '../src/domain/task-outcome-evaluator.js';
 import { FakeBridge } from './helpers/fake-bridge.js';
 
@@ -62,125 +63,62 @@ afterEach(async () => {
 });
 
 describe('Review verdict parser & finding reconciliation regressions (S-213 / S-212)', () => {
-  it('parses standalone **PASS / LGTM** re-review reports without scraping recapped [P1-x]/[P2-x] items as new open findings', () => {
-    const s213ReReviewReply = [
-      '**PASS / LGTM** — commit `8330b4a` 已完整修复 `REVIEW-INBOX-CONFIRM` 的全部 5 项发现（含阻塞项 `tsk_016be22970:1:F-1-1`），未引入新缺陷：',
-      '',
-      '1. **[P1-1 / `tsk_016be22970:1:F-1-1`]** tests/s29-auto-summary-and-inbox-polish.test.ts 与 tests/s67-post-completion-and-commands.test.ts 已全部适配双阶段 `Enter` 确认。',
-      '2. **[P1-2]** `isSubmitEnterKey(data)` 显式排除 `data === "\\n"` 与 `data.charCodeAt(0) === 10 && data.length > 1`，与换行分支对齐。',
-      '3. **[P2-3]** `isConfirmableAction()` 对 `$session archive` 返回 `false`，跳过二次确认。',
-      '4. **[P2-4]** `updateData()` 同 ID 分支在 `pruneSelections()` 裁剪时清理 `pendingSubmitAction`。',
-      '',
-      '## Summary',
-      '- 复核 commit `8330b4a`，逐项确认 P1-1、P1-2、P2-3、P2-4 均已闭环，结论 **PASS**。',
+  it('parses structured orc-review-result blocks cleanly and ignores legacy Markdown prose verdicts', () => {
+    const legacyProse = [
+      '**PASS / LGTM** — commit `8330b4a` 已完整修复全部发现：',
+      '1. **[P1-1]** tests/s29-auto-summary-and-inbox-polish.test.ts',
     ].join('\n');
+    expect(extractReviewVerdictAndFindings(legacyProse).reviewVerdict).toBeUndefined();
+    expect(extractReviewVerdictAndFindings(legacyProse).blockingFindings).toEqual([]);
+    expect(extractReviewVerdictAndFindings('Verdict: PASS\n**FAIL** — bug').reviewVerdict).toBeUndefined();
+    expect(extractReviewVerdictAndFindings('评审结论：不通过').reviewVerdict).toBeUndefined();
 
-    const parsed = extractReviewVerdictAndFindings(s213ReReviewReply);
+    const structuredPass = [
+      '## Summary',
+      'All findings verified; noting historical P1-1 recap in prose.',
+      '```orc-review-result',
+      JSON.stringify({
+        verdict: 'PASS',
+        findings: [],
+        verifiesFindingIds: ['tsk_016be22970:1:F-1-1'],
+      }),
+      '```',
+    ].join('\n');
+    const parsed = extractReviewVerdictAndFindings(structuredPass);
     expect(parsed.reviewVerdict).toBe('PASS');
-    expect(parsed.verdictConflict).toBeUndefined();
     expect(parsed.blockingFindings).toEqual([]);
     expect(parsed.structuredFindings).toEqual([]);
+    expect(parsed.verifiesFindingIds).toEqual(['tsk_016be22970:1:F-1-1']);
 
     const decision = evaluateWorkerOutcome({
       taskKey: 'RE-REVIEW-S213',
       roleId: 'reviewer',
-      replyText: s213ReReviewReply,
+      replyText: structuredPass,
       stopReason: 'completed',
     });
     expect(decision.outcome).toBe('done');
     expect(decision.reviewVerdict).toBe('PASS');
     expect(decision.blockingFindings).toBeUndefined();
+
+    const structuredFail = [
+      '```orc-review-result',
+      JSON.stringify({
+        verdict: 'FAIL',
+        findings: [
+          { id: 'F-1', severity: 'P1', summary: 'Missing guard', targetKeys: ['FIX-P1-PERMS'] },
+          { id: 'F-2', severity: 'P1', summary: 'Overbroad negation', targetKeys: ['FIX-P1-PERMS'] },
+          { id: 'F-3', severity: 'P2', summary: 'Minor doc note', targetKeys: ['FIX-P1-PERMS'] },
+        ],
+      }),
+      '```',
+    ].join('\n');
+    const parsedFail = extractReviewVerdictAndFindings(structuredFail);
+    expect(parsedFail.reviewVerdict).toBe('FAIL');
+    expect(parsedFail.blockingFindings).toHaveLength(2);
+    expect(parsedFail.structuredFindings).toHaveLength(3);
   });
 
-  it('recognizes top-level standalone & dash-delimited EN/ZH verdicts while ignoring prose and bullet false positives', () => {
-    // Positive standalone & dash-delimited cases
-    expect(extractReviewVerdictAndFindings('## PASS\nAll checks green.').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('✅ PASS — zero blocking defects.').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('**LGTM** (all 12 tests verified)').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('APPROVED: ready to merge.').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('Verdict — PASS').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('审查通过（零阻塞项）').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('复核通过 — 原阻塞项全部闭环').reviewVerdict).toBe('PASS');
-
-    expect(extractReviewVerdictAndFindings('**FAIL** — 2 P1 regressions found.').reviewVerdict).toBe('FAIL');
-    expect(extractReviewVerdictAndFindings('❌ REQUEST CHANGES: missing null check').reviewVerdict).toBe('FAIL');
-    expect(extractReviewVerdictAndFindings('NO-GO (security regression)').reviewVerdict).toBe('FAIL');
-    expect(extractReviewVerdictAndFindings('评审结论 - 不通过').reviewVerdict).toBe('FAIL');
-    expect(extractReviewVerdictAndFindings('审查不通过：仍有 1 项 P1 未解决').reviewVerdict).toBe('FAIL');
-
-    const warnParsed = extractReviewVerdictAndFindings('**PASS WITH WARNINGS** — only minor P2 nits.');
-    expect(warnParsed.reviewVerdict).toBe('WARN');
-    expect(warnParsed.verdictConflict).toBeUndefined();
-    expect(extractReviewVerdictAndFindings('有条件通过（仅剩 P2 优化建议）').reviewVerdict).toBe('WARN');
-
-    // Negative prose / bullet guards (must NOT trigger spurious verdicts or conflicts)
-    expect(extractReviewVerdictAndFindings('Pass the options object into init().').reviewVerdict).toBeUndefined();
-    expect(extractReviewVerdictAndFindings('Fail fast when config is missing.').reviewVerdict).toBeUndefined();
-    expect(extractReviewVerdictAndFindings('PASS values directly to the handler without copying.').reviewVerdict).toBeUndefined();
-    expect(extractReviewVerdictAndFindings('FAIL fast on invalid input before mutating state.').reviewVerdict).toBeUndefined();
-    expect(extractReviewVerdictAndFindings('Go to the next step after cleanup.').reviewVerdict).toBeUndefined();
-
-    const passWithFailBullet = [
-      'Verdict: PASS',
-      '- FAIL fast check is covered in unit tests.',
-    ].join('\n');
-    const parsedPassWithBullet = extractReviewVerdictAndFindings(passWithFailBullet);
-    expect(parsedPassWithBullet.reviewVerdict).toBe('PASS');
-    expect(parsedPassWithBullet.verdictConflict).toBeUndefined();
-
-    // Real top-level conflict still fails closed
-    const realConflict = extractReviewVerdictAndFindings('Verdict: PASS\n**FAIL** — blocking bug remains.');
-    expect(realConflict.reviewVerdict).toBe('FAIL');
-    expect(realConflict.verdictConflict).toBe(true);
-  });
-
-  it('ignores ## Summary / ## Resolved sections and multi-ID enumeration bullets while keeping fail-closed check for explicit ## Blocking Findings', () => {
-    // S-212 real failure: FAIL report with 2 real P1s + 1 P2 and a ## Summary bullet starting with `P1-2、P1-3...`
-    const s212FailReply = [
-      'Verdict: FAIL',
-      '',
-      '## Review Findings',
-      '- **[P1]** Target: FIX-P1-PERMS — `TURN_PUSH_ZH_NEGATION_RE` 漏检语气词与宾语。',
-      '  - 证据：用户回复「先别推了」仍误授权。',
-      '- **[P1]** Target: FIX-P1-PERMS — 否定正则跨度过宽误杀正常确认授权流。',
-      '- **[P2]** Target: FIX-P1-PERMS — 英文 `open issue` 缺非提单宾语排除。',
-      '',
-      '## Resolved Findings',
-      '- **[P1]** `danger-fastpath.ts` 移除 `node -e` 管道快速放行已闭环。',
-      '',
-      '## Summary',
-      '- P1-2、P1-3、P1-4、P1-5 验证通过；P1-1 检出 2 项 `P1` 与 1 项 `P2`，判定 `FAIL`。',
-      '',
-      '## Artifacts',
-      '- 无',
-    ].join('\n');
-
-    const parsedS212 = extractReviewVerdictAndFindings(s212FailReply);
-    expect(parsedS212.reviewVerdict).toBe('FAIL');
-    expect(parsedS212.blockingFindings).toHaveLength(2);
-    expect(parsedS212.structuredFindings).toHaveLength(3);
-    expect(parsedS212.blockingFindings.every((f) => !f.includes('P1-2、P1-3'))).toBe(true);
-
-    // Top-level bare enumeration bullet without heading must also not become a synthetic P1 finding
-    const bareEnumSummary = [
-      'Reviewed remediation diff:',
-      '- P1-2、P1-3、P1-4 验证通过。',
-    ].join('\n');
-    expect(extractReviewVerdictAndFindings(bareEnumSummary).blockingFindings).toEqual([]);
-
-    // Contradictory report (Verdict: PASS + explicit ## Blocking Findings with P1) MUST still fail closed!
-    const contradictoryPass = [
-      'Verdict: PASS',
-      '',
-      '## Blocking Findings',
-      '- [P1] Unchecked null pointer in src/auth.ts:42 causes crash on empty token.',
-    ].join('\n');
-    const parsedContradictory = extractReviewVerdictAndFindings(contradictoryPass);
-    expect(parsedContradictory.blockingFindings).toHaveLength(1);
-    expect(parsedContradictory.blockingFindings[0]).toContain('Unchecked null pointer');
-  });
-
-  it('S-213 end-to-end: retry fix + text-referenced **PASS / LGTM** re-review without REVIEW dep verifies finding and unblocks session completion', async () => {
+  it('S-213 end-to-end: retry fix + lineage-linked structured PASS re-review verifies finding and unblocks session completion', async () => {
     const dir = await makeTempDir('orc-s213-e2e-');
     initGitRepo(dir);
     await fsp.writeFile(path.join(dir, 'mod.js'), 'export const v = 1;\n', 'utf8');
@@ -199,11 +137,17 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
       if (input.input.includes('· REVIEW-1 ')) {
         return {
           text: [
-            'Verdict: FAIL',
-            '',
-            '## Blocking Findings',
-            '- [P1] Missing Enter newline guard in mod.js',
-            '- [P2] Minor naming cleanup in mod.js',
+            '## Summary',
+            'Found 1 P1 and 1 P2.',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'FAIL',
+              findings: [
+                { id: 'F-1', severity: 'P1', summary: 'Missing Enter newline guard in mod.js' },
+                { id: 'F-2', severity: 'P2', summary: 'Minor naming cleanup in mod.js' },
+              ],
+            }),
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
@@ -211,10 +155,15 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
       if (input.input.includes('· RE-REVIEW-1 ')) {
         return {
           text: [
-            `**PASS / LGTM** — commit verified; all findings from \`REVIEW-1\` (including blocking finding \`${firstFindingId}\`) are resolved:`,
-            '',
-            `1. **[P1-1 / \`${firstFindingId}\`]** Enter newline guard is implemented and covered by tests.`,
-            '2. **[P2-2]** Minor naming cleanup is complete.',
+            '## Summary',
+            'All findings verified cleanly.',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'PASS',
+              findings: [],
+              verifiesFindingIds: [firstFindingId],
+            }),
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
@@ -227,14 +176,13 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
     seedProvidersAndRoles(app);
 
     const ws = app.workSessions.createWorkSession({
-      title: 'S-213 style retry + text-referenced re-review',
-      goal: 'Verify text-referenced PASS / LGTM re-review clears prior P1 after retry fix',
+      title: 'S-213 style retry + structured re-review',
+      goal: 'Verify structured PASS re-review with explicit verifiesFindingIds clears prior P1 after retry fix',
       cwd: dir,
       preset: 'quick',
       permissionMode: 'auto',
     });
 
-    // 1) Initial implementation + independent review (no dependsOn edge between them, matching S-213)
     app.sessionTasks.insertDynamicTask(ws.id, {
       key: 'IMPL-1',
       title: 'Implement inbox confirmation',
@@ -256,32 +204,33 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
     expect(p1?.status).toBe('open');
     firstFindingId = p1!.findingId;
 
-    // Session completion is blocked by open P1
     expect(
       app.workSessions.evaluateVerificationGate(ws.id, { targetKind: 'session_complete' }).allowed,
     ).toBe(false);
 
-    // 2) Retry IMPL-1 (in-place fix after REVIEW-1) — no explicit remediation task depending on REVIEW-1
     await app.sessionTasks.retryTask(ws.id, 'IMPL-1', {
       reason: 'Fix P1 newline guard from REVIEW-1',
       runNow: true,
       permissionMode: 'auto',
     });
 
-    // 3) Re-review depends only on IMPL-1 (NOT REVIEW-1) and omits verifiesFindingIds, citing REVIEW-1 & findingId in prose
+    // Re-review explicitly declares verifiesFindingIds (no prose scraping)
     app.sessionTasks.insertDynamicTask(ws.id, {
       key: 'RE-REVIEW-1',
       title: 'Re-review S-213 remediation',
-      objective: `Verify remediation of findings from REVIEW-1 (${firstFindingId})`,
+      objective: 'Verify remediation of REVIEW-1 P1 finding',
       afterTaskKeys: ['IMPL-1'],
       roleId: 'reviewer',
+      acceptanceSpec: {
+        version: 1,
+        kind: 'review',
+        verifiesFindingIds: [firstFindingId],
+      },
     });
     await app.sessionTasks.runTask(ws.id, 'RE-REVIEW-1', { permissionMode: 'auto' });
 
     const findingsAfterPass = app.store.listReviewFindings(ws.id);
-    // Must NOT create any spurious open findings from RE-REVIEW-1's recapped P1/P2 list
     expect(findingsAfterPass.filter((f) => f.sourceTaskId !== p1!.sourceTaskId)).toEqual([]);
-    // Original P1 MUST now be verified
     expect(findingsAfterPass.find((f) => f.findingId === firstFindingId)?.status).toBe('verified');
 
     const finalGate = app.workSessions.evaluateVerificationGate(ws.id, {
@@ -290,7 +239,7 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
     expect(finalGate.allowed, finalGate.reason).toBe(true);
   });
 
-  it('fail-closed guards: text-referenced re-review does NOT clear findings without intervening fix, partial finding mention does NOT clear unmentioned P1, and contradictory PASS with ## Blocking Findings does NOT clear prior P1', async () => {
+  it('fail-closed guards: re-review without intervening fix does NOT clear findings, partial verifiesFindingIds does NOT clear unmentioned P1, and contradictory structured PASS with P1 finding does NOT clear prior P1', async () => {
     const dir = await makeTempDir('orc-reconcile-guards-');
     initGitRepo(dir);
     await fsp.writeFile(path.join(dir, 'mod.js'), 'export const v = 1;\n', 'utf8');
@@ -300,18 +249,24 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
       if (input.input.includes('· REV-FAIL ')) {
         return {
           text: [
-            'Verdict: FAIL',
-            '',
-            '## Blocking Findings',
-            '- [P1] First blocking bug in mod.js',
-            '- [P1] Second blocking bug in mod.js',
+            '## Summary',
+            'Found 2 P1 bugs.',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'FAIL',
+              findings: [
+                { id: 'F-1', severity: 'P1', summary: 'First blocking bug in mod.js' },
+                { id: 'F-2', severity: 'P1', summary: 'Second blocking bug in mod.js' },
+              ],
+            }),
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
       }
       if (input.input.includes('· RE-REVIEW-NO-FIX ')) {
         return {
-          text: '**PASS / LGTM** — REV-FAIL looks fine without any fix.',
+          text: '```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
           stopReason: 'completed',
         };
       }
@@ -322,18 +277,22 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
       if (input.input.includes('· RE-REVIEW-CONTRADICT ')) {
         return {
           text: [
-            `Verdict: PASS`,
-            `Verified REV-FAIL (${targetFinding1}).`,
-            '',
-            '## Blocking Findings',
-            '- [P1] Brand new regression introduced in mod.js',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'PASS',
+              findings: [
+                { id: 'F-NEW', severity: 'P1', summary: 'Brand new regression introduced in mod.js' },
+              ],
+              verifiesFindingIds: [targetFinding1],
+            }),
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
       }
       if (input.input.includes('· RE-REVIEW-PARTIAL ')) {
         return {
-          text: `**PASS / LGTM** — verified REV-FAIL finding \`${targetFinding1}\` only.`,
+          text: `\`\`\`orc-review-result\n${JSON.stringify({ verdict: 'PASS', findings: [], verifiesFindingIds: [targetFinding1] })}\n\`\`\``,
           stopReason: 'completed',
         };
       }
@@ -346,7 +305,7 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
 
     const ws = app.workSessions.createWorkSession({
       title: 'Reconciliation fail-closed guards',
-      goal: 'Ensure strict verification guards hold for text-referenced re-reviews',
+      goal: 'Ensure strict verification guards hold for structured re-reviews',
       cwd: dir,
       preset: 'quick',
       permissionMode: 'auto',
@@ -365,17 +324,22 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
     const [f1, f2] = initialFindings;
     targetFinding1 = f1!.findingId;
 
-    // 1) No intervening mutating fix -> text-referenced PASS MUST NOT clear f1 or f2!
+    // 1) No intervening mutating fix -> PASS MUST NOT clear f1 or f2!
     app.sessionTasks.insertDynamicTask(ws.id, {
       key: 'RE-REVIEW-NO-FIX',
       title: 'Premature re-review without fix',
       objective: 'Re-review REV-FAIL',
       roleId: 'reviewer',
+      acceptanceSpec: {
+        version: 1,
+        kind: 'review',
+        verifiesFindingIds: [targetFinding1],
+      },
     });
     await app.sessionTasks.runTask(ws.id, 'RE-REVIEW-NO-FIX', { permissionMode: 'auto' });
     expect(app.store.listReviewFindings(ws.id).every((f) => f.status === 'open')).toBe(true);
 
-    // 2) Run an intervening fix, then run a contradictory PASS with ## Blocking Findings -> MUST NOT clear f1/f2!
+    // 2) Run an intervening fix, then run a contradictory structured PASS with a P1 finding -> MUST NOT clear f1/f2!
     app.sessionTasks.insertDynamicTask(ws.id, {
       key: 'FIX-1',
       title: 'Fix first bug',
@@ -387,22 +351,32 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
     app.sessionTasks.insertDynamicTask(ws.id, {
       key: 'RE-REVIEW-CONTRADICT',
       title: 'Contradictory re-review',
-      objective: `Verify REV-FAIL (${targetFinding1})`,
+      objective: 'Verify REV-FAIL',
       afterTaskKeys: ['FIX-1'],
       roleId: 'reviewer',
+      acceptanceSpec: {
+        version: 1,
+        kind: 'review',
+        verifiesFindingIds: [targetFinding1],
+      },
     });
     await app.sessionTasks.runTask(ws.id, 'RE-REVIEW-CONTRADICT', { permissionMode: 'auto' });
     const afterContradict = app.store.listReviewFindings(ws.id);
     expect(afterContradict.find((f) => f.findingId === f1!.findingId)?.status).toBe('open');
     expect(afterContradict.find((f) => f.findingId === f2!.findingId)?.status).toBe('open');
 
-    // 3) Clean partial re-review naming only f1 -> clears f1 ONLY; f2 stays open and gate stays blocked!
+    // 3) Clean partial re-review naming only f1 in verifiesFindingIds -> clears f1 ONLY; f2 stays open and gate stays blocked!
     app.sessionTasks.insertDynamicTask(ws.id, {
       key: 'RE-REVIEW-PARTIAL',
       title: 'Partial re-review for f1 only',
-      objective: `Verify REV-FAIL finding ${targetFinding1}`,
+      objective: 'Verify f1 only',
       afterTaskKeys: ['FIX-1'],
       roleId: 'reviewer',
+      acceptanceSpec: {
+        version: 1,
+        kind: 'review',
+        verifiesFindingIds: [targetFinding1],
+      },
     });
     await app.sessionTasks.runTask(ws.id, 'RE-REVIEW-PARTIAL', { permissionMode: 'auto' });
     const afterPartial = app.store.listReviewFindings(ws.id);
@@ -411,5 +385,283 @@ describe('Review verdict parser & finding reconciliation regressions (S-213 / S-
     expect(
       app.workSessions.evaluateVerificationGate(ws.id, { targetKind: 'session_complete' }).allowed,
     ).toBe(false);
+  });
+
+  it('F-1: clears P1 findings via non-lineage dynamic re-review using full global findingIds in orc-review-result.verifiesFindingIds', async () => {
+    const dir = await makeTempDir('orc-f1-verifies-');
+    initGitRepo(dir);
+    await fsp.writeFile(path.join(dir, 'app.js'), 'export const v = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'app.js'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'pipe' });
+
+    let targetFindingIdA = '';
+    let targetFindingIdB = '';
+    const bridge = new FakeBridge(async (req) => {
+      if (req.input.includes('· REV-INIT ')) {
+        return {
+          text: [
+            '## Summary',
+            'Found 2 P1 findings.',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'FAIL',
+              findings: [
+                { id: 'F-A', severity: 'P1', summary: 'First P1 issue' },
+                { id: 'F-B', severity: 'P1', summary: 'Second P1 issue' },
+              ],
+              verifiesFindingIds: [],
+            }),
+            '```',
+          ].join('\n'),
+          stopReason: 'completed',
+        };
+      }
+      if (req.input.includes('· FIX-BOTH ')) {
+        await fsp.writeFile(path.join(dir, 'app.js'), 'export const v = 2;\n', 'utf8');
+        return { text: '## Summary\nFixed both.\n\n## Artifacts\n- app.js', stopReason: 'completed' };
+      }
+      if (req.input.includes('· REV-DYN-PASS ')) {
+        return {
+          text: [
+            '## Summary',
+            'Both findings resolved.',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'PASS',
+              findings: [],
+              verifiesFindingIds: [targetFindingIdA, targetFindingIdB],
+            }),
+            '```',
+          ].join('\n'),
+          stopReason: 'completed',
+        };
+      }
+      return { text: '## Summary\nDone.', stopReason: 'completed' };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge, env: {} });
+    openApps.push(app);
+    seedProvidersAndRoles(app);
+
+    const ws = app.workSessions.createWorkSession({
+      title: 'F-1 dynamic verifiesFindingIds',
+      goal: 'Verify orc-review-result verifiesFindingIds closes non-lineage P1 findings',
+      cwd: dir,
+      preset: 'fix',
+      useWorktree: false,
+      permissionMode: 'auto',
+    });
+
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'REV-INIT',
+      title: 'Initial review',
+      objective: 'Review app.js',
+      roleId: 'reviewer',
+    });
+    await app.sessionTasks.runTask(ws.id, 'REV-INIT');
+    const findings = app.store.listReviewFindings(ws.id);
+    expect(findings).toHaveLength(2);
+    targetFindingIdA = findings.find((f) => f.localId === 'F-A')!.findingId;
+    targetFindingIdB = findings.find((f) => f.localId === 'F-B')!.findingId;
+
+    // Independent fix task (no dependency edge to REV-INIT)
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'FIX-BOTH',
+      title: 'Fix both issues',
+      objective: 'Update app.js',
+      roleId: 'fixer',
+    });
+    await app.sessionTasks.runTask(ws.id, 'FIX-BOTH', { permissionMode: 'auto' });
+
+    // Non-lineage dynamic re-review (no dependsOn, no acceptanceSpec.verifiesFindingIds)
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'REV-DYN-PASS',
+      title: 'Independent dynamic re-review',
+      objective: 'Confirm fixes in app.js',
+      roleId: 'reviewer',
+    });
+    const revRes = await app.sessionTasks.runTask(ws.id, 'REV-DYN-PASS');
+    expect(revRes.outcomeDecision?.verifiesFindingIds).toEqual([targetFindingIdA, targetFindingIdB]);
+
+    const after = app.store.listReviewFindings(ws.id);
+    expect(after.every((f) => f.status === 'verified')).toBe(true);
+    expect(
+      app.workSessions.evaluateVerificationGate(ws.id, { targetKind: 'session_complete' }).allowed,
+    ).toBe(true);
+  });
+
+  it('F-11: does not clear other reviews sharing localId F-1 when worker verifiesFindingIds uses bare localId', async () => {
+    const dir = await makeTempDir('orc-f11-localid-');
+    initGitRepo(dir);
+    await fsp.writeFile(path.join(dir, 'mod.js'), 'export const x = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'mod.js'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'pipe' });
+
+    const bridge = new FakeBridge(async (req) => {
+      if (req.input.includes('· REV-ONE ')) {
+        return {
+          text: [
+            '## Summary',
+            'Found F-1 in module A.',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'FAIL',
+              findings: [{ id: 'F-1', severity: 'P1', summary: 'Issue in review 1' }],
+              verifiesFindingIds: [],
+            }),
+            '```',
+          ].join('\n'),
+          stopReason: 'completed',
+        };
+      }
+      if (req.input.includes('· REV-TWO ')) {
+        return {
+          text: [
+            '## Summary',
+            'Found F-1 in module B.',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'FAIL',
+              findings: [{ id: 'F-1', severity: 'P1', summary: 'Issue in review 2' }],
+              verifiesFindingIds: [],
+            }),
+            '```',
+          ].join('\n'),
+          stopReason: 'completed',
+        };
+      }
+      if (req.input.includes('· FIX-1 ')) {
+        await fsp.writeFile(path.join(dir, 'mod.js'), 'export const x = 2;\n', 'utf8');
+        return { text: '## Summary\nFixed.\n\n## Artifacts\n- mod.js', stopReason: 'completed' };
+      }
+      return {
+        text: [
+          '## Summary',
+          'Verified F-1.',
+          '```orc-review-result',
+          JSON.stringify({ verdict: 'PASS', findings: [], verifiesFindingIds: ['F-1'] }),
+          '```',
+        ].join('\n'),
+        stopReason: 'completed',
+      };
+    });
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge, env: {} });
+    openApps.push(app);
+    seedProvidersAndRoles(app);
+
+    const ws = app.workSessions.createWorkSession({
+      title: 'F-11 localId scoping',
+      goal: 'Prevent bare localId F-1 from clearing unrelated or ambiguous findings',
+      cwd: dir,
+      preset: 'fix',
+      useWorktree: false,
+      permissionMode: 'auto',
+    });
+
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'REV-ONE',
+      title: 'First review',
+      objective: 'Review A',
+      roleId: 'reviewer',
+    });
+    await app.sessionTasks.runTask(ws.id, 'REV-ONE');
+
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'REV-TWO',
+      title: 'Second review',
+      objective: 'Review B',
+      roleId: 'reviewer',
+    });
+    await app.sessionTasks.runTask(ws.id, 'REV-TWO');
+
+    const initialFindings = app.store.listReviewFindings(ws.id);
+    const f1FromOne = initialFindings.find((f) => f.summary === 'Issue in review 1')!;
+    const f1FromTwo = initialFindings.find((f) => f.summary === 'Issue in review 2')!;
+
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'FIX-1',
+      title: 'Fix module',
+      objective: 'Update mod.js',
+      roleId: 'fixer',
+    });
+    await app.sessionTasks.runTask(ws.id, 'FIX-1', { permissionMode: 'auto' });
+
+    // 1) Non-lineage re-review with bare ["F-1"] clears NEITHER finding
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'REV-UNRELATED',
+      title: 'Unrelated re-review',
+      objective: 'Check F-1',
+      roleId: 'reviewer',
+    });
+    await app.sessionTasks.runTask(ws.id, 'REV-UNRELATED');
+    const afterUnrelated = app.store.listReviewFindings(ws.id);
+    expect(afterUnrelated.find((f) => f.findingId === f1FromOne.findingId)?.status).toBe('open');
+    expect(afterUnrelated.find((f) => f.findingId === f1FromTwo.findingId)?.status).toBe('open');
+
+    // 2) Ambiguous lineage re-review depending on BOTH REV-ONE and REV-TWO clears NEITHER finding
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'REV-AMBIGUOUS',
+      title: 'Ambiguous lineage re-review',
+      objective: 'Check F-1',
+      dependsOn: ['REV-ONE', 'REV-TWO'],
+      roleId: 'reviewer',
+    });
+    await app.sessionTasks.runTask(ws.id, 'REV-AMBIGUOUS');
+    const afterAmbiguous = app.store.listReviewFindings(ws.id);
+    expect(afterAmbiguous.find((f) => f.findingId === f1FromOne.findingId)?.status).toBe('open');
+    expect(afterAmbiguous.find((f) => f.findingId === f1FromTwo.findingId)?.status).toBe('open');
+
+    // 3) Unambiguous lineage re-review depending ONLY on REV-ONE clears ONLY REV-ONE's F-1
+    app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'REV-SCOPED-ONE',
+      title: 'Scoped re-review for REV-ONE',
+      objective: 'Verify REV-ONE F-1',
+      dependsOn: ['REV-ONE'],
+      roleId: 'reviewer',
+    });
+    await app.sessionTasks.runTask(ws.id, 'REV-SCOPED-ONE');
+    const afterScoped = app.store.listReviewFindings(ws.id);
+    expect(afterScoped.find((f) => f.findingId === f1FromOne.findingId)?.status).toBe('verified');
+    expect(afterScoped.find((f) => f.findingId === f1FromTwo.findingId)?.status).toBe('open');
+  });
+
+  it('F-3/F-12: unifies stepId=review detection, excludes write roles, and emits explicit advisory warning when orc-review-result is missing', () => {
+    expect(isReviewerRoleOrStep({ roleId: 'fixer', stepId: 'review' })).toBe(false);
+    expect(isReviewerRoleOrStep({ roleId: 'designer', stepId: 'review' })).toBe(false);
+    expect(isReviewerRoleOrStep({ roleId: 'helper', stepId: 'review' })).toBe(false);
+    expect(isReviewerRoleOrStep({ roleId: 'explorer', stepId: 'review' })).toBe(true);
+    expect(isReviewerRoleOrStep({ roleId: 'reviewer', stepId: 'verify' })).toBe(true);
+    const missingBlock = evaluateWorkerOutcome({
+      taskKey: 'REV-NO-BLOCK',
+      stepId: 'review',
+      roleId: 'explorer',
+      replyText: '## Summary\nLooks good overall, no structured block emitted.',
+      stopReason: 'completed',
+    });
+    expect(missingBlock.outcome).toBe('done');
+    expect(missingBlock.advisoryWarnings?.some((w) => w.includes('[advisory:missing_structured_review_result]'))).toBe(true);
+
+    const stepReviewParsed = evaluateWorkerOutcome({
+      taskKey: 'REV-STEP-ONLY',
+      stepId: 'review',
+      roleId: 'explorer',
+      replyText: [
+        '## Summary',
+        'Verified.',
+        '```orc-review-result',
+        JSON.stringify({
+          verdict: 'PASS',
+          findings: [],
+          verifiesFindingIds: ['tsk_1:1:F-1'],
+        }),
+        '```',
+      ].join('\n'),
+      stopReason: 'completed',
+    });
+    expect(stepReviewParsed.outcome).toBe('done');
+    expect(stepReviewParsed.reviewVerdict).toBe('PASS');
+    expect(stepReviewParsed.verifiesFindingIds).toEqual(['tsk_1:1:F-1']);
+    expect(stepReviewParsed.advisoryWarnings).toBeUndefined();
   });
 });

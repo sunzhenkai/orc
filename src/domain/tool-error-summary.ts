@@ -191,89 +191,13 @@ const COMMAND_SIDE_EFFECT_RULES: ReadonlyArray<{ readonly pattern: RegExp; reado
   },
 ];
 
-const OUTPUT_SIDE_EFFECT_RULES: ReadonlyArray<{ readonly pattern: RegExp; readonly reason: string }> = [
-  {
-    pattern: /\b(?:HTTP\s+)?(?:POST|PUT|DELETE|PATCH)\s+https?:\/\/[^\s]+/iu,
-    reason: 'Failure log shows a mutating external HTTP request; refusing automatic replay.',
-  },
-  {
-    pattern: /\b(?:Sent|Sending|Triggered|Dispatched)\s+(?:a\s+)?(?:webhook|email|SMS|Slack|notification)\b/iu,
-    reason: 'Failure log shows an external notification/webhook dispatch; refusing automatic replay.',
-  },
-  {
-    pattern: /\b(?:Published|Publishing|Deployed|Deploying)\s+(?:package|release|service|artifact|to\s+(?:prod|production|staging))\b/iu,
-    reason: 'Failure log shows a publish/deployment operation; refusing automatic replay.',
-  },
-  {
-    pattern: /\bTo\s+(?:git@|https?:\/\/)[^\s]+\.git\b/iu,
-    reason: 'Failure log shows a remote git push; refusing automatic replay.',
-  },
-  {
-    pattern: /\bEXTERNAL_SIDE_EFFECT\b/u,
-    reason: 'Failure output explicitly flagged an external side effect; refusing automatic replay.',
-  },
-];
-
-const OBJECTIVE_SIDE_EFFECT_RULES: ReadonlyArray<{ readonly pattern: RegExp; readonly reason: string }> = [
-  {
-    pattern:
-      /\bgit\s+(?:push|commit|tag|merge|rebase|reset|clean|cherry-pick)\b(?!\s+(?:parser|hook|message|format|history|log|check|test|logic|handler|rule|policy|validation)\b)/iu,
-    reason: 'Task objective requests a git mutation/remote push that cannot be auto-replayed.',
-  },
-  {
-    pattern: /\b(?:curl|wget)\s+(?:-X\s+(?:POST|PUT|DELETE|PATCH)|--data(?:-raw|-binary)?|-d\b|https?:\/\/)/iu,
-    reason: 'Task objective invokes an external HTTP command that cannot be auto-replayed.',
-  },
-  {
-    pattern: /\b(?:POST|PUT|DELETE|PATCH)\s+https?:\/\/[^\s]+/iu,
-    reason: 'Task objective performs a mutating external HTTP request that cannot be auto-replayed.',
-  },
-  {
-    pattern: /\b(?:npm|pnpm|yarn|bun)\s+(?:publish|deploy|release)\b/iu,
-    reason: 'Task objective requests package publish/deploy that cannot be auto-replayed.',
-  },
-  {
-    pattern:
-      /\b(?:docker\s+push|kubectl\s+(?:apply|delete|patch|rollout)|terraform\s+(?:apply|destroy)|helm\s+(?:install|upgrade|uninstall))\b/iu,
-    reason: 'Task objective requests infrastructure/container deployment that cannot be auto-replayed.',
-  },
-  {
-    pattern: /\b(?:prisma\s+migrate\s+deploy|db:push|db:migrate)\b/iu,
-    reason: 'Task objective requests an external database migration that cannot be auto-replayed.',
-  },
-  {
-    pattern: /\b(?:send|trigger|dispatch|post)\s+(?:a\s+)?(?:webhook|email|sms|slack|notification)\b/iu,
-    reason: 'Task objective triggers an external notification/webhook that cannot be auto-replayed.',
-  },
-  {
-    pattern:
-      /(?:^|[\s"'`])(?:deploy|publish)\s+(?:to\s+)?(?:prod|production|staging|service|app|package|release|registry)\b(?!\s+(?:parser|config|doc|docs|guide|test|tests|review|audit|check)\b)/iu,
-    reason: 'Task objective requests deployment/publish with external side effects that cannot be auto-replayed.',
-  },
-];
-
-const PROSE_NEGATION_PREFIX_RE =
-  /(?:\b(?:do\s+not|don't|never|avoid|forbid(?:den)?|prohibit(?:ed)?|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|not\s+to|without|skip|no)\b|禁止|不要|不得|严禁|切勿|勿|不可|不能|避免|跳过|不执行|未执行|不进行)\s*$/iu;
-
-const PROSE_CLAUSE_NEGATION_RE =
-  /\b(?:do\s+not|don't|never|avoid|forbid(?:den)?|prohibit(?:ed)?|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|not\s+to|without|skip|no\s+(?:git|deploy|publish|push|commit))\b|禁止|不要|不得|严禁|切勿|勿|不可|不能|避免|跳过|不执行|未执行|不进行/iu;
-
-function isNegatedInProseClause(clause: string, matchIndex: number): boolean {
-  const before = clause.slice(0, matchIndex);
-  if (PROSE_NEGATION_PREFIX_RE.test(before)) return true;
-  // Check the immediate local window before the match (up to 48 chars within the same sub-clause)
-  const localBefore = before.slice(Math.max(0, before.length - 48));
-  return PROSE_CLAUSE_NEGATION_RE.test(localBefore);
-}
-
 /**
- * Detects whether an executable command, prose task objective, or runtime failure output involves
- * external side effects (network mutations, deploys, publishes, remote git pushes, DB writes,
- * webhooks, snapshot updates) that MUST NEVER be automatically replayed.
+ * Detects whether an executable command involves external side effects (network mutations,
+ * deploys, publishes, remote git pushes, DB writes, webhooks, snapshot updates) that MUST NEVER
+ * be automatically replayed.
  *
- * Separates executable `command` matching from natural-language `taskObjective` matching so
- * negated prohibitions ("Do NOT git commit", "禁止 git push"), read-only tasks, and prose topic
- * nouns ("Fix ssh config parser") do not false-positive.
+ * Strictly matches structured/executable `command` strings — free-text `taskObjective` and
+ * `rawOutput` prose are never scraped for side effects.
  */
 export function detectExternalSideEffect(input: {
   readonly command?: string;
@@ -285,37 +209,6 @@ export function detectExternalSideEffect(input: {
     const cleanCmd = stripVTControlCharacters(input.command);
     for (const rule of COMMAND_SIDE_EFFECT_RULES) {
       if (rule.pattern.test(cleanCmd)) {
-        return { hasSideEffect: true, reason: rule.reason };
-      }
-    }
-  }
-
-  if (input.taskObjective && input.taskObjective.trim() && !input.isReadOnly) {
-    const cleanObj = stripVTControlCharacters(input.taskObjective);
-    // Split into clauses so negation in one clause ("Do NOT git commit") does not bleed across unrelated clauses
-    const clauses = cleanObj.split(/[\r\n.;!。；！]+/u);
-    for (const clause of clauses) {
-      const trimmedClause = clause.trim();
-      if (!trimmedClause) continue;
-      // Further split by coordinating separators while retaining negation right before verbs
-      const subClauses = trimmedClause.split(/(?:[,，]|\band\b|\bbut\b)/iu);
-      for (const sub of subClauses) {
-        const segment = sub.trim();
-        if (!segment) continue;
-        for (const rule of OBJECTIVE_SIDE_EFFECT_RULES) {
-          const match = rule.pattern.exec(segment);
-          if (match && !isNegatedInProseClause(segment, match.index)) {
-            return { hasSideEffect: true, reason: rule.reason };
-          }
-        }
-      }
-    }
-  }
-
-  if (input.rawOutput && input.rawOutput.trim()) {
-    const cleanOut = stripVTControlCharacters(input.rawOutput);
-    for (const rule of OUTPUT_SIDE_EFFECT_RULES) {
-      if (rule.pattern.test(cleanOut)) {
         return { hasSideEffect: true, reason: rule.reason };
       }
     }

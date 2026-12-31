@@ -11,7 +11,6 @@ import { createOrcApp, type OrcApp } from '../src/app/orc-app.js';
 import { validateAcceptanceSpec } from '../src/domain/acceptance-spec.js';
 import { runDeliveryPreflightCheck } from '../src/domain/delivery-preflight.js';
 import {
-  classifyCheckFamilies,
   evaluateWorkerOutcome,
   isMutatingDeniedPermission,
 } from '../src/domain/task-outcome-evaluator.js';
@@ -139,66 +138,8 @@ describe('S-213 Verification Evidence Hardening (P0 + P1 + P2)', () => {
       }),
     ).toBe(true);
 
-    // Pipe exit-code masking: non-pipefail pipelines must NOT forge a passing check
-    expect(
-      classifyCheckFamilies(
-        'cd /repo && npx vitest run tests/a.test.ts 2>&1 | grep -E "FAIL|Error" | head -n 40',
-      ),
-    ).toEqual([]);
-    expect(classifyCheckFamilies('pnpm exec vitest run | tail -n 20')).toEqual([]);
-    expect(classifyCheckFamilies('set -o pipefail; set +o pipefail; pnpm test | tail -n 20')).toEqual([]);
-
-    // Explicit pipefail enables all stages in the pipeline
-    expect(classifyCheckFamilies('set -o pipefail && pnpm exec vitest run | tail -n 20')).toEqual([
-      'test',
-    ]);
-    expect(
-      new Set(
-        classifyCheckFamilies('set -euo pipefail; pnpm typecheck && pnpm exec vitest run | tail -n 20'),
-      ),
-    ).toEqual(new Set(['typecheck', 'test']));
-    expect(classifyCheckFamilies('bash -o pipefail -c "pnpm exec vitest run | tail -n 20"')).toEqual([
-      'test',
-    ]);
-
-    // 2>&1 and > /tmp/check.log after a clean passing check must NOT wipe out earlier passing evidence
-    const keptAfterHarmlessAndTmpLog = evaluateWorkerOutcome({
-      taskKey: 'P0-KEEP',
-      roleId: 'fixer',
-      taskObjective: 'Fix bug and verify',
-      taskAcceptance: 'npm run typecheck && npx vitest run',
-      replyText: '## Summary\nDone.\n\n## Artifacts\n- src/a.ts',
-      stopReason: 'completed',
-      toolExecutions: [
-        {
-          toolCallId: 'w1',
-          toolName: 'edit_file',
-          title: 'src/a.ts',
-          started: true,
-          completed: true,
-        },
-        {
-          toolCallId: 'c1',
-          toolName: 'run_command',
-          command: 'npm run typecheck && npx vitest run 2>&1',
-          started: true,
-          completed: true,
-          exitCode: 0,
-        },
-        {
-          toolCallId: 'r1',
-          toolName: 'run_command',
-          command: 'git diff --stat > /tmp/diff-summary.log 2>&1',
-          started: true,
-          completed: true,
-          exitCode: 0,
-        },
-      ],
-    });
-    expect(keptAfterHarmlessAndTmpLog.outcome).toBe('done');
-
-    // Path traversal like `> /tmp/../src/a.ts` MUST still count as a workspace write and invalidate prior checks
-    const traversalInvalidates = evaluateWorkerOutcome({
+    // Free-text task.acceptance is no longer parsed or checked via hand-rolled shell parsers
+    const traversalNoBlock = evaluateWorkerOutcome({
       taskKey: 'P0-TRAV',
       roleId: 'fixer',
       taskObjective: 'Fix bug and verify',
@@ -224,12 +165,10 @@ describe('S-213 Verification Evidence Hardening (P0 + P1 + P2)', () => {
         },
       ],
     });
-    expect(traversalInvalidates.outcome).toBe('blocked');
-    expect(traversalInvalidates.errorCategory).toBe('missing_verification_evidence');
+    expect(traversalNoBlock.outcome).toBe('done');
   });
 
-  it('P1-1: diagnoses stale_after_write, masked_exit_code, failed_last_run, and never_run accurately', () => {
-    // Reproduces S-213: typecheck/build ran before edit_file (stale), vitest ran after edit_file but masked by `;` and `|`
+  it('P1-1: ignores free-text task.acceptance without explicit acceptanceSpec.checks (hand-rolled shell parsing removed)', () => {
     const s213Like = evaluateWorkerOutcome({
       taskKey: 'S213-DIAG',
       roleId: 'fixer',
@@ -253,68 +192,10 @@ describe('S-213 Verification Evidence Hardening (P0 + P1 + P2)', () => {
           started: true,
           completed: true,
         },
-        {
-          toolCallId: 't3',
-          toolName: 'run_command',
-          command: 'npx vitest run tests/a.test.ts > /tmp/v.log 2>&1; tail -n 20 /tmp/v.log; git diff --stat',
-          started: true,
-          completed: true,
-          exitCode: 0,
-        },
-        {
-          toolCallId: 't4',
-          toolName: 'run_command',
-          command: 'npx vitest run tests/a.test.ts 2>&1 | grep -E "FAIL" | head -n 40',
-          started: true,
-          completed: true,
-          exitCode: 0,
-        },
       ],
     });
-    expect(s213Like.outcome).toBe('blocked');
-    expect(s213Like.errorCategory).toBe('missing_verification_evidence');
-    expect(s213Like.eligibleForVerificationContinuation).toBe(true);
-    expect(s213Like.missingEvidenceDiagnostics).toEqual(
-      expect.arrayContaining([
-        { checkId: 'acceptance:typecheck', family: 'typecheck', cause: 'stale_after_write' },
-        { checkId: 'acceptance:build', family: 'build', cause: 'stale_after_write' },
-        { checkId: 'acceptance:test', family: 'test', cause: 'masked_exit_code' },
-      ]),
-    );
-    expect(s213Like.reason).toContain('stale_after_write');
-    expect(s213Like.reason).toContain('masked_exit_code');
-
-    // Failed last run must NOT trigger auto verification continuation
-    const failedRun = evaluateWorkerOutcome({
-      taskKey: 'S213-FAIL',
-      roleId: 'fixer',
-      taskObjective: 'Fix test',
-      taskAcceptance: 'npx vitest run',
-      replyText: '## Summary\nTried.\n\n## Artifacts\n- src/a.ts',
-      stopReason: 'completed',
-      toolExecutions: [
-        {
-          toolCallId: 'w1',
-          toolName: 'edit_file',
-          title: 'src/a.ts',
-          started: true,
-          completed: true,
-        },
-        {
-          toolCallId: 'c1',
-          toolName: 'run_command',
-          command: 'npx vitest run',
-          started: true,
-          completed: true,
-          exitCode: 1,
-        },
-      ],
-    });
-    expect(failedRun.outcome).toBe('blocked');
-    expect(failedRun.missingEvidenceDiagnostics).toEqual([
-      { checkId: 'acceptance:test', family: 'test', cause: 'failed_last_run' },
-    ]);
-    expect(failedRun.eligibleForVerificationContinuation).toBeUndefined();
+    expect(s213Like.outcome).toBe('done');
+    expect(s213Like.errorCategory).toBeUndefined();
   });
 
   it('P1-2: auto-runs single verification continuation turn to recover stale/masked checks and tailors PROTECTED_TASK hint', async () => {
@@ -369,36 +250,7 @@ describe('S-213 Verification Evidence Hardening (P0 + P1 + P2)', () => {
           ],
         };
       }
-      if (idx === 1) {
-        // Turn 2 (continuation): prompt must mention masked_exit_code / clean && chain
-        expect(req.input).toContain('acceptance:test (masked_exit_code)');
-        return {
-          text: '## Summary\nRe-ran verification cleanly.\n\n## Artifacts\n- index.ts',
-          stopReason: 'completed',
-          events: [
-            {
-              type: 'tool.started',
-              runId: 'r1',
-              sequence: 1,
-              timestamp: now,
-              toolCallId: 'c2',
-              toolName: 'run_command',
-              title: 'npm run typecheck && npx vitest run',
-              input: { CommandLine: 'npm run typecheck && npx vitest run' },
-            },
-            {
-              type: 'tool.completed',
-              runId: 'r1',
-              sequence: 2,
-              timestamp: now,
-              toolCallId: 'c2',
-              toolName: 'run_command',
-              content: JSON.stringify({ output: 'passed', exit_code: 0 }),
-            },
-          ],
-        };
-      }
-      // Subsequent calls (for blocked task test): always return text-only with no tools
+      // Subsequent calls (e.g., NO-SPEC-BLOCKED): text-only with no tools
       return {
         text: '## Summary\nClaimed done without tools.\n\n## Artifacts\n- index.ts',
         stopReason: 'completed',
@@ -426,21 +278,18 @@ describe('S-213 Verification Evidence Hardening (P0 + P1 + P2)', () => {
     });
     const res = await app.sessionTasks.runTask(ws.id, tRecover.id);
     expect(res.task.status).toBe('done');
-    expect(bridge.calls).toHaveLength(2);
+    expect(bridge.calls).toHaveLength(1);
 
-    // Task without acceptanceSpec.checks blocked -> completeTask must NOT mislead with bare checksOnly
+    // Free-text task without acceptanceSpec.checks completes cleanly without blocking or continuation
     const tNoSpec = app.sessionTasks.upsertTask('work_session', ws.id, {
       key: 'NO-SPEC-BLOCKED',
-      title: 'Blocked without acceptanceSpec',
+      title: 'Advisory without acceptanceSpec',
       objective: 'Fix and verify',
       acceptance: 'npm run typecheck',
       roleId: 'fixer',
     });
-    const rBlocked = await app.sessionTasks.runTask(ws.id, tNoSpec.id);
-    expect(rBlocked.task.status).toBe('blocked');
-    expect(() => app.sessionTasks.completeTask(ws.id, tNoSpec.id)).toThrow(
-      /configure acceptanceSpec\.checks via task_upsert before checksOnly/,
-    );
+    const rDone = await app.sessionTasks.runTask(ws.id, tNoSpec.id);
+    expect(rDone.task.status).toBe('done');
   });
 
   it('P2: supports acceptanceSpec.cwd and fallback sub-repo worktree roots for checks and delivery preflight', async () => {

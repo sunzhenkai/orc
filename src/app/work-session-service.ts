@@ -17,7 +17,6 @@ import {
 import {
   evaluateSessionVerificationGate,
   isVerificationWorkflowStep,
-  sliceScopedTaskAssistantOutput,
   VerificationGateError,
   type VerificationGateEvaluation,
   type VerificationGateTaskOutcomeHint,
@@ -299,21 +298,6 @@ export class WorkSessionService {
             ...(blockingFindings.length > 0 ? { blockingFindings } : {}),
             ...(errorCategory ? { errorCategory } : {}),
           });
-        } else if (
-          (task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review') &&
-          task.workerSessionId
-        ) {
-          // Legacy pre-v22 fallback: recover strictly via brief/run boundary (never blindly taking shared session last message)
-          const msgs = this.store.listMessages(task.workerSessionId);
-          const scopedOutput = sliceScopedTaskAssistantOutput({
-            sessionCode: ws.code,
-            task,
-            allSessionTasks: tasks,
-            messages: msgs,
-          }).trim();
-          if (scopedOutput) {
-            taskOutcomes.set(task.id, { rawOutput: scopedOutput });
-          }
         }
       }
     }

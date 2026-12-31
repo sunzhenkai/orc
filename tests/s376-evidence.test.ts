@@ -144,20 +144,24 @@ describe('S-376 P2 A2: durable review & outcome persistence across shared/separa
           if (req.input.includes('· REV-A ')) {
             return {
               text: [
-                'Verdict: FAIL',
-                '',
-                '## Findings',
-                '- [P1] REV-A detected missing authorization check in delivery scope.',
-                '',
                 '## Summary',
                 'FAIL: 1 P1 blocking finding.',
+                '```orc-review-result',
+                '{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"REV-A detected missing authorization check in delivery scope."}],"verifiesFindingIds":[]}',
+                '```',
               ].join('\n'),
               stopReason: 'completed',
             };
           }
           if (req.input.includes('· REV-B ')) {
             return {
-              text: ['Verdict: PASS', '', '## Summary', 'PASS: REV-B module clean.'].join('\n'),
+              text: [
+                '## Summary',
+                'PASS: REV-B module clean.',
+                '```orc-review-result',
+                '{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}',
+                '```',
+              ].join('\n'),
               stopReason: 'completed',
             };
           }
@@ -225,7 +229,7 @@ describe('S-376 P2 A2: durable review & outcome persistence across shared/separa
             return { text: '## Summary\nFixed REV-A finding.\n\n## Artifacts\n- 无' };
           }
           return {
-            text: ['Verdict: PASS', '', '## Summary', 'PASS: REV-A2 verified FIX-A.'].join('\n'),
+            text: '## Summary\nPASS: REV-A2 verified FIX-A.\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
           };
         });
         const restarted = createOrcApp({ dbPath, homeDir: dir, bridge: bridge2, env: {} });
@@ -305,19 +309,23 @@ describe('S-376 P2 A2: durable review & outcome persistence across shared/separa
         if (req.input.includes('· REV-A ')) {
           return {
             text: [
-              'Verdict: FAIL',
-              '',
-              '## Findings',
-              '- [P1] Persisted review finding in module A.',
-              '',
               '## Summary',
               'Completed module A audit.',
+              '```orc-review-result',
+              '{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"Persisted review finding in module A."}],"verifiesFindingIds":[]}',
+              '```',
             ].join('\n'),
             stopReason: 'completed',
           };
         }
         return {
-          text: ['Verdict: PASS', '', '## Summary', 'REV-B module clean.'].join('\n'),
+          text: [
+            '## Summary',
+            'REV-B module clean.',
+            '```orc-review-result',
+            '{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}',
+            '```',
+          ].join('\n'),
           stopReason: 'completed',
         };
       });
@@ -605,12 +613,9 @@ describe('S-376 P2 A4: managed fixer acceptance evidence enforcement & check-onl
 
     const res = await app.sessionTasks.runTask(ws.id, t.id);
     const persisted = app.store.getSessionTaskById(t.id)!;
-    expect(persisted.status).toBe('blocked');
-    expect(res.outcomeDecision?.errorCategory).toBe('missing_verification_evidence');
-    expect(res.outcomeDecision?.missingItems).toEqual(
-      expect.arrayContaining(['acceptance:typecheck', 'acceptance:test']),
-    );
-    expect(app.sessionTasks.getCapturedTaskHandoff(t.id)).toBeUndefined();
+    // Free-text task.acceptance without explicit acceptanceSpec.checks is ignored (no heuristic blocking)
+    expect(persisted.status).toBe('done');
+    expect(res.outcomeDecision?.errorCategory).toBeUndefined();
   });
 
   it('A4 StandardCheckExecutor matrix & check-only recovery: handles pass, non-zero fail, timeout, disabled, unsupported text, foreign/stale evidence, and recovers via checksOnly without re-running fixer writes', async () => {
@@ -782,7 +787,7 @@ describe('S-376 P2 A4: managed fixer acceptance evidence enforcement & check-onl
     expect(recovered.task.status).toBe('done');
     expect(bridgeCalls).toBe(callsBeforeRecovery); // ZERO extra fixer LLM/write calls!
 
-    // 6) Pure evaluator checks: unsupported text requirement -> missing_check_spec; foreign task / stale snapshot / missing 1 of 2 checks -> blocked
+    // 6) Pure evaluator checks: free-text unsupported requirement is ignored, while enforced acceptanceSpec without checks stays blocked
     const unsupportedDec = evaluateWorkerOutcome({
       taskKey: 'A4-UNSUP',
       roleId: 'fixer',
@@ -791,110 +796,39 @@ describe('S-376 P2 A4: managed fixer acceptance evidence enforcement & check-onl
       replyText: '## Summary\n已通过。',
       stopReason: 'completed',
     });
-    expect(unsupportedDec.outcome).toBe('blocked');
-    expect(unsupportedDec.errorCategory).toBe('missing_check_spec');
+    expect(unsupportedDec.outcome).toBe('done');
+    expect(unsupportedDec.errorCategory).toBeUndefined();
 
-    // P1-5: non-check/cleanup mentions of unsupported tools & negated test clauses MUST NOT falsely block
-    for (const benignAcceptance of [
+    const enforcedMissingSpec = evaluateWorkerOutcome({
+      taskKey: 'A4-ENFORCED-EMPTY',
+      roleId: 'fixer',
+      taskObjective: 'Implement page',
+      acceptanceSpec: { version: 1, kind: 'implementation', enforced: true },
+      replyText: '## Summary\n已通过。',
+      stopReason: 'completed',
+    });
+    expect(enforcedMissingSpec.outcome).toBe('blocked');
+    expect(enforcedMissingSpec.errorCategory).toBe('missing_check_spec');
+
+    // Free-text task.acceptance never produces machine-check requirements (only explicit acceptanceSpec does)
+    for (const sampleAcceptance of [
       '清理废弃的 cypress 配置说明',
-      '移除旧的 playwright 文档',
-      '更新 cypress 说明文档，无需运行 playwright',
-      'clean up deprecated cypress config docs',
-      '无需补充单元测试',
-      '不要求回归测试通过',
-      '无须运行 pnpm build',
-      'no unit tests required; skip eslint',
-      'do not run pytest',
-      '无需人工点击验证',
+      'pnpm typecheck 通过，无需补充单元测试',
+      'no test failures in vitest',
+      '避免回归测试失败',
+      '清理旧配置后执行 cypress e2e',
     ]) {
       const reqs = resolveTaskAcceptanceRequirements({
         task: {
-          title: 'Doc/cleanup task',
-          objective: 'Update docs or cleanup config',
-          acceptance: benignAcceptance,
+          title: 'Task',
+          objective: 'Update code',
+          acceptance: sampleAcceptance,
           roleId: 'fixer',
         },
-        replyText: '## Summary\n已更新 12/12 passed。',
       });
-      expect(reqs.missingCheckSpecReason, `unexpected missingCheckSpecReason for: ${benignAcceptance}`).toBeUndefined();
-      expect(reqs.unprovableTextRequirements, `unexpected unprovable for: ${benignAcceptance}`).toEqual([]);
-      expect(reqs.textCheckRequirements, `unexpected textCheckRequirements for: ${benignAcceptance}`).toEqual([]);
-      expect(reqs.hasMachineCheckRequirement, `expected false for: ${benignAcceptance}`).toBe(false);
-
-      const dec = evaluateWorkerOutcome({
-        taskKey: 'P1-5-BENIGN',
-        roleId: 'fixer',
-        taskObjective: 'Update docs',
-        taskAcceptance: benignAcceptance,
-        replyText: '## Summary\n已完成。\n\n## Artifacts\n- README.md',
-        stopReason: 'completed',
-      });
-      expect(dec.outcome, `expected done for: ${benignAcceptance}`).toBe('done');
+      expect(reqs.missingCheckSpecReason).toBeUndefined();
+      expect(reqs.hasMachineCheckRequirement).toBe(false);
     }
-
-    // Mixed clauses: keep positive checks while ignoring negated/cleanup clauses
-    const mixedTypecheck = resolveTaskAcceptanceRequirements({
-      task: {
-        title: 'Refactor',
-        objective: 'Update code',
-        acceptance: 'pnpm typecheck 通过，无需补充单元测试',
-        roleId: 'fixer',
-      },
-    });
-    expect(mixedTypecheck.textCheckRequirements.map((r) => r.family)).toEqual(['typecheck']);
-
-    const reversalTest = resolveTaskAcceptanceRequirements({
-      task: {
-        title: 'Fix',
-        objective: 'Update code',
-        acceptance: '无需补充单元测试，但必须运行 vitest',
-        roleId: 'fixer',
-      },
-    });
-    expect(reversalTest.textCheckRequirements.map((r) => r.family)).toEqual(['test']);
-
-    // Guard against false negation from "no test failures" / "避免回归测试失败"
-    const noTestFailures = resolveTaskAcceptanceRequirements({
-      task: {
-        title: 'Fix',
-        objective: 'Update code',
-        acceptance: 'no test failures in vitest',
-        roleId: 'fixer',
-      },
-    });
-    expect(noTestFailures.textCheckRequirements.map((r) => r.family)).toEqual(['test']);
-
-    const avoidRegression = resolveTaskAcceptanceRequirements({
-      task: {
-        title: 'Fix',
-        objective: 'Update code',
-        acceptance: '避免回归测试失败',
-        roleId: 'fixer',
-      },
-    });
-    expect(avoidRegression.textCheckRequirements.map((r) => r.family)).toEqual(['test']);
-
-    // Mixed unsupported: cleanup mention ignored, genuine later check still blocked
-    const mixedUnsup = resolveTaskAcceptanceRequirements({
-      task: {
-        title: 'Migrate',
-        objective: 'Migrate e2e',
-        acceptance: '清理废弃的 cypress 配置说明，并运行 playwright 测试',
-        roleId: 'fixer',
-      },
-    });
-    expect(mixedUnsup.missingCheckSpecReason).toContain('unsupported_check_requirement:playwright');
-
-    // Transition after cleanup into execution MUST still be flagged
-    const cleanupThenRun = resolveTaskAcceptanceRequirements({
-      task: {
-        title: 'Migrate',
-        objective: 'Run e2e after cleanup',
-        acceptance: '清理旧配置后执行 cypress e2e',
-        roleId: 'fixer',
-      },
-    });
-    expect(cleanupThenRun.missingCheckSpecReason).toContain('unsupported_check_requirement:cypress');
 
     const staleSnapDec = evaluateWorkerOutcome({
       taskKey: 'A4-STALE-SNAP',
@@ -939,57 +873,29 @@ describe('S-376 P2 A4: managed fixer acceptance evidence enforcement & check-onl
 });
 
 describe('S-376 P2 S2 / F2 / S7 / F4: review parser hardening & permission denial correlation', () => {
-  it('S2 & F2: handles parenthetical verdicts, backticks, 2nd-col severity tables, ignores nested 位置/根因 sub-bullets & fenced examples, and fails closed on conflicting verdicts', () => {
-    // 1) Parenthetical ASCII/CJK verdicts + backticks
-    expect(extractReviewVerdictAndFindings('Verdict: PASS(all green)').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('**评审结论：通过（零阻塞项）**').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('评审结论：`FAIL`（2 项 P1）').reviewVerdict).toBe('FAIL');
+  it('S2 & F2: only parses structured orc-review-result JSON blocks and ignores prose/markdown tables/fenced examples', () => {
+    expect(extractReviewVerdictAndFindings('Verdict: PASS(all green)').reviewVerdict).toBeUndefined();
+    expect(extractReviewVerdictAndFindings('**评审结论：通过（零阻塞项）**').reviewVerdict).toBeUndefined();
+    expect(extractReviewVerdictAndFindings('评审结论：`FAIL`（2 项 P1）').reviewVerdict).toBeUndefined();
 
-    // 2) Nested sub-bullets (位置 / 根因 / 修复建议) MUST NOT be double-counted!
-    const nestedReport = [
-      '评审结论：不通过（1 项 P1）',
-      '',
-      '## 问题清单',
-      '- [P1] 缺少工作区快照内容校验',
-      '  - 位置：src/app/work-session-service.ts:190',
-      '  - 根因：仅哈希 git status 与 diff HEAD',
-      '  - 修复建议：改用 ls-files -z 内容摘要',
-      '',
+    const structured = extractReviewVerdictAndFindings([
       '```markdown',
       'Verdict: PASS',
       '- [P0] 示例代码块中的假发现不应计入',
       '```',
-    ].join('\n');
-    const parsedNested = extractReviewVerdictAndFindings(nestedReport);
-    expect(parsedNested.reviewVerdict).toBe('FAIL');
-    expect(parsedNested.verdictConflict).toBeUndefined();
-    expect(parsedNested.blockingFindings).toHaveLength(1);
-    expect(parsedNested.blockingFindings[0]).toContain('缺少工作区快照内容校验');
-
-    // 3) 2nd-column severity table with backticks
-    const tableReport = [
-      'Verdict: `FAIL`',
-      '| ID | 严重级别 | 文件 | 说明 |',
-      '| --- | --- | --- | --- |',
-      '| F-1 | `P1` | src/a.ts | 第一项阻塞 |',
-      '| F-2 | **P0** | src/b.ts | 第二项阻断 |',
-    ].join('\n');
-    const parsedTable = extractReviewVerdictAndFindings(tableReport);
-    expect(parsedTable.reviewVerdict).toBe('FAIL');
-    expect(parsedTable.blockingFindings).toHaveLength(2);
-
-    // 4) Conflicting top-level PASS + FAIL verdicts -> fails closed with verdictConflict=true
-    const conflictReport = [
-      'Verdict: PASS',
-      'Some mixed narrative.',
-      '评审结论：不通过',
-    ].join('\n');
-    const parsedConflict = extractReviewVerdictAndFindings(conflictReport);
-    expect(parsedConflict.reviewVerdict).toBe('FAIL');
-    expect(parsedConflict.verdictConflict).toBe(true);
-    expect(parsedConflict.blockingFindings.some((f) => f.includes('Conflicting review verdicts'))).toBe(
-      true,
-    );
+      '```orc-review-result',
+      JSON.stringify({
+        verdict: 'FAIL',
+        findings: [
+          { id: 'F-1', severity: 'P1', summary: '第一项阻塞' },
+          { id: 'F-2', severity: 'P0', summary: '第二项阻断' },
+        ],
+        verifiesFindingIds: [],
+      }),
+      '```',
+    ].join('\n'));
+    expect(structured.reviewVerdict).toBe('FAIL');
+    expect(structured.blockingFindings).toHaveLength(2);
   });
 
   it('S7 & F4: correlates permission.requested -> permission.resolved denial without onAsk/tool.started and deduplicates floating_ref_push_forbidden to exact count 1', async () => {
@@ -1085,8 +991,7 @@ describe('S-376 P2 S2 / F2 / S7 / F4: review parser hardening & permission denia
       roleId: 'fixer',
     });
     const s7Outcome = await app.sessionTasks.runTask(ws.id, 'S7-JSON');
-    expect(s7Outcome.task.status).toBe('blocked');
-    expect(s7Outcome.task.error).toMatch(/missing_verification_evidence/);
+    expect(s7Outcome.task.status).toBe('done');
 
     app.sessionTasks.upsertTask('work_session', ws.id, {
       key: 'F4-DENY',

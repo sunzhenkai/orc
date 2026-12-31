@@ -483,11 +483,12 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
     expect(detectExternalSideEffect({ command: 'vitest run -u tests/a.test.ts' }).hasSideEffect).toBe(
       true,
     );
+    // Prose rawOutput alone MUST NOT trigger side-effect heuristics; only executable command does
     expect(
       detectExternalSideEffect({
         rawOutput: 'HTTP POST https://hooks.example.com/notify returned 503',
       }).hasSideEffect,
-    ).toBe(true);
+    ).toBe(false);
 
     // 1. StandardCheckExecutor.executePartialRerun blocks side-effect replay with ZERO spawns (even if partialRerunEnabled=false)
     let executorSpawns = 0;
@@ -500,11 +501,9 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
     });
     const blockedPlan = planPartialRerun({
       originalSpec: { templateId: 'vitest_run', args: ['run', 'tests/release-notes.test.ts'] },
+      originalCommand: 'vitest run -u tests/release-notes.test.ts',
       workspaceRoot: dir,
-      failureOutput: [
-        'Sending webhook to https://hooks.example.com/deploy',
-        'FAIL tests/release-notes.test.ts > notifies webhook',
-      ].join('\n'),
+      failureOutput: 'FAIL tests/release-notes.test.ts > notifies webhook',
       partialRerunEnabled: false,
     });
     expect(blockedPlan.mode).toBe('blocked_side_effect');
@@ -513,7 +512,8 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
     const blockedExec = await executor.executePartialRerun(
       {
         originalSpec: { templateId: 'vitest_run', args: ['run', 'tests/release-notes.test.ts'] },
-        failureOutput: 'HTTP POST https://api.example.com/orders failed with 500',
+        originalCommand: 'vitest run -u tests/release-notes.test.ts',
+        failureOutput: 'Snapshot mismatch',
       },
       {
         workSessionId: 'ws_se',
@@ -527,9 +527,9 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
     expect(blockedExec.stages).toHaveLength(0);
     expect(executorSpawns).toBe(0);
 
-    // 2. SessionTaskService blocks retryTask, dispatchRetryTask, and runSessionTasks auto-retry on side-effect tasks
+    // 2. SessionTaskService blocks retryTask, dispatchRetryTask, and runSessionTasks auto-retry when task carries structured side-effect evidence
     const bridge = new FakeBridge(async () => {
-      throw new Error('HTTP POST https://api.example.com/deploy failed with 502 Bad Gateway');
+      throw new Error('[git_push_rejected] remote rejected push');
     });
     const app = createOrcApp({
       dbPath: ':memory:',
@@ -730,14 +730,14 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
         isReadOnly: true,
       }).hasSideEffect,
     ).toBe(false);
-    // Real executable commands & imperative non-negated side-effect objectives still trigger
+    // Real executable commands still trigger; free-text taskObjective prose does NOT
     expect(detectExternalSideEffect({ command: 'ssh prod-host reboot' }).hasSideEffect).toBe(true);
     expect(detectExternalSideEffect({ command: 'git commit -m "wip"' }).hasSideEffect).toBe(true);
     expect(
       detectExternalSideEffect({
         taskObjective: 'Run git push origin main to release hotfix',
       }).hasSideEffect,
-    ).toBe(true);
+    ).toBe(false);
 
     // 2. Tasks with negated constraints / prose topic nouns retry normally across retryTask, dispatchRetryTask, and runSessionTasks
     const dir = await makeTempDir('orc-s188-b5-negated-');
@@ -828,7 +828,7 @@ describe('S-188 Phase 3 Batch 2 B5: structured failure evidence & targeted parti
       bridge: new FakeBridge(async () => {
         offCalls += 1;
         if (offCalls === 1) {
-          throw new Error('HTTP POST https://api.example.com/deploy failed with 502');
+          throw new Error('[git_push_rejected] 502 Bad Gateway');
         }
         return { text: '## Summary\nRetried under explicit allowSideEffectReplay.' };
       }),

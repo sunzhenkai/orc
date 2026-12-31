@@ -91,6 +91,7 @@ import {
   evaluateWorkerOutcome,
   extractReviewVerdictAndFindings,
   isMutatingDeniedPermission,
+  isReviewerRoleOrStep,
   type EvaluatedStandardCheckEvidence,
   type ParsedReviewFinding,
   type ReviewVerdict,
@@ -167,7 +168,6 @@ import {
   type WorkSession,
   type WorkSessionTokenUsageSummary,
 } from '../domain/types.js';
-import { sliceScopedTaskAssistantOutput } from '../domain/verification-gate.js';
 import type { AgentService } from './agent-service.js';
 import { isReadOnlyGateDenialReason, type ChatService, type SendMessageOptions } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
@@ -1383,6 +1383,12 @@ export class SessionTaskService {
       typeof details['sideEffectReason'] === 'string' ? details['sideEffectReason'] : undefined;
     const reason = typeof details['reason'] === 'string' ? details['reason'] : task.error;
 
+    const verifiesFindingIds = Array.isArray(reviewDetails['verifiesFindingIds'])
+      ? (reviewDetails['verifiesFindingIds'] as unknown[]).filter(
+          (x): x is string => typeof x === 'string' && x.trim().length > 0,
+        )
+      : [];
+
     return {
       outcome,
       ...(errorCategory ? { errorCategory } : {}),
@@ -1391,9 +1397,9 @@ export class SessionTaskService {
       hasExternalSideEffect,
       ...(sideEffectReason ? { sideEffectReason } : {}),
       ...(reviewVerdict ? { reviewVerdict } : {}),
-      ...(reviewDetails['verdictConflict'] === true ? { verdictConflict: true } : {}),
       ...(blockingFindings.length > 0 ? { blockingFindings } : {}),
       ...(structuredFindings.length > 0 ? { structuredFindings } : {}),
+      ...(verifiesFindingIds.length > 0 ? { verifiesFindingIds } : {}),
     };
   }
 
@@ -1875,7 +1881,7 @@ export class SessionTaskService {
     }
     const cachedOutcome = this.getTaskOutcomeDecision(task.id);
     const fallbackReview =
-      !cachedOutcome && task.roleId === 'reviewer' && fullOutput.trim()
+      !cachedOutcome && isReviewerRoleOrStep(task) && fullOutput.trim()
         ? extractReviewVerdictAndFindings(fullOutput)
         : undefined;
     const reviewVerdict = cachedOutcome?.reviewVerdict ?? fallbackReview?.reviewVerdict;
@@ -1905,14 +1911,6 @@ export class SessionTaskService {
     };
   }
 
-  getTaskAssistantOutputForVerification(
-    session: WorkSession,
-    task: SessionTask,
-  ): string | undefined {
-    const text = this.resolveTaskFullAssistantOutput(session, task).trim();
-    return text || undefined;
-  }
-
   private resolveTaskFullAssistantOutput(session: WorkSession, task: SessionTask): string {
     if (!task.workerSessionId) {
       return task.summary ?? '';
@@ -1921,13 +1919,43 @@ export class SessionTaskService {
     if (messages.length === 0) {
       return task.summary ?? '';
     }
-    const allSessionTasks = this.store.listSessionTasks('work_session', session.id);
-    return sliceScopedTaskAssistantOutput({
-      sessionCode: session.code,
-      task,
-      allSessionTasks,
-      messages,
-    });
+    const BRIEF_PREFIX = '# Task Execution Brief:';
+    const briefIndices: number[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i]!;
+      if (m.role === 'user' && m.content.trimStart().startsWith(BRIEF_PREFIX)) {
+        briefIndices.push(i);
+      }
+    }
+    if (briefIndices.length > 0) {
+      const keyPrefix = task.key ? `${BRIEF_PREFIX} ${session.code} · ${task.key}` : undefined;
+      const titlePrefix = `${BRIEF_PREFIX} ${session.code} — ${task.title}`;
+      for (let idx = briefIndices.length - 1; idx >= 0; idx -= 1) {
+        const firstLine = messages[briefIndices[idx]!]!.content.trimStart().split(/\r?\n/u, 1)[0]?.trim() ?? '';
+        const matchesKey =
+          keyPrefix !== undefined &&
+          (firstLine === keyPrefix ||
+            firstLine.startsWith(`${keyPrefix} `) ||
+            firstLine.startsWith(`${keyPrefix}—`));
+        if (matchesKey || (!keyPrefix && firstLine.startsWith(titlePrefix))) {
+          const startIdx = briefIndices[idx]!;
+          const endIdx =
+            idx + 1 < briefIndices.length ? briefIndices[idx + 1]! : messages.length;
+          const sliced = messages
+            .slice(startIdx + 1, endIdx)
+            .filter((m) => m.role === 'assistant')
+            .map((m) => m.content.trim())
+            .filter(Boolean);
+          if (sliced.length > 0) return sliced.join('\n\n');
+          break;
+        }
+      }
+    }
+    const allAssistant = messages
+      .filter((m) => m.role === 'assistant')
+      .map((m) => m.content.trim())
+      .filter(Boolean);
+    return allAssistant.length > 0 ? allAssistant.join('\n\n') : (task.summary ?? '');
   }
 
   setDefaultTaskMcpBridgeProvider(provider?: TaskMcpBridgeProvider): void {
@@ -7694,12 +7722,24 @@ export class SessionTaskService {
         );
       }
     }
+    const isReviewerBrief =
+      isReviewerRoleOrStep({ roleId: effectiveRoleId, stepId: task.stepId }) ||
+      isReviewerRoleOrStep(task);
+    const reviewerOutputLines = isReviewerBrief
+      ? [
+          'Then end with a fenced `orc-review-result` JSON block matching this exact schema:',
+          '```orc-review-result',
+          '{"verdict":"PASS|FAIL|WARN","findings":[{"id":"F-1","severity":"P0|P1|P2","summary":"...","targetKeys":["TASK_KEY"]}],"verifiesFindingIds":[]}',
+          '```',
+        ]
+      : [];
     if (contextBudgetEnabled) {
       // Dynamic Discovery & Scope Discipline is already declared in the task_worker system prompt (deduplicated).
       tailSections.push(
         [
           '## Output Format',
           'End with `## Summary` (changes & verification) and `## Artifacts` (`- path/to/changed-file`).',
+          ...reviewerOutputLines,
         ].join('\n'),
       );
     } else {
@@ -7715,6 +7755,7 @@ export class SessionTaskService {
           '(Concise summary of changes and verification results)',
           '## Artifacts',
           '- path/to/changed-file',
+          ...reviewerOutputLines,
         ].join('\n'),
       );
     }
@@ -8837,9 +8878,8 @@ export class SessionTaskService {
       };
 
       const isReviewerExecution =
-        effectiveRoleId === 'reviewer' ||
-        started.roleId === 'reviewer' ||
-        started.stepId?.trim().toLowerCase() === 'review' ||
+        isReviewerRoleOrStep({ roleId: effectiveRoleId, stepId: started.stepId }) ||
+        isReviewerRoleOrStep(started) ||
         started.acceptanceSpec?.kind === 'review' ||
         started.acceptanceSpec?.kind === 'design_review';
       const preReviewWorkspaceRoot =
@@ -9137,7 +9177,6 @@ export class SessionTaskService {
 
       let prematureProgressWarning: string | undefined;
       let prematureContinuationAttempted = false;
-      let verificationContinuationAttempted = false;
       let verifiedStandardCheckResults: EvaluatedStandardCheckEvidence[] = [];
       let standardCheckResultRows: Array<{
         readonly resultKind: TaskAcceptanceResultKind;
@@ -9168,7 +9207,6 @@ export class SessionTaskService {
           deniedPermissions: allDeniedPermissions,
           hasPendingApproval: checkPendingApproval(),
           prematureProgressContinuationAttempted: prematureContinuationAttempted,
-          verificationContinuationAttempted,
           declaredArtifacts: extractArtifactsFromOutput(finalOutput),
         });
 
@@ -9261,78 +9299,6 @@ export class SessionTaskService {
           prematureProgressWarning =
             `Worker output still appears to be an intermediate progress message after 1 read-only continuation (premature_progress). Task marked blocked; inspect via task_get_output or verify artifacts before continuing.`;
           allWarnings.push(prematureProgressWarning);
-        }
-      }
-
-      const shouldRunVerificationContinuation =
-        outcomeDecision.outcome === 'blocked' &&
-        outcomeDecision.errorCategory === 'missing_verification_evidence' &&
-        outcomeDecision.eligibleForVerificationContinuation === true &&
-        !options.signal?.aborted &&
-        started.attempts <= maxAttempts;
-
-      if (shouldRunVerificationContinuation) {
-        verificationContinuationAttempted = true;
-        const diagLines = (outcomeDecision.missingEvidenceDiagnostics ?? []).map(
-          (d) => `- ${d.checkId} (${d.cause})`,
-        );
-        const verificationContinuationPrompt = [
-          'Your task cannot be marked done yet because required acceptance verification evidence is missing or invalidated after your last edit:',
-          ...(diagLines.length > 0
-            ? diagLines
-            : (outcomeDecision.missingItems ?? []).map((item) => `- ${item}`)),
-          '',
-          'Run the missing verification command(s) cleanly now in the target repo/worktree:',
-          '- Execute bare check commands or chain them with `&&` (do NOT append trailing `;`, `||`, or pipes `|` without `set -o pipefail`).',
-          '- Do not edit unrelated files; only fix if a check actually fails, then re-run the verification cleanly after the final edit.',
-          '- Conclude with `## Summary` and `## Artifacts`.',
-        ].join('\n');
-        try {
-          const contResult = await this.chat.sendMessage({
-            ...workerOptions,
-            skipEmptyAssistantMessagePersist: true,
-            input: verificationContinuationPrompt,
-          });
-          if (options.signal?.aborted) {
-            const cur = this.store.getSessionTaskById(started.id);
-            if (cur) {
-              this.store.updateSessionTask(started.id, {
-                status: 'pending',
-                attempts: priorAttempts,
-                error: null,
-                finishedAt: null,
-              });
-              this.emitTasksChanged('work_session', session.id);
-            }
-            throw new Error('Task execution aborted by caller');
-          }
-          if (contResult.warnings.length > 0) {
-            allWarnings.push(...contResult.warnings);
-          }
-          observedRunUsages.push(contResult.usage);
-          if (contResult.deniedPermissions && contResult.deniedPermissions.length > 0) {
-            allDeniedPermissions.push(...contResult.deniedPermissions);
-          }
-          const contText = contResult.reply.content.trim();
-          if (contText.length > 0) {
-            finalOutput = contText;
-            finalStopReason = contResult.stopReason;
-          }
-        } catch (contErr) {
-          if (isAbortError(contErr, options.signal)) {
-            throw contErr;
-          }
-          // Non-fatal continuation failure; fall through to re-evaluate final outcome.
-        }
-
-        outcomeDecision = evaluateCurrentOutcome();
-        if (
-          outcomeDecision.outcome === 'blocked' &&
-          outcomeDecision.errorCategory === 'missing_verification_evidence'
-        ) {
-          allWarnings.push(
-            `Verification evidence still incomplete after 1 automatic verification continuation (${(outcomeDecision.missingItems ?? []).join(', ')}).`,
-          );
         }
       }
 
@@ -9524,6 +9490,13 @@ export class SessionTaskService {
       }
 
       recordReuseObservationOnce();
+      if (outcomeDecision.advisoryWarnings && outcomeDecision.advisoryWarnings.length > 0) {
+        for (const w of outcomeDecision.advisoryWarnings) {
+          if (w && !allWarnings.includes(w)) {
+            allWarnings.push(w);
+          }
+        }
+      }
       this.consecutiveFailuresBySession.set(session.id, 0);
       this.taskFailureEvidenceByTaskId.delete(started.id);
       this.taskOutcomeByTaskId.set(started.id, outcomeDecision);
@@ -12034,7 +12007,7 @@ export class SessionTaskService {
       } else if (task.status === 'done') {
         let reviewVerdict = outcomeMeta?.reviewVerdict;
         let rawBlockingFindings = outcomeMeta?.blockingFindings;
-        if (!reviewVerdict && task.roleId === 'reviewer') {
+        if (!reviewVerdict && isReviewerRoleOrStep(task)) {
           const fullOutput = this.resolveTaskFullAssistantOutput(session, task);
           if (fullOutput.trim()) {
             const parsedReview = extractReviewVerdictAndFindings(fullOutput);
@@ -12276,14 +12249,10 @@ export class SessionTaskService {
                 latestTask.binding?.permissionMode === 'readonly',
             );
             const sideEffectBlocked =
-              this.isPartialRerunEnabled() &&
-              (err instanceof PartialRerunSideEffectBlockedError ||
-                Boolean(this.taskFailureEvidenceByTaskId.get(initialTask.id)?.hasExternalSideEffect) ||
-                detectExternalSideEffect({
-                  taskObjective: latestTask.objective,
-                  isReadOnly: isLatestReadOnly,
-                  rawOutput: latestTask.error ?? (err instanceof Error ? err.message : String(err)),
-                }).hasSideEffect);
+              err instanceof PartialRerunSideEffectBlockedError ||
+              this.detectTaskSideEffectReplayBlock(latestTask, {
+                isReadOnly: isLatestReadOnly,
+              }).blocked;
             const latestBudget = this.getTaskRetryBudgetForSession(
               liveWs,
               latestTask,
@@ -13873,11 +13842,13 @@ export class SessionTaskService {
         ...(decision.blockingFindings && decision.blockingFindings.length > 0
           ? { blockingFindings: decision.blockingFindings }
           : {}),
+        ...(decision.advisoryWarnings && decision.advisoryWarnings.length > 0
+          ? { advisoryWarnings: decision.advisoryWarnings }
+          : {}),
       },
     });
 
-    const isReviewer =
-      task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review';
+    const isReviewer = isReviewerRoleOrStep(task);
     const reviewFindings: Array<{
       readonly findingId: string;
       readonly localId: string;
@@ -13904,7 +13875,9 @@ export class SessionTaskService {
         ...(decision.reviewVerdict ? { verdict: decision.reviewVerdict } : {}),
         details: {
           ...(workspaceContentDigest ? { contentDigest: workspaceContentDigest } : {}),
-          ...(decision.verdictConflict ? { verdictConflict: true } : {}),
+          ...(decision.verifiesFindingIds && decision.verifiesFindingIds.length > 0
+            ? { verifiesFindingIds: decision.verifiesFindingIds }
+            : {}),
           blockingFindings: decision.blockingFindings ?? [],
           findingCount: decision.structuredFindings?.length ?? decision.blockingFindings?.length ?? 0,
         },
@@ -14416,8 +14389,7 @@ export class SessionTaskService {
     };
 
     const isReviewerTask =
-      completedTask.roleId === 'reviewer' ||
-      completedTask.stepId?.trim().toLowerCase() === 'review' ||
+      isReviewerRoleOrStep(completedTask) ||
       completedTask.acceptanceSpec?.kind === 'review' ||
       completedTask.acceptanceSpec?.kind === 'design_review';
 
@@ -14488,14 +14460,15 @@ export class SessionTaskService {
       }
 
       const freshFindings = this.store.listReviewFindings(session.id);
-      const explicitVerRefs = completedTask.acceptanceSpec?.verifiesFindingIds ?? [];
+      const specVerRefs = completedTask.acceptanceSpec?.verifiesFindingIds ?? [];
+      const workerVerRefs = decision.verifiesFindingIds ?? [];
       const transitive = collectTransitiveDeps(completedTask);
       const hasCompletedRemInLineage = [...transitive].some((k) => {
         const dep = byUpperKey.get(k);
         return (
           dep &&
           dep.status === 'done' &&
-          dep.roleId !== 'reviewer' &&
+          !isReviewerRoleOrStep(dep) &&
           !isDesignReviewTask(dep)
         );
       });
@@ -14525,26 +14498,42 @@ export class SessionTaskService {
         });
       };
 
-      const reReviewHaystack = [
-        completedTask.title,
-        completedTask.objective,
-        completedTask.note ?? '',
-        completedTask.summary ?? '',
-        params.rawOutput ?? '',
-      ].join('\n');
-      const mentionsToken = (token: string | undefined): boolean => {
-        const cleaned = token?.trim();
-        if (!cleaned) return false;
-        const escaped = cleaned.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-        return new RegExp(`(?:^|[^A-Za-z0-9_-])${escaped}(?=$|[^A-Za-z0-9_-])`, 'iu').test(
-          reReviewHaystack,
+      if (specVerRefs.length > 0 || workerVerRefs.length > 0) {
+        const openCandidates = freshFindings.filter(
+          (f) => f.status !== 'verified' && f.status !== 'waived' && f.sourceTaskId !== completedTask.id,
         );
-      };
+        const matchedFindingIds = new Set<string>();
+        // Explicit orchestrator-declared refs on acceptanceSpec retain existing matching semantics.
+        for (const f of openCandidates) {
+          if (specVerRefs.some((ref) => findingMatchesRef(f, ref))) {
+            matchedFindingIds.add(f.findingId);
+          }
+        }
+        // Worker-emitted refs: full global `findingId` matches across the session; bare `localId`
+        // only matches unambiguously inside the transitive dependency lineage (never across
+        // unrelated review tasks or ambiguous duplicate local IDs).
+        for (const rawRef of workerVerRefs) {
+          const refLower = rawRef.trim().toLowerCase();
+          if (!refLower) continue;
+          const exactGlobal = openCandidates.filter(
+            (f) => f.findingId.toLowerCase() === refLower,
+          );
+          if (exactGlobal.length > 0) {
+            for (const f of exactGlobal) matchedFindingIds.add(f.findingId);
+            continue;
+          }
+          const inLineageMatches = openCandidates.filter((f) => {
+            if (f.localId.toLowerCase() !== refLower) return false;
+            const srcKey = byId.get(f.sourceTaskId)?.key?.trim().toUpperCase();
+            return Boolean(srcKey && transitive.has(srcKey));
+          });
+          if (inLineageMatches.length === 1) {
+            matchedFindingIds.add(inLineageMatches[0]!.findingId);
+          }
+        }
 
-      if (explicitVerRefs.length > 0) {
-        for (const f of freshFindings) {
-          if (f.status === 'verified' || f.status === 'waived') continue;
-          if (!explicitVerRefs.some((ref) => findingMatchesRef(f, ref))) continue;
+        for (const f of openCandidates) {
+          if (!matchedFindingIds.has(f.findingId)) continue;
           const src = byId.get(f.sourceTaskId);
           // Require remediation completed first (fixed_pending_review, completed non-reviewer dep in lineage, or intervening done fix)
           if (
@@ -14564,49 +14553,19 @@ export class SessionTaskService {
           });
         }
       } else {
-        // Legacy / text-referenced re-review (without explicit verifiesFindingIds):
-        // 1) Ancestor review task in transitive dependency lineage; OR
-        // 2) Finding ID or source review task key explicitly referenced in the re-review task/reply
-        //    with an intervening completed remediation/fix task (mirrors verification-gate.ts).
-        // When a re-review names specific blocking finding IDs for a source task, avoid blindly
-        // clearing other unmentioned P0/P1 findings from the same source task.
-        const explicitlyMentionedBlockingBySource = new Map<string, Set<string>>();
-        for (const f of freshFindings) {
-          if (f.status === 'verified' || f.status === 'waived') continue;
-          if (f.severity !== 'P0' && f.severity !== 'P1') continue;
-          if (mentionsToken(f.findingId)) {
-            const set = explicitlyMentionedBlockingBySource.get(f.sourceTaskId) ?? new Set<string>();
-            set.add(f.findingId);
-            explicitlyMentionedBlockingBySource.set(f.sourceTaskId, set);
-          }
-        }
-
+        // Lineage-based re-review (when verifiesFindingIds is omitted): only ancestor review tasks
+        // in the transitive dependency graph may clear findings (no prose token scraping).
         for (const f of freshFindings) {
           if (f.status === 'verified' || f.status === 'waived') continue;
           if (f.sourceTaskId === completedTask.id) continue;
           const src = byId.get(f.sourceTaskId);
           const srcKey = src?.key?.trim().toUpperCase();
-          const inTransitiveLineage = Boolean(srcKey && transitive.has(srcKey));
-          const mentionsFindingId = mentionsToken(f.findingId);
-          const mentionsSourceKey = Boolean(srcKey && mentionsToken(srcKey));
-          const hasPartialBlockingFocus =
-            !mentionsFindingId &&
-            (f.severity === 'P0' || f.severity === 'P1') &&
-            (explicitlyMentionedBlockingBySource.get(f.sourceTaskId)?.size ?? 0) > 0;
-          const explicitlyReferenced =
-            mentionsFindingId || (mentionsSourceKey && !hasPartialBlockingFocus);
-
-          if (!inTransitiveLineage && !explicitlyReferenced) continue;
-          const hasInterveningFix = hasInterveningDoneFixForSource(src);
-          if (inTransitiveLineage) {
-            if (
-              f.status !== 'fixed_pending_review' &&
-              !hasCompletedRemInLineage &&
-              !hasInterveningFix
-            ) {
-              continue;
-            }
-          } else if (f.status !== 'fixed_pending_review' && !hasInterveningFix) {
+          if (!srcKey || !transitive.has(srcKey)) continue;
+          if (
+            f.status !== 'fixed_pending_review' &&
+            !hasCompletedRemInLineage &&
+            !hasInterveningDoneFixForSource(src)
+          ) {
             continue;
           }
           this.store.updateReviewFindingCas({
@@ -14679,9 +14638,8 @@ export class SessionTaskService {
         );
       }
       const isReviewOrVerifyTask =
-        task.roleId === 'reviewer' ||
+        isReviewerRoleOrStep(task) ||
         task.stepId?.trim().toLowerCase() === 'verify' ||
-        task.stepId?.trim().toLowerCase() === 'review' ||
         task.acceptanceSpec?.kind === 'review' ||
         (task.acceptanceSpec?.verifiesFindingIds?.length ?? 0) > 0;
       if (isReviewOrVerifyTask) {

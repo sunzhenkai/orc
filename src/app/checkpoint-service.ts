@@ -17,10 +17,6 @@ import {
 } from '../domain/session-task-tree.js';
 import { inspectWorkspaceFileVersion } from '../domain/symbol-reader.js';
 import {
-  findUnresolvedReviewerFailures,
-  type VerificationGateTaskOutcomeHint,
-} from '../domain/verification-gate.js';
-import {
   buildWorkflowStepsPromptLines,
   buildWorkSessionPresetSystemDirective,
   formatBinding,
@@ -234,7 +230,6 @@ export class CheckpointService {
     const completedTaskKeys: string[] = [];
     const artifactRefs: MilestoneArtifactRef[] = [];
     const seenArtifacts = new Set<string>();
-    const taskOutcomes = new Map<string, VerificationGateTaskOutcomeHint>();
 
     const normalizeWorkspaceArtifactPath = (rawArtifact: string): string | undefined => {
       let cleaned = rawArtifact.trim().replace(/^[-*•]\s*/u, '').trim();
@@ -297,17 +292,14 @@ export class CheckpointService {
       if (t.status === 'done') {
         completedTaskKeys.push(label);
         const outcome = this.sessionTasks.getTaskOutcomeDecision(t.id);
-        if (outcome) {
-          taskOutcomes.set(t.id, {
-            ...(outcome.reviewVerdict ? { reviewVerdict: outcome.reviewVerdict } : {}),
-            ...(outcome.blockingFindings ? { blockingFindings: outcome.blockingFindings } : {}),
-            ...(outcome.errorCategory ? { errorCategory: outcome.errorCategory } : {}),
-          });
-        } else if (t.roleId === 'reviewer' || t.stepId?.trim().toLowerCase() === 'review') {
-          const rawOutput = this.sessionTasks.getTaskAssistantOutputForVerification(session, t);
-          if (rawOutput) {
-            taskOutcomes.set(t.id, { rawOutput });
-          }
+        if (
+          outcome &&
+          (outcome.reviewVerdict === 'FAIL' ||
+            (outcome.blockingFindings && outcome.blockingFindings.length > 0))
+        ) {
+          openItems.push(
+            `Review FAIL [${label}]: ${(outcome.blockingFindings ?? []).slice(0, 2).join('; ') || t.title}`,
+          );
         }
         for (const rawArt of t.artifacts) {
           const cleaned = normalizeWorkspaceArtifactPath(rawArt);
@@ -327,20 +319,6 @@ export class CheckpointService {
           `Task [${label}] (${t.status}): ${t.title}${t.error ? ` — ${t.error.slice(0, 120)}` : ''}`,
         );
       }
-    }
-
-    // Phase 5 C2 x Q2 (P2-1): only carry over genuinely unresolved Review FAILs (exclude
-    // historical FAILs already cleared by a lineage-linked passing re-review).
-    const unresolvedReviewFailures = findUnresolvedReviewerFailures({
-      allTasks,
-      scopedTasks: allTasks,
-      taskOutcomes,
-    });
-    for (const rev of unresolvedReviewFailures) {
-      const label = rev.task.key ?? rev.task.id;
-      openItems.push(
-        `Review FAIL [${label}]: ${rev.blockingFindings.slice(0, 2).join('; ') || rev.task.title}`,
-      );
     }
 
     const effectiveSinceCommit = options.sinceCommit ?? session.worktree?.baseCommit;

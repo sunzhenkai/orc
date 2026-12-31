@@ -874,7 +874,8 @@ describe('s196: Unified runtime error logging across orc convergence points', ()
         const seRes = await executor.executePartialRerun(
           {
             originalSpec: { templateId: 'node_check_syntax', args: ['sample.js'] },
-            failureOutput: 'EXTERNAL_SIDE_EFFECT detected',
+            originalCommand: 'vitest run -u tests/sample.test.ts',
+            failureOutput: 'Snapshot mismatch',
           },
           baseCtx,
         );

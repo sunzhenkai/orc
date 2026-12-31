@@ -1,14 +1,10 @@
 import crypto from 'node:crypto';
 import { buildSessionTaskTree, isPendingWorkerProposal } from './session-task-tree.js';
-import {
-  extractReviewVerdictAndFindings,
-  type ReviewVerdict,
-} from './task-outcome-evaluator.js';
+import { isReviewerRoleOrStep, type ReviewVerdict } from './task-outcome-evaluator.js';
 import type {
   ReviewFindingRecord,
   RunRecord,
   SessionTask,
-  StoredMessage,
   TaskAcceptanceResultRecord,
   WorkflowStep,
   WorkflowStepStatus,
@@ -55,7 +51,6 @@ export interface VerificationGateTaskOutcomeHint {
   readonly reviewVerdict?: ReviewVerdict;
   readonly blockingFindings?: readonly string[];
   readonly errorCategory?: string;
-  readonly rawOutput?: string;
 }
 
 export interface EvaluateVerificationGateInput {
@@ -169,7 +164,7 @@ function isTaskExplicitlySupersededOrWaived(
 }
 
 function isReviewerTask(task: SessionTask): boolean {
-  return task.roleId === 'reviewer' || task.stepId?.trim().toLowerCase() === 'review';
+  return isReviewerRoleOrStep(task);
 }
 
 function isVerificationOrReviewTask(task: SessionTask): boolean {
@@ -182,33 +177,25 @@ function isVerificationOrReviewTask(task: SessionTask): boolean {
   return false;
 }
 
-const PURE_DELIVERY_TASK_RE =
-  /\b(?:commit|merge|ff[- ]?merge|rebase|push|secret[- ]?scan|deliver(?:y)?|ship|publish|cleanup|clean[- ]?worktree|worktree|pr|mr|tag|release)\b|提交|合并|推送|密钥扫描|清理\s*worktree/iu;
-const CODE_MUTATION_INTENT_RE =
-  /\b(?:implement|fix|patch|refactor|rewrite|add\s+feature|modify|edit|remediat(?:e|ion)|update\s+code)\b|实现|修复|重构|整改|修改代码|补丁/iu;
-
-/**
- * Returns true strictly for completed `@helper` Git-delivery/wrap-up tasks (commit, rebase,
- * merge, secret-scan, push, worktree cleanup) that carry no code-implementation or remediation
- * semantics. Used to distinguish legitimate post-verify delivery steps from late code edits.
- */
-function isPurePostVerifyDeliveryTask(task: SessionTask): boolean {
-  if (task.status !== 'done') return false;
+function isDeliveryTask(task: SessionTask): boolean {
   if (task.taskKind === 'remediation' || task.taskKind === 'proposal') return false;
   const specKind = task.acceptanceSpec?.kind;
   if (specKind === 'implementation' || specKind === 'remediation') return false;
-  // Explicit taskKind === 'delivery' takes precedence without sniffing title strings
-  if (task.taskKind === 'delivery') return true;
-  if (task.roleId !== 'helper') return false;
-  const label = `${task.key ?? ''} ${task.title}`.trim();
-  if (!label || !PURE_DELIVERY_TASK_RE.test(label)) return false;
-  if (CODE_MUTATION_INTENT_RE.test(label)) return false;
-  return true;
+  return task.taskKind === 'delivery';
+}
+
+function isHelperDeliveryCandidate(task: SessionTask): boolean {
+  if (task.status !== 'done') return false;
+  if (isDeliveryTask(task)) return true;
+  if (task.taskKind === 'remediation' || task.taskKind === 'proposal') return false;
+  const specKind = task.acceptanceSpec?.kind;
+  if (specKind === 'implementation' || specKind === 'remediation') return false;
+  return task.roleId === 'helper';
 }
 
 function isPostReviewCodeMutationTask(task: SessionTask): boolean {
   if (task.taskKind === 'proposal') return false;
-  if (isReviewerTask(task) || isPurePostVerifyDeliveryTask(task)) return false;
+  if (isReviewerTask(task) || isDeliveryTask(task)) return false;
   if (task.roleId === 'explorer' || task.roleId === 'oracle') return false;
   const specKind = task.acceptanceSpec?.kind;
   if (specKind === 'review' || specKind === 'design_review') return false;
@@ -275,223 +262,12 @@ function taskTransitivelyDependsOn(
   return false;
 }
 
-function taskExplicitlyReferencesKey(
-  task: SessionTask,
-  targetKey: string | undefined,
-  rawOutput?: string,
-): boolean {
-  const cleaned = targetKey?.trim();
-  if (!cleaned) return false;
-  const escaped = cleaned.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const keyRe = new RegExp(`(?:^|[^A-Za-z0-9_-])${escaped}(?=$|[^A-Za-z0-9_-])`, 'iu');
-  const haystack = [task.title, task.objective, task.note ?? '', task.summary ?? '', rawOutput ?? ''].join('\n');
-  return keyRe.test(haystack);
-}
-
-function taskTimestampMs(task: Pick<SessionTask, 'finishedAt' | 'updatedAt' | 'createdAt'>): number {
-  const raw = task.finishedAt ?? task.updatedAt ?? task.createdAt;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? ms : 0;
-}
-
 /**
- * Extracts the assistant output belonging strictly to `task` from a (possibly shared) worker
- * session transcript. Prefers slicing between `# Task Execution Brief:` turns, then falls back
- * to non-overlapping task execution time windows when multiple tasks share `workerSessionId`
- * (never blindly leaking a sibling task's assistant reply).
- */
-export function sliceScopedTaskAssistantOutput(params: {
-  readonly sessionCode: string;
-  readonly task: SessionTask;
-  readonly allSessionTasks: readonly SessionTask[];
-  readonly messages: readonly Pick<StoredMessage, 'role' | 'content' | 'createdAt'>[];
-}): string {
-  const { sessionCode, task, allSessionTasks, messages } = params;
-  if (!task.workerSessionId || messages.length === 0) {
-    return task.summary ?? '';
-  }
-
-  const BRIEF_PREFIX = '# Task Execution Brief:';
-  const briefIndices: number[] = [];
-  for (let i = 0; i < messages.length; i += 1) {
-    const m = messages[i]!;
-    if (m.role === 'user' && m.content.trimStart().startsWith(BRIEF_PREFIX)) {
-      briefIndices.push(i);
-    }
-  }
-
-  if (briefIndices.length > 0) {
-    const keyPrefix = task.key ? `${BRIEF_PREFIX} ${sessionCode} · ${task.key}` : undefined;
-    const titlePrefix = `${BRIEF_PREFIX} ${sessionCode} — ${task.title}`;
-    let matchedBriefPos = -1;
-    for (let idx = briefIndices.length - 1; idx >= 0; idx -= 1) {
-      const msg = messages[briefIndices[idx]!]!;
-      const firstLine = msg.content.trimStart().split(/\r?\n/u, 1)[0]?.trim() ?? '';
-      const matchesKey =
-        keyPrefix !== undefined &&
-        (firstLine === keyPrefix ||
-          firstLine.startsWith(`${keyPrefix} `) ||
-          firstLine.startsWith(`${keyPrefix}—`));
-      const matchesTitle = !keyPrefix && firstLine.startsWith(titlePrefix);
-      if (matchesKey || matchesTitle) {
-        matchedBriefPos = idx;
-        break;
-      }
-    }
-    if (matchedBriefPos >= 0) {
-      const startIdx = briefIndices[matchedBriefPos]!;
-      const endIdx =
-        matchedBriefPos + 1 < briefIndices.length ? briefIndices[matchedBriefPos + 1]! : messages.length;
-      const sliced = messages
-        .slice(startIdx + 1, endIdx)
-        .filter((m) => m.role === 'assistant')
-        .map((m) => m.content.trim())
-        .filter(Boolean);
-      if (sliced.length > 0) {
-        return sliced.join('\n\n');
-      }
-    }
-  }
-
-  const siblings = allSessionTasks.filter((t) => t.workerSessionId === task.workerSessionId);
-  if (siblings.length <= 1) {
-    const allAssistant = messages
-      .filter((m) => m.role === 'assistant')
-      .map((m) => m.content.trim())
-      .filter(Boolean);
-    if (allAssistant.length > 0) {
-      return allAssistant.join('\n\n');
-    }
-    return task.summary ?? '';
-  }
-
-  const parseTime = (iso?: string): number | undefined => {
-    if (!iso) return undefined;
-    const ts = Date.parse(iso);
-    return Number.isFinite(ts) ? ts : undefined;
-  };
-  const taskStart = parseTime(task.startedAt);
-  const taskEnd = parseTime(task.finishedAt);
-  let windowStart = taskStart !== undefined ? taskStart - 2_000 : -Infinity;
-  let windowEnd = taskEnd !== undefined ? taskEnd + 2_000 : Infinity;
-
-  for (const sib of siblings) {
-    if (sib.id === task.id) continue;
-    const sibStart = parseTime(sib.startedAt);
-    const sibEnd = parseTime(sib.finishedAt);
-    if (taskStart !== undefined && sibEnd !== undefined && sibEnd <= taskStart) {
-      windowStart = Math.max(windowStart, sibEnd);
-    }
-    if (taskStart !== undefined && sibStart !== undefined && sibStart > taskStart) {
-      windowEnd = Math.min(windowEnd, sibStart - 1);
-    }
-  }
-
-  const windowed = messages
-    .filter((m) => {
-      if (m.role !== 'assistant') return false;
-      const ts = parseTime(m.createdAt);
-      if (ts === undefined) return false;
-      return ts >= windowStart && ts <= windowEnd;
-    })
-    .map((m) => m.content.trim())
-    .filter(Boolean);
-  if (windowed.length > 0) {
-    return windowed.join('\n\n');
-  }
-
-  return task.summary ?? '';
-}
-
-export interface UnresolvedReviewerFailure {
-  readonly task: SessionTask;
-  readonly verdict?: ReviewVerdict;
-  readonly blockingFindings: readonly string[];
-}
-
-/**
- * Q2 lineage-scoped unresolved reviewer failure resolver shared across verification gates
- * and C2 milestone recovery packets.
- */
-export function findUnresolvedReviewerFailures(params: {
-  readonly allTasks: readonly SessionTask[];
-  readonly scopedTasks: readonly SessionTask[];
-  readonly taskOutcomes?: ReadonlyMap<string, VerificationGateTaskOutcomeHint>;
-}): readonly UnresolvedReviewerFailure[] {
-  const containerIds = getContainerTaskIdSet(params.allTasks);
-  const executableTasks = params.allTasks.filter(
-    (t) => !isPendingWorkerProposal(t) && !containerIds.has(t.id),
-  );
-  const taskByUpperKey = new Map<string, SessionTask>();
-  const taskById = new Map<string, SessionTask>();
-  for (const t of params.allTasks) {
-    taskById.set(t.id, t);
-  }
-  for (const t of executableTasks) {
-    if (t.key?.trim()) taskByUpperKey.set(t.key.trim().toUpperCase(), t);
-  }
-
-  const doneReviewerTasks = params.scopedTasks
-    .filter((t) => !isPendingWorkerProposal(t) && !containerIds.has(t.id) && t.status === 'done' && isReviewerTask(t))
-    .map((task) => {
-      const hint = params.taskOutcomes?.get(task.id);
-      const fallbackText = [hint?.rawOutput ?? '', task.summary ?? ''].filter(Boolean).join('\n');
-      const parsed =
-        hint?.reviewVerdict !== undefined || (hint?.blockingFindings && hint.blockingFindings.length > 0)
-          ? {
-              reviewVerdict: hint.reviewVerdict,
-              blockingFindings: hint.blockingFindings ?? [],
-            }
-          : extractReviewVerdictAndFindings(fallbackText);
-      return {
-        task,
-        verdict: parsed.reviewVerdict,
-        blockingFindings: parsed.blockingFindings,
-        rawOutput: hint?.rawOutput,
-        tsMs: taskTimestampMs(task),
-      };
-    });
-
-  const passingReviews = doneReviewerTasks.filter(
-    (r) => r.verdict === 'PASS' && r.blockingFindings.length === 0,
-  );
-  const doneNonReviewerTasks = executableTasks.filter(
-    (t) => t.status === 'done' && !isReviewerTask(t),
-  );
-
-  const unresolved: UnresolvedReviewerFailure[] = [];
-  for (const rev of doneReviewerTasks) {
-    if (rev.verdict !== 'FAIL' && rev.blockingFindings.length === 0) continue;
-    const clearedByLaterPass = passingReviews.some((pass) => {
-      if (pass.task.id === rev.task.id || pass.tsMs < rev.tsMs) return false;
-      if (taskTransitivelyDependsOn(pass.task, rev.task, taskByUpperKey, taskById)) {
-        return true;
-      }
-      if (taskExplicitlyReferencesKey(pass.task, rev.task.key, pass.rawOutput)) {
-        const hasInterveningFix = doneNonReviewerTasks.some((t) => {
-          const tMs = taskTimestampMs(t);
-          return tMs >= rev.tsMs && tMs <= pass.tsMs;
-        });
-        if (hasInterveningFix) return true;
-      }
-      return false;
-    });
-    if (clearedByLaterPass) continue;
-    unresolved.push({
-      task: rev.task,
-      ...(rev.verdict ? { verdict: rev.verdict } : {}),
-      blockingFindings: rev.blockingFindings,
-    });
-  }
-
-  return unresolved;
-}
-
-/**
- * Computes a deterministic verification scope receipt binding the current effective tasks
- * (`key`, `status`, `attempts`, `updatedAt`, `finishedAt`, `summary`, `error`) and optional
- * Git HEAD SHA. Any post-verify task addition, retry, status change, or HEAD shift changes
- * the fingerprint.
+ * Computes a deterministic verification scope receipt binding only stable fields:
+ * `contentDigest` plus each non-delivery effective task's (`key`, `status`, `attempts`,
+ * `taskKind`, `stepId`). Volatile metadata (`updatedAt`, `summary`, `note`, `error`,
+ * `gitHeadSha`) is intentionally excluded so pure commits or summary edits never invalidate
+ * verification evidence.
  */
 export function computeVerificationScopeReceipt(
   tasks: readonly SessionTask[],
@@ -503,37 +279,29 @@ export function computeVerificationScopeReceipt(
 ): VerificationScopeReceipt {
   const containers = getContainerTaskIdSet(tasks);
   const effective = tasks
-    .filter((t) => !containers.has(t.id) && t.taskKind !== 'proposal')
+    .filter(
+      (t) =>
+        !containers.has(t.id) &&
+        t.taskKind !== 'proposal' &&
+        !isDeliveryTask(t),
+    )
     .sort((a, b) => a.id.localeCompare(b.id));
 
   const hash = crypto.createHash('sha256');
-  hash.update(`git:${options?.gitHeadSha?.trim() || 'no-git'}\n`);
+  hash.update(`content:${options?.contentDigest?.trim() || 'no-digest'}\n`);
 
   const taskKeys: string[] = [];
-  let maxUpdatedAt: string | undefined;
-  let maxUpdatedMs = -1;
 
   for (const t of effective) {
     const key = t.key ?? t.id;
     taskKeys.push(key);
-    const updatedMs = Date.parse(t.updatedAt);
-    if (Number.isFinite(updatedMs) && updatedMs > maxUpdatedMs) {
-      maxUpdatedMs = updatedMs;
-      maxUpdatedAt = t.updatedAt;
-    }
     hash.update(
       [
-        t.id,
         key,
         t.status,
         String(t.attempts),
         t.taskKind ?? 'task',
         t.stepId ?? '',
-        t.updatedAt,
-        t.finishedAt ?? '',
-        t.error ?? '',
-        t.summary ?? '',
-        t.note ?? '',
       ].join('\0'),
     );
     hash.update('\n');
@@ -546,7 +314,6 @@ export function computeVerificationScopeReceipt(
     taskKeys,
     taskCount: effective.length,
     verifiedAt: options?.verifiedAt ?? new Date().toISOString(),
-    ...(maxUpdatedAt ? { maxTaskUpdatedAt: maxUpdatedAt } : {}),
   };
 }
 
@@ -687,6 +454,9 @@ export function evaluateSessionVerificationGate(
   // 5) Effective task status checks (unfinished, waiting_approval, failed, blocked)
   for (const task of scopedTasks) {
     if (isTaskExplicitlySupersededOrWaived(task, executableTasks)) {
+      continue;
+    }
+    if (input.targetKind === 'verify_step' && isDeliveryTask(task)) {
       continue;
     }
     const key = task.key ?? task.id;
@@ -840,15 +610,66 @@ export function evaluateSessionVerificationGate(
     });
   }
 
-  const unresolvedReviewerFailures = findUnresolvedReviewerFailures({
-    allTasks: input.tasks,
-    scopedTasks,
-    ...(input.taskOutcomes ? { taskOutcomes: input.taskOutcomes } : {}),
-  });
-  for (const rev of unresolvedReviewerFailures) {
-    // If this review task has persisted P0/P1 findings, finding-level status above is authoritative
-    // (already blocked if any remain open/fixed_pending_review, or cleared if all verified/waived).
+  // 7.1) Persisted blocking review_verdict / worker_outcome rows with no finding-level rows:
+  //      enforce deterministically using transitive dependency lineage only (no prose scraping).
+  const taskByUpperKey = new Map<string, SessionTask>();
+  for (const t of executableTasks) {
+    if (t.key?.trim()) taskByUpperKey.set(t.key.trim().toUpperCase(), t);
+  }
+  const latestReviewRowByTask = new Map<string, TaskAcceptanceResultRecord>();
+  for (const r of acceptanceResults) {
+    if (r.resultKind !== 'review_verdict' && r.resultKind !== 'worker_outcome') continue;
+    const prev = latestReviewRowByTask.get(r.taskId);
+    if (
+      !prev ||
+      r.attempt > prev.attempt ||
+      (r.attempt === prev.attempt &&
+        r.resultKind === 'review_verdict' &&
+        prev.resultKind !== 'review_verdict')
+    ) {
+      latestReviewRowByTask.set(r.taskId, r);
+    }
+  }
+  const extractBlockingFindingsFromRow = (row: TaskAcceptanceResultRecord | undefined): string[] => {
+    const details = row?.details as Record<string, unknown> | undefined;
+    return Array.isArray(details?.['blockingFindings'])
+      ? (details['blockingFindings'] as unknown[]).filter(
+          (x): x is string => typeof x === 'string' && x.trim().length > 0,
+        )
+      : [];
+  };
+  const persistedReviewerEntries = scopedTasks
+    .filter((t) => !isPendingWorkerProposal(t) && !containers.has(t.id) && t.status === 'done' && isReviewerTask(t))
+    .map((task) => {
+      const hint = input.taskOutcomes?.get(task.id);
+      const row = latestReviewRowByTask.get(task.id);
+      const rowBlocking = extractBlockingFindingsFromRow(row);
+      const hintBlocking = hint?.blockingFindings ?? [];
+      const verdict = row?.verdict ?? hint?.reviewVerdict;
+      const blockingFindings = rowBlocking.length > 0 ? rowBlocking : hintBlocking;
+      const rawMs = Date.parse(task.finishedAt ?? task.updatedAt ?? task.createdAt);
+      return {
+        task,
+        verdict,
+        blockingFindings,
+        tsMs: Number.isFinite(rawMs) ? rawMs : 0,
+        hasPersistedRow: Boolean(row) || Boolean(hint?.reviewVerdict || hintBlocking.length > 0),
+      };
+    });
+  const persistedPassingReviews = persistedReviewerEntries.filter(
+    (r) => r.hasPersistedRow && r.verdict === 'PASS' && r.blockingFindings.length === 0,
+  );
+  for (const rev of persistedReviewerEntries) {
     if (sourceTasksWithPersistedBlocking.has(rev.task.id)) continue;
+    if (!rev.hasPersistedRow) continue;
+    if (rev.verdict !== 'FAIL' && rev.blockingFindings.length === 0) continue;
+    const clearedByLaterPass = persistedPassingReviews.some(
+      (pass) =>
+        pass.task.id !== rev.task.id &&
+        pass.tsMs >= rev.tsMs &&
+        taskTransitivelyDependsOn(pass.task, rev.task, taskByUpperKey, taskById),
+    );
+    if (clearedByLaterPass) continue;
     const key = rev.task.key ?? rev.task.id;
     const sampleFinding = rev.blockingFindings[0]
       ? `: ${rev.blockingFindings[0].slice(0, 140)}`
@@ -950,85 +771,92 @@ export function evaluateSessionVerificationGate(
     );
     const latestVerifyStep = verifiedSteps[verifiedSteps.length - 1];
     if (latestVerifyStep) {
-      const verifiedAtMs = latestVerifyStep.verifiedAt
-        ? Date.parse(latestVerifyStep.verifiedAt)
-        : latestVerifyStep.finishedAt
-          ? Date.parse(latestVerifyStep.finishedAt)
-          : NaN;
       const verifiedKeySet = new Set(latestVerifyStep.verifiedTaskKeys ?? []);
 
-      // Check Git HEAD drift when Git HEAD was captured at verification time.
-      // Pure `git add` / `git commit` without modifying any file keeps `contentDigest` identical
-      // and must not falsely invalidate verification evidence; any real file change still blocks.
-      const contentDigestUnchanged = Boolean(
-        latestVerifyStep.verifiedContentDigest &&
-          input.currentWorkspaceContentDigest &&
-          latestVerifyStep.verifiedContentDigest === input.currentWorkspaceContentDigest,
+      // Check workspace content drift (pure `git add` / `git commit` keeps `contentDigest`
+      // identical and never triggers drift). Fall back to `gitHeadSha` only when legacy verify
+      // records lack `contentDigest`.
+      const hasContentDigestPair = Boolean(
+        latestVerifyStep.verifiedContentDigest && input.currentWorkspaceContentDigest,
       );
-      let hasBlockingGitDrift = false;
-      if (
-        !isWorktreeCleaned &&
-        latestVerifyStep.verifiedGitHeadSha &&
-        input.gitHeadSha &&
-        latestVerifyStep.verifiedGitHeadSha !== input.gitHeadSha &&
-        !contentDigestUnchanged
-      ) {
-        hasBlockingGitDrift = true;
+      const contentDigestUnchanged =
+        hasContentDigestPair &&
+        latestVerifyStep.verifiedContentDigest === input.currentWorkspaceContentDigest;
+      const contentDigestChanged =
+        hasContentDigestPair &&
+        latestVerifyStep.verifiedContentDigest !== input.currentWorkspaceContentDigest;
+      const legacyGitHeadChanged =
+        !hasContentDigestPair &&
+        Boolean(latestVerifyStep.verifiedGitHeadSha && input.gitHeadSha) &&
+        latestVerifyStep.verifiedGitHeadSha !== input.gitHeadSha;
+
+      if (!isWorktreeCleaned && (contentDigestChanged || legacyGitHeadChanged)) {
+        const verifiedLabel =
+          latestVerifyStep.verifiedGitHeadSha?.slice(0, 10) ??
+          latestVerifyStep.verifiedContentDigest?.slice(0, 10) ??
+          'unknown';
+        const currentLabel =
+          input.gitHeadSha?.slice(0, 10) ??
+          input.currentWorkspaceContentDigest?.slice(0, 10) ??
+          'unknown';
         staleTaskKeys.push('git_head_changed');
         blockers.push({
           kind: 'stale_verification_evidence',
           key: 'git_head_changed',
-          reason: `Code version changed after verification (verified=${latestVerifyStep.verifiedGitHeadSha.slice(0, 10)}, current=${input.gitHeadSha.slice(0, 10)}).`,
-          nextAction: `Re-verify the affected scope on ${input.gitHeadSha.slice(0, 10)} and re-advance '${latestVerifyStep.id}' before completing.`,
+          reason: `Code version changed after verification (verified=${verifiedLabel}, current=${currentLabel}).`,
+          nextAction: `Re-verify the affected scope on ${currentLabel} and re-advance '${latestVerifyStep.id}' before completing.`,
         });
       }
 
-      // Check task additions, retries, or updates after verification.
-      // Ignore pure post-verify `@helper` Git delivery tasks (commit/rebase/merge/push/secret-scan)
-      // when no code-mutating task changed and no blocking Git content drift occurred.
-      if (
-        latestVerifyStep.verifiedScopeFingerprint &&
-        latestVerifyStep.verifiedScopeFingerprint !== receipt.fingerprint
-      ) {
-        const currentKeySet = new Set(executableTasks.map((t) => t.key ?? t.id));
-        const missingVerifiedKeys = [...verifiedKeySet].filter((k) => !currentKeySet.has(k));
-        const changedTasks = executableTasks.filter((t) => {
-          const key = t.key ?? t.id;
-          if (!verifiedKeySet.has(key)) return true;
-          const updatedMs = Date.parse(t.updatedAt);
-          if (Number.isFinite(verifiedAtMs) && Number.isFinite(updatedMs) && updatedMs > verifiedAtMs) {
-            return true;
-          }
-          return false;
-        });
-        const nonDeliveryChangedTasks = changedTasks.filter((t) => !isPurePostVerifyDeliveryTask(t));
-        const isBenignDeliveryOnlyDrift =
-          !hasBlockingGitDrift &&
-          missingVerifiedKeys.length === 0 &&
-          nonDeliveryChangedTasks.length === 0 &&
-          (isWorktreeCleaned ||
-            contentDigestUnchanged ||
-            !latestVerifyStep.verifiedGitHeadSha ||
-            !input.gitHeadSha ||
-            latestVerifyStep.verifiedGitHeadSha === input.gitHeadSha);
-        if (!isBenignDeliveryOnlyDrift) {
-          const keys =
-            nonDeliveryChangedTasks.length > 0
-              ? nonDeliveryChangedTasks.map((t) => t.key ?? t.id)
-              : missingVerifiedKeys.length > 0
-                ? missingVerifiedKeys
-                : changedTasks.length > 0
-                  ? changedTasks.map((t) => t.key ?? t.id)
-                  : [latestVerifyStep.id];
-          for (const k of keys) {
-            if (!staleTaskKeys.includes(k)) staleTaskKeys.push(k);
-          }
-          blockers.push({
-            kind: 'stale_verification_evidence',
-            key: keys[0]!,
-            reason: `Verification evidence on '${latestVerifyStep.id}' is stale: task scope or attempts changed after verification (${keys.join(', ')}).`,
-            nextAction: `Re-verify affected task(s) [${keys.join(', ')}] and re-advance '${latestVerifyStep.id}' to refresh evidence before completing.`,
+      // Check deterministic task-scope drift (additions, removals, status/attempt/step changes).
+      // Hold `contentDigest` fixed when already checked/exempted (cleaned worktree or reported above)
+      // so content drift is not double-reported as task-scope drift.
+      if (latestVerifyStep.verifiedScopeFingerprint) {
+        const expectedReceiptFingerprint =
+          isWorktreeCleaned || contentDigestChanged
+            ? computeVerificationScopeReceipt(input.tasks, {
+                ...(latestVerifyStep.verifiedContentDigest
+                  ? { contentDigest: latestVerifyStep.verifiedContentDigest }
+                  : {}),
+              }).fingerprint
+            : receipt.fingerprint;
+        if (latestVerifyStep.verifiedScopeFingerprint !== expectedReceiptFingerprint) {
+          const currentEffectiveTasks = executableTasks.filter((t) => !isDeliveryTask(t));
+          const currentKeySet = new Set(currentEffectiveTasks.map((t) => t.key ?? t.id));
+          const missingVerifiedKeys = [...verifiedKeySet].filter((k) => {
+            if (currentKeySet.has(k)) return false;
+            const task = executableTasks.find((t) => (t.key ?? t.id) === k);
+            return !(task && isDeliveryTask(task));
           });
+          const addedTasks = currentEffectiveTasks.filter(
+            (t) => !verifiedKeySet.has(t.key ?? t.id),
+          );
+          const nonDeliveryAddedTasks = addedTasks.filter((t) => !isHelperDeliveryCandidate(t));
+          const isUnchangedContentHelperOnlyDrift =
+            contentDigestUnchanged &&
+            missingVerifiedKeys.length === 0 &&
+            addedTasks.length > 0 &&
+            nonDeliveryAddedTasks.length === 0;
+          if (!isUnchangedContentHelperOnlyDrift) {
+            const addedKeys = (
+              contentDigestUnchanged ? nonDeliveryAddedTasks : addedTasks
+            ).map((t) => t.key ?? t.id);
+            const keys =
+              addedKeys.length > 0
+                ? addedKeys
+                : missingVerifiedKeys.length > 0
+                  ? missingVerifiedKeys
+                  : [latestVerifyStep.id];
+            for (const k of keys) {
+              if (!staleTaskKeys.includes(k)) staleTaskKeys.push(k);
+            }
+            blockers.push({
+              kind: 'stale_verification_evidence',
+              key: keys[0]!,
+              reason: `Verification evidence on '${latestVerifyStep.id}' is stale: task scope or attempts changed after verification (${keys.join(', ')}).`,
+              nextAction: `Re-verify affected task(s) [${keys.join(', ')}] and re-advance '${latestVerifyStep.id}' to refresh evidence before completing.`,
+            });
+          }
         }
       }
     }

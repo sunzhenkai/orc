@@ -104,7 +104,10 @@ describe('Verification gate delivery staleness & session-scoped errors', () => {
     const bridge = new FakeBridge(async (req) => {
       const prompt = req.input;
       if (prompt.includes('· REV-2 —')) {
-        return { text: 'Verdict: PASS\n\n## Summary\nVerified fix cleanly.\n\n## Artifacts\n- 无', stopReason: 'completed' };
+        return {
+          text: '## Summary\nVerified fix cleanly.\n\n## Artifacts\n- 无\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
+          stopReason: 'completed',
+        };
       }
       if (prompt.includes('· REM-1 —')) {
         await fsp.writeFile(path.join(dir, 'mod.js'), 'const x = 2;\nmodule.exports = { x };\n', 'utf8');
@@ -112,7 +115,7 @@ describe('Verification gate delivery staleness & session-scoped errors', () => {
       }
       if (prompt.includes('· REV-1 —')) {
         return {
-          text: 'Verdict: FAIL\n\n## Blocking Findings\n- [P1] Off-by-one bug in mod.js.\n\n## Summary\nFound P1.\n\n## Artifacts\n- 无',
+          text: '## Summary\nFound P1.\n\n## Artifacts\n- 无\n```orc-review-result\n{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"Off-by-one bug in mod.js."}],"verifiesFindingIds":[]}\n```',
           stopReason: 'completed',
         };
       }
@@ -190,6 +193,7 @@ describe('Verification gate delivery staleness & session-scoped errors', () => {
       title: 'Commit and push local main',
       objective: 'Commit verified diff',
       roleId: 'helper',
+      taskKind: 'delivery',
       stepId: 'verify',
     });
     app.store.updateSessionTask(deliverTask.id, { status: 'done', summary: 'Committed cleanly', attempts: 1 });
@@ -222,14 +226,17 @@ describe('Verification gate delivery staleness & session-scoped errors', () => {
     const bridge = new FakeBridge(async (req) => {
       const prompt = req.input;
       if (prompt.includes('· REV-2 —')) {
-        return { text: 'Verdict: PASS\n\n## Summary\nAll clean.\n\n## Artifacts\n- 无', stopReason: 'completed' };
+        return {
+          text: '## Summary\nAll clean.\n\n## Artifacts\n- 无\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
+          stopReason: 'completed',
+        };
       }
       if (prompt.includes('· REM-1 —')) {
         return { text: '## Summary\nAdjusted code cleanly.\n\n## Artifacts\n- feature.txt', stopReason: 'completed' };
       }
       if (prompt.includes('· REV-1 —')) {
         return {
-          text: 'Verdict: FAIL\n\n## Blocking Findings\n- [P1] Conflicting review verdicts detected.\n\n## Summary\nRe-review needed.\n\n## Artifacts\n- 无',
+          text: '## Summary\nRe-review needed.\n\n## Artifacts\n- 无\n```orc-review-result\n{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"Conflicting review verdicts detected."}],"verifiesFindingIds":[]}\n```',
           stopReason: 'completed',
         };
       }
@@ -323,6 +330,7 @@ describe('Verification gate delivery staleness & session-scoped errors', () => {
       title: 'Commit, rebase onto main, ff-merge locally & secret-scan',
       objective: 'Local git delivery',
       roleId: 'helper',
+      taskKind: 'delivery',
       stepId: 'verify',
     });
     app.store.updateSessionTask(deliver.id, { status: 'done', summary: 'Merged to main', attempts: 1 });
@@ -331,6 +339,7 @@ describe('Verification gate delivery staleness & session-scoped errors', () => {
       title: 'Secret scan and push main to origin/main',
       objective: 'Push main',
       roleId: 'helper',
+      taskKind: 'delivery',
       stepId: 'verify',
     });
     app.store.updateSessionTask(push.id, { status: 'done', summary: 'Pushed main', attempts: 1 });
@@ -365,6 +374,105 @@ describe('Verification gate delivery staleness & session-scoped errors', () => {
     });
     expect(gateMutated.allowed).toBe(false);
     expect(gateMutated.reason).toContain('stale_verified');
+  });
+
+  it('F-2: allows pre-planned delivery tasks and post-verify untyped helper tasks when contentDigest is unchanged, while still blocking post-verify fixer tasks', async () => {
+    const dir = await makeTempDir('orc-f2-delivery-');
+    initGitRepo(dir);
+    await fsp.writeFile(path.join(dir, 'mod.js'), 'export const x = 1;\n', 'utf8');
+    git(dir, ['add', 'mod.js']);
+    git(dir, ['commit', '-m', 'base']);
+
+    const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge: new FakeBridge(), env: {} });
+    openApps.push(app);
+    seedProvidersAndRoles(app);
+
+    const ws = app.workSessions.createWorkSession({
+      title: 'F-2 pre-planned delivery and untyped helper',
+      goal: 'Ensure pre-planned pending delivery and unchanged-content helper tasks do not falsely block completion',
+      cwd: dir,
+      preset: 'fix',
+      useWorktree: false,
+    });
+
+    const impl = app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'IMPL-1',
+      title: 'Implement change',
+      objective: 'Write mod.js',
+      roleId: 'fixer',
+      stepId: 'fix',
+    });
+    app.store.updateSessionTask(impl.id, { status: 'done', summary: 'Implemented', attempts: 1 });
+
+    // Pre-planned delivery task in a post-verify step (remains pending when verify passes)
+    const prePlannedDelivery = app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'DELIVER-PREPLANNED',
+      title: 'Commit and push verified change',
+      objective: 'Deliver cleanly',
+      roleId: 'helper',
+      taskKind: 'delivery',
+      stepId: 'ship',
+    });
+    expect(prePlannedDelivery.status).toBe('pending');
+
+    const verifyStep = app.workSessions.advanceWorkflowStep(ws.id, {
+      stepId: 'verify',
+      status: 'done',
+      summary: 'Verified on clean tree',
+      evidence: 'tests passed',
+    });
+    expect(verifyStep.updatedStep.verifiedTaskKeys).not.toContain('DELIVER-PREPLANNED');
+
+    // session_complete MUST still block while the pre-planned delivery task is pending
+    const blockedWhilePending = app.workSessions.evaluateVerificationGate(ws.id, {
+      targetKind: 'session_complete',
+    });
+    expect(blockedWhilePending.allowed).toBe(false);
+    expect(blockedWhilePending.blockingKeys).toContain('DELIVER-PREPLANNED');
+
+    // Complete the pre-planned delivery task after verify
+    app.store.updateSessionTask(prePlannedDelivery.id, {
+      status: 'done',
+      summary: 'Delivered',
+      attempts: 1,
+    });
+    expect(
+      app.workSessions.evaluateVerificationGate(ws.id, { targetKind: 'session_complete' }).allowed,
+    ).toBe(true);
+
+    // Add a post-verify untyped @helper task (no taskKind:'delivery') while contentDigest stays identical
+    const untypedHelper = app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'HELPER-POST',
+      title: 'Create MR link note',
+      objective: 'Post-verify helper chore',
+      roleId: 'helper',
+    });
+    app.store.updateSessionTask(untypedHelper.id, {
+      status: 'done',
+      summary: 'MR created',
+      attempts: 1,
+    });
+    expect(
+      app.workSessions.evaluateVerificationGate(ws.id, { targetKind: 'session_complete' }).allowed,
+    ).toBe(true);
+
+    // A post-verify @fixer task STILL blocks even when contentDigest is unchanged
+    const lateFixer = app.sessionTasks.upsertTask('work_session', ws.id, {
+      key: 'FIXER-LATE',
+      title: 'Late unverified edit task',
+      objective: 'Should invalidate verify',
+      roleId: 'fixer',
+    });
+    app.store.updateSessionTask(lateFixer.id, {
+      status: 'done',
+      summary: 'Done',
+      attempts: 1,
+    });
+    const blockedByFixer = app.workSessions.evaluateVerificationGate(ws.id, {
+      targetKind: 'session_complete',
+    });
+    expect(blockedByFixer.allowed).toBe(false);
+    expect(blockedByFixer.blockingKeys).toContain('FIXER-LATE');
   });
 
   it('attaches sessionCode to VerificationGateError and formats session-scoped TUI errors without duplication', () => {

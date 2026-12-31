@@ -187,17 +187,18 @@ describe('S-376 P0 D1: design review gating & implementation guardrail propagati
       if (req.input.includes('· DESIGN-REVIEW —')) {
         return {
           text: [
-            'Verdict: PASS',
-            '',
-            '## Findings',
-            '- [P2] Target Q1: enforce structured outcome evidence.',
-            '- [P2] Target Q2: cover `onlyFinalVerifyRemaining` bypass.',
-            '',
             '## Summary',
             'Design review PASS with Q1/Q2 guardrails.',
-            '',
-            '## Artifacts',
-            '- 无',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'PASS',
+              findings: [
+                { id: 'D-1', severity: 'P2', summary: 'Target Q1: enforce structured outcome evidence.', targetKeys: ['Q1'] },
+                { id: 'D-2', severity: 'P2', summary: 'Target Q2: cover onlyFinalVerifyRemaining bypass.', targetKeys: ['Q2'] },
+              ],
+              verifiesFindingIds: [],
+            }),
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
@@ -271,17 +272,18 @@ describe('S-376 P0 D1: design review gating & implementation guardrail propagati
       if (req.input.includes('· DESIGN-REVIEW —')) {
         return {
           text: [
-            'Verdict: PASS',
-            '',
-            '## Findings',
-            '- [P2] Target Q2: `onlyFinalVerifyRemaining` must not allow skipping an unexecuted required `verify` step via a non-empty `verificationSummary`.',
-            '- [P2] Target Q3: quickAction push approval must pin candidate SHA at display time.',
-            '',
             '## Summary',
             'Design review PASS with mandatory guardrails for Q2 (`onlyFinalVerifyRemaining`) and Q3.',
-            '',
-            '## Artifacts',
-            '- 无',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'PASS',
+              findings: [
+                { id: 'D-1', severity: 'P2', summary: 'Target Q2: onlyFinalVerifyRemaining must not allow skipping an unexecuted required verify step via a non-empty verificationSummary.', targetKeys: ['Q2'] },
+                { id: 'D-2', severity: 'P2', summary: 'Target Q3: quickAction push approval must pin candidate SHA at display time.', targetKeys: ['Q3'] },
+              ],
+              verifiesFindingIds: [],
+            }),
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
@@ -357,16 +359,17 @@ describe('S-376 P0 D1: design review gating & implementation guardrail propagati
       if (req.input.includes('· DESIGN-REVIEW —')) {
         return {
           text: [
-            'Verdict: PASS',
-            '',
-            '## Findings',
-            '- [P2] Target Q2: must preserve `onlyFinalVerifyRemaining` check and case `D1-FOLD-1`.',
-            '',
             '## Summary',
             'Design review PASS.',
-            '',
-            '## Artifacts',
-            '- 无',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'PASS',
+              findings: [
+                { id: 'D-1', severity: 'P2', summary: 'Target Q2: must preserve onlyFinalVerifyRemaining check and case D1-FOLD-1.', targetKeys: ['Q2'] },
+              ],
+              verifiesFindingIds: [],
+            }),
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
@@ -509,23 +512,25 @@ describe('S-376 P3 D2: review finding lifecycle, partial vs full re-review, stal
       if (req.input.includes('· REV-1 —')) {
         return {
           text: [
-            'Verdict: FAIL',
-            '',
-            '## Blocking Findings',
-            '- [P1] Missing null guard in auth token parser.',
-            '- [P1] Unbounded retry loop in webhook dispatcher.',
-            '',
             '## Summary',
             'Found 2 P1 issues.',
-            '## Artifacts',
-            '- 无',
+            '```orc-review-result',
+            JSON.stringify({
+              verdict: 'FAIL',
+              findings: [
+                { id: 'F-1', severity: 'P1', summary: 'Missing null guard in auth token parser.' },
+                { id: 'F-2', severity: 'P1', summary: 'Unbounded retry loop in webhook dispatcher.' },
+              ],
+              verifiesFindingIds: [],
+            }),
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
       }
       if (req.input.includes('· REV-UNRELATED —')) {
         return {
-          text: 'Verdict: PASS\n\n## Summary\nUnrelated docs review passed.\n\n## Artifacts\n- 无',
+          text: '## Summary\nUnrelated docs review passed.\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
           stopReason: 'completed',
         };
       }
@@ -533,13 +538,13 @@ describe('S-376 P3 D2: review finding lifecycle, partial vs full re-review, stal
         // Mutate workspace right during review so post-review live snapshot drifts
         await fsp.writeFile(path.join(dir, 'mod.js'), 'const x = 999;\nmodule.exports = { x };\n', 'utf8');
         return {
-          text: 'Verdict: PASS\n\n## Summary\nVerified F-1 on old version.\n\n## Artifacts\n- 无',
+          text: '## Summary\nVerified F-1 on old version.\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
           stopReason: 'completed',
         };
       }
       if (req.input.includes('· REV-2 —') || req.input.includes('· REV-3 —')) {
         return {
-          text: 'Verdict: PASS\n\n## Summary\nVerified targeted finding on current version.\n\n## Artifacts\n- 无',
+          text: '## Summary\nVerified targeted finding on current version.\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
           stopReason: 'completed',
         };
       }
@@ -722,15 +727,11 @@ describe('S-376 P3 D2: review finding lifecycle, partial vs full re-review, stal
     const dir = await makeTempDir('orc-s376-d2-stall-');
     const bridge = new FakeBridge(async () => ({
       text: [
-        'Verdict: FAIL',
-        '',
-        '## Blocking Findings',
-        '- [P1] Race condition in cache invalidation path.',
-        '',
         '## Summary',
         'Same race condition persists.',
-        '## Artifacts',
-        '- 无',
+        '```orc-review-result',
+        '{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"Race condition in cache invalidation path."}],"verifiesFindingIds":[]}',
+        '```',
       ].join('\n'),
       stopReason: 'completed',
     }));
@@ -1055,7 +1056,7 @@ describe('S-376 P3 R1 gaps: S3 clean no-interference, S5 partial-rerun off, S6 i
     app.store.updateSessionTask(pushTask.id, {
       status: 'blocked',
       attempts: 1,
-      error: 'git push remote state uncertain after timeout',
+      error: '[remote_mismatch] git push remote state uncertain after timeout',
     });
 
     expect(() =>
@@ -1309,18 +1310,15 @@ describe('S-376 P3 R1 gaps: S3 clean no-interference, S5 partial-rerun off, S6 i
     });
     app.store.updateSessionTask(implEnf.id, { attempts: 1 });
 
-    // 1) removeTask rejects governed tasks (design_review, enforced, text machine-check)
+    // 1) removeTask rejects governed tasks (design_review, enforced)
     expect(() => app.sessionTasks.removeTask('work_session', ws.id, 'DESIGN-REVIEW')).toThrow(
       /cannot_bypass_acceptance_checks/iu,
     );
     expect(() => app.sessionTasks.removeTask('work_session', ws.id, 'IMPL-ENF')).toThrow(
       /cannot_bypass_acceptance_checks/iu,
     );
-    expect(() => app.sessionTasks.removeTask('work_session', ws.id, 'IMPL-TEXT')).toThrow(
-      /cannot_bypass_acceptance_checks/iu,
-    );
 
-    // 2) upsertTask rejects stripping design_review classification, stripping text check acceptance, or downgrading fixer -> explorer
+    // 2) upsertTask rejects stripping design_review classification or downgrading fixer -> explorer
     expect(() =>
       app.sessionTasks.upsertTask('work_session', ws.id, {
         key: 'DESIGN-REVIEW',
@@ -1330,13 +1328,7 @@ describe('S-376 P3 R1 gaps: S3 clean no-interference, S5 partial-rerun off, S6 i
     ).toThrow(/cannot_downgrade_acceptance_spec/iu);
     expect(() =>
       app.sessionTasks.upsertTask('work_session', ws.id, {
-        key: 'IMPL-TEXT',
-        acceptance: 'looks good manually',
-      }),
-    ).toThrow(/cannot_downgrade_acceptance_spec/iu);
-    expect(() =>
-      app.sessionTasks.upsertTask('work_session', ws.id, {
-        key: 'IMPL-TEXT',
+        key: 'IMPL-ENF',
         roleId: 'explorer',
       }),
     ).toThrow(/cannot_downgrade_task_role/iu);

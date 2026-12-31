@@ -1724,15 +1724,18 @@ describe('S-199 Phase 5 W1 (G4): Concurrency, lifecycle, recovery & prompt sync 
     const dbPath = path.join(dir, 'orc-p2-2.sqlite');
 
     const failReviewOutput = [
-      '## Review Verdict',
-      'Verdict: FAIL',
-      '',
-      '## Findings',
-      '- [P0] Missing permission check on yield resume path',
-      '- [P1] Unbounded truncation drops reviewer artifacts',
-      '',
       '## Summary',
       'Review failed with 2 blocking findings (P0, P1).',
+      '```orc-review-result',
+      JSON.stringify({
+        verdict: 'FAIL',
+        findings: [
+          { id: 'F-1', severity: 'P0', summary: 'Missing permission check on yield resume path' },
+          { id: 'F-2', severity: 'P1', summary: 'Unbounded truncation drops reviewer artifacts' },
+        ],
+        verifiesFindingIds: [],
+      }),
+      '```',
     ].join('\n');
 
     const app1 = createOrcApp({
@@ -1742,7 +1745,9 @@ describe('S-199 Phase 5 W1 (G4): Concurrency, lifecycle, recovery & prompt sync 
         if (req.input.includes('REV-FAIL')) {
           return { text: failReviewOutput };
         }
-        return { text: '## Review Verdict\nVerdict: PASS\n## Summary\nLooks good.' };
+        return {
+          text: '## Summary\nLooks good.\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
+        };
       }),
       efficiencyFlags: { waitYield: true, waitCompactResult: true },
     });

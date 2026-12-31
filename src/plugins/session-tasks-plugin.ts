@@ -670,7 +670,7 @@ export function createSessionTasksPlugin(
         '## Session Tasks & Dynamic Role Orchestration (Layer 2 Orchestrator → Layer 3 Role Workers)',
         ...(effectiveComplexity === 'simple' ? [directAnswerLine] : [mediumComplexLine]),
         '- **Orchestration-only rule (Workspace Changes / Execution / Deep Research)**: Layer 2 mechanically blocks direct workspace file-write tools (`edit`/`write`/`delete`), while shell commands are governed by `dangerGuard` and `permissionMode` (lightweight read-only/diagnostic scripts may run directly, whereas code edits, build/test runs, mutating commands, multi-step implementation, and cross-module deep research should be delegated to Layer 3 Role Workers). Decompose delegated work into keyed Layer 3 tasks with an explicit specialist `roleId` (`explorer` strictly read-only codebase scout, `oracle` strictly read-only architecture/root-cause, `reviewer` strictly read-only independent review/verification, `designer` read-write UI/UX implementation, `fixer` read-write feature/bug/test/delivery implementation, `helper` read-write mechanical CLI/Git/API/test/build/incremental-scan/MR create-or-update chores & script/command execution) via `task_set_tree` or `task_upsert`, and dispatch wave by wave using async `task_dispatch({ mode: "next_wave" })` + `task_wait({ maxWaitMs: 120000 })`. When a follow-up task operates in the same worktree and benefits from prior context, set `reuseWorkerFromTaskKey` to reuse that earlier task’s warm worker session. Note: `explorer`/`oracle`/`reviewer` are strictly read-only roles constrained by the read-only shell whitelist and cannot run `python3`/`sqlite3`/skill scripts or other non-whitelisted commands — assign such script/command tasks to `helper` or `fixer`.',
-        '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any", yieldToRunner?: boolean, detail?: "compact"|"full" })` · `task_get_output({ taskRef, offset?, maxChars?, tail? })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`.',
+        '- **High-Frequency Task Tool Signatures**: `task_set_tree({ tasks: [{ key, title, objective, acceptance?, dependsOn?, roleId, taskKind?, reuseWorkerFromTaskKey? }] })` · `task_dispatch({ mode?: "next_wave"|"single"|"batch", taskRef?, taskKeys?, concurrency?, stickyWorker? })` · `task_wait({ runId?, maxWaitMs?: 120000, waitFor?: "all"|"any", yieldToRunner?: boolean, detail?: "compact"|"full" })` · `task_get_output({ taskRef, offset?, maxChars?, tail? })` · `task_insert({ title, key?, objective?, acceptance?, afterTaskKeys?, beforeTaskKeys?, replacesFailedTaskKeys?, roleId?, taskKind?, reuseWorkerFromTaskKey? })`. For post-verify Git commit/merge/push/cleanup tasks, set `taskKind: "delivery"`.',
         '- **Strict Role Model Binding & Ordered Fallbacks (NO unauthorized provider probing)**: Every task MUST execute strictly with its specialist role’s user-configured primary/fallback candidate list. When the user configured ordered fallbacks for a role, `orc` automatically fails over to the next configured candidate on quota/unrecoverable errors or after retry exhaustion and sticks to it within this WorkSession (without mutating global role settings). NEVER pass arbitrary `harness:provider@model` specs to `task_assign_worker` or `task_retry`, NEVER mutate global model/provider/role settings from a WorkSession, and NEVER switch to an unrelated role merely to bypass a failing model/quota.',
         `- **Async Wave-by-wave execution & 2-Retry Pause Policy**: Prefer async \`task_dispatch\` (defaults to \`mode: "next_wave"\`) followed by \`task_wait({ runId, maxWaitMs: 120000 })\` ${fullWaitLoopNote} instead of blocking \`task_run\`, so long worker runs do not hit the 180s MCP tool-call timeout; reuse warm same-worktree worker context via \`reuseWorkerFromTaskKey\` where appropriate, and inspect structured reports (\`summary\`, \`outputExcerpt\`, \`artifacts\`, \`error\`, \`attempts\`, \`remainingRetries\`, \`failedKeys\`, \`blockedKeys\`, \`sessionPaused\`, \`pauseReason\`, \`pendingProposals\`, \`remainingTasks\`). Each failing task has at most **2 retries** per candidate (3 attempts per candidate, carried over across remediation/replan replacements; if ordered fallbacks are configured for the role, \`orc\` automatically switches candidates before pausing). Once all configured candidates and retries are exhausted, \`orc\` automatically pauses the WorkSession — STOP retrying immediately and report the failed task, role, attempted model(s), and exact failure reason to the user so they can resolve it and resume (\`$resume\`).`,
         ...(asyncRetryHintLine ? [asyncRetryHintLine] : []),
@@ -1066,7 +1066,7 @@ export function createSessionTasksPlugin(
                 tasks: {
                   type: 'array',
                   description:
-                    'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), reuseWorkerFromTaskKey?, status?, note?, children? }',
+                    'Hierarchical array of { id?, key?, title, objective?, acceptance?, dependsOn?, roleId? ("explorer"|"oracle"|"reviewer"|"designer"|"fixer"|"helper"), taskKind? ("task"|"subtask"|"remediation"|"verification"|"delivery"), reuseWorkerFromTaskKey?, status?, note?, children? }',
                 },
               },
               required: ['tasks'],
@@ -1165,7 +1165,7 @@ export function createSessionTasksPlugin(
               },
               taskKind: {
                 type: 'string',
-                enum: ['task', 'subtask', 'remediation', 'verification', 'proposal'],
+                enum: ['task', 'subtask', 'remediation', 'verification', 'delivery', 'proposal'],
               },
               priority: { type: 'number', description: 'Higher priority runs first in a wave' },
               title: { type: 'string' },
@@ -1866,7 +1866,7 @@ export function createSessionTasksPlugin(
                 stepId: { type: 'string' },
                 taskKind: {
                   type: 'string',
-                  enum: ['task', 'subtask', 'remediation', 'verification'],
+                  enum: ['task', 'subtask', 'remediation', 'verification', 'delivery'],
                 },
                 priority: { type: 'number' },
                 roleId: {

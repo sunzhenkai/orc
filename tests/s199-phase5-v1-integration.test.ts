@@ -334,7 +334,15 @@ describe('S-199 Phase 5 V1 (G8): Full 70-task / 62-batch offline workload replay
       }
       if (key === 'REV-RECHECK') {
         return {
-          text: 'Verdict: PASS\n\n## Summary\nRe-review verified all blocking findings are resolved cleanly.\n## Artifacts\n- src/remediation_b7.ts',
+          text: [
+            '## Summary',
+            'Re-review verified all blocking findings are resolved cleanly.',
+            '## Artifacts',
+            '- src/remediation_b7.ts',
+            '```orc-review-result',
+            '{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}',
+            '```',
+          ].join('\n'),
         };
       }
 
@@ -364,6 +372,29 @@ describe('S-199 Phase 5 V1 (G8): Full 70-task / 62-batch offline workload replay
       // Inject 3 false-completion failure classes on first attempt to verify Q1 interception & Q2 gate
       const injectedFailure = falseCompletionFixtureByKey.get(key);
       if (injectedFailure && attempt === 1) {
+        if (injectedFailure.id === 'git_push_non_fast_forward' && req.onEvent) {
+          const ts = new Date().toISOString();
+          await req.onEvent({
+            type: 'tool.started',
+            runId: 'v1_push',
+            sequence: 1,
+            timestamp: ts,
+            toolCallId: 'push_1',
+            toolName: 'run_command',
+            title: 'git push origin synthetic-head:refs/heads/main',
+            input: { CommandLine: 'git push origin synthetic-head:refs/heads/main' },
+          });
+          await req.onEvent({
+            type: 'tool.completed',
+            runId: 'v1_push',
+            sequence: 2,
+            timestamp: ts,
+            toolCallId: 'push_1',
+            toolName: 'run_command',
+            isError: true,
+            content: JSON.stringify({ exit_code: 1, output: injectedFailure.workerReply }),
+          });
+        }
         return { text: injectedFailure.workerReply };
       }
 
@@ -372,14 +403,14 @@ describe('S-199 Phase 5 V1 (G8): Full 70-task / 62-batch offline workload replay
         reviewerFailTriggered = true;
         return {
           text: [
-            'Verdict: FAIL',
-            '',
             '## Summary',
             'Independent review for T9 found 1 blocking P1 defect requiring remediation before completion.',
-            'P1: Missing verification receipt validation on completion boundary.',
             'review_evidence_note '.repeat(12),
             '## Artifacts',
             '- src/review_b7.ts',
+            '```orc-review-result',
+            '{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"Missing verification receipt validation on completion boundary."}],"verifiesFindingIds":[]}',
+            '```',
           ].join('\n'),
         };
       }
@@ -387,12 +418,13 @@ describe('S-199 Phase 5 V1 (G8): Full 70-task / 62-batch offline workload replay
       if (roleId === 'reviewer') {
         return {
           text: [
-            'Verdict: PASS',
-            '',
             '## Summary',
             `Independent review for ${key} (batch ${batchIdx}) passed with 0 blocking findings. ${'review_evidence_note '.repeat(12)}`,
             '## Artifacts',
             `- src/review_b${batchIdx}.ts`,
+            '```orc-review-result',
+            '{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}',
+            '```',
           ].join('\n'),
         };
       }
@@ -411,9 +443,10 @@ describe('S-199 Phase 5 V1 (G8): Full 70-task / 62-batch offline workload replay
       ORC_EXP_SMART_CONTEXT_REUSE: '1',
     };
 
+    const orcHomeDir = await makeTempDir('orc-s199-v1-home-');
     const app = createOrcApp({
       dbPath: ':memory:',
-      homeDir: dir,
+      homeDir: orcHomeDir,
       bridge,
       env: candidateEnv,
     });
@@ -1069,6 +1102,29 @@ describe('S-199 Phase 5 V1 (G8): Ordered switch rollback (C -> W while preservin
       modelWorkerCallsOnCW += 1;
       for (const fixture of FALSE_COMPLETION_BASELINE_FIXTURES) {
         if (req.input.includes(fixture.taskKey)) {
+          if (fixture.id === 'git_push_non_fast_forward' && req.onEvent) {
+            const ts = new Date().toISOString();
+            await req.onEvent({
+              type: 'tool.started',
+              runId: 'cw_push',
+              sequence: 1,
+              timestamp: ts,
+              toolCallId: 'push_1',
+              toolName: 'run_command',
+              title: 'git push origin synthetic-head:refs/heads/main',
+              input: { CommandLine: 'git push origin synthetic-head:refs/heads/main' },
+            });
+            await req.onEvent({
+              type: 'tool.completed',
+              runId: 'cw_push',
+              sequence: 2,
+              timestamp: ts,
+              toolCallId: 'push_1',
+              toolName: 'run_command',
+              isError: true,
+              content: JSON.stringify({ exit_code: 1, output: fixture.workerReply }),
+            });
+          }
           return { text: fixture.workerReply };
         }
       }

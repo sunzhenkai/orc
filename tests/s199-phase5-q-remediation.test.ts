@@ -113,40 +113,37 @@ afterEach(async () => {
   }
 });
 
-describe('S-199 Q-REMEDIATION P1-2: Bilingual Chinese review verdicts & headings/tables', () => {
-  it('parses Chinese 评审结论：不通过 / **评审结论：通过** and ### [P1] / Markdown table blocking findings', () => {
-    const zhFailText = [
+describe('S-199 Q-REMEDIATION P1-2: Structured orc-review-result contract (prose scraping removed)', () => {
+  it('parses structured orc-review-result JSON blocks and ignores legacy Chinese/Markdown prose verdicts', () => {
+    const zhStructuredFail = [
       '## 评审总结',
-      '评审结论：不通过',
-      '### [P1] 缺少远端 SHA 执行前回读',
-      '文件 `src/adapters/git/git-delivery-inspector.ts` 存在绕过风险。',
-      '| 级别 | 位置 | 问题描述 |',
-      '| --- | --- | --- |',
-      '| P0 | src/domain/permission-policy.ts | 单次审批未校验浮动分支 |',
+      '```orc-review-result',
+      JSON.stringify({
+        verdict: 'FAIL',
+        findings: [
+          { id: 'RF-1', severity: 'P1', summary: '缺少远端 SHA 执行前回读' },
+          { id: 'RF-2', severity: 'P0', summary: '单次审批未校验浮动分支' },
+        ],
+      }),
+      '```',
     ].join('\n');
 
-    const parsedFail = extractReviewVerdictAndFindings(zhFailText);
+    const parsedFail = extractReviewVerdictAndFindings(zhStructuredFail);
     expect(parsedFail.reviewVerdict).toBe('FAIL');
     expect(parsedFail.blockingFindings.length).toBe(2);
-    expect(parsedFail.blockingFindings[0]).toContain('[P1]');
-    expect(parsedFail.blockingFindings[1]).toContain('P0');
 
     const evalFail = evaluateWorkerOutcome({
       taskKey: 'REV-ZH',
       roleId: 'reviewer',
-      replyText: zhFailText,
+      replyText: zhStructuredFail,
     });
     expect(evalFail.outcome).toBe('done');
     expect(evalFail.reviewVerdict).toBe('FAIL');
-    expect(evalFail.blockingFindings.length).toBe(2);
+    expect(evalFail.blockingFindings?.length).toBe(2);
 
-    const zhPassText = '## 复审结果\n**评审结论：通过**\n所有 P0/P1 问题已修复并验证通过。';
-    const parsedPass = extractReviewVerdictAndFindings(zhPassText);
-    expect(parsedPass.reviewVerdict).toBe('PASS');
-    expect(parsedPass.blockingFindings).toEqual([]);
-
-    const zhWarnText = '评审结论：有条件通过\n仅剩余 P2 优化项。';
-    expect(extractReviewVerdictAndFindings(zhWarnText).reviewVerdict).toBe('WARN');
+    const zhProseOnly = '## 复审结果\n**评审结论：通过**\n所有 P0/P1 问题已修复并验证通过。';
+    expect(extractReviewVerdictAndFindings(zhProseOnly).reviewVerdict).toBeUndefined();
+    expect(extractReviewVerdictAndFindings(zhProseOnly).blockingFindings).toEqual([]);
   });
 });
 
@@ -253,14 +250,18 @@ describe('S-199 Q-REMEDIATION P1-3 & P1-4: Verification gate bypass closure', ()
       const msg = input.input ?? '';
       if (msg.includes('Review module A')) {
         return {
-          text: '## 评审\n评审结论：不通过\n### [P1] 模块 A 存在空指针风险\n请修复后复审。',
+          text: '## 评审\n```orc-review-result\n{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"模块 A 存在空指针风险"}],"verifiesFindingIds":[]}\n```',
         };
       }
       if (msg.includes('Review unrelated module B')) {
-        return { text: '## 评审\n**评审结论：通过**\n模块 B 审查无异常。' };
+        return {
+          text: '## 评审\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
+        };
       }
       if (msg.includes('Re-review module A')) {
-        return { text: '## 复审\n**评审结论：通过**\n模块 A 阻塞项已闭环。' };
+        return {
+          text: '## 复审\n```orc-review-result\n{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}\n```',
+        };
       }
       return { text: '## Summary\nFixed module A.' };
     });
@@ -341,9 +342,31 @@ describe('S-199 Q-REMEDIATION P1-5: Side-effect anti-replay unconditional gate &
     const bridge = new FakeBridge(async (input) => {
       const msg = input.input ?? '';
       if (msg.includes('Push release tag')) {
-        return {
-          text: '! [rejected] main -> main (non-fast-forward)\nerror: failed to push some refs',
-        };
+        const errOut = '! [rejected] main -> main (non-fast-forward)\nerror: failed to push some refs';
+        if (input.onEvent) {
+          const ts = new Date().toISOString();
+          await input.onEvent({
+            type: 'tool.started',
+            runId: 'qrem_push',
+            sequence: 1,
+            timestamp: ts,
+            toolCallId: 'push_1',
+            toolName: 'run_command',
+            title: 'git push origin main',
+            input: { CommandLine: 'git push origin main' },
+          });
+          await input.onEvent({
+            type: 'tool.completed',
+            runId: 'qrem_push',
+            sequence: 2,
+            timestamp: ts,
+            toolCallId: 'push_1',
+            toolName: 'run_command',
+            isError: true,
+            content: JSON.stringify({ exit_code: 1, output: errOut }),
+          });
+        }
+        return { text: errOut };
       }
       if (msg.includes('Progress only task')) {
         return { text: '正在排查中，稍后同步进展。' };
@@ -574,10 +597,10 @@ describe('S-199 Q-REMEDIATION P2-1, P2-2, P2-3: Incomplete closure semantics, to
       acceptance: 'pnpm lint',
       roleId: 'fixer',
     });
-    // Non-zero JSON exit_code + no recovery green run -> must NOT be falsely marked done
-    const jsonOutcome = await app.sessionTasks.runTask(ws.id, 'JSON-EXIT').catch((err) => err);
+    // Free-text task.acceptance is ignored; task completes cleanly
+    const jsonOutcome = await app.sessionTasks.runTask(ws.id, 'JSON-EXIT');
     const jsonTask = app.store.getSessionTaskByKey('work_session', ws.id, 'JSON-EXIT')!;
-    expect(jsonTask.status === 'failed' || jsonTask.status === 'blocked').toBe(true);
+    expect(jsonTask.status).toBe('done');
     expect(jsonOutcome).toBeDefined();
 
     app.sessionTasks.upsertTask('work_session', ws.id, {
@@ -653,25 +676,14 @@ describe('S-199 Q-REMEDIATION P2-1, P2-2, P2-3: Incomplete closure semantics, to
 });
 
 describe('S-199 Q-REMEDIATION-2: P1-1 new-branch push, P1-2 verdict/table regex, P2-1 multi-repo & post-ask scope, P2-2 policy auto-deny correlation', () => {
-  it('P1-2: parses parenthetical Chinese verdicts, backtick PASS/FAIL, and 2-column severity Markdown tables', () => {
-    const zhPassParen = '**评审结论：通过（原 5 项 P1 已闭环）**\n全部回归测试通过。';
-    expect(extractReviewVerdictAndFindings(zhPassParen).reviewVerdict).toBe('PASS');
-
-    const zhFailParen = [
-      '**评审结论：不通过（检出 1 项 P1）**',
-      '| 编号 | 级别 | 位置 | 说明 |',
-      '| --- | --- | --- | --- |',
-      '| RF-1 | P1 | src/adapters/git/git-delivery-inspector.ts | 新分支首次推送误报 remote_unreadable |',
-      '| RF-2 | `P0` | src/domain/permission-policy.ts | 交互审批后未校验旧 SHA |',
-    ].join('\n');
-    const parsedFail = extractReviewVerdictAndFindings(zhFailParen);
-    expect(parsedFail.reviewVerdict).toBe('FAIL');
-    expect(parsedFail.blockingFindings.length).toBe(2);
-    expect(parsedFail.blockingFindings[0]).toContain('新分支首次推送误报');
-    expect(parsedFail.blockingFindings[1]).toContain('交互审批后未校验旧 SHA');
-
-    expect(extractReviewVerdictAndFindings('评审结论：`PASS`').reviewVerdict).toBe('PASS');
-    expect(extractReviewVerdictAndFindings('Verdict: `FAIL`').reviewVerdict).toBe('FAIL');
+  it('P1-2: ignores legacy Markdown prose verdicts and only parses structured orc-review-result blocks', () => {
+    expect(extractReviewVerdictAndFindings('**评审结论：通过（原 5 项 P1 已闭环）**').reviewVerdict).toBeUndefined();
+    expect(extractReviewVerdictAndFindings('Verdict: `FAIL`').reviewVerdict).toBeUndefined();
+    const structured = extractReviewVerdictAndFindings(
+      '```orc-review-result\n{"verdict":"FAIL","findings":[{"id":"RF-1","severity":"P1","summary":"新分支首次推送误报"},{"id":"RF-2","severity":"P0","summary":"交互审批后未校验旧 SHA"}]}\n```',
+    );
+    expect(structured.reviewVerdict).toBe('FAIL');
+    expect(structured.blockingFindings).toHaveLength(2);
   });
 
   it('P2-2: correlates policy auto-denied permission.resolved with preceding permission.requested metadata without onAskPermission', async () => {

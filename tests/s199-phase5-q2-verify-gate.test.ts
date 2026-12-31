@@ -197,11 +197,11 @@ describe('S-199 Phase 5 Q2 (G2): unified verification & completion gate across a
           text: [
             'Verdict: FAIL',
             '',
-            '## Findings',
-            '- [P1] Missing verification receipt check before completion.',
-            '',
             '## Summary',
             'FAIL: 1 blocking P1 finding.',
+            '```orc-review-result',
+            '{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"Missing verification receipt check before completion."}],"verifiesFindingIds":[]}',
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
@@ -209,10 +209,11 @@ describe('S-199 Phase 5 Q2 (G2): unified verification & completion gate across a
       if (req.input.includes('· REV-2 —')) {
         return {
           text: [
-            'Verdict: PASS',
-            '',
             '## Summary',
             'PASS: All blocking P1 findings fixed and verified.',
+            '```orc-review-result',
+            '{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}',
+            '```',
           ].join('\n'),
           stopReason: 'completed',
         };
@@ -553,18 +554,21 @@ describe('S-199 Phase 5 Q2 (G2): unified verification & completion gate across a
         if (req.input.includes('· REV-A ')) {
           return {
             text: [
-              'Verdict: FAIL',
-              '',
-              '## Blocking Findings',
-              '- P1: Missing authorization check on REV-A target module.',
+              '```orc-review-result',
+              '{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"Missing authorization check on REV-A target module."}],"verifiesFindingIds":[]}',
+              '```',
             ].join('\n'),
             stopReason: 'completed',
           };
         }
         return {
-          text: ['Verdict: PASS', '', '## Summary', 'REV-B unrelated module looks clean.'].join(
-            '\n',
-          ),
+          text: [
+            '## Summary',
+            'REV-B unrelated module looks clean.',
+            '```orc-review-result',
+            '{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}',
+            '```',
+          ].join('\n'),
           stopReason: 'completed',
         };
       });
@@ -633,17 +637,22 @@ describe('S-199 Phase 5 Q2 (G2): unified verification & completion gate across a
       const bridge2 = new FakeBridge(async (req) => {
         if (req.input.includes('· REV-A ')) {
           return {
-            text: ['Verdict: PASS', '', '## Summary', 'REV-A passed with 0 issues.'].join('\n'),
+            text: [
+              '## Summary',
+              'REV-A passed with 0 issues.',
+              '```orc-review-result',
+              '{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}',
+              '```',
+            ].join('\n'),
             stopReason: 'completed',
           };
         }
         if (req.input.includes('· REV-B ')) {
           return {
             text: [
-              'Verdict: FAIL',
-              '',
-              '## Blocking Findings',
-              '- P1: REV-B found a null dereference bug.',
+              '```orc-review-result',
+              '{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"REV-B found a null dereference bug."}],"verifiesFindingIds":[]}',
+              '```',
             ].join('\n'),
             stopReason: 'completed',
           };
@@ -655,7 +664,13 @@ describe('S-199 Phase 5 Q2 (G2): unified verification & completion gate across a
           };
         }
         return {
-          text: ['Verdict: PASS', '', '## Summary', 'REV-B2 verified FIX-B cleanly.'].join('\n'),
+          text: [
+            '## Summary',
+            'REV-B2 verified FIX-B cleanly.',
+            '```orc-review-result',
+            '{"verdict":"PASS","findings":[],"verifiesFindingIds":[]}',
+            '```',
+          ].join('\n'),
           stopReason: 'completed',
         };
       });

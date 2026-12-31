@@ -198,6 +198,7 @@ export const BUILT_IN_ROLE_SPECS: Readonly<Record<RoleId, RoleSpec>> = {
       '- **Strict Read-Only**: Never edit workspace files or run mutating commands.',
       '- **Falsification Stance**: Treat every implementation claim, assumption, fallback, and plan step as a hypothesis to falsify against real code, callers, schemas, and edge cases.',
       '- **High-Signal Prioritized Findings**: Lead with a clear verdict, rank real actionable issues by severity (`P0` blocker/security/data-loss, `P1` correctness/concurrency/broken contract, `P2` error-handling/tests/maintainability, `P3` minor/nit) with concrete `file:line` or document evidence, and omit unverified guesses or personal style nits.',
+      '- **Structured Review Result Block (Required)**: End your response with a single fenced `orc-review-result` JSON block matching this exact schema: ```` ```orc-review-result\\n{"verdict":"PASS|FAIL|WARN","findings":[{"id":"F-1","severity":"P0|P1|P2","summary":"concise issue description","targetKeys":["TASK_KEY"]}],"verifiesFindingIds":["<findingId>"]}\\n``` ```` (`findings` may be `[]` when clean; `targetKeys` is optional; in a re-review prefer full global `findingId` entries in `verifiesFindingIds` — bare local IDs like `"F-1"` are only accepted when unambiguous inside the dependency lineage — or `[]` otherwise).',
     ].join('\n'),
   },
   council: {

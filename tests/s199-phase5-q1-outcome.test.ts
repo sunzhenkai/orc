@@ -20,7 +20,6 @@ import type {
   TaskWaitResult,
 } from '../src/app/task-dispatch-manager.js';
 import {
-  classifyCheckFamilies,
   detectStandaloneErrorEnvelope,
   evaluateWorkerOutcome,
   extractReviewVerdictAndFindings,
@@ -242,22 +241,33 @@ describe('S-199 Phase 5 Q1 (G1): pure Worker outcome evaluator', () => {
     expect(expectedFailureTest.outcome).toBe('done');
   });
 
-  it('extracts reviewer FAIL verdict & blocking findings while keeping reviewer task outcome=done', () => {
+  it('extracts reviewer FAIL verdict & blocking findings from structured orc-review-result while keeping reviewer task outcome=done', () => {
     const reviewReply = [
-      'Verdict: FAIL',
-      '',
-      '## Findings',
-      '- [P1] src/app/session-task-service.ts:4907 writes status=done without checking standalone 404 error envelopes.',
-      '- [P1] src/app/task-dispatch-manager.ts misclassifies blocked tasks when building wait snapshots.',
-      '',
       '## Summary',
       'Review finished with 2 blocking P1 findings; remediation required before merge.',
+      '```orc-review-result',
+      JSON.stringify({
+        verdict: 'FAIL',
+        findings: [
+          {
+            id: 'F-1',
+            severity: 'P1',
+            summary: 'src/app/session-task-service.ts:4907 writes status=done without checking standalone 404 error envelopes.',
+          },
+          {
+            id: 'F-2',
+            severity: 'P1',
+            summary: 'src/app/task-dispatch-manager.ts misclassifies blocked tasks when building wait snapshots.',
+          },
+        ],
+        verifiesFindingIds: [],
+      }),
+      '```',
     ].join('\n');
 
     const parsed = extractReviewVerdictAndFindings(reviewReply);
     expect(parsed.reviewVerdict).toBe('FAIL');
     expect(parsed.blockingFindings).toHaveLength(2);
-    expect(parsed.blockingFindings[0]).toContain('P1');
 
     const decision = evaluateWorkerOutcome({
       taskKey: 'REV-1',
@@ -271,37 +281,22 @@ describe('S-199 Phase 5 Q1 (G1): pure Worker outcome evaluator', () => {
     expect(decision.blockingFindings).toHaveLength(2);
   });
 
-  it('does not flip passing verdicts to FAIL when inline prose quotes verdict=fail or verdict: fail', () => {
+  it('ignores legacy Markdown prose verdicts and inline verdict=fail quotes without orc-review-result block', () => {
     const zhPassWithInlineFail = [
       '评审结论：通过',
       '',
       '## 说明',
       '已修复此前正文中引用 `verdict=fail` 或 verdict: fail 时误触发 verdictConflict 的问题。',
     ].join('\n');
-    const parsedZh = extractReviewVerdictAndFindings(zhPassWithInlineFail);
-    expect(parsedZh.reviewVerdict).toBe('PASS');
-    expect(parsedZh.verdictConflict).toBeUndefined();
-    expect(parsedZh.blockingFindings).toEqual([]);
-
-    const enPassWithInlineFail = [
-      'Verdict: PASS',
-      '',
-      'Notes: inline references like `verdict=fail` and "verdict: fail" must not flip this verdict.',
-    ].join('\n');
-    const parsedEn = extractReviewVerdictAndFindings(enPassWithInlineFail);
-    expect(parsedEn.reviewVerdict).toBe('PASS');
-    expect(parsedEn.verdictConflict).toBeUndefined();
-    expect(parsedEn.blockingFindings).toEqual([]);
-
-    // Standalone line-anchored verdicts and genuine conflicting headers still behave strictly
-    expect(extractReviewVerdictAndFindings('verdict=fail').reviewVerdict).toBe('FAIL');
-    expect(extractReviewVerdictAndFindings('verdict=pass').reviewVerdict).toBe('PASS');
-    const realConflict = extractReviewVerdictAndFindings('Verdict: PASS\n评审结论：不通过');
-    expect(realConflict.reviewVerdict).toBe('FAIL');
-    expect(realConflict.verdictConflict).toBe(true);
+    expect(extractReviewVerdictAndFindings(zhPassWithInlineFail).reviewVerdict).toBeUndefined();
+    expect(extractReviewVerdictAndFindings('verdict=fail').reviewVerdict).toBeUndefined();
+    expect(extractReviewVerdictAndFindings('verdict=pass').reviewVerdict).toBeUndefined();
+    expect(
+      extractReviewVerdictAndFindings('Verdict: PASS\n评审结论：不通过').reviewVerdict,
+    ).toBeUndefined();
   });
 
-  it('classifies unknown remote write outcome as blocked with external side-effect guard', () => {
+  it('does not block on prose-only remote/unknown descriptions without structured tool failure', () => {
     const decision = evaluateWorkerOutcome({
       taskKey: 'PUSH-UNKNOWN',
       roleId: 'helper',
@@ -309,82 +304,10 @@ describe('S-199 Phase 5 Q1 (G1): pure Worker outcome evaluator', () => {
       replyText: 'Network dropped during git push; remote state is unknown and unable to verify remote tip.',
       stopReason: 'completed',
     });
-    expect(decision.outcome).toBe('blocked');
-    expect(decision.errorCategory).toBe('remote_mismatch');
-    expect(decision.hasExternalSideEffect).toBe(true);
-    expect(decision.missingItems).toContain('verified_remote_state');
+    expect(decision.outcome).toBe('done');
   });
 
-  it('P1-3: classifyCheckFamilies inspects executable/runner tokens, preserves #378 clause semantics, ignores rg/grep/echo/cat/git args, and skips check failure inference on read-only tasks', () => {
-    // Non-check commands whose arguments mention test/build/lint tool names MUST return []
-    for (const nonCheck of [
-      'rg "vitest" src/foo',
-      'grep -rn "tsc" src/',
-      'echo "vitest"',
-      'echo "pnpm test && tsc"',
-      'cat tests/foo.test.ts',
-      'git commit -m "fix vitest failure"',
-      'git log --grep=vitest',
-      'command -v vitest',
-      'node -e "console.log(\'vitest --test\')"',
-      'cd /repo && rg "vitest" src/foo',
-      "bash -lc 'rg \"vitest\" src/'",
-      'pnpm echo vitest',
-      'pnpm run docs',
-      'rg "vitest" src/ | tail -n 10',
-      'npx tsc --noEmit || true',
-      'npx tsc --noEmit; echo done',
-      'sh -c "tsc --noEmit || true"',
-    ]) {
-      expect(classifyCheckFamilies(nonCheck), `expected [] for: ${nonCheck}`).toEqual([]);
-    }
-
-    // Genuine executable / runner invocations (including shell chains & flags) MUST classify accurately
-    expect(classifyCheckFamilies('vitest run')).toEqual(['test']);
-    expect(classifyCheckFamilies('./node_modules/.bin/vitest run tests/a.test.ts')).toEqual(['test']);
-    expect(classifyCheckFamilies('cd /repo && pnpm exec vitest run tests/a.test.ts')).toEqual(['test']);
-    expect(classifyCheckFamilies('pnpm -C apps/web test')).toEqual(['test']);
-    expect(classifyCheckFamilies('pnpm -w test:unit')).toEqual(['test']);
-    expect(classifyCheckFamilies('npm run test')).toEqual(['test']);
-    expect(classifyCheckFamilies('npm -w pkg test')).toEqual(['test']);
-    expect(classifyCheckFamilies('npx --no-install vitest run')).toEqual(['test']);
-    expect(classifyCheckFamilies('yarn test')).toEqual(['test']);
-    expect(classifyCheckFamilies('bun test')).toEqual(['test']);
-    expect(classifyCheckFamilies('bun x vitest run')).toEqual(['test']);
-    expect(classifyCheckFamilies('go test ./...')).toEqual(['test']);
-    expect(classifyCheckFamilies('cargo test')).toEqual(['test']);
-    expect(classifyCheckFamilies('pytest tests/')).toEqual(['test']);
-    expect(classifyCheckFamilies('python3 -m pytest tests/')).toEqual(['test']);
-    expect(classifyCheckFamilies('node --test tests/a.test.mjs')).toEqual(['test']);
-    expect(classifyCheckFamilies('env CI=1 pnpm exec vitest run | tail -n 20')).toEqual([]);
-    expect(
-      classifyCheckFamilies('set -o pipefail && env CI=1 pnpm exec vitest run | tail -n 20'),
-    ).toEqual(['test']);
-    expect(classifyCheckFamilies('bash -o pipefail -c "pnpm exec vitest run | tail -n 20"')).toEqual([
-      'test',
-    ]);
-    expect(classifyCheckFamilies('npx vitest run tests/a.test.ts 2>&1 | grep -E "FAIL" | head -n 40')).toEqual([]);
-    expect(classifyCheckFamilies('sh -c "cd pkg && pnpm test"')).toEqual(['test']);
-    expect(new Set(classifyCheckFamilies('pnpm typecheck && pnpm exec vitest run'))).toEqual(
-      new Set(['typecheck', 'test']),
-    );
-
-    expect(classifyCheckFamilies('tsc --noEmit')).toEqual(['typecheck']);
-    expect(classifyCheckFamilies('pnpm -C apps/web exec tsc --noEmit')).toEqual(['typecheck']);
-    expect(classifyCheckFamilies('pnpm typecheck')).toEqual(['typecheck']);
-    expect(classifyCheckFamilies('yarn tsc --noEmit')).toEqual(['typecheck']);
-
-    expect(classifyCheckFamilies('pnpm run build')).toEqual(['build']);
-    expect(classifyCheckFamilies('go build ./...')).toEqual(['build']);
-    expect(classifyCheckFamilies('cargo build')).toEqual(['build']);
-
-    expect(classifyCheckFamilies('eslint src/')).toEqual(['lint']);
-    expect(classifyCheckFamilies('biome check src/')).toEqual(['lint']);
-    expect(classifyCheckFamilies('ruff check .')).toEqual(['lint']);
-    expect(classifyCheckFamilies('golangci-lint run')).toEqual(['lint']);
-    expect(classifyCheckFamilies('go vet ./...')).toEqual(['lint']);
-    expect(classifyCheckFamilies('pnpm lint')).toEqual(['lint']);
-
+  it('skips check failure inference on read-only tasks and ignores non-check rg commands on fixer tasks', () => {
     // rg "vitest" exiting 1 MUST NOT fail the task as "final test check failed"
     const rgNoMatch = evaluateWorkerOutcome({
       taskKey: 'P1-3-RG',
@@ -404,51 +327,6 @@ describe('S-199 Phase 5 Q1 (G1): pure Worker outcome evaluator', () => {
       ],
     });
     expect(rgNoMatch.outcome).toBe('done');
-
-    // echo "vitest" exiting 0 MUST NOT forge a passing test gate
-    const echoForge = evaluateWorkerOutcome({
-      taskKey: 'P1-3-ECHO',
-      roleId: 'fixer',
-      taskObjective: 'Fix bug and verify',
-      taskAcceptance: 'vitest 通过',
-      replyText: '## Summary\n已通过。\n\n## Artifacts\n- 无',
-      stopReason: 'completed',
-      toolExecutions: [
-        {
-          toolCallId: 't1',
-          toolName: 'run_command',
-          command: 'echo "vitest"',
-          started: true,
-          completed: true,
-          exitCode: 0,
-          output: 'vitest',
-        },
-      ],
-    });
-    expect(echoForge.outcome).toBe('blocked');
-    expect(echoForge.errorCategory).toBe('missing_verification_evidence');
-
-    // Under #378 semantics, failing test check when acceptance requires vitest blocks with missing_verification_evidence
-    const realTestFail = evaluateWorkerOutcome({
-      taskKey: 'P1-3-REAL-FAIL',
-      roleId: 'fixer',
-      taskObjective: 'Fix bug',
-      taskAcceptance: 'vitest 通过',
-      replyText: '## Summary\nDone.\n\n## Artifacts\n- src/a.ts',
-      stopReason: 'completed',
-      toolExecutions: [
-        {
-          toolCallId: 't1',
-          toolName: 'run_command',
-          command: 'cd /repo && pnpm exec vitest run tests/a.test.ts',
-          started: true,
-          completed: true,
-          exitCode: 1,
-        },
-      ],
-    });
-    expect(realTestFail.outcome).toBe('blocked');
-    expect(realTestFail.errorCategory).toBe('missing_verification_evidence');
 
     // Read-only roles (explorer/oracle) MUST skip final test/build failure inference
     for (const roRole of ['explorer', 'oracle'] as const) {
@@ -564,15 +442,39 @@ describe('S-199 Phase 5 Q1 (G1): end-to-end SessionTaskService & TaskDispatchMan
   it('marks non-fast-forward git push rejection as failed and strictly forbids automatic replay (0 side-effect replays)', async () => {
     const dir = await makeTempDir('orc-s199-q1-nonff-');
     let bridgeCalls = 0;
-    const bridge = new FakeBridge(async () => {
+    const bridge = new EventEmittingBridge(async () => {
       bridgeCalls += 1;
+      const errOut = [
+        'To /tmp/synthetic-origin.git',
+        ' ! [rejected] synthetic-head -> main (non-fast-forward)',
+        'error: failed to push some refs to \'/tmp/synthetic-origin.git\'',
+      ].join('\n');
+      const ts = new Date().toISOString();
       return {
-        text: [
-          'To /tmp/synthetic-origin.git',
-          ' ! [rejected] synthetic-head -> main (non-fast-forward)',
-          'error: failed to push some refs to \'/tmp/synthetic-origin.git\'',
-        ].join('\n'),
+        text: errOut,
         stopReason: 'completed',
+        events: [
+          {
+            type: 'tool.started',
+            runId: 'run_push_1',
+            sequence: 1,
+            timestamp: ts,
+            toolCallId: 'push_1',
+            toolName: 'run_command',
+            title: 'git push origin main',
+            input: { CommandLine: 'git push origin main' },
+          },
+          {
+            type: 'tool.completed',
+            runId: 'run_push_1',
+            sequence: 2,
+            timestamp: ts,
+            toolCallId: 'push_1',
+            toolName: 'run_command',
+            isError: true,
+            content: JSON.stringify({ exit_code: 1, output: errOut }),
+          },
+        ],
       };
     });
 
@@ -886,16 +788,11 @@ describe('S-199 Phase 5 Q1 (G1): end-to-end SessionTaskService & TaskDispatchMan
       }
       return {
         text: [
-          'Verdict: FAIL',
-          '',
-          '## Findings',
-          '- [P1] Missing check for remote tip drift before push in git-delivery-inspector.ts.',
-          '',
           '## Summary',
           'Review completed: FAIL with 1 P1 blocking finding; remediation proposal filed.',
-          '',
-          '## Artifacts',
-          '- 无',
+          '```orc-review-result',
+          '{"verdict":"FAIL","findings":[{"id":"F-1","severity":"P1","summary":"Missing check for remote tip drift before push in git-delivery-inspector.ts."}],"verifiesFindingIds":[]}',
+          '```',
         ].join('\n'),
         stopReason: 'completed',
       };
