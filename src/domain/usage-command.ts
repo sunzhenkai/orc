@@ -1,4 +1,5 @@
 import type { HarnessKind } from 'harnix';
+import { tokenizeQuotedArgs } from './shell-lexer.js';
 import {
   formatTokenUsageCompact,
   formatTokenUsageDetailed,
@@ -382,36 +383,14 @@ export interface FormatUsageReportOptions {
 }
 
 function tokenizeArgs(raw: string): string[] {
-  const tokens: string[] = [];
-  let cur = '';
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (/\s/u.test(ch)) {
-      if (cur.length > 0) {
-        tokens.push(cur);
-        cur = '';
-      }
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.length > 0) {
-    tokens.push(cur);
-  }
-  return tokens;
+  return tokenizeQuotedArgs(raw, {
+    whitespace: 'any',
+    keepEmptyQuotes: false,
+    doubleQuoteEscape: 'none',
+    singleQuoteEscape: 'none',
+    unquotedEscape: false,
+    failOnUnclosedQuote: false,
+  });
 }
 
 function parsePositiveInt(raw: string, flagName: string): number {

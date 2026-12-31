@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from './internal-mcp.js';
+import { asPlainObject, resolveEffectivePluginToolRequest } from './internal-mcp.js';
 import { inferToolKind, type PermissionRequest } from 'harnix';
 import {
   extractShellCommandFromRequest,
@@ -54,43 +54,7 @@ export function isDangerousInferredKind(kind: string): boolean {
   return parseDangerousCategoryFromKind(kind) !== undefined;
 }
 
-const GENERIC_MCP_WRAPPER_TOOLS = new Set(['call_mcp_tool', 'mcp_call', 'use_mcp_tool']);
 const NON_EXECUTE_TOOL_KINDS = new Set(['edit', 'read', 'search', 'fetch', 'think']);
-
-function asPlainObject(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function asPlainObjectOrJson(value: unknown): Record<string, unknown> | undefined {
-  const direct = asPlainObject(value);
-  if (direct) return direct;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        return asPlainObject(JSON.parse(trimmed));
-      } catch {
-        return undefined;
-      }
-    }
-  }
-  return undefined;
-}
-
-function firstNonEmptyStringField(
-  obj: Record<string, unknown>,
-  keys: readonly string[],
-): string | undefined {
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return undefined;
-}
 
 function trimMatchedSnippet(matched: string, maxLen = 72): string {
   const compact = matched.replace(/\s+/gu, ' ').trim();
@@ -98,64 +62,13 @@ function trimMatchedSnippet(matched: string, maxLen = 72): string {
   return `${compact.slice(0, maxLen - 1)}…`;
 }
 
-interface UnwrappedOrcToolCall {
-  readonly toolName: string;
-  readonly args?: Record<string, unknown>;
-}
-
-function unwrapOrcControlInvocation(
-  request: Pick<PermissionRequest, 'toolName' | 'input'>,
-): UnwrappedOrcToolCall | undefined {
-  const rawName = request.toolName.trim();
-  if (!rawName) return undefined;
-  const lower = rawName.toLowerCase();
-  const inputObj = asPlainObject(request.input);
-
-  if (GENERIC_MCP_WRAPPER_TOOLS.has(lower)) {
-    if (!inputObj) return undefined;
-    const serverName = firstNonEmptyStringField(inputObj, [
-      'ServerName',
-      'serverName',
-      'server_name',
-      'server',
-    ]);
-    if (!isInternalOrcMcpServerName(serverName)) {
-      return undefined;
-    }
-    const innerToolName = firstNonEmptyStringField(inputObj, [
-      'ToolName',
-      'toolName',
-      'tool_name',
-    ]);
-    if (!innerToolName) return undefined;
-    const nestedArgs =
-      asPlainObjectOrJson(inputObj['Arguments']) ??
-      asPlainObjectOrJson(inputObj['arguments']) ??
-      asPlainObjectOrJson(inputObj['args']);
-    return {
-      toolName: innerToolName,
-      ...(nestedArgs ? { args: nestedArgs } : {}),
-    };
-  }
-
-  const toolName = extractInternalOrcMcpToolName(rawName);
-  if (!toolName && (lower.startsWith('mcp__') || /[:/]/.test(rawName))) {
-    return undefined;
-  }
-
-  return {
-    toolName: toolName ?? rawName,
-    ...(inputObj ? { args: inputObj } : {}),
-  };
-}
-
 function assessOrcControlEscalation(
   request: Pick<PermissionRequest, 'toolName' | 'input'>,
 ): DetailedDangerousActionAssessment | undefined {
-  const unwrapped = unwrapOrcControlInvocation(request);
+  const unwrapped = resolveEffectivePluginToolRequest(request);
   if (!unwrapped) return undefined;
   const lowerTool = unwrapped.toolName.toLowerCase();
-  const args = unwrapped.args;
+  const args = unwrapped.inputArgs;
   if (!args) return undefined;
 
   if (lowerTool.endsWith('orc_github_issue')) {

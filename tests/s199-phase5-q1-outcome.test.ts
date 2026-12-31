@@ -271,6 +271,36 @@ describe('S-199 Phase 5 Q1 (G1): pure Worker outcome evaluator', () => {
     expect(decision.blockingFindings).toHaveLength(2);
   });
 
+  it('does not flip passing verdicts to FAIL when inline prose quotes verdict=fail or verdict: fail', () => {
+    const zhPassWithInlineFail = [
+      '评审结论：通过',
+      '',
+      '## 说明',
+      '已修复此前正文中引用 `verdict=fail` 或 verdict: fail 时误触发 verdictConflict 的问题。',
+    ].join('\n');
+    const parsedZh = extractReviewVerdictAndFindings(zhPassWithInlineFail);
+    expect(parsedZh.reviewVerdict).toBe('PASS');
+    expect(parsedZh.verdictConflict).toBeUndefined();
+    expect(parsedZh.blockingFindings).toEqual([]);
+
+    const enPassWithInlineFail = [
+      'Verdict: PASS',
+      '',
+      'Notes: inline references like `verdict=fail` and "verdict: fail" must not flip this verdict.',
+    ].join('\n');
+    const parsedEn = extractReviewVerdictAndFindings(enPassWithInlineFail);
+    expect(parsedEn.reviewVerdict).toBe('PASS');
+    expect(parsedEn.verdictConflict).toBeUndefined();
+    expect(parsedEn.blockingFindings).toEqual([]);
+
+    // Standalone line-anchored verdicts and genuine conflicting headers still behave strictly
+    expect(extractReviewVerdictAndFindings('verdict=fail').reviewVerdict).toBe('FAIL');
+    expect(extractReviewVerdictAndFindings('verdict=pass').reviewVerdict).toBe('PASS');
+    const realConflict = extractReviewVerdictAndFindings('Verdict: PASS\n评审结论：不通过');
+    expect(realConflict.reviewVerdict).toBe('FAIL');
+    expect(realConflict.verdictConflict).toBe(true);
+  });
+
   it('classifies unknown remote write outcome as blocked with external side-effect guard', () => {
     const decision = evaluateWorkerOutcome({
       taskKey: 'PUSH-UNKNOWN',

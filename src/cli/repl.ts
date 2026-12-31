@@ -75,9 +75,6 @@ import {
 } from '../domain/orc-command.js';
 import {
   getActiveLocale,
-  parseLanguagePreference,
-  setActiveLocale,
-  toggleLocale,
   type LanguagePreference,
 } from '../domain/i18n.js';
 import {
@@ -91,10 +88,14 @@ import {
 } from '../domain/usage-command.js';
 import {
   formatOutputModeDescription,
-  parseOutputMode,
-  toggleOutputMode,
 } from '../domain/output-mode.js';
 import { formatLanguageStatus, formatLocaleName, hasMessageKey, t } from '../i18n/index.js';
+import {
+  applyDeliverySettingCommand,
+  applyLanguageSettingCommand,
+  applyMainSettingCommand,
+  applyOutputSettingCommand,
+} from './setting-command-helpers.js';
 import {
   parseReviewCommandArgs,
   renderReviewFullMarkdown,
@@ -123,10 +124,8 @@ import {
   getWorkSessionLaunchPreset,
   hasExplicitPresetLaunchTitle,
   isAutoWrapRequestedFromReply,
-  isMainReasoningEffort,
   isWorkSessionLaunchPresetCommand,
   isWorkSessionWorkspaceWriteGated,
-  parseDeliveryMode,
   parseBindingSpec,
   parseDangerousCategoryFromKind,
   parsePermissionModeStrict,
@@ -138,7 +137,6 @@ import {
   PERMISSION_MODES,
   POST_COMPLETION_ACTION_SPECS,
   REASONING_EFFORT_OPTIONS,
-  stripBindingPermission,
   type AgentBinding,
   type MainReasoningEffort,
   type OutputMode,
@@ -1448,34 +1446,32 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               continue;
 
             case 'delivery': {
-              const currentDelivery = app.getUiPreferences().deliveryMode;
-              const rawArg = rest.trim().toLowerCase();
-              if (!rawArg || rawArg === 'show' || rawArg === 'status') {
+              const res = applyDeliverySettingCommand(app, rest);
+              if (res.kind === 'show') {
                 process.stdout.write(
-                  `${fmt.bold('Delivery Mode')}: ${fmt.cyan(currentDelivery)}\n` +
+                  `${fmt.bold('Delivery Mode')}: ${fmt.cyan(res.deliveryMode)}\n` +
                     `${fmt.dim('Usage: $setting delivery <confirm_all|auto_local_confirm_remote>')}\n\n`,
                 );
                 continue;
               }
-              const parsedMode = parseDeliveryMode(rawArg);
-              if (!parsedMode) {
+              if (res.kind === 'invalid') {
                 process.stdout.write(
-                  `${fmt.yellow(`Invalid delivery mode '${rest.trim()}'. Expected: confirm_all | auto_local_confirm_remote`)}\n\n`,
+                  `${fmt.yellow(`Invalid delivery mode '${res.raw}'. Expected: confirm_all | auto_local_confirm_remote`)}\n\n`,
                 );
                 continue;
               }
-              const updated = app.updateUiPreferences({ deliveryMode: parsedMode });
               process.stdout.write(
-                `${fmt.green(`Delivery mode -> ${updated.deliveryMode}`)}\n\n`,
+                `${fmt.green(`Delivery mode -> ${res.deliveryMode}`)}\n\n`,
               );
               continue;
             }
 
             case 'main': {
-              const parts = rest ? rest.split(/\s+/u) : [];
-              const sub = (parts[0] ?? '').toLowerCase();
-              const arg = parts.slice(1).join(' ').trim();
-              if (!sub) {
+              const res = applyMainSettingCommand(app, rest, {
+                allowStatusAlias: true,
+                strictStyleParse: true,
+              });
+              if (res.kind === 'empty') {
                 activeWorkSession = undefined;
                 attachedTask = undefined;
                 process.stdout.write(
@@ -1483,8 +1479,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 );
                 continue;
               }
-              if (sub === 'show' || sub === 'status') {
-                const curPrefs = app.getUiPreferences();
+              if (res.kind === 'show') {
+                const curPrefs = res.prefs;
                 process.stdout.write(
                   `${fmt.bold('Main Session')} id=${mainSession.id} domain=${domain.slug} cwd=${mainSession.cwd}\n` +
                     `  workspace: readonly (auto-offloads writes & long work to WorkSession)\n` +
@@ -1495,54 +1491,40 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 );
                 continue;
               }
-              if (sub === 'think') {
-                if (!arg || !isMainReasoningEffort(arg.toLowerCase())) {
-                  process.stdout.write(
-                    `${fmt.yellow('Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit>')}\n\n`,
-                  );
-                  continue;
-                }
-                mainReasoningEffort = arg.toLowerCase() as MainReasoningEffort;
-                app.updateUiPreferences({ mainReasoningEffort });
+              if (res.kind === 'think') {
+                mainReasoningEffort = res.effort;
                 process.stdout.write(
                   `${fmt.green(`Main reasoning effort -> ${mainReasoningEffort}`)}\n\n`,
                 );
                 continue;
               }
-              if (sub === 'style') {
-                if (!arg) {
-                  process.stdout.write(`${fmt.yellow('Usage: $main style <sage|orchestrator>')}\n\n`);
-                  continue;
-                }
-                defaultSessionStyle = parseSessionStyleStrict(arg);
+              if (res.kind === 'style') {
+                defaultSessionStyle = res.style;
                 app.updateUiPreferences({ defaultSessionStyle });
                 process.stdout.write(
                   `${fmt.green(`Default WorkSession style -> ${defaultSessionStyle}`)}\n\n`,
                 );
                 continue;
               }
-              if (sub === 'agent') {
-                if (!arg) {
-                  process.stdout.write(
-                    `${fmt.yellow('Usage: $main agent <preset|harness:id[@model]|inherit>')}\n\n`,
-                  );
-                  continue;
-                }
-                if (arg.toLowerCase() === 'inherit' || arg.toLowerCase() === 'clear') {
-                  app.updateUiPreferences({ mainBinding: undefined });
-                  process.stdout.write(`${fmt.green('Main agent -> inherited domain default')}\n\n`);
-                } else {
-                  const resolved = app.agents.resolveBindingOrPresetSpec(arg);
-                  app.updateUiPreferences({ mainBinding: stripBindingPermission(resolved.binding) });
-                  process.stdout.write(
-                    `${fmt.green(`Main agent -> ${formatBinding(resolved.binding)}`)}\n\n`,
-                  );
-                }
+              if (res.kind === 'agent_inherit') {
+                process.stdout.write(`${fmt.green('Main agent -> inherited domain default')}\n\n`);
                 continue;
               }
-              process.stdout.write(
-                `${fmt.yellow('Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>]')}\n\n`,
-              );
+              if (res.kind === 'agent_binding') {
+                process.stdout.write(
+                  `${fmt.green(`Main agent -> ${res.bindingLabel}`)}\n\n`,
+                );
+                continue;
+              }
+              const usageMsg =
+                res.usage === 'think'
+                  ? 'Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit>'
+                  : res.usage === 'style'
+                    ? 'Usage: $main style <sage|orchestrator>'
+                    : res.usage === 'agent'
+                      ? 'Usage: $main agent <preset|harness:id[@model]|inherit>'
+                      : 'Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>]';
+              process.stdout.write(`${fmt.yellow(usageMsg)}\n\n`);
               continue;
             }
 
@@ -4130,17 +4112,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             }
 
             case 'output': {
-              if (!rest) {
-                outputMode = toggleOutputMode(outputMode);
-              } else {
-                const parsed = parseOutputMode(rest);
-                if (!parsed) {
-                  process.stdout.write(`${fmt.yellow(t('repl.outputUsage'))}\n\n`);
-                  continue;
-                }
-                outputMode = parsed;
+              const res = applyOutputSettingCommand(app, outputMode, rest);
+              if (res.kind === 'invalid') {
+                process.stdout.write(`${fmt.yellow(t('repl.outputUsage'))}\n\n`);
+                continue;
               }
-              app.updateUiPreferences({ outputMode });
+              outputMode = res.outputMode;
               process.stdout.write(
                 `${fmt.green(t('repl.outputUpdated', { desc: formatOutputModeDescription(outputMode) }))}\n\n`,
               );
@@ -4148,28 +4125,20 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             }
 
             case 'lang': {
-              const arg = rest.trim();
-              const lower = arg.toLowerCase();
-              if (!arg || lower === 'show') {
-                const info = app.getLocaleInfo(options.language);
-                process.stdout.write(`${fmt.cyan(formatLanguageStatus(info))}\n\n`);
+              const res = applyLanguageSettingCommand(app, rest, options.language);
+              if (res.kind === 'show') {
+                process.stdout.write(`${fmt.cyan(formatLanguageStatus(res.info))}\n\n`);
                 continue;
               }
-              const nextPref: LanguagePreference | undefined =
-                lower === 'toggle' ? toggleLocale(getActiveLocale()) : parseLanguagePreference(arg);
-              if (!nextPref) {
+              if (res.kind === 'invalid') {
                 process.stdout.write(`${fmt.yellow(t('lang.usage'))}\n\n`);
                 continue;
               }
-              app.updateUiPreferences({ language: nextPref });
-              const effectiveLocale =
-                nextPref === 'auto' ? app.getLocaleInfo().locale : nextPref;
-              setActiveLocale(effectiveLocale);
               process.stdout.write(
                 `${fmt.green(
                   t('lang.updated', {
-                    localeName: formatLocaleName(effectiveLocale, effectiveLocale),
-                    pref: nextPref,
+                    localeName: formatLocaleName(res.effectiveLocale, res.effectiveLocale),
+                    pref: res.preference,
                   }),
                 )}\n\n`,
               );

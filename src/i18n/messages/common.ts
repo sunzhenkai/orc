@@ -11,9 +11,7 @@ export const COMMON_EN = {
   'lang.updated': 'Language → {localeName} (pref: {pref})',
   'lang.usage': 'Usage: $lang [auto | zh | en | toggle]',
   'lang.cli.description': 'Inspect or set UI language (auto | zh-CN | en-US)',
-  'lang.cli.arg': 'Language preference: auto | zh | en | zh-CN | en-US',
   'lang.cli.option': 'UI language override: auto | zh | en',
-  'lang.cmd.description': 'Switch UI language: auto, zh-CN (zh), or en-US (en)',
   'lang.cmd.argAuto': 'Follow system locale (LC_ALL / LANG), fallback to English',
   'lang.cmd.argZh': 'Switch UI & prompts to Simplified Chinese (zh-CN)',
   'lang.cmd.argEn': 'Switch UI & prompts to English (en-US)',
@@ -24,9 +22,6 @@ export const COMMON_EN = {
   'delivery.updated': 'Delivery mode → {mode}',
   'delivery.usage': 'Usage: $setting delivery <confirm_all | auto_local_confirm_remote>',
   'delivery.invalid': "Invalid delivery mode '{raw}'. Expected confirm_all or auto_local_confirm_remote.",
-  'wrap.unified.label': 'Unified Wrap-up',
-  'wrap.repo.updated': 'orc GitHub Issue repo → {repo}',
-  'wrap.repo.disabled': 'off (local issue log only)',
 
   // Dangerous-action categories & reasons
   'danger.cat.remote_publish': 'Remote publish / push',
@@ -83,9 +78,7 @@ export const COMMON_ZH: Record<CommonMessageKey, string> = {
   'lang.updated': '语言已切换 → {localeName}（偏好：{pref}）',
   'lang.usage': '用法：$lang [auto | zh | en | toggle]',
   'lang.cli.description': '查看或设置界面语言（auto | zh-CN | en-US）',
-  'lang.cli.arg': '语言偏好：auto | zh | en | zh-CN | en-US',
   'lang.cli.option': '界面语言覆盖：auto | zh | en',
-  'lang.cmd.description': '切换界面语言：auto（自动）、zh-CN（中文）或 en-US（英文）',
   'lang.cmd.argAuto': '跟随系统语言环境（LC_ALL / LANG），未命中时回退英文',
   'lang.cmd.argZh': '切换界面与提示词为简体中文（zh-CN）',
   'lang.cmd.argEn': '切换界面与提示词为英文（en-US）',
@@ -96,9 +89,6 @@ export const COMMON_ZH: Record<CommonMessageKey, string> = {
   'delivery.updated': '交付模式已切换 → {mode}',
   'delivery.usage': '用法：$setting delivery <confirm_all | auto_local_confirm_remote>',
   'delivery.invalid': "无效的交付模式 '{raw}'，可选值：confirm_all 或 auto_local_confirm_remote。",
-  'wrap.unified.label': '统一收尾',
-  'wrap.repo.updated': 'orc GitHub Issue 目标仓库 → {repo}',
-  'wrap.repo.disabled': '已关闭（仅记录本地 issue）',
 
   // Dangerous-action categories & reasons
   'danger.cat.remote_publish': '推送 / 发布',

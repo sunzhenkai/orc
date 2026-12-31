@@ -16,7 +16,13 @@ import {
   type DangerousActionAssessment,
   type TurnDangerGrantMatcherId,
 } from './dangerous-actions.js';
-import { extractInternalOrcMcpToolName, isInternalOrcMcpServerName } from './internal-mcp.js';
+import {
+  GENERIC_MCP_WRAPPER_TOOLS,
+  asPlainObject,
+  extractInternalOrcMcpToolName,
+  resolveEffectivePluginToolRequest,
+  type EffectivePluginToolRequest,
+} from './internal-mcp.js';
 import {
   MAIN_ALLOWED_CONTROL_PLUGINS,
   isReadOnlyOrcPluginInvocation,
@@ -28,7 +34,10 @@ import {
   isStrictReadOnlyShellCommand,
   type ReadOnlyShellOptions,
 } from './readonly-shell.js';
+import { tokenizeQuotedArgs } from './shell-lexer.js';
 import type { PermissionMode, PluginToolTier, WorkSessionStatus } from './types.js';
+
+export { resolveEffectivePluginToolRequest, type EffectivePluginToolRequest };
 
 export const TURN_DANGER_GRANT_MATCHERS = [
   'git_push',
@@ -212,61 +221,15 @@ function splitAndSegmentsRespectingQuotes(commandText: string): string[] | undef
 }
 
 function tokenizeSegmentSimple(segment: string): string[] | undefined {
-  const tokens: string[] = [];
-  let current = '';
-  let hasToken = false;
-  let inSingle = false;
-  let inDouble = false;
-
-  const flush = (): void => {
-    if (hasToken) {
-      tokens.push(current);
-      current = '';
-      hasToken = false;
-    }
-  };
-
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!;
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      else current += ch;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') {
-        inDouble = false;
-        continue;
-      }
-      if (ch === '\\' && i + 1 < segment.length) {
-        current += segment[i + 1]!;
-        i += 1;
-        continue;
-      }
-      current += ch;
-      continue;
-    }
-    if (ch === ' ' || ch === '\t') {
-      flush();
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      hasToken = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      hasToken = true;
-      continue;
-    }
-    current += ch;
-    hasToken = true;
-  }
-
-  if (inSingle || inDouble) return undefined;
-  flush();
-  return tokens.length > 0 ? tokens : undefined;
+  const tokens = tokenizeQuotedArgs(segment, {
+    whitespace: 'horizontal',
+    keepEmptyQuotes: true,
+    doubleQuoteEscape: 'any',
+    singleQuoteEscape: 'none',
+    unquotedEscape: false,
+    failOnUnclosedQuote: true,
+  });
+  return tokens && tokens.length > 0 ? tokens : undefined;
 }
 
 function extractGitSubcommand(tokens: readonly string[]): {
@@ -929,8 +892,6 @@ const READONLY_SHELL_TOOL_NAMES = new Set([
   'zsh',
 ]);
 
-const GENERIC_MCP_WRAPPER_TOOLS = new Set(['call_mcp_tool', 'mcp_call', 'use_mcp_tool']);
-
 function findExactAllowOnceOptionId(request: PermissionRequest): string | undefined {
   return request.options?.find((option) => option.kind === 'allow_once')?.optionId;
 }
@@ -978,98 +939,6 @@ function isAllowedReadonlyShellTool(
     (/\s/.test(trimmed) || isStrictReadOnlyShellCommand(trimmed, readOnlyShellOptions)) &&
     Boolean(extractedCommand)
   );
-}
-
-function asPlainObject(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function asPlainObjectOrJson(value: unknown): Record<string, unknown> | undefined {
-  const direct = asPlainObject(value);
-  if (direct) return direct;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        return asPlainObject(JSON.parse(trimmed));
-      } catch {
-        return undefined;
-      }
-    }
-  }
-  return undefined;
-}
-
-function firstNonEmptyStringField(
-  obj: Record<string, unknown>,
-  keys: readonly string[],
-): string | undefined {
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim();
-    }
-  }
-  return undefined;
-}
-
-export interface EffectivePluginToolRequest {
-  readonly toolName: string;
-  readonly inputArgs?: Record<string, unknown>;
-}
-
-/**
- * Resolves the effective `orc` plugin tool name and argument object from a PermissionRequest.
- * Unwraps generic ACP MCP wrapper calls (e.g. Antigravity `call_mcp_tool`) ONLY when structured
- * input explicitly names an internal Orc server (fail-closed for external MCP servers), and
- * refuses direct `mcp__<server>__<tool>` spoofing from non-`orc` servers.
- */
-export function resolveEffectivePluginToolRequest(
-  request: Pick<PermissionRequest, 'toolName' | 'input'>,
-): EffectivePluginToolRequest | undefined {
-  const rawName = request.toolName.trim();
-  if (!rawName) return undefined;
-  const lower = rawName.toLowerCase();
-  const inputObj = asPlainObject(request.input);
-
-  if (GENERIC_MCP_WRAPPER_TOOLS.has(lower)) {
-    if (!inputObj) return undefined;
-    const serverName = firstNonEmptyStringField(inputObj, [
-      'ServerName',
-      'serverName',
-      'server_name',
-      'server',
-    ]);
-    if (!isInternalOrcMcpServerName(serverName)) {
-      return undefined;
-    }
-    const innerToolName = firstNonEmptyStringField(inputObj, [
-      'ToolName',
-      'toolName',
-      'tool_name',
-    ]);
-    if (!innerToolName) return undefined;
-    const nestedArgs =
-      asPlainObjectOrJson(inputObj['Arguments']) ??
-      asPlainObjectOrJson(inputObj['arguments']) ??
-      asPlainObjectOrJson(inputObj['args']);
-    return {
-      toolName: innerToolName,
-      ...(nestedArgs ? { inputArgs: nestedArgs } : {}),
-    };
-  }
-
-  const toolName = extractInternalOrcMcpToolName(rawName);
-  if (!toolName && (lower.startsWith('mcp__') || /[:/]/.test(rawName))) {
-    return undefined;
-  }
-
-  return {
-    toolName: toolName ?? rawName,
-    ...(inputObj ? { inputArgs: inputObj } : {}),
-  };
 }
 
 export interface PluginToolPermissionMeta {

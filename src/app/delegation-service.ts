@@ -11,7 +11,6 @@ import {
 } from '../adapters/storage/sqlite-store.js';
 import {
   BUILT_IN_ROLE_SPECS,
-  getRoleBindingIdentity,
   isSingleBindingRoleId,
   type CouncilRunPayload,
   type CouncilSeat,
@@ -35,7 +34,6 @@ import {
   type PermissionMode,
   type ReasoningEffort,
   type RoleFailoverReason,
-  type RoleSessionFailoverState,
   type SessionApprovalStore,
   type StoredUsage,
   type UiPreferences,
@@ -46,6 +44,11 @@ import { classifyRoleFailoverError } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
 import type { RuntimeErrorLogger } from './issue-log-service.js';
 import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
+import {
+  resolveRoleExecutionWithFailover,
+  resolveStickyCandidateContext,
+  type RoleFailoverAdvanceResult,
+} from './role-failover.js';
 import type { ResolvedRoleExecution, RoleService } from './role-service.js';
 import type { WorkSessionService } from './work-session-service.js';
 import type { WorkspaceService } from './workspace-service.js';
@@ -216,41 +219,6 @@ export class DelegationService {
     this.workSessions = workSessions;
   }
 
-  private resolveStickyCandidateContext(
-    workSessionId: string | undefined,
-    roleId: SingleBindingRoleId,
-    domain: Domain,
-  ): {
-    readonly candidates: readonly AgentBinding[];
-    readonly activeCandidateIndex: number;
-    readonly preferredBinding?: AgentBinding;
-  } {
-    const candidates = this.roles.getRoleCandidateBindings(roleId, domain);
-    if (!workSessionId) {
-      return { candidates, activeCandidateIndex: 0 };
-    }
-    const ws = this.store.getWorkSessionById(workSessionId);
-    const failoverState = ws?.roleFailoverState?.[roleId];
-    if (!failoverState) {
-      return { candidates, activeCandidateIndex: 0 };
-    }
-    const stickyIdentity = this.roles.getCanonicalRoleBindingIdentity(
-      failoverState.activeBinding,
-      domain,
-    );
-    const matchedIdx = candidates.findIndex(
-      (c) => this.roles.getCanonicalRoleBindingIdentity(c, domain) === stickyIdentity,
-    );
-    if (matchedIdx >= 0) {
-      return {
-        candidates,
-        activeCandidateIndex: matchedIdx,
-        preferredBinding: failoverState.activeBinding,
-      };
-    }
-    return { candidates, activeCandidateIndex: 0 };
-  }
-
   private advanceWorkSessionFailover(
     workSessionId: string,
     roleId: SingleBindingRoleId,
@@ -259,87 +227,21 @@ export class DelegationService {
     reason: RoleFailoverReason,
     errorMessage: string,
     domain: Domain,
-  ): {
-    readonly state: RoleSessionFailoverState;
-    readonly fromBinding: AgentBinding;
-    readonly toBinding: AgentBinding;
-  } {
-    const getIdentity = (b: AgentBinding) =>
-      this.roles.getCanonicalRoleBindingIdentity(b, domain);
-    if (this.workSessions) {
-      return this.workSessions.advanceRoleFailoverState(
-        workSessionId,
-        roleId,
-        currentIdx,
-        candidates,
-        reason,
-        errorMessage,
-        { getIdentity },
-      );
+  ): RoleFailoverAdvanceResult {
+    if (!this.workSessions) {
+      throw new Error('WorkSessionService is required to advance role failover state.');
     }
-    const stripPerm = (b: AgentBinding): AgentBinding => {
-      const { permissionMode: _ignored, ...rest } = b;
-      return rest;
-    };
-    return this.store.runInTransaction(() => {
-      const ws = this.store.getWorkSessionById(workSessionId);
-      const existing = ws?.roleFailoverState?.[roleId];
-      if (existing) {
-        const existingId = getIdentity(existing.activeBinding);
-        const existingIdx = candidates.findIndex((c) => getIdentity(c) === existingId);
-        if (existingIdx > currentIdx && existingIdx < candidates.length) {
-          return {
-            state: existing,
-            fromBinding: candidates[currentIdx]!,
-            toBinding: existing.activeBinding,
-          };
-        }
-      }
-      const nextIndex = currentIdx + 1;
-      const fromBinding = stripPerm(candidates[currentIdx]!);
-      const toBinding = stripPerm(candidates[nextIndex]!);
-      const now = new Date().toISOString();
-      const attempted: AgentBinding[] = [];
-      const seen = new Set<string>();
-      const pushUnique = (b: AgentBinding): void => {
-        const key = getIdentity(b) || getRoleBindingIdentity(b);
-        if (seen.has(key)) return;
-        seen.add(key);
-        attempted.push(stripPerm(b));
-      };
-      for (const prev of existing?.attemptedBindings ?? []) {
-        pushUnique(prev);
-      }
-      pushUnique(fromBinding);
-      pushUnique(toBinding);
-      const nextState: RoleSessionFailoverState = {
-        activeCandidateIndex: nextIndex,
-        activeBinding: toBinding,
-        attemptedBindings: attempted,
-        transitions: [
-          ...(existing?.transitions ?? []),
-          {
-            fromIndex: currentIdx,
-            toIndex: nextIndex,
-            fromBinding,
-            toBinding,
-            reason,
-            error: errorMessage,
-            switchedAt: now,
-          },
-        ],
-        updatedAt: now,
-      };
-      if (ws) {
-        this.store.updateWorkSession(ws.id, {
-          roleFailoverState: {
-            ...(ws.roleFailoverState ?? {}),
-            [roleId]: nextState,
-          },
-        });
-      }
-      return { state: nextState, fromBinding, toBinding };
-    });
+    return this.workSessions.advanceRoleFailoverState(
+      workSessionId,
+      roleId,
+      currentIdx,
+      candidates,
+      reason,
+      errorMessage,
+      {
+        getIdentity: (b) => this.roles.getCanonicalRoleBindingIdentity(b, domain),
+      },
+    );
   }
 
   getActiveDelegationIds(): ReadonlySet<string> {
@@ -509,50 +411,37 @@ export class DelegationService {
         });
         return { resolved, candidates: [], activeCandidateIndex: 0 };
       }
-      const maxSteps = Math.max(
-        1,
-        this.roles.getRoleCandidateBindings(roleId, domain).length + 1,
-      );
-      for (let step = 0; step < maxSteps; step += 1) {
-        const stickyCtx = this.resolveStickyCandidateContext(
-          options.workSessionId,
-          roleId,
-          domain,
-        );
-        try {
-          const resolved = this.roles.resolveRoleExecution(roleId, {
+      const { context: stickyCtx, roleResolution } = resolveRoleExecutionWithFailover({
+        roles: this.roles,
+        roleId,
+        domain,
+        callerPermissionMode: options.permissionMode ?? 'ask',
+        ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
+        getContext: () =>
+          resolveStickyCandidateContext({
+            roles: this.roles,
+            workSession: options.workSessionId
+              ? this.store.getWorkSessionById(options.workSessionId)
+              : undefined,
+            roleId,
             domain,
-            callerPermissionMode: options.permissionMode ?? 'ask',
-            ...(options.reasoningEffort ? { callerReasoningEffort: options.reasoningEffort } : {}),
-            ...(stickyCtx.preferredBinding ? { preferredBinding: stickyCtx.preferredBinding } : {}),
-          });
-          return {
-            resolved,
-            candidates: stickyCtx.candidates,
-            activeCandidateIndex: stickyCtx.activeCandidateIndex,
-          };
-        } catch (err) {
-          const reason = classifyRoleFailoverError(err);
-          const hasNext =
-            reason !== undefined &&
-            stickyCtx.candidates.length > 1 &&
-            stickyCtx.activeCandidateIndex + 1 < stickyCtx.candidates.length;
-          if (!hasNext) {
-            throw err;
-          }
-          const message = err instanceof Error ? err.message : String(err);
+          }),
+        advanceFailover: ({ context, reason, errorMessage }) =>
           this.advanceWorkSessionFailover(
             options.workSessionId!,
             roleId,
-            stickyCtx.activeCandidateIndex,
-            stickyCtx.candidates,
+            context.activeCandidateIndex,
+            context.candidates,
             reason,
-            message,
+            errorMessage,
             domain,
-          );
-        }
-      }
-      throw new Error(`Role '@${roleId}' exhausted all candidates during resolution.`);
+          ),
+      });
+      return {
+        resolved: roleResolution,
+        candidates: stickyCtx.candidates,
+        activeCandidateIndex: stickyCtx.activeCandidateIndex,
+      };
     };
 
     let currentAttempt = resolveActiveSpecialist();

@@ -87,7 +87,6 @@ export const COMMANDS_EN = {
   'cmd.inbox.ctxDesc': '[View] Switch to task overview & recent turns (Ctrl+O or $view context)',
 
   // Argument completions
-  'cmd.arg.switchChat': 'Lightweight chat with live orc process control & Todos',
   'cmd.arg.switchOrchestrator': 'Task orchestration: manage Tasks, DAG Workers & breakpoint resume',
   'cmd.arg.switchSage':
     'Sage mode: context-aware exploration, intent alignment, adaptive plan/roles, review & full wrap-up',
@@ -211,7 +210,6 @@ export const COMMANDS_ZH: Record<CommandsMessageKey, string> = {
   'cmd.inbox.ctxDesc': '[视图] 切换到任务概览与近期对话视图（快捷键 Ctrl+O，或 $view context）',
 
   // Argument completions
-  'cmd.arg.switchChat': '轻量对话：支持实时 orc 命令控制与多级待办树',
   'cmd.arg.switchOrchestrator': '任务编排：管理后台任务、七角色调度、DAG 子任务与断点续跑',
   'cmd.arg.switchSage':
     '智者模式：综合上下文自动探索最佳路径，贯通确认意图→方案→实施→验证→完整收尾与知识/缺口沉淀',

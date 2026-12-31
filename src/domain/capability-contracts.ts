@@ -124,51 +124,84 @@ export function createCapabilityOperationId(): string {
   return `cop_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
 }
 
-function canonicalizeValue(value: unknown, seen: WeakSet<object>): string {
+/**
+ * Returns own enumerable keys whose values are not `undefined`, in lexicographical order.
+ */
+export function sortedDefinedKeys(record: Readonly<Record<string, unknown>>): string[] {
+  return Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+}
+
+function serializeCanonicalValue(
+  value: unknown,
+  strict: boolean,
+  seen: WeakSet<object>,
+): string {
   if (value === null) return 'null';
+  if (!strict && value === undefined) return 'null';
   const kind = typeof value;
-  if (kind === 'string' || kind === 'boolean') {
-    return JSON.stringify(value);
-  }
-  if (kind === 'number') {
-    if (!Number.isFinite(value as number)) {
-      throw new Error('Canonical JSON does not support non-finite numbers.');
+  if (kind !== 'object') {
+    if (!strict) {
+      return JSON.stringify(value);
     }
-    return JSON.stringify(Object.is(value, -0) ? 0 : value);
+    if (kind === 'string' || kind === 'boolean') {
+      return JSON.stringify(value);
+    }
+    if (kind === 'number') {
+      if (!Number.isFinite(value as number)) {
+        throw new Error('Canonical JSON does not support non-finite numbers.');
+      }
+      return JSON.stringify(Object.is(value, -0) ? 0 : value);
+    }
+    if (kind === 'undefined' || kind === 'function' || kind === 'symbol' || kind === 'bigint') {
+      throw new Error(`Canonical JSON does not support value of type '${kind}'.`);
+    }
+    throw new Error('Unsupported value in canonical JSON serialization.');
   }
-  if (kind === 'undefined' || kind === 'function' || kind === 'symbol' || kind === 'bigint') {
-    throw new Error(`Canonical JSON does not support value of type '${kind}'.`);
-  }
-  if (typeof value === 'object') {
-    if (seen.has(value)) {
+  const obj = value as object;
+  if (strict) {
+    if (seen.has(obj)) {
       throw new Error('Canonical JSON does not support circular structures.');
     }
-    seen.add(value);
-    try {
-      if (Array.isArray(value)) {
-        const items = value.map((item) =>
-          item === undefined ? 'null' : canonicalizeValue(item, seen),
-        );
-        return `[${items.join(',')}]`;
-      }
-      const record = value as Record<string, unknown>;
-      const keys = Object.keys(record)
-        .filter((k) => record[k] !== undefined)
-        .sort();
-      const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(record[k], seen)}`);
-      return `{${entries.join(',')}}`;
-    } finally {
-      seen.delete(value);
-    }
+    seen.add(obj);
   }
-  throw new Error('Unsupported value in canonical JSON serialization.');
+  try {
+    if (Array.isArray(obj)) {
+      const items = obj.map((item) =>
+        item === undefined ? 'null' : serializeCanonicalValue(item, strict, seen),
+      );
+      return `[${items.join(',')}]`;
+    }
+    const record = obj as Record<string, unknown>;
+    const entries = sortedDefinedKeys(record).map(
+      (k) => `${JSON.stringify(k)}:${serializeCanonicalValue(record[k], strict, seen)}`,
+    );
+    return `{${entries.join(',')}}`;
+  } finally {
+    if (strict) seen.delete(obj);
+  }
+}
+
+/**
+ * Serializes a value to deterministic JSON with sorted object keys and omitted `undefined`
+ * properties. When `strict` is `true` (default), rejects non-finite numbers, circular
+ * references, and unsupported types (`undefined`, `function`, `symbol`, `bigint`) and
+ * normalizes `-0` to `0`; when `false`, maps `undefined` to `'null'` and delegates
+ * primitives to `JSON.stringify`.
+ */
+export function stringifyCanonicalJson(
+  value: unknown,
+  options?: { readonly strict?: boolean },
+): string {
+  return serializeCanonicalValue(value, options?.strict ?? true, new WeakSet<object>());
 }
 
 /**
  * Deterministic canonical JSON encoding (sorted object keys, omitted undefined properties).
  */
 export function canonicalJson(value: unknown): string {
-  return canonicalizeValue(value, new WeakSet<object>());
+  return stringifyCanonicalJson(value, { strict: true });
 }
 
 /**

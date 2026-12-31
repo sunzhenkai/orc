@@ -22,7 +22,6 @@ export const CLI_EN = {
   'cli.cmd.usage': 'Inspect provider & ACP agent quota/usage and local token stats',
   'cli.cmd.preset': 'Manage saved agent + model + reasoning effort presets (Shift+Tab quick switch)',
   'cli.cmd.task': 'Manage session tasks (hierarchical checklist & DAG workers)',
-  'cli.cmd.subtask': 'Inspect, bind heterogeneous agent+model, run, retry, or attach to session tasks',
   'cli.cmd.role':
     'Manage the 8 specialist roles (orchestrator/explorer/oracle/reviewer/council/designer/fixer/helper) & harness+model bindings',
   'cli.cmd.decision': 'Configure Decision LLM / inherited agent, scenarios, audit stats & dry-run tests',
@@ -87,12 +86,6 @@ export const CLI_EN = {
   'repl.help.secTask': 'Task & Structured Planning:',
   'repl.help.secSubtask': 'Heterogeneous Subtasks & Takeover:',
   'repl.help.secAgent': 'Harness, Roles & Agents:',
-  'repl.help.langLine':
-    '  $lang [auto|zh|en|toggle]                     Switch UI language (default: auto)',
-  'repl.help.outputLine':
-    '  $output [standard|minimal]                    Switch reply output mode (default: standard)',
-  'repl.help.helpExitLine':
-    '  $help | $exit                                 Help / Quit',
   'repl.outputUsage': 'Usage: $output [standard | minimal]',
   'repl.outputUpdated': 'Output mode -> {desc}',
   'cli.archive.confirmPrompt': 'Archive session {code} ({title})? [y/N]: ',
@@ -134,7 +127,6 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.cmd.usage': '查看模型供应商与 ACP 代理的额度/余额及本地 Token 用量统计',
   'cli.cmd.preset': '管理已保存的 Agent + Model + Effort 预设（Shift+Tab 快切）',
   'cli.cmd.task': '管理会话内任务（分层清单与 DAG 执行者）',
-  'cli.cmd.subtask': '查看、绑定异构 Agent+Model、运行、重试或接管会话内任务',
   'cli.cmd.role': '管理 8 位专家角色（orchestrator/explorer/oracle/reviewer/council/designer/fixer/helper）与绑定',
   'cli.cmd.decision': '配置 Decision 决策引擎（专用 Decision LLM / 继承默认代理、场景开关、审计与测试）',
   'cli.cmd.review': '运行只读代码审查（内置 way2cr 或 ACP 原生审查）',
@@ -191,9 +183,6 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'repl.help.secTask': '任务与结构化规划：',
   'repl.help.secSubtask': '异构子任务与人工接管：',
   'repl.help.secAgent': '引擎、专家角色与代理：',
-  'repl.help.langLine': '  $lang [auto|zh|en|toggle]                     切换界面语言（默认：auto）',
-  'repl.help.outputLine': '  $output [standard|minimal]                    切换回复输出模式（默认：standard）',
-  'repl.help.helpExitLine': '  $help | $exit                                 帮助 / 退出',
   'repl.outputUsage': '用法：$output [standard | minimal]',
   'repl.outputUpdated': '输出模式 -> {desc}',
   'cli.archive.confirmPrompt': '确认归档工作会话 {code}（{title}）？[y/N]: ',

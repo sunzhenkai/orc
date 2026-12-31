@@ -1,8 +1,6 @@
 export const TASKS_EN = {
   // Task preset badges & descriptions
   'task.preset.badge.shapeAlign': 'shape·align',
-  'task.preset.badge.sageAlign': 'sage·align',
-  'task.preset.badge.sageReview': 'sage·review',
   'task.preset.badge.planReview': 'plan·review',
   'task.preset.badge.epicReview': 'epic·review',
   'task.preset.badge.researchRo': 'research·ro',
@@ -38,7 +36,6 @@ export const TASKS_EN = {
   'task.outcome.planReady': 'Plan Ready',
   'task.outcome.intentConfirm': 'Align Intent',
   'task.outcome.planApproval': 'Plan Needed',
-  'task.outcome.exploringConfirm': 'Exploring',
   'task.outcome.paused': 'Paused',
   'task.outcome.cancelled': 'Cancelled',
   'task.outcome.awaiting': 'Awaiting',
@@ -53,8 +50,6 @@ export type TasksMessageKey = keyof typeof TASKS_EN;
 export const TASKS_ZH: Record<TasksMessageKey, string> = {
   // Task preset badges & descriptions
   'task.preset.badge.shapeAlign': 'shape·待对齐',
-  'task.preset.badge.sageAlign': '智者·待对齐',
-  'task.preset.badge.sageReview': '智者·待审',
   'task.preset.badge.planReview': '待审方案',
   'task.preset.badge.epicReview': 'epic·待审',
   'task.preset.badge.researchRo': 'research·只读',
@@ -80,7 +75,6 @@ export const TASKS_ZH: Record<TasksMessageKey, string> = {
   'task.outcome.planReady': '方案待审',
   'task.outcome.intentConfirm': '意图待对齐',
   'task.outcome.planApproval': '探查中·待出方案',
-  'task.outcome.exploringConfirm': '探查中·待确认',
   'task.outcome.paused': '本轮暂停·待续',
   'task.outcome.cancelled': '已取消',
   'task.outcome.awaiting': '本轮结束·待处置',

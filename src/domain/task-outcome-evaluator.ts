@@ -7,6 +7,7 @@ import {
   type DeliveryPreflightCheckResult,
 } from './delivery-preflight.js';
 import { isReadOnlyRole } from './roles.js';
+import { tokenizeQuotedArgs } from './shell-lexer.js';
 import { detectExternalSideEffect } from './tool-error-summary.js';
 import type {
   ReviewFindingSeverity,
@@ -236,17 +237,49 @@ export function detectStandaloneErrorEnvelope(replyText: string): StandaloneErro
   return { matched: false };
 }
 
-// Split English (word-boundary `\b`) and Chinese (CJK-safe trailing boundary) verdict tokens,
+// Split English (word-boundary) and Chinese (CJK-safe trailing boundary) verdict tokens,
 // allowing optional bold/backticks/quotes around verdicts and Chinese/ASCII parenthetical notes
 // (e.g. `**评审结论：通过（原 5 项 P1 已闭环）**`, `Verdict: PASS(all green)`, `评审结论：\`FAIL\``).
-const REVIEW_FAIL_VERDICT_RE =
-  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|Conclusion|Decision|审查结论|评审结论|放行结论|结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:FAIL(?:ED)?|NO[- ]?GO|REJECT(?:ED)?|REQUEST[- ]?CHANGES)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-])|(?:不通过|拒绝放行|打回)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*|\bverdict\s*[:=]\s*`?fail`?(?=$|[\s*`"'（(）)]))/iu;
+const VERDICT_LINE_PREFIX = String.raw`(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?`;
+const VERDICT_HEADERS_FULL = String.raw`Verdict|Review\s+Verdict|Conclusion|Decision|审查结论|评审结论|放行结论|结论`;
+const VERDICT_HEADERS_WARN = String.raw`Verdict|Review\s+Verdict|审查结论|评审结论`;
+const VERDICT_WRAP = '(?:(?:\\*\\*)|[`"\'])*';
+const VERDICT_TRAILING_BOUNDARY = '(?=$|[\\s*`"\'（(）)【[\\]】。，、；！？:：·/—-])';
 
-const REVIEW_PASS_VERDICT_RE =
-  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|Conclusion|Decision|审查结论|评审结论|放行结论|结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:PASS(?:ED)?|APPROVE(?:D)?|GO|LGTM)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-])|(?:审查通过|建议放行|可以放行|通过)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*|\bverdict\s*[:=]\s*`?pass`?(?=$|[\s*`"'（(）)]))/iu;
+function buildReviewVerdictRegex(options: {
+  readonly headers: string;
+  readonly enTokens: string;
+  readonly zhTokens: string;
+  readonly allowEqualsToken?: string;
+}): RegExp {
+  const tokenAlt = `(?:(?:${options.enTokens})${VERDICT_TRAILING_BOUNDARY}|(?:${options.zhTokens})${VERDICT_TRAILING_BOUNDARY})`;
+  const headerPattern = `${VERDICT_LINE_PREFIX}(?:${options.headers})(?:\\*\\*)?\\s*[:：]\\s*${VERDICT_WRAP}${tokenAlt}${VERDICT_WRAP}`;
+  if (!options.allowEqualsToken) {
+    return new RegExp(headerPattern, 'iu');
+  }
+  const eqPattern = `${VERDICT_LINE_PREFIX}verdict\\s*=\\s*\`?${options.allowEqualsToken}\`?(?=$|[\\s*\`"'（(）)])`;
+  return new RegExp(`(?:${headerPattern}|${eqPattern})`, 'iu');
+}
 
-const REVIEW_WARN_VERDICT_RE =
-  /(?:(?:^|\n)\s*(?:#{1,4}\s*)?(?:\*\*)?(?:Verdict|Review\s+Verdict|审查结论|评审结论)(?:\*\*)?\s*[:：]\s*(?:(?:\*\*)|[`"'])*(?:(?:PASS\s+WITH\s+WARNINGS|WARN(?:ING)?)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-])|(?:有条件通过)(?=$|[\s*`"'（(）)【[\]】。，、；！？:：·/—-]))(?:(?:\*\*)|[`"'])*)/iu;
+const REVIEW_FAIL_VERDICT_RE = buildReviewVerdictRegex({
+  headers: VERDICT_HEADERS_FULL,
+  enTokens: String.raw`FAIL(?:ED)?|NO[- ]?GO|REJECT(?:ED)?|REQUEST[- ]?CHANGES`,
+  zhTokens: String.raw`不通过|拒绝放行|打回`,
+  allowEqualsToken: 'fail',
+});
+
+const REVIEW_PASS_VERDICT_RE = buildReviewVerdictRegex({
+  headers: VERDICT_HEADERS_FULL,
+  enTokens: String.raw`PASS(?:ED)?|APPROVE(?:D)?|GO|LGTM`,
+  zhTokens: String.raw`审查通过|建议放行|可以放行|通过`,
+  allowEqualsToken: 'pass',
+});
+
+const REVIEW_WARN_VERDICT_RE = buildReviewVerdictRegex({
+  headers: VERDICT_HEADERS_WARN,
+  enTokens: String.raw`PASS\s+WITH\s+WARNINGS|WARN(?:ING)?`,
+  zhTokens: String.raw`有条件通过`,
+});
 
 const BLOCKING_FINDING_LINE_RE =
   /^\s*(?:(?:[-*•]|\d+[.)、]|#{2,5})\s*(?:\*\*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?\*\*|\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?)[\s:：—-]*(.+)|\|\s*(?:[^|\n]{1,32}\|\s*)?(?:(?:\*\*|`)*\[?(?:P[01](?:-\d+)?|BLOCKER|CRITICAL|FAIL|阻断|严重)\]?(?:\*\*|`)*)\s*\|(.+))$/iu;
@@ -531,65 +564,14 @@ function splitTopLevelShellClauses(
 }
 
 function tokenizeShellSegment(segment: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  let hasToken = false;
-  let inSingle = false;
-  let inDouble = false;
-
-  const flush = (): void => {
-    if (hasToken) {
-      tokens.push(current);
-      current = '';
-      hasToken = false;
-    }
-  };
-
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!;
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      else current += ch;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') {
-        inDouble = false;
-        continue;
-      }
-      if (ch === '\\' && i + 1 < segment.length) {
-        current += segment[i + 1]!;
-        i += 1;
-        continue;
-      }
-      current += ch;
-      continue;
-    }
-    if (ch === ' ' || ch === '\t') {
-      flush();
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      hasToken = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      hasToken = true;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < segment.length) {
-      current += segment[i + 1]!;
-      hasToken = true;
-      i += 1;
-      continue;
-    }
-    current += ch;
-    hasToken = true;
-  }
-  flush();
-  return tokens;
+  return tokenizeQuotedArgs(segment, {
+    whitespace: 'horizontal',
+    keepEmptyQuotes: true,
+    doubleQuoteEscape: 'any',
+    singleQuoteEscape: 'none',
+    unquotedEscape: true,
+    failOnUnclosedQuote: false,
+  });
 }
 
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;

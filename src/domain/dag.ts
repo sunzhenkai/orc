@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { stringifyCanonicalJson } from './capability-contracts.js';
 import { isPendingWorkerProposal } from './session-task-tree.js';
 import type { SessionTask, SessionTaskScopeType } from './types.js';
 
@@ -41,16 +42,7 @@ export class DynamicDagError extends Error {
 }
 
 function canonicalStringify(value: unknown): string {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalStringify(item)).join(',')}]`;
-  }
-  const rec = value as Record<string, unknown>;
-  const keys = Object.keys(rec)
-    .filter((k) => rec[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(rec[k])}`).join(',')}}`;
+  return stringifyCanonicalJson(value, { strict: false });
 }
 
 function normalizeDependsOn(deps: readonly string[] | undefined): string[] {

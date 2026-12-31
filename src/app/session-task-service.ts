@@ -174,6 +174,11 @@ import type { DelegationService } from './delegation-service.js';
 import type { RuntimeErrorLogger } from './issue-log-service.js';
 import type { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import { runChatWithPermissionRecovery } from './permission-recovery.js';
+import {
+  findCandidateIndexByIdentity,
+  resolveRoleExecutionWithFailover as runRoleExecutionWithFailover,
+  resolveStickyCandidateContext,
+} from './role-failover.js';
 import type { ResolvedRoleExecution, RoleService } from './role-service.js';
 import {
   parseStandardCheckFromTask,
@@ -2003,21 +2008,14 @@ export class SessionTaskService {
       };
     }
 
-    const candidates = this.roles.getRoleCandidateBindings(effectiveRoleId, domain);
     const liveSession = this.store.getWorkSessionById(session.id) ?? session;
-    const failoverState = liveSession.roleFailoverState?.[effectiveRoleId];
-    let activeCandidateIndex = 0;
-    let preferredBinding: AgentBinding | undefined;
-    if (failoverState) {
-      const stickyIdentity = this.getBindingIdentity(failoverState.activeBinding, domain);
-      const matchedIdx = candidates.findIndex(
-        (c) => this.getBindingIdentity(c, domain) === stickyIdentity,
-      );
-      if (matchedIdx >= 0) {
-        activeCandidateIndex = matchedIdx;
-        preferredBinding = failoverState.activeBinding;
-      }
-    }
+    const { candidates, failoverState, activeCandidateIndex, preferredBinding } =
+      resolveStickyCandidateContext({
+        roles: this.roles,
+        workSession: liveSession,
+        roleId: effectiveRoleId,
+        domain,
+      });
 
     let overrideBinding: AgentBinding | undefined;
     if (explicitTaskBinding) {
@@ -2071,58 +2069,43 @@ export class SessionTaskService {
   } {
     const roles = this.roles!;
     let currentSession = this.store.getWorkSessionById(session.id) ?? session;
-    const maxAttempts = Math.max(1, roles.getRoleCandidateBindings(effectiveRoleId, domain).length + 1);
-    for (let step = 0; step < maxAttempts; step += 1) {
-      currentSession = this.store.getWorkSessionById(session.id) ?? currentSession;
-      const failoverCtx = this.resolveRoleFailoverContext(
-        currentSession,
-        effectiveRoleId,
-        domain,
-        options.explicitTaskBinding,
-        {
-          ...(options.taskId ? { taskId: options.taskId } : {}),
-          ...(options.taskAttempts !== undefined ? { taskAttempts: options.taskAttempts } : {}),
-          ...(options.forceOverrideBinding !== undefined
-            ? { forceOverrideBinding: options.forceOverrideBinding }
-            : {}),
-        },
-      );
-      try {
-        const roleResolution = roles.resolveRoleExecution(effectiveRoleId, {
+    const { context: failoverCtx, roleResolution } = runRoleExecutionWithFailover({
+      roles,
+      roleId: effectiveRoleId,
+      domain,
+      callerPermissionMode: options.callerPermissionMode,
+      ...(options.callerReasoningEffort
+        ? { callerReasoningEffort: options.callerReasoningEffort }
+        : {}),
+      getContext: () => {
+        currentSession = this.store.getWorkSessionById(session.id) ?? currentSession;
+        return this.resolveRoleFailoverContext(
+          currentSession,
+          effectiveRoleId,
           domain,
-          callerPermissionMode: options.callerPermissionMode,
-          ...(options.callerReasoningEffort
-            ? { callerReasoningEffort: options.callerReasoningEffort }
-            : {}),
-          ...(failoverCtx.overrideBinding
-            ? { overrideBinding: failoverCtx.overrideBinding }
-            : failoverCtx.preferredBinding
-              ? { preferredBinding: failoverCtx.preferredBinding }
+          options.explicitTaskBinding,
+          {
+            ...(options.taskId ? { taskId: options.taskId } : {}),
+            ...(options.taskAttempts !== undefined ? { taskAttempts: options.taskAttempts } : {}),
+            ...(options.forceOverrideBinding !== undefined
+              ? { forceOverrideBinding: options.forceOverrideBinding }
               : {}),
-        });
-        return { failoverCtx, roleResolution, session: currentSession };
-      } catch (err) {
-        const reason = classifyRoleFailoverError(err);
-        const canFailover =
-          reason !== undefined &&
-          !failoverCtx.overrideBinding &&
-          failoverCtx.candidates.length > 1 &&
-          failoverCtx.activeCandidateIndex + 1 < failoverCtx.candidates.length;
-        if (!canFailover) {
-          throw err;
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        const switched = this.advanceRoleFailoverState(
+          },
+        );
+      },
+      advanceFailover: ({ context, reason, errorMessage }) =>
+        this.advanceRoleFailoverState(
           currentSession.id,
           effectiveRoleId,
-          failoverCtx.activeCandidateIndex,
-          failoverCtx.candidates,
+          context.activeCandidateIndex,
+          context.candidates,
           reason,
-          message,
+          errorMessage,
           options.taskKey,
           0,
           domain,
-        );
+        ),
+      onFailover: ({ reason, errorMessage, switched }) => {
         this.issueLog?.recordRuntimeError({
           level: 'warn',
           source: 'session_task',
@@ -2138,14 +2121,14 @@ export class SessionTaskService {
             reason,
             fromBinding: formatBinding(switched.fromBinding),
             toBinding: formatBinding(switched.toBinding),
-            error: message,
+            error: errorMessage,
             switchedNow: switched.switchedNow,
             phase: 'resolve',
           },
         });
-      }
-    }
-    throw new Error(`Role '@${effectiveRoleId}' exhausted all candidates during resolution.`);
+      },
+    });
+    return { failoverCtx, roleResolution, session: currentSession };
   }
 
   private getTaskRetryBudgetForSession(
@@ -9498,12 +9481,12 @@ export class SessionTaskService {
           : [];
       const currentCandidateIdx =
         failoverCandidates.length > 0
-          ? (() => {
-              const matched = failoverCandidates.findIndex(
-                (c) => this.getBindingIdentity(c, domain) === activeCandidateIdentity,
-              );
-              return matched >= 0 ? matched : failoverCtx.activeCandidateIndex;
-            })()
+          ? findCandidateIndexByIdentity(
+              failoverCandidates,
+              activeCandidateIdentity,
+              (c) => this.getBindingIdentity(c, domain),
+              failoverCtx.activeCandidateIndex,
+            )
           : 0;
       const hasNextFailoverCandidate =
         failoverCandidates.length > 1 &&

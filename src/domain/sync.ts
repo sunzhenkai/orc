@@ -1,3 +1,4 @@
+import { sortedDefinedKeys } from './capability-contracts.js';
 import { normalizeStoredDomainPolicy, type DomainPolicy } from './domain-policy.js';
 import { SECRET_DETECTION_PATTERNS } from './knowledge.js';
 import type { AgentBinding, Domain, ProviderConfig, ProviderKind } from './types.js';
@@ -976,10 +977,8 @@ function canonicalizeJsonValue(value: unknown): unknown {
   }
   if (isPlainObject(value)) {
     const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const v = value[key];
-      if (v === undefined) continue;
-      sorted[key] = canonicalizeJsonValue(v);
+    for (const key of sortedDefinedKeys(value)) {
+      sorted[key] = canonicalizeJsonValue(value[key]);
     }
     return sorted;
   }

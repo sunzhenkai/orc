@@ -1,3 +1,4 @@
+import { tokenizeQuotedArgs } from './shell-lexer.js';
 import type { ReasoningEffort } from './types.js';
 
 export const REVIEW_ENGINES = ['builtin', 'acp'] as const;
@@ -1008,37 +1009,14 @@ export function buildBuiltinReviewPrompts(
 }
 
 function tokenizeReviewArgs(raw: string): string[] {
-  const args: string[] = [];
-  let cur = '';
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else if (ch === '\\' && i + 1 < raw.length && raw[i + 1] === quote) {
-        cur += quote;
-        i += 1;
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (/\s/u.test(ch)) {
-      if (cur.length > 0) {
-        args.push(cur);
-        cur = '';
-      }
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.length > 0) args.push(cur);
-  return args;
+  return tokenizeQuotedArgs(raw, {
+    whitespace: 'any',
+    keepEmptyQuotes: false,
+    doubleQuoteEscape: 'quote',
+    singleQuoteEscape: 'quote',
+    unquotedEscape: false,
+    failOnUnclosedQuote: false,
+  });
 }
 
 function requireNextToken(tokens: readonly string[], idx: number, flag: string): string {

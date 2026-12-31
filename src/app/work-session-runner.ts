@@ -75,6 +75,7 @@ import type { DelegationService } from './delegation-service.js';
 import type { DomainService } from './domain-service.js';
 import type { IssueLogService } from './issue-log-service.js';
 import type { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
+import { resolveStickyCandidateContext } from './role-failover.js';
 import type { RoleService } from './role-service.js';
 import type { SessionHandoffService } from './session-handoff-service.js';
 import type { SessionTaskService, TaskRunCallbacks } from './session-task-service.js';
@@ -1665,21 +1666,13 @@ export class WorkSessionRunner {
                   : undefined;
               if (failoverReason && this.roles && turnDomain) {
                 const liveWs = this.store.getWorkSessionById(currentSession.id) ?? currentSession;
-                const candidates = this.roles.getRoleCandidateBindings(layer2RoleId, turnDomain);
-                const existingState = liveWs.roleFailoverState?.[layer2RoleId];
-                const currentIdx = existingState
-                  ? (() => {
-                      const stickyId = this.roles.getCanonicalRoleBindingIdentity(
-                        existingState.activeBinding,
-                        turnDomain,
-                      );
-                      const matched = candidates.findIndex(
-                        (c) =>
-                          this.roles!.getCanonicalRoleBindingIdentity(c, turnDomain) === stickyId,
-                      );
-                      return matched >= 0 ? matched : 0;
-                    })()
-                  : 0;
+                const { candidates, activeCandidateIndex: currentIdx } =
+                  resolveStickyCandidateContext({
+                    roles: this.roles,
+                    workSession: liveWs,
+                    roleId: layer2RoleId,
+                    domain: turnDomain,
+                  });
                 if (candidates.length > 1 && currentIdx + 1 < candidates.length) {
                   const errMsg = turnErr instanceof Error ? turnErr.message : String(turnErr);
                   const switched = this.workSessions.advanceRoleFailoverState(

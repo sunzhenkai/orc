@@ -8,6 +8,7 @@ import {
   type CapabilityActorRole,
   type CapabilityContractId,
   type CapabilityReadFailureReason,
+  type KnownCapabilityContract,
 } from './capability-contracts.js';
 import {
   isLedgerOperation,
@@ -598,6 +599,25 @@ export function validateSetTrackerBindingInput(
   };
 }
 
+function computeBindingVersionDigest(
+  prefix: 'bv1' | 'kv1' | 'tv1',
+  canonicalPayload: Record<string, unknown>,
+  binding: {
+    readonly allowedWorkspaceProfiles?: readonly string[];
+    readonly extra?: Readonly<Record<string, unknown>>;
+  },
+): string {
+  if (binding.allowedWorkspaceProfiles !== undefined) {
+    canonicalPayload['allowedWorkspaceProfiles'] = [...binding.allowedWorkspaceProfiles].sort();
+  }
+  if (binding.extra !== undefined && Object.keys(binding.extra).length > 0) {
+    canonicalPayload['extra'] = binding.extra;
+  }
+  const digest = computeCanonicalSha256(canonicalPayload);
+  const hex = digest.startsWith('sha256:') ? digest.slice(7) : digest;
+  return `${prefix}:${hex.slice(0, 32)}`;
+}
+
 export function buildTrackerBindingKey(domain: string, binding: TrackerBindingConfig): string {
   const target = binding.provider ?? binding.profileId ?? 'unassigned';
   return `${domain}:tracker:${target}`;
@@ -618,15 +638,7 @@ export function computeTrackerBindingVersion(domain: string, binding: TrackerBin
     canonicalPayload['operations'] = [...binding.operations].sort();
   }
   if (binding.tools !== undefined) canonicalPayload['tools'] = binding.tools;
-  if (binding.allowedWorkspaceProfiles !== undefined) {
-    canonicalPayload['allowedWorkspaceProfiles'] = [...binding.allowedWorkspaceProfiles].sort();
-  }
-  if (binding.extra !== undefined && Object.keys(binding.extra).length > 0) {
-    canonicalPayload['extra'] = binding.extra;
-  }
-  const digest = computeCanonicalSha256(canonicalPayload);
-  const hex = digest.startsWith('sha256:') ? digest.slice(7) : digest;
-  return `tv1:${hex.slice(0, 32)}`;
+  return computeBindingVersionDigest('tv1', canonicalPayload, binding);
 }
 
 export function validateSetKnowledgeBindingInput(
@@ -676,15 +688,7 @@ export function computeKnowledgeBindingVersion(
     readSpaces: [...binding.readSpaces].sort(),
     writeSpaces: [...binding.writeSpaces].sort(),
   };
-  if (binding.allowedWorkspaceProfiles !== undefined) {
-    canonicalPayload['allowedWorkspaceProfiles'] = [...binding.allowedWorkspaceProfiles].sort();
-  }
-  if (binding.extra !== undefined && Object.keys(binding.extra).length > 0) {
-    canonicalPayload['extra'] = binding.extra;
-  }
-  const digest = computeCanonicalSha256(canonicalPayload);
-  const hex = digest.startsWith('sha256:') ? digest.slice(7) : digest;
-  return `kv1:${hex.slice(0, 32)}`;
+  return computeBindingVersionDigest('kv1', canonicalPayload, binding);
 }
 
 export function validateSetLedgerBindingInput(input: SetLedgerBindingInput): LedgerBindingConfig {
@@ -795,15 +799,7 @@ export function computeLedgerBindingVersion(domain: string, binding: LedgerBindi
   if (binding.tools !== undefined) {
     canonicalPayload['tools'] = binding.tools;
   }
-  if (binding.allowedWorkspaceProfiles !== undefined) {
-    canonicalPayload['allowedWorkspaceProfiles'] = [...binding.allowedWorkspaceProfiles].sort();
-  }
-  if (binding.extra !== undefined && Object.keys(binding.extra).length > 0) {
-    canonicalPayload['extra'] = binding.extra;
-  }
-  const digest = computeCanonicalSha256(canonicalPayload);
-  const hex = digest.startsWith('sha256:') ? digest.slice(7) : digest;
-  return `bv1:${hex.slice(0, 32)}`;
+  return computeBindingVersionDigest('bv1', canonicalPayload, binding);
 }
 
 export type ResolveLedgerBindingFailureCode =
@@ -1178,37 +1174,47 @@ export class CapabilityBindingResolver {
     this.externalMcpConfig = options?.externalMcpConfig;
   }
 
-  private getBindingAllowedOperations(binding: LedgerBindingConfig): readonly LedgerOperation[] {
-    const sourceOps =
-      binding.operations !== undefined
-        ? binding.operations
-        : binding.tools
-          ? Object.keys(binding.tools)
-          : [];
-    const allowed: LedgerOperation[] = [];
-    const seen = new Set<LedgerOperation>();
-    for (const op of sourceOps) {
-      if (isLedgerOperation(op) && !seen.has(op)) {
-        seen.add(op);
-        allowed.push(op);
-      }
-    }
-    return allowed;
-  }
-
-  resolveLedger(input: ResolveLedgerBindingInput): ResolveLedgerBindingResult {
-    const rawDomain = typeof input.domain === 'string' ? input.domain.trim().toLowerCase() : '';
+  private resolveBindingPreamble<
+    TBinding extends {
+      readonly enabled?: boolean;
+      readonly profileId?: string;
+      readonly allowedWorkspaceProfiles?: readonly string[];
+    },
+  >(
+    domainInput: string,
+    workspaceRequest: WorkspaceCapabilityRequest | undefined,
+    options: {
+      readonly slot: 'ledger' | 'knowledge' | 'tracker';
+      readonly label: 'Ledger' | 'Knowledge' | 'Tracker';
+      readonly select: (entry: DomainCapabilityBindings) => TBinding | undefined;
+      readonly includeOwnProfileId: boolean;
+      readonly unapprovedProfileDetail: (profileId: string, domain: string) => string;
+    },
+  ):
+    | { readonly ok: true; readonly domain: string; readonly binding: TBinding }
+    | {
+        readonly ok: false;
+        readonly reason: CapabilityReadFailureReason;
+        readonly code:
+          | 'INVALID_DOMAIN'
+          | 'WORKSPACE_TRUST_VIOLATION'
+          | 'BINDING_NOT_CONFIGURED'
+          | 'BINDING_DISABLED'
+          | 'UNAPPROVED_WORKSPACE_PROFILE';
+        readonly detail: string;
+      } {
+    const rawDomain = typeof domainInput === 'string' ? domainInput.trim().toLowerCase() : '';
     if (!rawDomain || !DOMAIN_SLUG_PATTERN.test(rawDomain)) {
       return {
         ok: false,
         reason: 'invalid',
         code: 'INVALID_DOMAIN',
-        detail: `Invalid capability domain '${String(input.domain)}'.`,
+        detail: `Invalid capability domain '${String(domainInput)}'.`,
       };
     }
 
-    // 1. Validate workspace trust boundary BEFORE trusting any workspace hint.
-    const workspaceCheck = validateWorkspaceCapabilityRequest(input.workspaceRequest);
+    // Validate workspace trust boundary BEFORE trusting any workspace hint.
+    const workspaceCheck = validateWorkspaceCapabilityRequest(workspaceRequest);
     if (!workspaceCheck.ok) {
       return {
         ok: false,
@@ -1218,33 +1224,31 @@ export class CapabilityBindingResolver {
       };
     }
 
-    // 2. Domain lookup — never silently fall back to another domain.
+    // Domain lookup — never silently fall back to another domain.
     const domainEntry = this.config.domains[rawDomain];
-    const binding = domainEntry?.ledger;
+    const binding = domainEntry ? options.select(domainEntry) : undefined;
     if (!binding) {
       return {
         ok: false,
         reason: 'missing',
         code: 'BINDING_NOT_CONFIGURED',
-        detail: `No ledger capability binding configured for domain '${rawDomain}'.`,
+        detail: `No ${options.slot} capability binding configured for domain '${rawDomain}'.`,
       };
     }
 
-    // 3. Enabled check.
     if (binding.enabled === false) {
       return {
         ok: false,
         reason: 'denied',
         code: 'BINDING_DISABLED',
-        detail: `Ledger capability binding for domain '${rawDomain}' is disabled.`,
+        detail: `${options.label} capability binding for domain '${rawDomain}' is disabled.`,
       };
     }
 
-    // 4. Workspace profile approval check (when workspace requests a specific profileId).
     const requestedProfileId = workspaceCheck.requestedProfileId;
     if (requestedProfileId) {
       const approvedProfiles = new Set<string>([
-        ...(binding.profileId ? [binding.profileId] : []),
+        ...(options.includeOwnProfileId && binding.profileId ? [binding.profileId] : []),
         ...(binding.allowedWorkspaceProfiles ?? []),
       ]);
       if (!approvedProfiles.has(requestedProfileId)) {
@@ -1252,44 +1256,184 @@ export class CapabilityBindingResolver {
           ok: false,
           reason: 'denied',
           code: 'UNAPPROVED_WORKSPACE_PROFILE',
-          detail: `Workspace profile '${requestedProfileId}' is not approved in trusted bindings for domain '${rawDomain}'.`,
+          detail: options.unapprovedProfileDetail(requestedProfileId, rawDomain),
         };
       }
     }
 
-    // 5. Exact contract major check.
-    if (!isExactCapabilityContract(binding.contract, LEDGER_V1_CONTRACT)) {
+    return { ok: true, domain: rawDomain, binding };
+  }
+
+  private resolveAdapterBinding<TDescriptor>(
+    domain: string,
+    binding: {
+      readonly contract: CapabilityContractId;
+      readonly provider?: string;
+      readonly profileId?: string;
+    },
+    options: {
+      readonly slot: 'ledger' | 'tracker';
+      readonly label: 'Ledger' | 'Tracker';
+      readonly expectedContract: KnownCapabilityContract;
+      readonly mcpProviderId: string;
+      readonly descriptorsByProvider: ReadonlyMap<string, TDescriptor>;
+    },
+  ):
+    | {
+        readonly ok: true;
+        readonly providerId: string;
+        readonly isProfileBacked: boolean;
+        readonly descriptor: TDescriptor;
+      }
+    | {
+        readonly ok: false;
+        readonly reason: CapabilityReadFailureReason;
+        readonly code: 'UNSUPPORTED_CONTRACT' | 'PROVIDER_UNAVAILABLE';
+        readonly detail: string;
+      } {
+    if (!isExactCapabilityContract(binding.contract, options.expectedContract)) {
       return {
         ok: false,
         reason: 'unsupported',
         code: 'UNSUPPORTED_CONTRACT',
-        detail: `Ledger binding for domain '${rawDomain}' declares unsupported contract '${binding.contract}'; expected '${LEDGER_V1_CONTRACT}'.`,
+        detail: `${options.label} binding for domain '${domain}' declares unsupported contract '${binding.contract}'; expected '${options.expectedContract}'.`,
       };
     }
 
-    // 6. Provider & locally approved adapter descriptor lookup.
     const explicitProviderId = binding.provider?.trim();
     const isProfileBacked =
-      !explicitProviderId && Boolean(binding.profileId?.trim()) ||
-      explicitProviderId === MCP_PROFILE_LEDGER_PROVIDER_ID;
-    const providerId = explicitProviderId || (binding.profileId?.trim() ? MCP_PROFILE_LEDGER_PROVIDER_ID : '');
+      (!explicitProviderId && Boolean(binding.profileId?.trim())) ||
+      explicitProviderId === options.mcpProviderId;
+    const providerId =
+      explicitProviderId || (binding.profileId?.trim() ? options.mcpProviderId : '');
     if (!providerId) {
       return {
         ok: false,
         reason: 'unsupported',
         code: 'PROVIDER_UNAVAILABLE',
-        detail: `Ledger binding for domain '${rawDomain}' has neither 'provider' nor 'profileId'.`,
+        detail: `${options.label} binding for domain '${domain}' has neither 'provider' nor 'profileId'.`,
       };
     }
-    const descriptor = this.descriptorsByProvider.get(providerId);
+
+    const descriptor = options.descriptorsByProvider.get(providerId);
     if (!descriptor) {
       return {
         ok: false,
         reason: 'unsupported',
         code: 'PROVIDER_UNAVAILABLE',
-        detail: `No ledger adapter registered for provider '${providerId}'.`,
+        detail: `No ${options.slot} adapter registered for provider '${providerId}'.`,
       };
     }
+
+    return { ok: true, providerId, isProfileBacked, descriptor };
+  }
+
+  private getAllowedOperations<TOp extends string>(
+    binding: {
+      readonly operations?: readonly string[];
+      readonly tools?: Readonly<Record<string, string>>;
+    },
+    isOp: (op: string) => op is TOp,
+  ): readonly TOp[] {
+    const sourceOps =
+      binding.operations !== undefined
+        ? binding.operations
+        : binding.tools
+          ? Object.keys(binding.tools)
+          : [];
+    const allowed: TOp[] = [];
+    const seen = new Set<TOp>();
+    for (const op of sourceOps) {
+      if (isOp(op) && !seen.has(op)) {
+        seen.add(op);
+        allowed.push(op);
+      }
+    }
+    return allowed;
+  }
+
+  private resolveBoundMcpTarget(
+    slot: 'ledger' | 'tracker',
+    domain: string,
+    binding: {
+      readonly profileId?: string;
+      readonly tools?: Readonly<Record<string, string>>;
+    },
+    operation: string,
+  ):
+    | { readonly ok: true; readonly mcpTarget?: ResolvedMcpLedgerTarget }
+    | {
+        readonly ok: false;
+        readonly reason: CapabilityReadFailureReason;
+        readonly code:
+          | 'MCP_TOOL_UNMAPPED'
+          | 'MCP_PROFILE_NOT_FOUND'
+          | 'MCP_PROFILE_DISABLED'
+          | 'MCP_PROFILE_DOMAIN_MISMATCH'
+          | 'MCP_TOOL_NOT_ALLOWLISTED'
+          | 'MCP_TOOL_AMBIGUOUS'
+          | 'MCP_TOOL_SENSITIVE';
+        readonly detail: string;
+      } {
+    const profileId = binding.profileId?.trim();
+    const mappedToolName = binding.tools?.[operation]?.trim();
+    if (!profileId || !mappedToolName) {
+      return {
+        ok: false,
+        reason: 'unsupported',
+        code: 'MCP_TOOL_UNMAPPED',
+        detail: `MCP ${slot} binding for domain '${domain}' does not map operation '${operation}' to a tool.`,
+      };
+    }
+    if (!this.externalMcpConfig) {
+      return { ok: true };
+    }
+    const targetCheck = resolveMcpProfileToolTarget({
+      externalMcpConfig: this.externalMcpConfig,
+      profileId,
+      domain,
+      toolName: mappedToolName,
+    });
+    if (!targetCheck.ok) {
+      return {
+        ok: false,
+        reason: targetCheck.reason,
+        code: targetCheck.code,
+        detail: targetCheck.detail,
+      };
+    }
+    return {
+      ok: true,
+      mcpTarget: {
+        profileId: targetCheck.profile.id,
+        serverId: targetCheck.server.id,
+        toolName: targetCheck.toolName,
+      },
+    };
+  }
+
+  resolveLedger(input: ResolveLedgerBindingInput): ResolveLedgerBindingResult {
+    const preamble = this.resolveBindingPreamble(input.domain, input.workspaceRequest, {
+      slot: 'ledger',
+      label: 'Ledger',
+      select: (entry) => entry.ledger,
+      includeOwnProfileId: true,
+      unapprovedProfileDetail: (profileId, domain) =>
+        `Workspace profile '${profileId}' is not approved in trusted bindings for domain '${domain}'.`,
+    });
+    if (!preamble.ok) return preamble;
+    const { domain: rawDomain, binding } = preamble;
+
+    const adapter = this.resolveAdapterBinding(rawDomain, binding, {
+      slot: 'ledger',
+      label: 'Ledger',
+      expectedContract: LEDGER_V1_CONTRACT,
+      mcpProviderId: MCP_PROFILE_LEDGER_PROVIDER_ID,
+      descriptorsByProvider: this.descriptorsByProvider,
+    });
+    if (!adapter.ok) return adapter;
+    const { providerId, isProfileBacked, descriptor } = adapter;
+
     if (descriptor.contract !== LEDGER_V1_CONTRACT) {
       return {
         ok: false,
@@ -1299,7 +1443,7 @@ export class CapabilityBindingResolver {
       };
     }
 
-    // 7. Role trust boundary (workers stay read-only).
+    // Role trust boundary (workers stay read-only).
     if (input.operation === 'ledger.append' && !isCapabilityWriteAllowedRole(input.role)) {
       return {
         ok: false,
@@ -1309,7 +1453,7 @@ export class CapabilityBindingResolver {
       };
     }
 
-    // 8. Operation support + profile allowlist intersection.
+    // Operation support + profile allowlist intersection.
     if (!descriptor.supportedOperations.includes(input.operation)) {
       return {
         ok: false,
@@ -1318,7 +1462,7 @@ export class CapabilityBindingResolver {
         detail: `Provider '${providerId}' does not support operation '${input.operation}'.`,
       };
     }
-    const bindingAllowedOps = this.getBindingAllowedOperations(binding);
+    const bindingAllowedOps = this.getAllowedOperations(binding, isLedgerOperation);
     const effectiveOperations = descriptor.supportedOperations.filter((op) =>
       bindingAllowedOps.includes(op),
     );
@@ -1331,7 +1475,7 @@ export class CapabilityBindingResolver {
       };
     }
 
-    // 9. Explicit entity allowlist enforcement (when operation targets an entity).
+    // Explicit entity allowlist enforcement (when operation targets an entity).
     if (input.entity !== undefined) {
       const entityCheck = validateLedgerEntity(input.entity);
       if (!entityCheck.ok) {
@@ -1352,40 +1496,12 @@ export class CapabilityBindingResolver {
       }
     }
 
-    // 10. Trusted MCP profile & tool mapping validation (for profile-backed bindings).
+    // Trusted MCP profile & tool mapping validation (for profile-backed bindings).
     let mcpTarget: ResolvedMcpLedgerTarget | undefined;
     if (isProfileBacked) {
-      const profileId = binding.profileId?.trim();
-      const mappedToolName = binding.tools?.[input.operation]?.trim();
-      if (!profileId || !mappedToolName) {
-        return {
-          ok: false,
-          reason: 'unsupported',
-          code: 'MCP_TOOL_UNMAPPED',
-          detail: `MCP ledger binding for domain '${rawDomain}' does not map operation '${input.operation}' to a tool.`,
-        };
-      }
-      if (this.externalMcpConfig) {
-        const targetCheck = resolveMcpProfileToolTarget({
-          externalMcpConfig: this.externalMcpConfig,
-          profileId,
-          domain: rawDomain,
-          toolName: mappedToolName,
-        });
-        if (!targetCheck.ok) {
-          return {
-            ok: false,
-            reason: targetCheck.reason,
-            code: targetCheck.code,
-            detail: targetCheck.detail,
-          };
-        }
-        mcpTarget = {
-          profileId: targetCheck.profile.id,
-          serverId: targetCheck.server.id,
-          toolName: targetCheck.toolName,
-        };
-      }
+      const mcpCheck = this.resolveBoundMcpTarget('ledger', rawDomain, binding, input.operation);
+      if (!mcpCheck.ok) return mcpCheck;
+      mcpTarget = mcpCheck.mcpTarget;
     }
 
     return {
@@ -1402,56 +1518,16 @@ export class CapabilityBindingResolver {
   }
 
   resolveKnowledge(input: ResolveKnowledgeBindingInput): ResolveKnowledgeBindingResult {
-    const rawDomain = typeof input.domain === 'string' ? input.domain.trim().toLowerCase() : '';
-    if (!rawDomain || !DOMAIN_SLUG_PATTERN.test(rawDomain)) {
-      return {
-        ok: false,
-        reason: 'invalid',
-        code: 'INVALID_DOMAIN',
-        detail: `Invalid capability domain '${String(input.domain)}'.`,
-      };
-    }
-
-    const workspaceCheck = validateWorkspaceCapabilityRequest(input.workspaceRequest);
-    if (!workspaceCheck.ok) {
-      return {
-        ok: false,
-        reason: 'denied',
-        code: 'WORKSPACE_TRUST_VIOLATION',
-        detail: workspaceCheck.detail,
-      };
-    }
-
-    const binding = this.config.domains[rawDomain]?.knowledge;
-    if (!binding) {
-      return {
-        ok: false,
-        reason: 'missing',
-        code: 'BINDING_NOT_CONFIGURED',
-        detail: `No knowledge capability binding configured for domain '${rawDomain}'.`,
-      };
-    }
-
-    if (binding.enabled === false) {
-      return {
-        ok: false,
-        reason: 'denied',
-        code: 'BINDING_DISABLED',
-        detail: `Knowledge capability binding for domain '${rawDomain}' is disabled.`,
-      };
-    }
-
-    if (workspaceCheck.requestedProfileId) {
-      const approved = new Set<string>(binding.allowedWorkspaceProfiles ?? []);
-      if (!approved.has(workspaceCheck.requestedProfileId)) {
-        return {
-          ok: false,
-          reason: 'denied',
-          code: 'UNAPPROVED_WORKSPACE_PROFILE',
-          detail: `Workspace profile '${workspaceCheck.requestedProfileId}' is not approved for knowledge binding in domain '${rawDomain}'.`,
-        };
-      }
-    }
+    const preamble = this.resolveBindingPreamble(input.domain, input.workspaceRequest, {
+      slot: 'knowledge',
+      label: 'Knowledge',
+      select: (entry) => entry.knowledge,
+      includeOwnProfileId: false,
+      unapprovedProfileDetail: (profileId, domain) =>
+        `Workspace profile '${profileId}' is not approved for knowledge binding in domain '${domain}'.`,
+    });
+    if (!preamble.ok) return preamble;
+    const { domain: rawDomain, binding } = preamble;
 
     if (input.sourceId?.trim()) {
       const requestedSource = input.sourceId.trim().toLowerCase();
@@ -1585,115 +1661,28 @@ export class CapabilityBindingResolver {
     };
   }
 
-  private getTrackerBindingAllowedOperations(
-    binding: TrackerBindingConfig,
-  ): readonly TrackerOperation[] {
-    const sourceOps =
-      binding.operations !== undefined
-        ? binding.operations
-        : binding.tools
-          ? Object.keys(binding.tools)
-          : [];
-    const allowed: TrackerOperation[] = [];
-    const seen = new Set<TrackerOperation>();
-    for (const op of sourceOps) {
-      if (isTrackerOperation(op) && !seen.has(op)) {
-        seen.add(op);
-        allowed.push(op);
-      }
-    }
-    return allowed;
-  }
-
   resolveTracker(input: ResolveTrackerBindingInput): ResolveTrackerBindingResult {
-    const rawDomain = typeof input.domain === 'string' ? input.domain.trim().toLowerCase() : '';
-    if (!rawDomain || !DOMAIN_SLUG_PATTERN.test(rawDomain)) {
-      return {
-        ok: false,
-        reason: 'invalid',
-        code: 'INVALID_DOMAIN',
-        detail: `Invalid capability domain '${String(input.domain)}'.`,
-      };
-    }
+    const preamble = this.resolveBindingPreamble(input.domain, input.workspaceRequest, {
+      slot: 'tracker',
+      label: 'Tracker',
+      select: (entry) => entry.tracker,
+      includeOwnProfileId: true,
+      unapprovedProfileDetail: (profileId, domain) =>
+        `Workspace profile '${profileId}' is not approved for tracker binding in domain '${domain}'.`,
+    });
+    if (!preamble.ok) return preamble;
+    const { domain: rawDomain, binding } = preamble;
 
-    const workspaceCheck = validateWorkspaceCapabilityRequest(input.workspaceRequest);
-    if (!workspaceCheck.ok) {
-      return {
-        ok: false,
-        reason: 'denied',
-        code: 'WORKSPACE_TRUST_VIOLATION',
-        detail: workspaceCheck.detail,
-      };
-    }
+    const adapter = this.resolveAdapterBinding(rawDomain, binding, {
+      slot: 'tracker',
+      label: 'Tracker',
+      expectedContract: TRACKER_V1_CONTRACT,
+      mcpProviderId: MCP_PROFILE_TRACKER_PROVIDER_ID,
+      descriptorsByProvider: this.trackerDescriptorsByProvider,
+    });
+    if (!adapter.ok) return adapter;
+    const { providerId, isProfileBacked, descriptor } = adapter;
 
-    const binding = this.config.domains[rawDomain]?.tracker;
-    if (!binding) {
-      return {
-        ok: false,
-        reason: 'missing',
-        code: 'BINDING_NOT_CONFIGURED',
-        detail: `No tracker capability binding configured for domain '${rawDomain}'.`,
-      };
-    }
-
-    if (binding.enabled === false) {
-      return {
-        ok: false,
-        reason: 'denied',
-        code: 'BINDING_DISABLED',
-        detail: `Tracker capability binding for domain '${rawDomain}' is disabled.`,
-      };
-    }
-
-    const requestedProfileId = workspaceCheck.requestedProfileId;
-    if (requestedProfileId) {
-      const approvedProfiles = new Set<string>([
-        ...(binding.profileId ? [binding.profileId] : []),
-        ...(binding.allowedWorkspaceProfiles ?? []),
-      ]);
-      if (!approvedProfiles.has(requestedProfileId)) {
-        return {
-          ok: false,
-          reason: 'denied',
-          code: 'UNAPPROVED_WORKSPACE_PROFILE',
-          detail: `Workspace profile '${requestedProfileId}' is not approved for tracker binding in domain '${rawDomain}'.`,
-        };
-      }
-    }
-
-    if (!isExactCapabilityContract(binding.contract, TRACKER_V1_CONTRACT)) {
-      return {
-        ok: false,
-        reason: 'unsupported',
-        code: 'UNSUPPORTED_CONTRACT',
-        detail: `Tracker binding for domain '${rawDomain}' declares unsupported contract '${binding.contract}'; expected '${TRACKER_V1_CONTRACT}'.`,
-      };
-    }
-
-    const explicitProviderId = binding.provider?.trim();
-    const isProfileBacked =
-      (!explicitProviderId && Boolean(binding.profileId?.trim())) ||
-      explicitProviderId === MCP_PROFILE_TRACKER_PROVIDER_ID;
-    const providerId =
-      explicitProviderId || (binding.profileId?.trim() ? MCP_PROFILE_TRACKER_PROVIDER_ID : '');
-    if (!providerId) {
-      return {
-        ok: false,
-        reason: 'unsupported',
-        code: 'PROVIDER_UNAVAILABLE',
-        detail: `Tracker binding for domain '${rawDomain}' has neither 'provider' nor 'profileId'.`,
-      };
-    }
-
-    const descriptor = this.trackerDescriptorsByProvider.get(providerId);
-    if (!descriptor) {
-      return {
-        ok: false,
-        reason: 'unsupported',
-        code: 'PROVIDER_UNAVAILABLE',
-        detail: `No tracker adapter registered for provider '${providerId}'.`,
-      };
-    }
     const descValid = validateTrackerAdapterDescriptor(descriptor);
     if (!descValid.ok) {
       return {
@@ -1746,7 +1735,7 @@ export class CapabilityBindingResolver {
       };
     }
 
-    const bindingAllowedOps = this.getTrackerBindingAllowedOperations(binding);
+    const bindingAllowedOps = this.getAllowedOperations(binding, isTrackerOperation);
     const effectiveOperations = descriptor.supportedOperations.filter((op) => {
       if (!bindingAllowedOps.includes(op)) return false;
       if (op === 'tracker.update' && !descriptor.supportsConditionalUpdate) return false;
@@ -1802,37 +1791,9 @@ export class CapabilityBindingResolver {
 
     let mcpTarget: ResolvedMcpLedgerTarget | undefined;
     if (isProfileBacked) {
-      const profileId = binding.profileId?.trim();
-      const mappedToolName = binding.tools?.[input.operation]?.trim();
-      if (!profileId || !mappedToolName) {
-        return {
-          ok: false,
-          reason: 'unsupported',
-          code: 'MCP_TOOL_UNMAPPED',
-          detail: `MCP tracker binding for domain '${rawDomain}' does not map operation '${input.operation}' to a tool.`,
-        };
-      }
-      if (this.externalMcpConfig) {
-        const targetCheck = resolveMcpProfileToolTarget({
-          externalMcpConfig: this.externalMcpConfig,
-          profileId,
-          domain: rawDomain,
-          toolName: mappedToolName,
-        });
-        if (!targetCheck.ok) {
-          return {
-            ok: false,
-            reason: targetCheck.reason,
-            code: targetCheck.code,
-            detail: targetCheck.detail,
-          };
-        }
-        mcpTarget = {
-          profileId: targetCheck.profile.id,
-          serverId: targetCheck.server.id,
-          toolName: targetCheck.toolName,
-        };
-      }
+      const mcpCheck = this.resolveBoundMcpTarget('tracker', rawDomain, binding, input.operation);
+      if (!mcpCheck.ok) return mcpCheck;
+      mcpTarget = mcpCheck.mcpTarget;
     }
 
     return {

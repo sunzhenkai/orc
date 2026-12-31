@@ -102,7 +102,6 @@ import {
 } from '../../app/worktree-service.js';
 import {
   composeQuickReplySubmission,
-  formatOutcomeLabelZh,
   formatQuickActionsCompact,
   isPostCompletionQuickAction,
   parseQuickActionSelectionSpec,
@@ -124,17 +123,20 @@ import {
 } from '../../domain/task-command.js';
 import {
   formatOutputModeDescription,
-  parseOutputMode,
   toggleOutputMode,
 } from '../../domain/output-mode.js';
 import {
   getActiveLocale,
   parseLanguagePreference,
-  setActiveLocale,
-  toggleLocale,
   type LanguagePreference,
 } from '../../domain/i18n.js';
 import { formatLanguageStatus, formatLocaleName, t } from '../../i18n/index.js';
+import {
+  applyDeliverySettingCommand,
+  applyLanguageSettingCommand,
+  applyMainSettingCommand,
+  applyOutputSettingCommand,
+} from '../setting-command-helpers.js';
 import {
   parseReviewCommandArgs,
   renderReviewFullMarkdown,
@@ -198,12 +200,9 @@ import {
   getWorkSessionLaunchPreset,
   hasExplicitPresetLaunchTitle,
   isAutoWrapRequestedFromReply,
-  isMainReasoningEffort,
   isWorkSessionWorkspaceWriteGated,
-  normalizeSessionStyle,
   parseBindingSpec,
   parseDangerousCategoryFromKind,
-  parseDeliveryMode,
   parsePostCompletionActions,
   parsePresetLaunchArgs,
   parsePresetReference,
@@ -6425,34 +6424,7 @@ export class OrcTuiController {
       const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
       const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
 
-      if (cmdName.startsWith('tpl:')) {
-        const tplName = cmdName.slice(4);
-        const targetSession = this.app.store.getWorkSessionByRef(sessionCode);
-        try {
-          const expanded = await this.app.workspace.expandPromptTemplate(
-            targetSession?.cwd ?? this.currentCwd(),
-            tplName,
-            rest,
-          );
-          await this.replyToWorkSessionInBackground(sessionCode, expanded.prompt);
-          this.refreshOrCloseInboxOverlay();
-        } catch (err) {
-          overlay?.setFeedback({
-            level: 'err',
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
-        return;
-      }
-
-      if (cmdName === 'prompt') {
-        const pSpace = rest.indexOf(' ');
-        const tplName = pSpace >= 0 ? rest.slice(0, pSpace).trim() : rest;
-        const tplArgs = pSpace >= 0 ? rest.slice(pSpace + 1).trim() : '';
-        if (!tplName) {
-          overlay?.setFeedback({ level: 'warn', message: '用法：$prompt <template> [args] 或 $tpl:<name>' });
-          return;
-        }
+      const replyWithPromptTemplate = async (tplName: string, tplArgs: string): Promise<void> => {
         const targetSession = this.app.store.getWorkSessionByRef(sessionCode);
         try {
           const expanded = await this.app.workspace.expandPromptTemplate(
@@ -6468,6 +6440,42 @@ export class OrcTuiController {
             message: err instanceof Error ? err.message : String(err),
           });
         }
+      };
+
+      const runInboxSlashWithFeedback = async (): Promise<void> => {
+        const beforeCount = this.feed.getItems().length;
+        await this.handleSlashCommand(trimmed);
+        const added = this.feed.getItems().slice(beforeCount);
+        const lastNotice = [...added].reverse().find((it) => it.kind === 'notice');
+        if (this.activeInboxOverlay === overlay) {
+          const tone =
+            lastNotice && lastNotice.kind === 'notice' && lastNotice.tone !== 'divider'
+              ? lastNotice.tone
+              : 'ok';
+          overlay?.setFeedback({
+            level: tone,
+            message:
+              lastNotice && lastNotice.kind === 'notice'
+                ? lastNotice.title
+                : `已执行 ${trimmed}`,
+          });
+        }
+      };
+
+      if (cmdName.startsWith('tpl:')) {
+        await replyWithPromptTemplate(cmdName.slice(4), rest);
+        return;
+      }
+
+      if (cmdName === 'prompt') {
+        const pSpace = rest.indexOf(' ');
+        const tplName = pSpace >= 0 ? rest.slice(0, pSpace).trim() : rest;
+        const tplArgs = pSpace >= 0 ? rest.slice(pSpace + 1).trim() : '';
+        if (!tplName) {
+          overlay?.setFeedback({ level: 'warn', message: '用法：$prompt <template> [args] 或 $tpl:<name>' });
+          return;
+        }
+        await replyWithPromptTemplate(tplName, tplArgs);
         return;
       }
 
@@ -6541,23 +6549,7 @@ export class OrcTuiController {
           await this.handleSlashCommand(trimmed);
           return;
         }
-        const beforeCount = this.feed.getItems().length;
-        await this.handleSlashCommand(trimmed);
-        const added = this.feed.getItems().slice(beforeCount);
-        const lastNotice = [...added].reverse().find((it) => it.kind === 'notice');
-        if (this.activeInboxOverlay === overlay) {
-          const tone =
-            lastNotice && lastNotice.kind === 'notice' && lastNotice.tone !== 'divider'
-              ? lastNotice.tone
-              : 'ok';
-          overlay?.setFeedback({
-            level: tone,
-            message:
-              lastNotice && lastNotice.kind === 'notice'
-                ? lastNotice.title
-                : `已执行 ${trimmed}`,
-          });
-        }
+        await runInboxSlashWithFeedback();
         return;
       }
 
@@ -6572,23 +6564,7 @@ export class OrcTuiController {
         cmdName === 'sidebar' ||
         cmdName === 'help'
       ) {
-        const beforeCount = this.feed.getItems().length;
-        await this.handleSlashCommand(trimmed);
-        const added = this.feed.getItems().slice(beforeCount);
-        const lastNotice = [...added].reverse().find((it) => it.kind === 'notice');
-        if (this.activeInboxOverlay === overlay) {
-          const tone =
-            lastNotice && lastNotice.kind === 'notice' && lastNotice.tone !== 'divider'
-              ? lastNotice.tone
-              : 'ok';
-          overlay?.setFeedback({
-            level: tone,
-            message:
-              lastNotice && lastNotice.kind === 'notice'
-                ? lastNotice.title
-                : `已执行 ${trimmed}`,
-          });
-        }
+        await runInboxSlashWithFeedback();
         return;
       }
 
@@ -6837,6 +6813,15 @@ export class OrcTuiController {
       return undefined;
     };
 
+    const splitLeadingSessionRef = (
+      raw: string,
+    ): { exact: WorkSession | undefined; tail: string | undefined } => {
+      const argSp = raw.indexOf(' ');
+      const firstTok = argSp >= 0 ? raw.slice(0, argSp) : raw;
+      const tail = argSp >= 0 ? raw.slice(argSp + 1).trim() || undefined : undefined;
+      return { exact: this.app.store.getWorkSessionByRef(firstTok), tail };
+    };
+
     try {
       if (sub === 'archive') {
         let target: WorkSession | undefined;
@@ -6844,13 +6829,10 @@ export class OrcTuiController {
         if (!arg) {
           target = this.app.store.getWorkSessionByRef(selectedSessionCode);
         } else {
-          const argSp = arg.indexOf(' ');
-          const firstTok = argSp >= 0 ? arg.slice(0, argSp) : arg;
-          const tail = argSp >= 0 ? arg.slice(argSp + 1).trim() : undefined;
-          const exact = this.app.store.getWorkSessionByRef(firstTok);
+          const { exact, tail } = splitLeadingSessionRef(arg);
           if (exact) {
             target = exact;
-            reason = tail || undefined;
+            reason = tail;
           } else {
             target = resolveTarget(arg, 'exclude');
           }
@@ -6910,10 +6892,7 @@ export class OrcTuiController {
         const sepIdx = arg.indexOf('::');
         const head = (sepIdx >= 0 ? arg.slice(0, sepIdx) : arg).trim();
         const sepSummary = sepIdx >= 0 ? arg.slice(sepIdx + 2).trim() || undefined : undefined;
-        const firstSp = head.indexOf(' ');
-        const firstTok = firstSp >= 0 ? head.slice(0, firstSp) : head;
-        const restAfterFirst = firstSp >= 0 ? head.slice(firstSp + 1).trim() || undefined : undefined;
-        const exact = this.app.store.getWorkSessionByRef(firstTok);
+        const { exact, tail: restAfterFirst } = splitLeadingSessionRef(head);
         const targetCode = exact ? exact.code : selectedSessionCode;
         const summary = exact ? (sepSummary ?? restAfterFirst) : (sepSummary ?? arg);
         this.completeSessionInUi(targetCode, summary, { keepFocus: true });
@@ -6958,13 +6937,10 @@ export class OrcTuiController {
         let targetCode = selectedSessionCode;
         let reason: string | undefined;
         if (arg) {
-          const argSp = arg.indexOf(' ');
-          const firstTok = argSp >= 0 ? arg.slice(0, argSp) : arg;
-          const tail = argSp >= 0 ? arg.slice(argSp + 1).trim() : undefined;
-          const exact = this.app.store.getWorkSessionByRef(firstTok);
+          const { exact, tail } = splitLeadingSessionRef(arg);
           if (exact) {
             targetCode = exact.code;
-            reason = tail || undefined;
+            reason = tail;
           } else {
             reason = arg;
           }
@@ -6984,13 +6960,10 @@ export class OrcTuiController {
         let target: WorkSession | undefined = this.app.store.getWorkSessionByRef(selectedSessionCode);
         let reason: string | undefined;
         if (arg) {
-          const argSp = arg.indexOf(' ');
-          const firstTok = argSp >= 0 ? arg.slice(0, argSp) : arg;
-          const tail = argSp >= 0 ? arg.slice(argSp + 1).trim() : undefined;
-          const exact = this.app.store.getWorkSessionByRef(firstTok);
+          const { exact, tail } = splitLeadingSessionRef(arg);
           if (exact) {
             target = exact;
-            reason = tail || undefined;
+            reason = tail;
           } else {
             reason = arg;
           }
@@ -15554,8 +15527,9 @@ export class OrcTuiController {
           return;
 
         case 'main': {
-          const prefs = this.app.getUiPreferences();
-          if (!rest || rest.toLowerCase() === 'show') {
+          const res = applyMainSettingCommand(this.app, rest, { allowEffortAlias: true });
+          if (res.kind === 'empty' || res.kind === 'show') {
+            const prefs = res.prefs;
             const lines = [
               `Session: ${this.mainSession.id} (single-active Main · workspace readonly)`,
               `Reasoning effort: ${prefs.mainReasoningEffort}`,
@@ -15567,55 +15541,37 @@ export class OrcTuiController {
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
-          const tokens = rest.split(/\s+/u).filter(Boolean);
-          const sub = tokens[0]!.toLowerCase();
-          const arg = tokens.slice(1).join(' ').trim();
-          if (sub === 'think' || sub === 'effort') {
-            if (!arg || !isMainReasoningEffort(arg.toLowerCase())) {
-              this.feed.addNotice('warn', 'Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit>');
-              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
-              return;
-            }
-            const nextEffort = arg.toLowerCase() as MainReasoningEffort;
-            this.mainReasoningEffort = nextEffort;
-            this.app.updateUiPreferences({ mainReasoningEffort: nextEffort });
-            this.feed.addNotice('ok', `Main reasoning effort → ${nextEffort}`, undefined, {
+          if (res.kind === 'think') {
+            this.mainReasoningEffort = res.effort;
+            this.feed.addNotice('ok', `Main reasoning effort → ${res.effort}`, undefined, {
               dedupKey: 'pref:main-think',
             });
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
-          if (sub === 'style') {
-            const nextStyle = normalizeSessionStyle(arg);
-            if (!nextStyle) {
-              this.feed.addNotice('warn', 'Usage: $main style <sage|orchestrator>');
-              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
-              return;
-            }
-            this.setDefaultSessionStyle(nextStyle);
+          if (res.kind === 'style') {
+            this.setDefaultSessionStyle(res.style);
             return;
           }
-          if (sub === 'agent') {
-            if (!arg) {
-              this.feed.addNotice('warn', 'Usage: $main agent <preset|harness:id[@model]|inherit>');
-              this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
-              return;
-            }
-            if (arg.toLowerCase() === 'inherit' || arg.toLowerCase() === 'clear') {
-              this.app.updateUiPreferences({ mainBinding: undefined });
-              this.feed.addNotice('ok', 'Main agent → inherited domain default');
-            } else {
-              const resolved = this.app.agents.resolveBindingOrPresetSpec(arg);
-              this.app.updateUiPreferences({ mainBinding: stripBindingPermission(resolved.binding) });
-              this.feed.addNotice('ok', `Main agent → ${formatBinding(resolved.binding)}`);
-            }
+          if (res.kind === 'agent_inherit') {
+            this.feed.addNotice('ok', 'Main agent → inherited domain default');
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
-          this.feed.addNotice(
-            'warn',
-            'Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>]',
-          );
+          if (res.kind === 'agent_binding') {
+            this.feed.addNotice('ok', `Main agent → ${res.bindingLabel}`);
+            this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+            return;
+          }
+          const usageMsg =
+            res.usage === 'think'
+              ? 'Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit>'
+              : res.usage === 'style'
+                ? 'Usage: $main style <sage|orchestrator>'
+                : res.usage === 'agent'
+                  ? 'Usage: $main agent <preset|harness:id[@model]|inherit>'
+                  : 'Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>]';
+          this.feed.addNotice('warn', usageMsg);
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
@@ -15992,29 +15948,26 @@ export class OrcTuiController {
         }
 
         case 'delivery': {
-          const currentDelivery = this.app.getUiPreferences().deliveryMode;
-          const rawArg = rest.trim().toLowerCase();
-          if (!rawArg || rawArg === 'show' || rawArg === 'status') {
+          const res = applyDeliverySettingCommand(this.app, rest);
+          if (res.kind === 'show') {
             this.feed.addNotice(
               'info',
-              t('delivery.current', { mode: currentDelivery }),
+              t('delivery.current', { mode: res.deliveryMode }),
               t('delivery.usage'),
               { dedupKey: 'pref:delivery' },
             );
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
-          const parsedMode = parseDeliveryMode(rawArg);
-          if (!parsedMode) {
-            this.feed.addNotice('warn', t('delivery.invalid', { raw: rest.trim() }), t('delivery.usage'));
+          if (res.kind === 'invalid') {
+            this.feed.addNotice('warn', t('delivery.invalid', { raw: res.raw }), t('delivery.usage'));
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
-          const updated = this.app.updateUiPreferences({ deliveryMode: parsedMode });
           this.feed.addNotice(
             'ok',
-            t('delivery.updated', { mode: updated.deliveryMode }),
-            updated.deliveryMode === 'auto_local_confirm_remote'
+            t('delivery.updated', { mode: res.deliveryMode }),
+            res.deliveryMode === 'auto_local_confirm_remote'
               ? t('cmd.arg.deliveryAutoLocal')
               : t('cmd.arg.deliveryConfirmAll'),
             { dedupKey: 'pref:delivery' },
@@ -16128,18 +16081,13 @@ export class OrcTuiController {
         }
 
         case 'output': {
-          if (!rest) {
-            this.outputMode = toggleOutputMode(this.outputMode);
-          } else {
-            const parsed = parseOutputMode(rest);
-            if (!parsed) {
-              this.feed.addNotice('warn', 'Usage: $output [standard | minimal]');
-              this.refreshUi();
-              return;
-            }
-            this.outputMode = parsed;
+          const res = applyOutputSettingCommand(this.app, this.outputMode, rest);
+          if (res.kind === 'invalid') {
+            this.feed.addNotice('warn', 'Usage: $output [standard | minimal]');
+            this.refreshUi();
+            return;
           }
-          this.app.updateUiPreferences({ outputMode: this.outputMode });
+          this.outputMode = res.outputMode;
           this.feed.addNotice(
             'ok',
             `Output mode → ${formatOutputModeDescription(this.outputMode)}`,
@@ -16151,27 +16099,19 @@ export class OrcTuiController {
         }
 
         case 'lang': {
-          const arg = rest.trim();
-          const lower = arg.toLowerCase();
-          if (!arg || lower === 'show') {
-            const info = this.app.getLocaleInfo(this.options.language);
-            this.feed.addNotice('info', formatLanguageStatus(info), undefined, {
+          const res = applyLanguageSettingCommand(this.app, rest, this.options.language);
+          if (res.kind === 'show') {
+            this.feed.addNotice('info', formatLanguageStatus(res.info), undefined, {
               dedupKey: 'pref:lang',
             });
             this.refreshUi();
             return;
           }
-          const nextPref: LanguagePreference | undefined =
-            lower === 'toggle' ? toggleLocale(getActiveLocale()) : parseLanguagePreference(arg);
-          if (!nextPref) {
+          if (res.kind === 'invalid') {
             this.feed.addNotice('warn', t('lang.usage'));
             this.refreshUi();
             return;
           }
-          this.app.updateUiPreferences({ language: nextPref });
-          const effectiveLocale =
-            nextPref === 'auto' ? this.app.getLocaleInfo().locale : nextPref;
-          setActiveLocale(effectiveLocale);
           this.launchDeck.invalidate();
           this.missionStrip.invalidate();
           this.taskSidebar.invalidate();
@@ -16181,8 +16121,8 @@ export class OrcTuiController {
           this.feed.addNotice(
             'ok',
             t('lang.updated', {
-              localeName: formatLocaleName(effectiveLocale, effectiveLocale),
-              pref: nextPref,
+              localeName: formatLocaleName(res.effectiveLocale, res.effectiveLocale),
+              pref: res.preference,
             }),
             undefined,
             { dedupKey: 'pref:lang' },
