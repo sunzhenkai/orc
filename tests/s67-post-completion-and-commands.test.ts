@@ -288,9 +288,12 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     overlay.handleInput('k');
     expect(triggered).toHaveLength(0);
 
-    // `w` only selects unified wrap chip until Enter is pressed (consistent with S-165 Enter-to-submit)
+    // `w` only selects unified wrap chip until Enter -> Enter is pressed (consistent with S-165 Enter-to-submit & S-213 two-stage confirm)
     overlay.handleInput('w');
-    expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe('wrap');
+    expect(overlay.getFocusedQuickAction()?.kind).toBe('wrap');
+    expect(triggered).toHaveLength(0);
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('post_completion');
     expect(triggered).toHaveLength(0);
     overlay.handleInput('\r');
 
@@ -301,20 +304,20 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
     // Switch back to composer (Tab) and test `$wrap memory :: focus`, `$wrap mb`, `$wrap memory+better`, `$s`, `$b`, `$s,b`, and `$wrap config`
     triggered.length = 0;
     overlay.setFocusArea('composer');
-    overlay.handleInput('$wrap memory :: focus on API');
-    overlay.handleInput('\r');
-    overlay.handleInput('$wrap mb :: focus both');
-    overlay.handleInput('\r');
-    overlay.handleInput('$wrap memory+better :: check hooks');
-    overlay.handleInput('\r');
-    overlay.handleInput('$s');
-    overlay.handleInput('\r');
-    overlay.handleInput('$b');
-    overlay.handleInput('\r');
-    overlay.handleInput('$s,b 聚焦接口契约');
-    overlay.handleInput('\r');
-    overlay.handleInput('$wrap config');
-    overlay.handleInput('\r');
+    for (const cmd of [
+      '$wrap memory :: focus on API',
+      '$wrap mb :: focus both',
+      '$wrap memory+better :: check hooks',
+      '$s',
+      '$b',
+      '$s,b 聚焦接口契约',
+      '$wrap config',
+    ]) {
+      overlay.handleInput(cmd);
+      overlay.handleInput('\r');
+      expect(overlay.getPendingSubmitConfirm()).toBeDefined();
+      overlay.handleInput('\r');
+    }
     expect(triggered).toEqual([
       {
         type: 'post_completion',
@@ -367,14 +370,17 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
       },
     ]);
 
-    // Action Bar Space multi-select on unified `wrap` (`w`) -> Enter submits unified post_completion
+    // Action Bar Space multi-select on unified `wrap` (`w`) -> Enter -> Enter submits unified post_completion
     triggered.length = 0;
-    overlay.setFocusArea('actions', { initialActionIndex: 3 }); // `wrap` (`w`)
+    overlay.setFocusArea('actions', { initialActionIndex: 0 }); // `wrap` (`w`)
     overlay.handleInput(' '); // check `wrap`
     expect(overlay.getSelectedReplyIds()).toEqual(['wrap']);
     expect(triggered).toHaveLength(0);
     const renderedWithCheck = overlay.render(120).join('\n');
     expect(renderedWithCheck).toContain('☑ w:统一收尾');
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('post_completion');
+    expect(triggered).toHaveLength(0);
     overlay.handleInput('\r');
     expect(overlay.getSelectedReplyIds()).toEqual([]);
     expect(triggered).toEqual([

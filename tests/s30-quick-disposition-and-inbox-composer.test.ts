@@ -732,12 +732,16 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
 
         term.sendInput('$permission auto');
         term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('run_command');
+        term.sendInput('\r');
         await waitFor(() => overlay.getFeedback() !== undefined);
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         expect(overlay.getFeedback()?.level).toBe('ok');
 
         // 7. `!!echo` runs shell inline, sets 📎shell badge, and attaches output to next reply!
         term.sendInput('!!echo INBOX_SHELL_OK');
+        term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('run_command');
         term.sendInput('\r');
         await waitFor(
           () =>
@@ -757,6 +761,8 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
 
         // Send `$1` from composer -> dispatches contextual reply #1 WITH attached !!shell output!
         term.sendInput('$1');
+        term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
         term.sendInput('\r');
         await waitFor(
           () =>
@@ -796,6 +802,8 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         term.sendInput('d');
         expect(overlay.getSelectedQuickActions()[overlay.getSelectedActionIndex()]?.kind).toBe('complete');
         expect(app.workSessions.getWorkSession(targetCodeBeforeDone).status).toBe('waiting');
+        term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
         term.sendInput('\r');
         expect(app.workSessions.getWorkSession(targetCodeBeforeDone).status).toBe('done');
 
@@ -1177,7 +1185,9 @@ describe('Slice 30: Unified Quick Actions, Main-Session $do / Anti-Miscreation &
         expect(overlay.getFocusArea()).toBe('actions');
         expect(overlay.getSelectedActionIndex()).toBe(0);
 
-        // Press Enter on Action Bar -> submits pre-selected recommended option 1, automatically reopening done S-1 (`done -> active`)!
+        // Press Enter on Action Bar -> arms confirm, second Enter submits pre-selected recommended option 1, automatically reopening done S-1 (`done -> active`)!
+        term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
         term.sendInput('\r');
         await waitFor(() => followUpCalls.length === 1);
         await app.workSessionRunner.waitForSessions(['S-1']);

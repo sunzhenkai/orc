@@ -102,6 +102,9 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
       expect(overlay.getFocusedQuickAction()?.id).toBe(key);
 
       overlay.handleInput('\r');
+      expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+      expect(emitted).toHaveLength(0);
+      overlay.handleInput('\r');
       expect(emitted).toHaveLength(1);
       expect(emitted[0]).toMatchObject({
         type: 'reply_session',
@@ -146,6 +149,11 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
         );
 
         overlay.handleInput('\r');
+        if (tc.expectedType !== 'inspect_session') {
+          expect(overlay.getPendingSubmitConfirm()?.actionType).toBe(tc.expectedType);
+          expect(emitted).toHaveLength(0);
+          overlay.handleInput('\r');
+        }
         expect(emitted).toEqual([
           {
             type: tc.expectedType,
@@ -189,6 +197,9 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
           ?.kind,
       ).toBe('approve_plan');
       planHarness.overlay.handleInput('\r');
+      expect(planHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('approve_plan');
+      expect(planHarness.emitted).toHaveLength(0);
+      planHarness.overlay.handleInput('\r');
       expect(planHarness.emitted).toEqual([
         { type: 'approve_plan', handoffId: planHandoff.id, sessionCode: planHandoff.sessionCode },
       ]);
@@ -223,6 +234,11 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
         ]?.kind,
       ).toBe(kind);
       failedHarness.overlay.handleInput('\r');
+      if (type !== 'archive_session') {
+        expect(failedHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe(type);
+        expect(failedHarness.emitted).toHaveLength(0);
+        failedHarness.overlay.handleInput('\r');
+      }
       expect(failedHarness.emitted).toEqual([
         { type, handoffId: failedHandoff.id, sessionCode: failedHandoff.sessionCode },
       ]);
@@ -247,6 +263,9 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
       doneHarness.overlay.handleInput(key);
       expect(doneHarness.emitted).toHaveLength(0);
       expect(doneHarness.overlay.getFocusedQuickAction()?.kind).toBe('wrap');
+      doneHarness.overlay.handleInput('\r');
+      expect(doneHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('post_completion');
+      expect(doneHarness.emitted).toHaveLength(0);
       doneHarness.overlay.handleInput('\r');
       expect(doneHarness.emitted).toEqual([
         {
@@ -277,10 +296,13 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     expect(overlay.getSelectedActionIndex()).toBe(idxBefore);
     expect(getChangeCount()).toBe(changesBefore);
 
-    // Composer `$digest` + Enter still emits `digest_one`
+    // Composer `$digest` + Enter -> two-stage confirm -> emits `digest_one`
     overlay.handleInput('i');
     expect(overlay.getFocusArea()).toBe('composer');
     for (const ch of '$digest') overlay.handleInput(ch);
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('digest_one');
+    expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
     expect(emitted).toEqual([
       { type: 'digest_one', handoffId: handoff.id, sessionCode: handoff.sessionCode },
@@ -339,7 +361,10 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     );
     expect(emitted).toHaveLength(0);
 
-    // Final Enter submits only the last selected action (dismiss)
+    // Final Enter arms confirm; second Enter submits only the last selected action (dismiss)
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('dismiss_one');
+    expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
     expect(emitted).toEqual([
       { type: 'dismiss_one', handoffId: handoff.id, sessionCode: handoff.sessionCode },
@@ -405,6 +430,9 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
     expect(waitingHarness.emitted).toHaveLength(0);
 
     waitingHarness.overlay.handleInput('\r');
+    expect(waitingHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
+    expect(waitingHarness.emitted).toHaveLength(0);
+    waitingHarness.overlay.handleInput('\r');
     expect(waitingHarness.emitted).toEqual([
       {
         type: 'complete_session',
@@ -413,11 +441,14 @@ describe('S165: Inbox Quick Action Bar requires Enter to submit (select-only sho
       },
     ]);
 
-    // Re-enter reply multi-select and submit merged reply on Enter
+    // Re-enter reply multi-select and submit merged reply on Enter -> Enter
     waitingHarness.emitted.length = 0;
     waitingHarness.overlay.handleInput('1');
     waitingHarness.overlay.handleInput('3');
     expect(waitingHarness.overlay.getSelectedReplyIds()).toEqual(['1', '3']);
+    expect(waitingHarness.emitted).toHaveLength(0);
+    waitingHarness.overlay.handleInput('\r');
+    expect(waitingHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
     expect(waitingHarness.emitted).toHaveLength(0);
     waitingHarness.overlay.handleInput('\r');
     expect(waitingHarness.emitted).toHaveLength(1);

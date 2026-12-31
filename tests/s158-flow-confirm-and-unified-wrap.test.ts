@@ -666,6 +666,9 @@ describe('S-158: Confirmation Reduction & Unified Wrap-up', () => {
       overlay.handleInput('w');
       expect(emitted).toHaveLength(0);
       overlay.handleInput('\r');
+      expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('post_completion');
+      expect(emitted).toHaveLength(0);
+      overlay.handleInput('\r');
       expect(emitted).toContainEqual(
         expect.objectContaining({
           type: 'post_completion',

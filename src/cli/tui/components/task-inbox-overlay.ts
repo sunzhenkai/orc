@@ -81,6 +81,19 @@ export interface InboxPendingArchiveConfirm {
   readonly runningDetail?: string;
 }
 
+export interface InboxPendingSubmitConfirm {
+  readonly handoffId: string;
+  readonly sessionCode: string;
+  readonly label: string;
+  readonly actionType: TaskInboxAction['type'];
+  readonly detail?: string;
+}
+
+interface PendingSubmitAction {
+  readonly confirm: InboxPendingSubmitConfirm;
+  readonly execute: () => void;
+}
+
 export type TaskInboxDetailView = 'summary' | 'full' | 'context';
 export type TaskInboxFocusArea = 'composer' | 'actions';
 
@@ -518,6 +531,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private autocompleteProvider: AutocompleteProvider | undefined;
   private feedback: TaskInboxFeedback | undefined;
   private pendingArchiveConfirm: InboxPendingArchiveConfirm | undefined;
+  private pendingSubmitAction: PendingSubmitAction | undefined;
   private readonly draftByWorkSessionId = new Map<string, string>();
   private readonly editor: Editor;
   private readonly onSelectionChanged:
@@ -579,32 +593,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (!selected) return;
       const trimmed = rawText.trim();
       if (!trimmed) return;
-      this.editor.addToHistory(trimmed);
-      this.draftByWorkSessionId.delete(selected.workSessionId);
-      this.editor.setText('');
-      this.feedback = undefined;
-
-      if (this.customInputSelected) {
-        if (this.isReadOnlyViewSwitchCommand(trimmed)) {
-          this.dispatchComposerSubmission(selected, trimmed);
-          return;
-        }
-        const actions = this.getSelectedQuickActions();
-        this.pruneSelections(actions);
-        const submitWithReplies =
-          this.selectedReplyIds.size > 0 &&
-          !trimmed.startsWith('!') &&
-          !trimmed.startsWith(COMMAND_INVOKE_PREFIX);
-        this.customInputSelected = false;
-        if (submitWithReplies) {
-          this.submitSelectedReplies(selected, actions, trimmed);
-          return;
-        }
-        this.dispatchComposerSubmission(selected, trimmed);
-        return;
-      }
-
-      this.dispatchComposerSubmission(selected, trimmed);
+      this.submitComposerInput(selected, trimmed, {
+        clearCustomInputOnCommit: this.customInputSelected,
+        alreadyClearedByEditor: true,
+      });
     };
 
     if (initial.handoffs.length > 0 && (options?.initialHandoffId || options?.initialSessionCode)) {
@@ -666,6 +658,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   setPendingArchiveConfirm(pending: InboxPendingArchiveConfirm | undefined): void {
     this.pendingArchiveConfirm = pending;
     if (pending) {
+      this.pendingSubmitAction = undefined;
       this.feedback = undefined;
     }
     this.onChange();
@@ -673,6 +666,213 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   getPendingArchiveConfirm(): InboxPendingArchiveConfirm | undefined {
     return this.pendingArchiveConfirm;
+  }
+
+  getPendingSubmitConfirm(): InboxPendingSubmitConfirm | undefined {
+    return this.pendingSubmitAction?.confirm;
+  }
+
+  private clearPendingSubmitConfirm(): void {
+    this.pendingSubmitAction = undefined;
+  }
+
+  private isSubmitEnterKey(data: string): boolean {
+    if (data === '\n' || (data.charCodeAt(0) === 10 && data.length > 1)) {
+      return false;
+    }
+    return matchesKey(data, 'enter');
+  }
+
+  private isConfirmableAction(action: TaskInboxAction): boolean {
+    switch (action.type) {
+      case 'close':
+      case 'inspect_session':
+      case 'archive_session':
+      case 'confirm_archive_session':
+      case 'open_url':
+      case 'copy_text':
+        return false;
+      case 'run_command':
+        return !/^\$session\s+archive(?:\s|$)/iu.test(action.rawInput.trim());
+      default:
+        return true;
+    }
+  }
+
+  private truncateSubmitPreview(text: string, maxLen = 48): string {
+    const clean = sanitizeInlineText(text);
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, maxLen - 1)}…`;
+  }
+
+  private buildSubmitConfirm(
+    selected: SessionHandoffView,
+    action: TaskInboxAction,
+    labelOverride?: string,
+  ): InboxPendingSubmitConfirm {
+    let label = labelOverride ? this.truncateSubmitPreview(labelOverride) : '';
+    let detail: string | undefined;
+
+    switch (action.type) {
+      case 'reply_session': {
+        if (label) {
+          const cleanPrompt = sanitizeInlineText(action.prompt);
+          if (cleanPrompt && cleanPrompt !== sanitizeInlineText(labelOverride ?? '')) {
+            detail = this.truncateSubmitPreview(cleanPrompt, 40);
+          }
+        } else if (action.actionLabel) {
+          label = this.truncateSubmitPreview(action.actionLabel);
+        } else {
+          label = this.truncateSubmitPreview(action.prompt);
+        }
+        break;
+      }
+      case 'post_completion': {
+        const list =
+          action.actions && action.actions.length > 0 ? action.actions : [action.action];
+        if (!label) {
+          label = list.join(' + ');
+        }
+        if (action.userNote) {
+          detail = this.truncateSubmitPreview(action.userNote, 40);
+        }
+        break;
+      }
+      case 'approve_plan':
+        if (!label) label = t('tui.inbox.submitLabelApprovePlan');
+        if (action.note) detail = this.truncateSubmitPreview(action.note, 40);
+        break;
+      case 'complete_session':
+        if (!label) label = t('tui.inbox.submitLabelComplete');
+        if (action.summary) detail = this.truncateSubmitPreview(action.summary, 40);
+        break;
+      case 'resume_session':
+        if (!label) label = t('tui.inbox.submitLabelResume');
+        if (action.prompt) detail = this.truncateSubmitPreview(action.prompt, 40);
+        break;
+      case 'dismiss_one':
+        if (!label) label = t('tui.inbox.submitLabelDismiss');
+        break;
+      case 'cancel_session':
+        if (!label) label = t('tui.inbox.submitLabelCancel');
+        if (action.reason) detail = this.truncateSubmitPreview(action.reason, 40);
+        break;
+      case 'digest_one':
+        if (!label) label = t('tui.inbox.submitLabelDigestOne');
+        break;
+      case 'digest_all':
+        if (!label) label = t('tui.inbox.submitLabelDigestAll');
+        break;
+      case 'run_command':
+        if (!label) label = this.truncateSubmitPreview(action.rawInput);
+        break;
+      default:
+        if (!label) label = action.type;
+        break;
+    }
+
+    return {
+      handoffId: selected.id,
+      sessionCode: selected.sessionCode,
+      label,
+      actionType: action.type,
+      ...(detail ? { detail } : {}),
+    };
+  }
+
+  private emitOrConfirmAction(
+    selected: SessionHandoffView,
+    action: TaskInboxAction,
+    options?: {
+      readonly label?: string;
+      readonly onCommit?: () => void;
+      readonly onCancelRestore?: () => void;
+    },
+  ): void {
+    if (!this.isConfirmableAction(action)) {
+      options?.onCommit?.();
+      this.feedback = undefined;
+      this.onAction(action);
+      return;
+    }
+    options?.onCancelRestore?.();
+    const confirm = this.buildSubmitConfirm(selected, action, options?.label);
+    this.feedback = undefined;
+    this.pendingSubmitAction = {
+      confirm,
+      execute: () => {
+        options?.onCommit?.();
+        this.feedback = undefined;
+        this.onAction(action);
+      },
+    };
+    this.onChange();
+  }
+
+  private isBackslashNewlinePending(): boolean {
+    const lines = this.editor.getLines();
+    const cursor = this.editor.getCursor();
+    const currentLine = lines[cursor.line] ?? '';
+    return cursor.col > 0 && currentLine[cursor.col - 1] === '\\';
+  }
+
+  private commitComposerDraft(
+    selected: SessionHandoffView,
+    trimmed: string,
+    clearCustomInput: boolean,
+  ): void {
+    this.editor.addToHistory(trimmed);
+    this.draftByWorkSessionId.delete(selected.workSessionId);
+    this.editor.setText('');
+    this.feedback = undefined;
+    if (clearCustomInput) {
+      this.customInputSelected = false;
+    }
+  }
+
+  private submitComposerInput(
+    selected: SessionHandoffView,
+    trimmed: string,
+    options: {
+      readonly clearCustomInputOnCommit: boolean;
+      readonly alreadyClearedByEditor: boolean;
+    },
+  ): void {
+    const commitDraft = (clearCustomInput: boolean) => {
+      this.commitComposerDraft(selected, trimmed, clearCustomInput);
+    };
+    const restoreDraftIfCleared = () => {
+      if (options.alreadyClearedByEditor) {
+        this.editor.setText(trimmed);
+        this.draftByWorkSessionId.set(selected.workSessionId, trimmed);
+      }
+    };
+
+    if (this.customInputSelected) {
+      if (this.isReadOnlyViewSwitchCommand(trimmed)) {
+        commitDraft(false);
+        this.dispatchComposerSubmission(selected, trimmed);
+        return;
+      }
+      const actions = this.getSelectedQuickActions();
+      this.pruneSelections(actions);
+      const submitWithReplies =
+        this.selectedReplyIds.size > 0 &&
+        !trimmed.startsWith('!') &&
+        !trimmed.startsWith(COMMAND_INVOKE_PREFIX);
+      if (submitWithReplies) {
+        this.submitSelectedReplies(selected, actions, trimmed, {
+          onCommitExtra: () => commitDraft(true),
+          onCancelRestore: restoreDraftIfCleared,
+        });
+        return;
+      }
+    }
+
+    this.dispatchComposerSubmission(selected, trimmed, {
+      onCommitDraft: () => commitDraft(options.clearCustomInputOnCommit),
+      onCancelRestore: restoreDraftIfCleared,
+    });
   }
 
   getComposerEditor(): Editor {
@@ -901,7 +1101,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
    */
   handleOverlayClick(localCol: number, localRow: number): boolean {
     const selected = this.getSelectedHandoff();
-    if (!selected || this.pendingArchiveConfirm) return false;
+    if (!selected || this.pendingArchiveConfirm || this.pendingSubmitAction) return false;
 
     if (this.linksPanelOpen) {
       const hit = this.linksPanelHitZones.find(
@@ -1137,18 +1337,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.selectedActionIdx = 0;
   }
 
-  private pruneSelections(actions: readonly SessionQuickAction[]): void {
+  private pruneSelections(actions: readonly SessionQuickAction[]): boolean {
+    let changed = false;
     const parts = this.partitionQuickActions(actions);
     if (this.selectedReplyIds.size > 0) {
       const validIds = new Set(parts.suggestions.map((a) => a.id));
       for (const id of [...this.selectedReplyIds]) {
         if (!validIds.has(id)) {
           this.selectedReplyIds.delete(id);
+          changed = true;
         }
       }
     }
     if (this.customInputSelected && !parts.hasCustomInput) {
       this.customInputSelected = false;
+      changed = true;
     }
     if (parts.slotCount === 0) {
       this.selectedActionIdx = 0;
@@ -1166,6 +1369,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         this.actionTabVisited.add(this.selectedActionIdx);
       }
     }
+    return changed;
   }
 
   private toggleCustomInputSelection(actions: readonly SessionQuickAction[]): void {
@@ -1219,6 +1423,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     selected: SessionHandoffView,
     actions: readonly SessionQuickAction[],
     extraNote?: string,
+    options?: {
+      readonly onCommitExtra?: () => void;
+      readonly onCancelRestore?: () => void;
+    },
   ): boolean {
     const pickedReplies = actions.filter(
       (a) => a.kind === 'reply' && this.selectedReplyIds.has(a.id),
@@ -1226,19 +1434,37 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (pickedReplies.length > 0) {
       const composed = composeQuickReplySubmission(pickedReplies, extraNote);
       if (!composed) return false;
-      this.clearAllSelections();
-      this.feedback = undefined;
-      this.draftByWorkSessionId.delete(selected.workSessionId);
-      this.editor.setText('');
-      this.onAction({
-        type: 'reply_session',
-        handoffId: selected.id,
-        sessionCode: selected.sessionCode,
-        prompt: composed.prompt,
-        actionId: composed.actionId,
-        actionLabel: composed.actionLabel,
-        actionPrompt: composed.prompt,
-      });
+      const label =
+        pickedReplies.length === 1
+          ? extraNote?.trim()
+            ? `${pickedReplies[0]!.label} + ${this.truncateSubmitPreview(extraNote, 24)}`
+            : pickedReplies[0]!.label
+          : `${pickedReplies.map((a) => a.label).join(' + ')}${extraNote?.trim() ? ` + ${this.truncateSubmitPreview(extraNote, 20)}` : ''}`;
+      this.emitOrConfirmAction(
+        selected,
+        {
+          type: 'reply_session',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          prompt: composed.prompt,
+          actionId: composed.actionId,
+          actionLabel: composed.actionLabel,
+          actionPrompt: composed.prompt,
+        },
+        {
+          label,
+          onCommit: () => {
+            if (options?.onCommitExtra) {
+              options.onCommitExtra();
+            } else {
+              this.draftByWorkSessionId.delete(selected.workSessionId);
+              this.editor.setText('');
+            }
+            this.clearAllSelections();
+          },
+          ...(options?.onCancelRestore ? { onCancelRestore: options.onCancelRestore } : {}),
+        },
+      );
       return true;
     }
 
@@ -1251,18 +1477,31 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         pickedPost.map((a) => (a.id === 'wrap' && pickedPost.length === 1 ? 'unified' : a.kind)),
       );
       const note = extraNote?.trim();
-      this.clearAllSelections();
-      this.feedback = undefined;
-      this.draftByWorkSessionId.delete(selected.workSessionId);
-      this.editor.setText('');
-      this.onAction({
-        type: 'post_completion',
-        handoffId: selected.id,
-        sessionCode: selected.sessionCode,
-        action: normalized[0]!,
-        ...(normalized.length > 1 ? { actions: normalized } : {}),
-        ...(note ? { userNote: note } : {}),
-      });
+      const label = pickedPost.map((a) => a.label).join(' + ');
+      this.emitOrConfirmAction(
+        selected,
+        {
+          type: 'post_completion',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          action: normalized[0]!,
+          ...(normalized.length > 1 ? { actions: normalized } : {}),
+          ...(note ? { userNote: note } : {}),
+        },
+        {
+          label,
+          onCommit: () => {
+            if (options?.onCommitExtra) {
+              options.onCommitExtra();
+            } else {
+              this.draftByWorkSessionId.delete(selected.workSessionId);
+              this.editor.setText('');
+            }
+            this.clearAllSelections();
+          },
+          ...(options?.onCancelRestore ? { onCancelRestore: options.onCancelRestore } : {}),
+        },
+      );
       return true;
     }
     return false;
@@ -1325,6 +1564,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.viewMode = 'summary';
       this.focusArea = 'composer';
       this.linksPanelOpen = false;
+      this.clearPendingSubmitConfirm();
       this.clearAllSelections();
       this.editor.setText('');
       selectionChanged = prevSelectedId !== undefined;
@@ -1360,6 +1600,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     );
     if (nextSelected && nextSelected.workSessionId !== prevWorkSessionId) {
       this.linksPanelOpen = false;
+      this.clearPendingSubmitConfirm();
       const restoredDraft = this.draftByWorkSessionId.get(nextSelected.workSessionId) ?? '';
       this.editor.setText(restoredDraft);
       if (restoredDraft.length > 0) {
@@ -1373,12 +1614,24 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.detailScrollOffset = 0;
       this.viewMode = 'summary';
       this.linksPanelOpen = false;
+      this.clearPendingSubmitConfirm();
       this.feedback = undefined;
       this.applyDefaultRecommendedSelection();
       selectionChanged = true;
     } else {
       const actions = this.getSelectedQuickActions();
-      this.pruneSelections(actions);
+      const selectionsPruned = this.pruneSelections(actions);
+      const handoffStateChanged = Boolean(
+        prevSelected &&
+          nextSelected &&
+          (prevSelected.outcome !== nextSelected.outcome ||
+            prevSelected.currentSessionStatus !== nextSelected.currentSessionStatus ||
+            JSON.stringify(prevSelected.quickActions) !==
+              JSON.stringify(nextSelected.quickActions)),
+      );
+      if (selectionsPruned || handoffStateChanged) {
+        this.clearPendingSubmitConfirm();
+      }
     }
 
     this.syncEditorFocus();
@@ -1408,6 +1661,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.selectedIdx = nextIdx;
     this.viewMode = 'summary';
     this.linksPanelOpen = false;
+    this.clearPendingSubmitConfirm();
     this.feedback = undefined;
     const next = this.getSelectedHandoff();
     if (next) {
@@ -1490,6 +1744,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     selected: SessionHandoffView,
     rawInput: string,
     rest: string,
+    commitOptions?: {
+      readonly onCommitDraft?: () => void;
+      readonly onCancelRestore?: () => void;
+    },
   ): void {
     let parsed: ReturnType<typeof parsePostCompletionCommand> | undefined;
     try {
@@ -1510,130 +1768,236 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           parsed.sessionQuery.toLowerCase() !== selected.sessionCode.toLowerCase()
             ? parsed.sessionQuery
             : undefined);
-        this.clearAllSelections();
-        this.onAction({
-          type: 'post_completion',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          action: actions[0]!,
-          ...(actions.length > 1 ? { actions } : {}),
-          ...(note ? { userNote: note } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'post_completion',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            action: actions[0]!,
+            ...(actions.length > 1 ? { actions } : {}),
+            ...(note ? { userNote: note } : {}),
+          },
+          {
+            onCommit: () => {
+              commitOptions?.onCommitDraft?.();
+              this.clearAllSelections();
+            },
+            ...(commitOptions?.onCancelRestore
+              ? { onCancelRestore: commitOptions.onCancelRestore }
+              : {}),
+          },
+        );
         return;
       }
     }
-    this.onAction({
-      type: 'run_command',
-      handoffId: selected.id,
-      sessionCode: selected.sessionCode,
-      rawInput,
-    });
+    this.emitOrConfirmAction(
+      selected,
+      {
+        type: 'run_command',
+        handoffId: selected.id,
+        sessionCode: selected.sessionCode,
+        rawInput,
+      },
+      {
+        ...(commitOptions?.onCommitDraft ? { onCommit: commitOptions.onCommitDraft } : {}),
+        ...(commitOptions?.onCancelRestore
+          ? { onCancelRestore: commitOptions.onCancelRestore }
+          : {}),
+      },
+    );
   }
 
   private executeQuickAction(
     selected: SessionHandoffView,
     action: SessionQuickAction,
     extraNote?: string,
+    commitOptions?: {
+      readonly onCommitDraft?: () => void;
+      readonly onCancelRestore?: () => void;
+    },
   ): void {
-    this.clearAllSelections();
-    this.feedback = undefined;
+    const commitWithClear = () => {
+      commitOptions?.onCommitDraft?.();
+      this.clearAllSelections();
+    };
+    const restoreOpt = commitOptions?.onCancelRestore
+      ? { onCancelRestore: commitOptions.onCancelRestore }
+      : {};
     switch (action.kind) {
       case 'reply': {
         const composed = composeQuickReplySubmission([action], extraNote);
         if (!composed) return;
-        this.draftByWorkSessionId.delete(selected.workSessionId);
-        this.editor.setText('');
-        this.onAction({
-          type: 'reply_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          prompt: composed.prompt,
-          actionId: composed.actionId,
-          actionLabel: composed.actionLabel,
-          actionPrompt: action.prompt ?? composed.prompt,
-        });
+        const label = extraNote?.trim()
+          ? `${action.label} + ${this.truncateSubmitPreview(extraNote, 24)}`
+          : action.label;
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'reply_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            prompt: composed.prompt,
+            actionId: composed.actionId,
+            actionLabel: composed.actionLabel,
+            actionPrompt: action.prompt ?? composed.prompt,
+          },
+          {
+            label,
+            onCommit: () => {
+              if (commitOptions?.onCommitDraft) {
+                commitOptions.onCommitDraft();
+              } else {
+                this.draftByWorkSessionId.delete(selected.workSessionId);
+                this.editor.setText('');
+              }
+              this.clearAllSelections();
+            },
+            ...restoreOpt,
+          },
+        );
         return;
       }
       case 'approve_plan':
-        this.onAction({
-          type: 'approve_plan',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          ...(extraNote?.trim() ? { note: extraNote.trim() } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'approve_plan',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            ...(extraNote?.trim() ? { note: extraNote.trim() } : {}),
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
       case 'complete':
-        this.onAction({
-          type: 'complete_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'complete_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
       case 'archive':
-        this.onAction({
-          type: 'archive_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'archive_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
       case 'resume':
-        this.onAction({
-          type: 'resume_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'resume_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
       case 'inspect':
-        this.onAction({
-          type: 'inspect_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'inspect_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
       case 'dismiss':
-        this.onAction({
-          type: 'dismiss_one',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'dismiss_one',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
       case 'cancel':
-        this.onAction({
-          type: 'cancel_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'cancel_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
       case 'wrap':
-        this.onAction({
-          type: 'post_completion',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          action: 'unified',
-          ...(extraNote?.trim() ? { userNote: extraNote.trim() } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'post_completion',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            action: 'unified',
+            ...(extraNote?.trim() ? { userNote: extraNote.trim() } : {}),
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
       case 'memory':
       case 'better':
-        this.onAction({
-          type: 'post_completion',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          action: action.kind,
-          ...(extraNote?.trim() ? { userNote: extraNote.trim() } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'post_completion',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            action: action.kind,
+            ...(extraNote?.trim() ? { userNote: extraNote.trim() } : {}),
+          },
+          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+        );
         return;
     }
   }
 
-  private dispatchComposerSubmission(selected: SessionHandoffView, trimmed: string): void {
+  private dispatchComposerSubmission(
+    selected: SessionHandoffView,
+    trimmed: string,
+    commitOptions?: {
+      readonly onCommitDraft?: () => void;
+      readonly onCancelRestore?: () => void;
+    },
+  ): void {
+    const commitOnly = commitOptions?.onCommitDraft
+      ? { onCommit: commitOptions.onCommitDraft }
+      : {};
+    const commitWithClear = {
+      onCommit: () => {
+        commitOptions?.onCommitDraft?.();
+        this.clearAllSelections();
+      },
+    };
+    const restoreOpt = commitOptions?.onCancelRestore
+      ? { onCancelRestore: commitOptions.onCancelRestore }
+      : {};
+
     if (trimmed.startsWith('!')) {
-      this.onAction({
-        type: 'run_command',
-        handoffId: selected.id,
-        sessionCode: selected.sessionCode,
-        rawInput: trimmed,
-      });
+      this.emitOrConfirmAction(
+        selected,
+        {
+          type: 'run_command',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          rawInput: trimmed,
+        },
+        { ...commitOnly, ...restoreOpt },
+      );
       return;
     }
 
@@ -1643,7 +2007,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
 
       if (cmd === 'wrap') {
-        this.handleWrapComposerCommand(selected, trimmed, rest);
+        this.handleWrapComposerCommand(selected, trimmed, rest, commitOptions);
         return;
       }
 
@@ -1654,6 +2018,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         allowAliases: false,
       });
       if (parsedQuick.kind === 'error') {
+        commitOptions?.onCommitDraft?.();
         this.feedback = { level: 'warn', message: parsedQuick.message };
         this.onChange();
         return;
@@ -1661,115 +2026,158 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (parsedQuick.kind === 'multi_reply') {
         const composed = composeQuickReplySubmission(parsedQuick.actions, parsedQuick.extraNote);
         if (composed) {
-          this.clearAllSelections();
-          this.feedback = undefined;
-          this.draftByWorkSessionId.delete(selected.workSessionId);
-          this.editor.setText('');
-          this.onAction({
-            type: 'reply_session',
-            handoffId: selected.id,
-            sessionCode: selected.sessionCode,
-            prompt: composed.prompt,
-            actionId: composed.actionId,
-            actionLabel: composed.actionLabel,
-            actionPrompt: composed.prompt,
-          });
+          const label = parsedQuick.actions.map((a) => a.label).join(' + ');
+          this.emitOrConfirmAction(
+            selected,
+            {
+              type: 'reply_session',
+              handoffId: selected.id,
+              sessionCode: selected.sessionCode,
+              prompt: composed.prompt,
+              actionId: composed.actionId,
+              actionLabel: composed.actionLabel,
+              actionPrompt: composed.prompt,
+            },
+            {
+              label,
+              onCommit: () => {
+                if (commitOptions?.onCommitDraft) {
+                  commitOptions.onCommitDraft();
+                } else {
+                  this.draftByWorkSessionId.delete(selected.workSessionId);
+                  this.editor.setText('');
+                }
+                this.clearAllSelections();
+              },
+              ...restoreOpt,
+            },
+          );
         }
         return;
       }
       if (parsedQuick.kind === 'multi_post_completion') {
         const note = parsedQuick.extraNote.trim();
-        this.clearAllSelections();
-        this.feedback = undefined;
-        this.draftByWorkSessionId.delete(selected.workSessionId);
-        this.editor.setText('');
-        this.onAction({
-          type: 'post_completion',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          action: parsedQuick.actions[0]!,
-          actions: parsedQuick.actions,
-          ...(note ? { userNote: note } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'post_completion',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            action: parsedQuick.actions[0]!,
+            actions: parsedQuick.actions,
+            ...(note ? { userNote: note } : {}),
+          },
+          {
+            onCommit: () => {
+              if (commitOptions?.onCommitDraft) {
+                commitOptions.onCommitDraft();
+              } else {
+                this.draftByWorkSessionId.delete(selected.workSessionId);
+                this.editor.setText('');
+              }
+              this.clearAllSelections();
+            },
+            ...restoreOpt,
+          },
+        );
         return;
       }
       if (parsedQuick.kind === 'single') {
         const matchedQuick = parsedQuick.action;
         const quickRest = parsedQuick.rest;
         if (matchedQuick.kind === 'complete' && quickRest) {
-          this.clearAllSelections();
           const summary = stripOptionalLeadingSeparator(quickRest);
-          this.onAction({
-            type: 'complete_session',
-            handoffId: selected.id,
-            sessionCode: selected.sessionCode,
-            ...(summary ? { summary } : {}),
-          });
+          this.emitOrConfirmAction(
+            selected,
+            {
+              type: 'complete_session',
+              handoffId: selected.id,
+              sessionCode: selected.sessionCode,
+              ...(summary ? { summary } : {}),
+            },
+            { label: matchedQuick.label, ...commitWithClear, ...restoreOpt },
+          );
           return;
         }
         if (matchedQuick.kind === 'archive' && quickRest) {
-          this.clearAllSelections();
-          this.onAction({
-            type: 'archive_session',
-            handoffId: selected.id,
-            sessionCode: selected.sessionCode,
-            reason: quickRest,
-          });
+          this.emitOrConfirmAction(
+            selected,
+            {
+              type: 'archive_session',
+              handoffId: selected.id,
+              sessionCode: selected.sessionCode,
+              reason: quickRest,
+            },
+            { label: matchedQuick.label, ...commitWithClear, ...restoreOpt },
+          );
           return;
         }
         if (matchedQuick.kind === 'cancel' && quickRest) {
-          this.clearAllSelections();
-          this.onAction({
-            type: 'cancel_session',
-            handoffId: selected.id,
-            sessionCode: selected.sessionCode,
-            reason: quickRest,
-          });
+          this.emitOrConfirmAction(
+            selected,
+            {
+              type: 'cancel_session',
+              handoffId: selected.id,
+              sessionCode: selected.sessionCode,
+              reason: quickRest,
+            },
+            { label: matchedQuick.label, ...commitWithClear, ...restoreOpt },
+          );
           return;
         }
         if (matchedQuick.kind === 'resume' && quickRest) {
-          this.clearAllSelections();
           const parsed = parseSessionContextResumeArgs(quickRest);
-          this.onAction({
-            type: 'resume_session',
-            handoffId: selected.id,
-            sessionCode: selected.sessionCode,
-            ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
-            ...(parsed.resetFailed ? { resetFailed: true } : {}),
-          });
+          this.emitOrConfirmAction(
+            selected,
+            {
+              type: 'resume_session',
+              handoffId: selected.id,
+              sessionCode: selected.sessionCode,
+              ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+              ...(parsed.resetFailed ? { resetFailed: true } : {}),
+            },
+            { label: matchedQuick.label, ...commitWithClear, ...restoreOpt },
+          );
           return;
         }
         if (matchedQuick.kind === 'wrap' && quickRest) {
-          this.handleWrapComposerCommand(selected, trimmed, quickRest);
+          this.handleWrapComposerCommand(selected, trimmed, quickRest, commitOptions);
           return;
         }
-        this.executeQuickAction(selected, matchedQuick, quickRest || undefined);
+        this.executeQuickAction(selected, matchedQuick, quickRest || undefined, commitOptions);
         return;
       }
 
       if (cmd === 'approve' || cmd === '批准') {
-        this.clearAllSelections();
         const note = stripOptionalLeadingSeparator(rest);
-        this.onAction({
-          type: 'approve_plan',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          ...(note ? { note } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'approve_plan',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            ...(note ? { note } : {}),
+          },
+          { ...commitWithClear, ...restoreOpt },
+        );
         return;
       }
       if (cmd === 'done' || cmd === 'complete' || cmd === '验收完成') {
-        this.clearAllSelections();
         const summary = stripOptionalLeadingSeparator(rest);
-        this.onAction({
-          type: 'complete_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          ...(summary ? { summary } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'complete_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            ...(summary ? { summary } : {}),
+          },
+          { ...commitWithClear, ...restoreOpt },
+        );
         return;
       }
       if (cmd === 'view') {
+        commitOptions?.onCommitDraft?.();
         const arg = rest.toLowerCase();
         if (!arg || arg === 'next' || arg === 'cycle') {
           this.cycleViewMode(1);
@@ -1789,73 +2197,92 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (cmd === 'summary' || cmd === 'brief' || cmd === '简报') {
+        commitOptions?.onCommitDraft?.();
         this.setViewMode('summary');
         return;
       }
       if (cmd === 'full' || cmd === 'reply' || cmd === '完整回复') {
+        commitOptions?.onCommitDraft?.();
         this.setViewMode('full');
         return;
       }
       if (cmd === 'ctx' || cmd === '任务上下文' || (cmd === 'context' && !rest)) {
+        commitOptions?.onCommitDraft?.();
         this.setViewMode('context');
         return;
       }
       if (cmd === 'links' || cmd === 'link' || cmd === 'urls' || cmd === 'url') {
+        commitOptions?.onCommitDraft?.();
         this.toggleLinksPanel();
         return;
       }
       if (cmd === 'open' || cmd === 'inspect') {
-        this.clearAllSelections();
-        this.onAction({
-          type: 'inspect_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'inspect_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+          },
+          { ...commitWithClear, ...restoreOpt },
+        );
         return;
       }
       if (cmd === 'retry' || cmd === 'resume') {
-        this.clearAllSelections();
         const parsed = parseSessionContextResumeArgs(rest);
-        this.onAction({
-          type: 'resume_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
-          ...(parsed.resetFailed ? { resetFailed: true } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'resume_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
+            ...(parsed.resetFailed ? { resetFailed: true } : {}),
+          },
+          { ...commitWithClear, ...restoreOpt },
+        );
         return;
       }
       if (cmd === 'ack' || cmd === 'read' || cmd === 'dismiss') {
-        this.clearAllSelections();
-        this.onAction({
-          type: 'dismiss_one',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'dismiss_one',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+          },
+          { ...commitWithClear, ...restoreOpt },
+        );
         return;
       }
       if (cmd === 'cancel') {
-        this.clearAllSelections();
-        this.onAction({
-          type: 'cancel_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          ...(rest ? { reason: rest } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'cancel_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            ...(rest ? { reason: rest } : {}),
+          },
+          { ...commitWithClear, ...restoreOpt },
+        );
         return;
       }
       if (cmd === 'archive') {
-        this.clearAllSelections();
-        this.onAction({
-          type: 'archive_session',
-          handoffId: selected.id,
-          sessionCode: selected.sessionCode,
-          ...(rest ? { reason: rest } : {}),
-        });
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'archive_session',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            ...(rest ? { reason: rest } : {}),
+          },
+          { ...commitWithClear, ...restoreOpt },
+        );
         return;
       }
       if (cmd === 'wrap') {
-        this.handleWrapComposerCommand(selected, trimmed, rest);
+        this.handleWrapComposerCommand(selected, trimmed, rest, commitOptions);
         return;
       }
       if (
@@ -1871,39 +2298,53 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       ) {
         const mappedActions = parsePostCompletionActions(cmd);
         if (mappedActions && mappedActions.length > 0) {
-          this.clearAllSelections();
           const note = stripOptionalLeadingSeparator(rest);
-          this.onAction({
-            type: 'post_completion',
-            handoffId: selected.id,
-            sessionCode: selected.sessionCode,
-            action: mappedActions[0]!,
-            ...(mappedActions.length > 1 ? { actions: mappedActions } : {}),
-            ...(note ? { userNote: note } : {}),
-          });
+          this.emitOrConfirmAction(
+            selected,
+            {
+              type: 'post_completion',
+              handoffId: selected.id,
+              sessionCode: selected.sessionCode,
+              action: mappedActions[0]!,
+              ...(mappedActions.length > 1 ? { actions: mappedActions } : {}),
+              ...(note ? { userNote: note } : {}),
+            },
+            { ...commitWithClear, ...restoreOpt },
+          );
           return;
         }
       }
       if (cmd === 'digest') {
-        this.clearAllSelections();
         if (rest.toLowerCase() === 'all') {
-          this.onAction({ type: 'digest_all' });
+          this.emitOrConfirmAction(
+            selected,
+            { type: 'digest_all' },
+            { ...commitWithClear, ...restoreOpt },
+          );
         } else {
-          this.onAction({
-            type: 'digest_one',
-            handoffId: selected.id,
-            sessionCode: selected.sessionCode,
-          });
+          this.emitOrConfirmAction(
+            selected,
+            {
+              type: 'digest_one',
+              handoffId: selected.id,
+              sessionCode: selected.sessionCode,
+            },
+            { ...commitWithClear, ...restoreOpt },
+          );
         }
         return;
       }
 
-      this.onAction({
-        type: 'run_command',
-        handoffId: selected.id,
-        sessionCode: selected.sessionCode,
-        rawInput: trimmed,
-      });
+      this.emitOrConfirmAction(
+        selected,
+        {
+          type: 'run_command',
+          handoffId: selected.id,
+          sessionCode: selected.sessionCode,
+          rawInput: trimmed,
+        },
+        { ...commitOnly, ...restoreOpt },
+      );
       return;
     }
 
@@ -1914,18 +2355,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       const { systemActions } = this.partitionQuickActions(actions);
       const exactSystemMatch = systemActions.find((a) => a.label.trim() === trimmed);
       if (exactSystemMatch) {
-        this.executeQuickAction(selected, exactSystemMatch);
+        this.executeQuickAction(selected, exactSystemMatch, undefined, commitOptions);
         return;
       }
     }
 
-    this.clearAllSelections();
-    this.onAction({
-      type: 'reply_session',
-      handoffId: selected.id,
-      sessionCode: selected.sessionCode,
-      prompt: trimmed,
-    });
+    this.emitOrConfirmAction(
+      selected,
+      {
+        type: 'reply_session',
+        handoffId: selected.id,
+        sessionCode: selected.sessionCode,
+        prompt: trimmed,
+      },
+      { ...commitWithClear, ...restoreOpt },
+    );
   }
 
   private getMarkdownComponent(cacheKey: string, markdown: string): Markdown {
@@ -2017,6 +2461,51 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           message: t('tui.inbox.archiveCancelled', { code: pending.sessionCode }),
         };
       }
+      this.onChange();
+      return;
+    }
+
+    if (this.pendingSubmitAction) {
+      if (isKeyRepeat(data)) return;
+      if (matchesKey(data, 'ctrl+n')) {
+        this.clearPendingSubmitConfirm();
+        this.onAction({ type: 'close' });
+        return;
+      }
+      const handoffCount = this.data.handoffs.length;
+      if (handoffCount > 1 && matchesKey(data, 'ctrl+up')) {
+        this.clearPendingSubmitConfirm();
+        this.selectIndex((this.selectedIdx - 1 + handoffCount) % handoffCount);
+        return;
+      }
+      if (handoffCount > 1 && matchesKey(data, 'ctrl+down')) {
+        this.clearPendingSubmitConfirm();
+        this.selectIndex((this.selectedIdx + 1) % handoffCount);
+        return;
+      }
+      for (let n = 1; n <= 9; n += 1) {
+        if (
+          handoffCount > 1 &&
+          matchesKey(data, `alt+${n}` as Parameters<typeof matchesKey>[1]) &&
+          n - 1 < handoffCount &&
+          n - 1 !== this.selectedIdx
+        ) {
+          this.clearPendingSubmitConfirm();
+          this.selectIndex(n - 1);
+          return;
+        }
+      }
+      if (this.isSubmitEnterKey(data)) {
+        const pending = this.pendingSubmitAction;
+        this.pendingSubmitAction = undefined;
+        pending.execute();
+        return;
+      }
+      this.clearPendingSubmitConfirm();
+      this.feedback = {
+        level: 'info',
+        message: t('tui.inbox.submitCancelled'),
+      };
       this.onChange();
       return;
     }
@@ -2256,6 +2745,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         return;
       }
       if (matchesKey(data, 'enter')) {
+        if (isKeyRepeat(data)) return;
         const focusedSlot = this.resolveSlotAt(actions, this.selectedActionIdx);
         if (focusedSlot?.kind === 'system') {
           this.executeQuickAction(selected, focusedSlot.action);
@@ -2271,24 +2761,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             this.setFocusArea('composer');
             return;
           }
-          this.editor.addToHistory(note);
-          this.draftByWorkSessionId.delete(selected.workSessionId);
-          this.editor.setText('');
-          this.feedback = undefined;
-          if (this.isReadOnlyViewSwitchCommand(note)) {
-            this.dispatchComposerSubmission(selected, note);
-            return;
-          }
-          this.customInputSelected = false;
-          if (
-            this.selectedReplyIds.size > 0 &&
-            !note.startsWith('!') &&
-            !note.startsWith(COMMAND_INVOKE_PREFIX)
-          ) {
-            this.submitSelectedReplies(selected, actions, note);
-            return;
-          }
-          this.dispatchComposerSubmission(selected, note);
+          this.submitComposerInput(selected, note, {
+            clearCustomInputOnCommit: true,
+            alreadyClearedByEditor: false,
+          });
           return;
         }
         if (this.selectedReplyIds.size > 0) {
@@ -2297,6 +2773,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         }
         if (focusedSlot?.kind === 'custom_input') {
           this.toggleCustomInputSelection(actions);
+          return;
+        }
+        if (focusedSlot?.kind === 'suggestion') {
+          this.executeQuickAction(selected, focusedSlot.action);
           return;
         }
         this.feedback = {
@@ -2434,6 +2914,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         }
         return;
       }
+    }
+
+    if (acOpen && this.isSubmitEnterKey(data) && isKeyRepeat(data)) {
+      return;
+    }
+
+    if (!acOpen && this.isSubmitEnterKey(data) && !this.isBackslashNewlinePending()) {
+      if (isKeyRepeat(data)) return;
+      const trimmed = this.getExpandedEditorText().trim();
+      if (!trimmed) return;
+      this.submitComposerInput(selected, trimmed, {
+        clearCustomInputOnCommit: this.customInputSelected,
+        alreadyClearedByEditor: false,
+      });
+      return;
     }
 
     if (this.feedback && isPrintableChar(data)) {
@@ -2667,6 +3162,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
     }
 
+    if (focusedSlot?.kind === 'suggestion') {
+      const action = focusedSlot.action;
+      if (action.kind === 'reply') {
+        const preview = sanitizeInlineText(action.prompt ?? action.label);
+        return fitWidth(palette.info(t('tui.inbox.actionPreviewSend', { preview })), innerWidth);
+      }
+      const desc = sanitizeInlineText(action.description ?? action.label);
+      return fitWidth(
+        palette.info(t('tui.inbox.actionPreviewRun', { label: action.label, preview: desc })),
+        innerWidth,
+      );
+    }
+
     return fitWidth(palette.subtle(t('tui.inbox.actionPreviewSelectHint')), innerWidth);
   }
 
@@ -2882,6 +3390,17 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         for (const line of wrapTextWithAnsi(palette.bold(palette.warn(confirmText)), innerWidth)) {
           lines.push(fitWidth(line, innerWidth));
         }
+      }
+    } else if (this.pendingSubmitAction) {
+      const pending = this.pendingSubmitAction.confirm;
+      const cleanLabel = sanitizeInlineText(pending.label);
+      const detailSuffix = pending.detail ? ` · ${sanitizeInlineText(pending.detail)}` : '';
+      const confirmText = t('tui.inbox.submitConfirm', {
+        label: cleanLabel,
+        detail: detailSuffix,
+      });
+      for (const line of wrapTextWithAnsi(palette.bold(palette.warn(confirmText)), innerWidth)) {
+        lines.push(fitWidth(line, innerWidth));
       }
     } else if (this.feedback) {
       lines.push(fitWidth(formatFeedbackLine(this.feedback), innerWidth));
@@ -3271,8 +3790,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.hasCustomInputSlot(selectedActions);
     const totalMultiSelectedCount =
       this.selectedReplyIds.size + (this.customInputSelected ? 1 : 0);
-    const leftFooter =
-      this.focusArea === 'actions'
+    const leftFooter = this.pendingSubmitAction
+      ? palette.bold(
+          palette.warn(t('tui.inbox.footerSubmitConfirm', { code: selected.sessionCode })),
+        )
+      : this.focusArea === 'actions'
         ? totalMultiSelectedCount > 0
           ? palette.ok(
               t('tui.inbox.footerActionsSelected', {

@@ -393,6 +393,9 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     expect(overlay.getFocusedQuickAction()?.kind).toBe('approve_plan');
     expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('approve_plan');
+    expect(emitted).toHaveLength(0);
+    overlay.handleInput('\r');
     expect(emitted).toContainEqual({
       type: 'approve_plan',
       handoffId: persistedPurePlanReady.id,

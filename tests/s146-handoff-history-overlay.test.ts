@@ -1162,8 +1162,9 @@ describe('S-146.3: OrcTuiController integration', () => {
 
         await ctrl.handleSubmit('$inbox');
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
-        // Empty composer Tab -> selects quick action index 0 (`[1] 确认实施`), Enter executes reply_session
+        // Empty composer Tab -> selects quick action index 0 (`[1] 确认实施`), Enter arms confirm, second Enter executes reply_session
         term.sendInput('\t');
+        term.sendInput('\r');
         term.sendInput('\r');
 
         // Wait for background reply turn to finish and create Round 3 pending handoff

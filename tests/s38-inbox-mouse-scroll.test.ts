@@ -360,6 +360,8 @@ describe('s38 Task Inbox mouse wheel scrolling', () => {
         term.sendInput(ch);
       }
       term.sendInput('\r');
+      expect(ctrl.getInboxOverlay()?.getPendingSubmitConfirm()?.actionType).toBe('run_command');
+      term.sendInput('\r');
       await new Promise((r) => setTimeout(r, 20));
       expect(ctrl.isInboxOverlayOpen()).toBe(false);
 

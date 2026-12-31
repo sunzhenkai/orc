@@ -103,6 +103,10 @@ describe('Inbox System Actions separation, composer exact label match, and orpha
     overlay.handleInput('\x1b[Z'); // Shift+Tab -> focuses d:验收完成
     expect(overlay.getFocusedQuickAction()?.kind).toBe('complete');
     overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
+    expect(emitted).toHaveLength(0);
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()).toBeUndefined();
     expect(overlay.getFeedback()).toBeUndefined();
     expect(emitted).toEqual([
       { type: 'complete_session', handoffId: 'hof_s205', sessionCode: 'S-205' },
@@ -121,6 +125,9 @@ describe('Inbox System Actions separation, composer exact label match, and orpha
     // 1. Exact label in composer -> complete_session (not reply_session!)
     overlay.handleInput('验收完成');
     overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
+    expect(emitted).toHaveLength(0);
+    overlay.handleInput('\r');
     expect(emitted).toEqual([
       { type: 'complete_session', handoffId: 'hof_s205', sessionCode: 'S-205' },
     ]);
@@ -129,6 +136,9 @@ describe('Inbox System Actions separation, composer exact label match, and orpha
     emitted.length = 0;
     overlay.handleInput('$验收完成');
     overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
+    expect(emitted).toHaveLength(0);
+    overlay.handleInput('\r');
     expect(emitted).toEqual([
       { type: 'complete_session', handoffId: 'hof_s205', sessionCode: 'S-205' },
     ]);
@@ -136,6 +146,9 @@ describe('Inbox System Actions separation, composer exact label match, and orpha
     // 3. Longer sentence containing 验收完成 -> still sent as normal reply_session
     emitted.length = 0;
     overlay.handleInput('验收完成前先补个单测');
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
     expect(emitted).toEqual([
       {

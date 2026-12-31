@@ -482,6 +482,9 @@ describe('S72: Lightweight Intent & Plan Confirmation Closed Loop', () => {
     expect(overlay.getFocusedQuickAction()?.kind).toBe('approve_plan');
     expect(capturedInboxActions).toHaveLength(0);
     overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('approve_plan');
+    expect(capturedInboxActions).toHaveLength(0);
+    overlay.handleInput('\r');
     expect(capturedInboxActions).toContainEqual({
       type: 'approve_plan',
       handoffId: epicHandoff.id,

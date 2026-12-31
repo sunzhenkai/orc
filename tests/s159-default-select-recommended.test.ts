@@ -371,7 +371,10 @@ describe('S-159: Default selection of recommended dispositions (including multi-
     expect(overlay.getSelectedHandoff()?.id).toBe('hof_sys');
     expect(overlay.getSelectedReplyIds()).toEqual([]);
     expect(overlay.getSelectedActionIndex()).toBe(0);
-    overlay.handleInput('\r'); // executes approve_plan directly
+    overlay.handleInput('\r'); // arms confirm for approve_plan
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('approve_plan');
+    expect(emitted).toHaveLength(0);
+    overlay.handleInput('\r'); // executes approve_plan
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({ type: 'approve_plan', sessionCode: 'S-2' });
 
@@ -386,6 +389,9 @@ describe('S-159: Default selection of recommended dispositions (including multi-
     expect(overlay.getSelectedHandoff()?.id).toBe('hof_multi');
     expect(overlay.getSelectedReplyIds()).toEqual(['1', '3']);
     expect(overlay.getSelectedActionIndex()).toBe(0);
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(emitted).toHaveLength(1);
     overlay.handleInput('\r');
     expect(emitted).toHaveLength(2);
     expect(emitted[1]).toMatchObject({
@@ -450,6 +456,14 @@ describe('S-159: Default selection of recommended dispositions (including multi-
       const beforeCount = emitted.length;
       overlay.getComposerEditor().setText(testCase.input);
       overlay.handleInput('\r');
+      if (
+        testCase.expectedType !== 'inspect_session' &&
+        testCase.expectedType !== 'archive_session'
+      ) {
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe(testCase.expectedType);
+        expect(emitted).toHaveLength(beforeCount);
+        overlay.handleInput('\r');
+      }
       expect(emitted).toHaveLength(beforeCount + 1);
       expect(emitted[emitted.length - 1]!.type).toBe(testCase.expectedType);
       expect(overlay.getSelectedReplyIds()).toEqual([]);

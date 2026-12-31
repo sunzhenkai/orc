@@ -442,6 +442,8 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         term.sendInput('1');
         expect(overlay.getSelectedReplyIds().sort()).toEqual(['1', '3']);
         term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+        term.sendInput('\r');
         await waitFor(() => followUpPrompts.length === 1);
         await app.workSessionRunner.waitForSessions(['S-1']);
         expect(followUpPrompts[0]).toContain('合并执行以下 2 项快捷处置');
@@ -466,6 +468,8 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         expect(overlay2.getFeedback()?.message).toContain('done');
 
         for (const ch of '$1,2 保留原有中文默认') term.sendInput(ch);
+        term.sendInput('\r');
+        expect(overlay2.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
         term.sendInput('\r');
         await waitFor(() => followUpPrompts.length === 2);
         await app.workSessionRunner.waitForSessions(['S-1']);

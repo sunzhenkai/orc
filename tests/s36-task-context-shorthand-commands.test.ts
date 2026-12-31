@@ -481,11 +481,15 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       // $rename strictly renames selected session even when starting with siblingCode
       for (const ch of `$rename ${siblingCode} 复核通过`) term.sendInput(ch);
       term.sendInput('\r');
+      expect(inbox.getPendingSubmitConfirm()?.actionType).toBe('run_command');
+      term.sendInput('\r');
       await waitFor(() => app.workSessions.getWorkSession(firstCode).title === `${siblingCode} 复核通过`);
       expect(app.workSessions.getWorkSession(siblingCode).title).not.toBe(`${siblingCode} 复核通过`);
 
       // $show reports selected session inline
       for (const ch of '$show') term.sendInput(ch);
+      term.sendInput('\r');
+      expect(inbox.getPendingSubmitConfirm()?.actionType).toBe('run_command');
       term.sendInput('\r');
       await waitFor(() => inbox.getFeedback()?.level === 'info');
       expect(inbox.getFeedback()?.message).toContain(firstCode);
@@ -493,15 +497,21 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       // $policy updates selected session policy
       for (const ch of '$policy style=orchestrator') term.sendInput(ch);
       term.sendInput('\r');
+      expect(inbox.getPendingSubmitConfirm()?.actionType).toBe('run_command');
+      term.sendInput('\r');
       await waitFor(() => app.workSessions.getWorkSession(firstCode).policy.style === 'orchestrator');
 
       // $status transitions selected session
       for (const ch of '$status waiting') term.sendInput(ch);
       term.sendInput('\r');
+      expect(inbox.getPendingSubmitConfirm()?.actionType).toBe('run_command');
+      term.sendInput('\r');
       await waitFor(() => app.workSessions.getWorkSession(firstCode).status === 'waiting');
 
       // $pause pauses selected session (strictly, even with siblingCode in reason)
       for (const ch of `$pause ${siblingCode} 等待中`) term.sendInput(ch);
+      term.sendInput('\r');
+      expect(inbox.getPendingSubmitConfirm()?.actionType).toBe('run_command');
       term.sendInput('\r');
       await waitFor(() => app.workSessions.getWorkSession(firstCode).status === 'paused');
       expect(app.workSessions.getWorkSession(siblingCode).status).toBe('active');
@@ -518,6 +528,8 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       const secondCode = inbox.getSelectedHandoff()!.sessionCode;
       for (const ch of '$resume :: 补充边界用例') term.sendInput(ch);
       term.sendInput('\r');
+      expect(inbox.getPendingSubmitConfirm()?.actionType).toBe('resume_session');
+      term.sendInput('\r');
       await waitFor(() => seenPrompts.some((p) => p.includes('补充边界用例')));
       const secondSession = app.workSessions.getWorkSession(secondCode);
       await app.workSessionRunner.waitForSessions([secondSession.id]);
@@ -525,6 +537,8 @@ describe('Slice 36: WorkSession-Context Shorthand Commands ($<command> without $
       // Remaining selected session: test $cancel <reason>
       const thirdCode = inbox.getSelectedHandoff()!.sessionCode;
       for (const ch of '$cancel 重复需求') term.sendInput(ch);
+      term.sendInput('\r');
+      expect(inbox.getPendingSubmitConfirm()?.actionType).toBe('cancel_session');
       term.sendInput('\r');
       await waitFor(() => app.workSessions.getWorkSession(thirdCode).status === 'cancelled');
 

@@ -411,10 +411,18 @@ export const TUI_EN = {
   'tui.inbox.systemBarActive': '▸ Actions ',
   'tui.inbox.systemBarIdle': 'Actions ',
   'tui.inbox.systemBarHint': '  Enter run · hotkey',
-  'tui.inbox.actionPreviewSelectHint': '↳ Press Space or a shortcut key to select, then Enter',
+  'tui.inbox.actionPreviewSelectHint': '↳ Enter submit highlighted item · Space multi-select',
   'tui.inbox.customInputLabel': 'Custom input',
-  'tui.inbox.noSelectionPaused':
-    'No quick action selected — execution paused. Press Space or a shortcut key to select, then Enter.',
+  'tui.inbox.noSelectionPaused': 'No quick action highlighted or selected.',
+  'tui.inbox.submitConfirm': 'Confirm submit: {label}{detail} · Enter confirm / Esc cancel',
+  'tui.inbox.submitCancelled': 'Submission cancelled. Selections and draft preserved.',
+  'tui.inbox.submitLabelApprovePlan': 'Approve plan',
+  'tui.inbox.submitLabelComplete': 'Complete',
+  'tui.inbox.submitLabelResume': 'Resume',
+  'tui.inbox.submitLabelDismiss': 'Dismiss',
+  'tui.inbox.submitLabelCancel': 'Cancel',
+  'tui.inbox.submitLabelDigestOne': 'Digest current brief',
+  'tui.inbox.submitLabelDigestAll': 'Digest all briefs',
   'tui.inbox.customInputEmptyPrompt':
     'Custom input is selected — type your message in the composer and press Enter to submit.',
   'tui.inbox.chatTitle': '◆ Chat {code}',
@@ -470,6 +478,7 @@ export const TUI_EN = {
   'tui.inbox.footerActionsMulti': 'Quick focus ({code}) · Tab/Shift+Tab · Space multi',
   'tui.inbox.footerActionsSelected':
     'Selected {count} quick actions ({code}) · Tab/Shift+Tab · Space toggle',
+  'tui.inbox.footerSubmitConfirm': 'Confirm submit ({code}) · Enter confirm / Esc cancel',
   'tui.inbox.footerComposer':
     'Chat {code} · $ quick/cmd · Shift+Tab actions · Ctrl+O/←→ switch view',
   'tui.inbox.footerComposerMulti':
@@ -1165,9 +1174,18 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.systemBarActive': '▸ 会话操作 ',
   'tui.inbox.systemBarIdle': '会话操作 ',
   'tui.inbox.systemBarHint': '  Enter 执行 · 快捷键',
-  'tui.inbox.actionPreviewSelectHint': '↳ 按 Space 或快捷键选中后再按 Enter',
+  'tui.inbox.actionPreviewSelectHint': '↳ Enter 提交当前高亮项 · Space 多选',
   'tui.inbox.customInputLabel': '自定义输入',
-  'tui.inbox.noSelectionPaused': '未选择任何快捷处置，已暂停执行。请按 Space 或快捷键选中后再按 Enter。',
+  'tui.inbox.noSelectionPaused': '当前无高亮或已选中的快捷处置。',
+  'tui.inbox.submitConfirm': '确认提交：{label}{detail} · Enter 确认 / Esc 取消',
+  'tui.inbox.submitCancelled': '已取消提交，保留当前选择与草稿。',
+  'tui.inbox.submitLabelApprovePlan': '批准方案',
+  'tui.inbox.submitLabelComplete': '验收完成',
+  'tui.inbox.submitLabelResume': '继续执行',
+  'tui.inbox.submitLabelDismiss': '已读略过',
+  'tui.inbox.submitLabelCancel': '取消任务',
+  'tui.inbox.submitLabelDigestOne': '汇入当前简报',
+  'tui.inbox.submitLabelDigestAll': '汇入全部简报',
   'tui.inbox.customInputEmptyPrompt': '已选中「自定义输入」，请在下方输入框填写内容后按 Enter 提交。',
   'tui.inbox.chatTitle': '◆ 对话 {code}',
   'tui.inbox.chatTitleIdle': '◇ 对话 {code}',
@@ -1218,6 +1236,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.inbox.footerActionsMulti': '快捷处置焦点 ({code}) · Tab/Shift+Tab · Space 多选',
   'tui.inbox.footerActionsSelected':
     '已选 {count} 项快捷处置 ({code}) · Tab/Shift+Tab · Space 勾选',
+  'tui.inbox.footerSubmitConfirm': '确认提交 ({code}) · Enter 确认 / Esc 取消',
   'tui.inbox.footerComposer':
     '对话 {code} · 敲 $ 快捷处置/命令 · Shift+Tab 动作条 · Ctrl+O/←→ 切简报/完整回复',
   'tui.inbox.footerComposerMulti':

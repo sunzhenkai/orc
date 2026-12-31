@@ -189,11 +189,13 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         }
         expect(overlay.getSelectedReplyIds()).toEqual(['1']);
         term.sendInput('\x1b[Z'); // focus Quick Action Bar
-        term.sendInput('\r'); // submit pre-selected [1] 推送到远端
+        term.sendInput('\r'); // arm confirm for pre-selected [1] 推送到远端
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+        term.sendInput('\r'); // confirm & submit
         await waitFor(() => task1TurnCount === 2);
         await app.workSessionRunner.waitForSessions(['S-1']);
 
-        // 3. In the still-open Inbox, dismiss (已读) S-2 via 'm' + Enter
+        // 3. In the still-open Inbox, dismiss (已读) S-2 via 'm' + Enter -> Enter
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-2') {
           term.sendInput('\x1b[1;5B');
         }
@@ -203,9 +205,11 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         term.sendInput('m'); // select dismiss_one (ack)
         expect(app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-2')).toBe(true);
         term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('dismiss_one');
+        term.sendInput('\r');
         expect(app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-2')).toBe(false);
 
-        // 4. Complete S-3 via 'd' + Enter (clear default recommended 'done' first, then press 'd' to select)
+        // 4. Complete S-3 via 'd' + Enter -> Enter (clear default recommended 'done' first, then press 'd' to select)
         while (overlay.getSelectedHandoff()?.sessionCode !== 'S-3') {
           term.sendInput('\x1b[1;5B');
         }
@@ -215,6 +219,8 @@ describe('Disposition selection results visibility in Main Session and Task Wind
         term.sendInput('\x1b'); // clear default selection
         term.sendInput('d'); // select complete_session
         expect(app.workSessions.getWorkSession('S-3').status).toBe('waiting');
+        term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
         term.sendInput('\r');
         expect(app.workSessions.getWorkSession('S-3').status).toBe('done');
 
@@ -468,6 +474,8 @@ describe('Disposition selection results visibility in Main Session and Task Wind
           term.sendInput('\x1b[Z');
         }
         term.sendInput('m');
+        term.sendInput('\r');
+        expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('dismiss_one');
         term.sendInput('\r');
         expect(app.handoffs.listPending('default').some((h) => h.sessionCode === 'S-2')).toBe(false);
         if (ctrl.isInboxOverlayOpen()) {

@@ -233,7 +233,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         const inboxPlain = stripAnsi(ctrl.getInboxOverlay()!.render(126).join('\n'));
         expect(inboxPlain).toContain(t('tui.inbox.summarizedPill').trim());
         expect(inboxPlain).not.toContain('**结论**');
-        expect(inboxPlain).toContain(t('tui.inbox.quickBarIdle').trim());
+        expect(inboxPlain).toContain(t('tui.inbox.systemBarIdle').trim());
         expect(inboxPlain).toContain(t('tui.inbox.chatTitle', { code: 'S-1' }).replace(/^◆\s*/u, ''));
         expect(inboxPlain).not.toContain('c 交主会话');
         expect(inboxPlain).not.toContain('↵/c');
@@ -257,14 +257,15 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
         expect(regularMainCalls[0]!.systemPrompt ?? '').not.toContain('Pending Background Work Session Reports');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
 
-        // Explicit Shift+Tab -> clear default selection via Esc, then `d` selects complete without submitting until Enter, which completes S-1 and clears pending count to 0
+        // Explicit Shift+Tab -> `d` selects complete without submitting until Enter -> Enter, which completes S-1 and clears pending count to 0
         term.sendInput('\x0e');
         term.sendInput('\x1b[Z');
-        term.sendInput('\x1b');
         term.sendInput('d');
         expect(app.workSessions.getWorkSession('S-1').status).toBe('waiting');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
+        term.sendInput('\r');
+        expect(ctrl.getInboxOverlay()?.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
         term.sendInput('\r');
         expect(app.workSessions.getWorkSession('S-1').status).toBe('done');
         expect(ctrl.getPendingHandoffCount()).toBe(0);
@@ -512,7 +513,7 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       expect(initialPlain).not.toContain('**「T1');
       expect(initialPlain).toContain(t('tui.inbox.summarizedPill').trim());
       expect(initialPlain).toContain('▼');
-      expect(initialPlain).toContain(t('tui.inbox.quickBarIdle').trim());
+      expect(initialPlain).toContain(t('tui.inbox.systemBarIdle').trim());
       expect(initialPlain).toContain(t('tui.inbox.chatTitle', { code: 'S-3' }).replace(/^◆\s*/u, ''));
       expect(initialPlain).not.toContain('c 交主会话');
       expect(initialPlain).not.toContain('↵/c');
@@ -526,6 +527,9 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
 
       overlay.handleInput('确认推送');
       overlay.handleInput('\r');
+      expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+      expect(actions).toHaveLength(0);
+      overlay.handleInput('\r');
       expect(actions).toHaveLength(1);
       expect(actions[0]).toMatchObject({ type: 'reply_session', prompt: '确认推送' });
 
@@ -535,10 +539,13 @@ describe('Slice 29: Post-finish Main Auto-Summary, Rich Markdown/CJK Rendering &
       overlay.handleInput('c');
       expect(actions.map((a) => a.type)).toEqual(['reply_session']);
 
-      // Returning to composer (`i`) and submitting `$digest` + Enter still emits `digest_one`
+      // Returning to composer (`i`) and submitting `$digest` + Enter -> Enter still emits `digest_one`
       overlay.handleInput('i');
       expect(overlay.getFocusArea()).toBe('composer');
       for (const ch of '$digest') overlay.handleInput(ch);
+      overlay.handleInput('\r');
+      expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('digest_one');
+      expect(actions.map((a) => a.type)).toEqual(['reply_session']);
       overlay.handleInput('\r');
       expect(actions.map((a) => a.type)).toEqual(['reply_session', 'digest_one']);
 

@@ -501,6 +501,9 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
       // `$context list` MUST pass through as global command (`run_command`), NOT be swallowed by view switch!
       actions.length = 0;
       submit('$context list');
+      expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('run_command');
+      expect(actions).toHaveLength(0);
+      overlay.handleInput('\r');
       expect(actions).toHaveLength(1);
       expect(actions[0]).toMatchObject({ type: 'run_command', rawInput: '$context list' });
 
@@ -806,15 +809,14 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(overlay.getComposerEditor().focused).toBe(true);
     expect(actions).toEqual([]);
 
-    // 3. Pressing Tab again re-enters at recommended index 1 (unselected -> Enter pauses safely);
-    //    selecting option 2 via Space and pressing Enter executes action 2
+    // 3. Pressing Tab again re-enters at recommended index 1 (unselected -> Enter targets highlighted option 2 & arms confirm);
+    //    second Enter submits option 2 directly without requiring Space first
     overlay.handleInput('\t');
     expect(overlay.getFocusArea()).toBe('actions');
     expect(overlay.getSelectedActionIndex()).toBe(1);
     overlay.handleInput('\r');
     expect(actions).toHaveLength(0);
-    expect(overlay.getFeedback()?.level).toBe('warn');
-    overlay.handleInput(' ');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
     overlay.handleInput('\r');
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({

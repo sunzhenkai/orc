@@ -537,15 +537,19 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         term.sendInput('d');
         expect(app.workSessions.getWorkSession('S-2').status).toBe('waiting');
         term.sendInput('\r');
+        expect(inboxOverlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
+        term.sendInput('\r');
         expect(app.workSessions.getWorkSession('S-2').status).toBe('done');
         expect(ctrl.getPendingHandoffCount()).toBe(1);
         expect(ctrl.getActiveWorkSession()).toBeUndefined();
         expect(ctrl.isInboxOverlayOpen()).toBe(true); // S-1 still pending in overlay
 
-        // Press 'i' back to always-on Composer on S-1 -> type reply directly & press Enter (no `f` needed)!
+        // Press 'i' back to always-on Composer on S-1 -> type reply directly & press Enter -> Enter!
         term.sendInput('i'); // Return to Composer
         term.sendInput('按方案清理 docker');
-        term.sendInput('\r'); // Enter sends reply in background!
+        term.sendInput('\r');
+        expect(inboxOverlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+        term.sendInput('\r'); // Enter confirms & sends reply in background!
 
         await waitFor(() => ctrl.getRunningWorkSessionCount() === 1);
         expect(ctrl.getActiveWorkSession()).toBeUndefined(); // Still on Main Session!
@@ -642,6 +646,8 @@ describe('Slice 27: Post-Turn Human-Readable WorkSession Handoffs, Non-Interrupt
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         // Submitting `$digest all` from the always-on Inbox composer while busy closes overlay & queues digest!
         term.sendInput('$digest all');
+        term.sendInput('\r');
+        expect(ctrl.getInboxOverlay()?.getPendingSubmitConfirm()?.actionType).toBe('digest_all');
         term.sendInput('\r');
         expect(ctrl.isInboxOverlayOpen()).toBe(false);
         expect(ctrl.isBusy()).toBe(true);

@@ -97,9 +97,12 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(overlay.getSelectedReplyIds()).toEqual(['1', '3']);
     expect(overlay.isCustomInputSelected()).toBe(false);
 
-    // Shift+Tab -> Enter executes default recommended multi-select
+    // Shift+Tab -> Enter arms confirm for default recommended multi-select, second Enter executes
     overlay.handleInput('\x1b[Z');
     expect(overlay.getFocusArea()).toBe('actions');
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
@@ -117,6 +120,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(stripAnsi(overlay.render(120).join('\n'))).toContain('p:批准方案并执行');
 
     overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('approve_plan');
+    expect(emitted).toHaveLength(1);
+    overlay.handleInput('\r');
     expect(emitted).toHaveLength(2);
     expect(emitted[1]).toEqual({
       type: 'approve_plan',
@@ -125,8 +131,8 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     });
   });
 
-  it('pauses execution on Enter for unselected inferred replies while executing focused System Actions directly on Enter', () => {
-    // 1. Handoff with NO recommended reply -> inferred reply starts unselected -> Enter pauses on reply slot
+  it('submits highlighted inferred suggestion on Enter without pre-selection (via two-stage confirm)', () => {
+    // 1. Handoff with NO recommended reply -> inferred reply starts unselected -> Enter targets highlighted suggestion
     const noRecHandoff = makeHandoff({
       id: 'hof_no_rec',
       quickActions: [
@@ -143,23 +149,40 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     noRec.overlay.handleInput('\x1b[Z'); // Shift+Tab -> actions (index 0: reply 1)
     noRec.overlay.handleInput('\r');
     expect(noRec.emitted).toHaveLength(0);
-    expect(noRec.overlay.getFeedback()?.level).toBe('warn');
+    expect(noRec.overlay.getPendingSubmitConfirm()?.label).toBe('方案一');
+    noRec.overlay.handleInput('\x1b'); // cancel confirm
 
-    // Moving cursor between inferred replies does not auto-select them -> Enter still pauses on reply slots
+    // Moving cursor to reply 2 -> Enter targets reply 2 (confirmed on second Enter)
     noRec.overlay.handleInput('\x1b[C'); // Right -> index 1 (reply 2)
     noRec.overlay.handleInput('\r');
     expect(noRec.emitted).toHaveLength(0);
-    expect(noRec.overlay.getFeedback()?.level).toBe('warn');
+    expect(noRec.overlay.getPendingSubmitConfirm()?.label).toBe('方案二');
+    noRec.overlay.handleInput('\r');
+    expect(noRec.emitted).toEqual([
+      {
+        type: 'reply_session',
+        handoffId: 'hof_no_rec',
+        sessionCode: 'S-189',
+        prompt: '执行方案二',
+        actionId: '2',
+        actionLabel: '方案二',
+        actionPrompt: '执行方案二',
+      },
+    ]);
 
-    // Moving cursor into separate System Actions (`d:验收完成`) -> Enter executes directly!
+    // Moving cursor into separate System Actions (`d:验收完成`) -> two-stage confirm executes complete_session
+    noRec.emitted.length = 0;
     noRec.overlay.handleInput('d');
     expect(noRec.overlay.getFocusedQuickAction()?.kind).toBe('complete');
+    noRec.overlay.handleInput('\r');
+    expect(noRec.overlay.getPendingSubmitConfirm()?.actionType).toBe('complete_session');
+    expect(noRec.emitted).toHaveLength(0);
     noRec.overlay.handleInput('\r');
     expect(noRec.emitted).toEqual([
       { type: 'complete_session', handoffId: 'hof_no_rec', sessionCode: 'S-189' },
     ]);
 
-    // 2. Unchecking a pre-selected recommended reply via its own hotkey ('1') -> Enter pauses
+    // 2. Unchecking a pre-selected recommended reply via its own hotkey ('1') -> Enter targets highlighted slot 1
     const recReplyHandoff = makeHandoff({
       id: 'hof_rec_reply',
       quickActions: [
@@ -175,7 +198,8 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(recReply.overlay.getSelectedReplyIds()).toEqual([]);
     recReply.overlay.handleInput('\r');
     expect(recReply.emitted).toHaveLength(0);
-    expect(recReply.overlay.getFeedback()?.level).toBe('warn');
+    expect(recReply.overlay.getPendingSubmitConfirm()?.label).toBe('方案一');
+    recReply.overlay.handleInput('\x1b'); // cancel confirm without closing
 
     // Pressing system hotkey 'd' clears inferred multi-select and focuses System Action 'done'; Esc when nothing checked closes
     recReply.overlay.handleInput('1');
@@ -216,7 +240,10 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(overlay.getSelectedReplyIds()).toEqual(['1', '2']);
     expect(overlay.isCustomInputSelected()).toBe(true);
 
-    // Enter in composer submits BOTH selected options + custom text together
+    // Enter in composer arms confirm, second Enter submits BOTH selected options + custom text together
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
@@ -245,6 +272,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
 
     overlay.handleInput('仅跑核心用例');
     overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(emitted).toHaveLength(0);
+    overlay.handleInput('\r');
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
       type: 'reply_session',
@@ -272,6 +302,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(doneHarness.overlay.getFocusArea()).toBe('composer');
     doneHarness.overlay.handleInput('重点沉淀并发锁坑点');
     expect(doneHarness.overlay.getSelectedReplyIds()).toEqual(['wrap']);
+    doneHarness.overlay.handleInput('\r');
+    expect(doneHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('post_completion');
+    expect(doneHarness.emitted).toHaveLength(0);
     doneHarness.overlay.handleInput('\r');
     expect(doneHarness.emitted).toEqual([
       {
@@ -305,6 +338,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     sbHarness.overlay.handleInput('c');
     expect(sbHarness.overlay.getFocusArea()).toBe('composer');
     sbHarness.overlay.handleInput('聚焦接口回归');
+    sbHarness.overlay.handleInput('\r');
+    expect(sbHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('post_completion');
+    expect(sbHarness.emitted).toHaveLength(0);
     sbHarness.overlay.handleInput('\r');
     expect(sbHarness.emitted).toEqual([
       {
@@ -346,10 +382,13 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(overlay.getFeedback()?.level).toBe('info');
     expect(overlay.isCustomInputSelected()).toBe(true);
 
-    // Type custom note, Shift+Tab back to actions, then press Enter -> submits both together!
+    // Type custom note, Shift+Tab back to actions, then press Enter -> Enter submits both together!
     overlay.handleInput('附带性能基准');
     overlay.handleInput('\x1b[Z');
     expect(overlay.getFocusArea()).toBe('actions');
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
@@ -360,7 +399,7 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(overlay.isCustomInputSelected()).toBe(false);
     expect(overlay.getSelectedReplyIds()).toEqual([]);
 
-    // Custom input ALONE (no reply selected) + Shift+Tab back to actions + Enter -> submits pure text
+    // Custom input ALONE (no reply selected) + Shift+Tab back to actions + Enter -> Enter submits pure text
     emitted.length = 0;
     overlay.handleInput('c');
     expect(overlay.getFocusArea()).toBe('composer');
@@ -368,6 +407,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     overlay.handleInput('单独自定义指令');
     overlay.handleInput('\x1b[Z');
     expect(overlay.getFocusArea()).toBe('actions');
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
     expect(emitted).toEqual([
       {
@@ -432,6 +474,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
 
     rHarness.overlay.handleInput('为仅本地提交');
     rHarness.overlay.handleInput('\r');
+    expect(rHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(rHarness.emitted).toHaveLength(0);
+    rHarness.overlay.handleInput('\r');
     expect(rHarness.emitted).toEqual([
       {
         type: 'reply_session',
@@ -455,6 +500,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(rHarness.overlay.getSelectedReplyIds()).toEqual(['1', '2']);
     rHarness.overlay.handleInput('重新排查日志');
     expect(rHarness.overlay.getSelectedReplyIds()).toEqual([]);
+    rHarness.overlay.handleInput('\r');
+    expect(rHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(rHarness.emitted).toHaveLength(0);
     rHarness.overlay.handleInput('\r');
     expect(rHarness.emitted).toEqual([
       {
@@ -489,6 +537,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(stripAnsi(sHarness.overlay.render(120).join('\n'))).toContain('p:批准方案并执行');
 
     sHarness.overlay.handleInput('先补充回滚步骤');
+    sHarness.overlay.handleInput('\r');
+    expect(sHarness.overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(sHarness.emitted).toHaveLength(0);
     sHarness.overlay.handleInput('\r');
     expect(sHarness.emitted).toEqual([
       {
@@ -636,11 +687,12 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     expect(overlay.isCustomInputSelected()).toBe(false);
     expect(overlay.getSelectedActionIndex()).toBe(1);
 
-    // Jumping to actions and pressing Enter pauses safely instead of executing resurrected recommended option
+    // Jumping to actions and pressing Enter targets the highlighted recommended reply slot (no resurrected multi-select)
     overlay.handleInput('\x1b[Z');
     overlay.handleInput('\r');
     expect(emitted).toHaveLength(0);
-    expect(overlay.getFeedback()?.level).toBe('warn');
+    expect(overlay.getPendingSubmitConfirm()?.label).toBe('方案二');
+    overlay.handleInput('\x1b'); // cancel confirm, preserve draft
 
     // 4. Switch to S-3 (empty draft) -> applies default recommended ['1'] as expected
     overlay.handleInput('\x1b3'); // Alt+3 -> S-3
@@ -719,6 +771,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     overlay.handleInput('\x1b[Z'); // Shift+Tab -> actions
     expect(overlay.getFocusArea()).toBe('actions');
     overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('reply_session');
+    expect(emitted).toHaveLength(0);
+    overlay.handleInput('\r');
 
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
@@ -737,6 +792,9 @@ describe('S189: Inbox selection safety & custom-input multi-select', () => {
     overlay.handleInput('c');
     expect(overlay.isCustomInputSelected()).toBe(true);
     for (const ch of '$context list') overlay.handleInput(ch);
+    overlay.handleInput('\r');
+    expect(overlay.getPendingSubmitConfirm()?.actionType).toBe('run_command');
+    expect(emitted).toHaveLength(0);
     overlay.handleInput('\r');
     expect(emitted).toEqual([
       {
