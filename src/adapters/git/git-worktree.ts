@@ -650,7 +650,8 @@ export interface RemoveGitWorktreeResult {
     | 'dirty_worktree'
     | 'unmerged_commits'
     | 'remove_failed'
-    | 'already_cleaned';
+    | 'already_cleaned'
+    | 'active_tasks_in_flight';
   readonly message: string;
   readonly status: GitWorktreeLiveStatus;
 }

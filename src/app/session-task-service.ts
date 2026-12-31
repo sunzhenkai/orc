@@ -616,6 +616,14 @@ export type SessionTaskServiceEvent =
       readonly reason?: string;
       /** False when emitted eagerly on AbortSignal before ChatService settles and persists partial progress. */
       readonly settled?: boolean;
+    }
+  | {
+      readonly kind: 'task_approval_cancelled';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly task: SessionTask;
+      readonly requestId: string;
+      readonly reason: string;
     };
 
 export interface SplitDynamicSubTaskInput {
@@ -1730,6 +1738,111 @@ export class SessionTaskService {
         : {}),
       ...(remainingMs !== undefined ? { remainingMs } : {}),
     };
+  }
+
+  /**
+   * Lists live in-memory task blockers (`activeTaskLiveByTaskId` + `pendingApprovalsByTaskId`)
+   * for a WorkSession so `WorktreeService.cleanupSessionWorktree` refuses removing an in-use worktree.
+   */
+  getActiveWorktreeBlockers(workSessionId: string): readonly {
+    readonly taskId: string;
+    readonly taskKey?: string;
+    readonly title: string;
+    readonly status: string;
+    readonly waitingApproval?: boolean;
+  }[] {
+    const blockers = new Map<
+      string,
+      {
+        readonly taskId: string;
+        readonly taskKey?: string;
+        readonly title: string;
+        readonly status: string;
+        readonly waitingApproval?: boolean;
+      }
+    >();
+    for (const [taskId, active] of this.activeTaskLiveByTaskId.entries()) {
+      if (active.view.workSessionId !== workSessionId) continue;
+      const hasPending = this.pendingApprovalsByTaskId.has(taskId) || active.view.waitingApproval;
+      const taskRow = this.store.getSessionTaskById(taskId);
+      blockers.set(taskId, {
+        taskId,
+        ...(active.view.taskKey ? { taskKey: active.view.taskKey } : {}),
+        title: taskRow?.title ?? active.view.taskKey ?? taskId,
+        status: hasPending ? 'waiting_approval' : 'in_progress',
+        ...(hasPending ? { waitingApproval: true } : {}),
+      });
+    }
+    for (const taskId of this.pendingApprovalsByTaskId.keys()) {
+      if (blockers.has(taskId)) continue;
+      const task = this.store.getSessionTaskById(taskId);
+      if (!task || task.scopeType !== 'work_session' || task.scopeId !== workSessionId) continue;
+      blockers.set(taskId, {
+        taskId,
+        ...(task.key ? { taskKey: task.key } : {}),
+        title: task.title,
+        status: 'waiting_approval',
+        waitingApproval: true,
+      });
+    }
+    return Array.from(blockers.values());
+  }
+
+  /**
+   * Cancels and dismisses any live pending permission prompt attached to `taskId`,
+   * notifying UI listeners via `task_approval_cancelled` so stale approval cards cannot fire later.
+   */
+  cancelPendingApprovalForTask(taskId: string, reason: string): boolean {
+    const entry = this.pendingApprovalsByTaskId.get(taskId);
+    if (!entry) return false;
+    this.pendingApprovalsByTaskId.delete(taskId);
+    const activeLive = this.activeTaskLiveByTaskId.get(taskId);
+    if (activeLive) {
+      activeLive.view.waitingApproval = false;
+      activeLive.view.lastActivityAt = Date.now();
+    }
+    const task = this.store.getSessionTaskById(taskId);
+    if (task && task.scopeType === 'work_session') {
+      const ws = this.store.getWorkSessionById(task.scopeId);
+      if (ws) {
+        this.emit({
+          kind: 'task_approval_cancelled',
+          workSessionId: ws.id,
+          sessionCode: ws.code,
+          task,
+          requestId: entry.requestId,
+          reason,
+        });
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Cancels pending `remote_publish` approvals for worker tasks in `workSessionId`
+   * when Layer 2 directly executes and completes the push itself (preventing ghost approvals).
+   */
+  supersedePendingRemotePublishApprovals(
+    workSessionId: string,
+    reason = 'superseded_by_orchestrator_push',
+  ): readonly string[] {
+    const cancelledRequestIds: string[] = [];
+    for (const [taskId, entry] of [...this.pendingApprovalsByTaskId.entries()]) {
+      const task = this.store.getSessionTaskById(taskId);
+      if (!task || task.scopeType !== 'work_session' || task.scopeId !== workSessionId) {
+        continue;
+      }
+      const isRemotePublish =
+        (entry.reason ?? '').toLowerCase().includes('remote_publish') ||
+        /\b(?:git(?:\s+-[A-Za-z]\s+\S+|\s+--\S+)*\s+push|grepom(?:\s+-\S+)*\s+push)\b/iu.test(
+          entry.commandSummary ?? '',
+        );
+      if (!isRemotePublish) continue;
+      if (this.cancelPendingApprovalForTask(taskId, reason)) {
+        cancelledRequestIds.push(entry.requestId);
+      }
+    }
+    return cancelledRequestIds;
   }
 
   getTaskOutput(
@@ -3912,6 +4025,7 @@ export class SessionTaskService {
       this.graphMutationCommitHook?.('before_commit');
       return {
         deleted: removedAny,
+        deletedIds: Array.from(toDeleteIds),
         persisted,
         graphVersion: computeSessionTaskGraphVersion(persisted),
         wsCode: ws?.code,
@@ -3920,6 +4034,11 @@ export class SessionTaskService {
     });
 
     if (outcome.deleted) {
+      if (outcome.deletedIds) {
+        for (const deletedId of outcome.deletedIds) {
+          this.cancelPendingApprovalForTask(deletedId, 'task_removed');
+        }
+      }
       this.emitTasksChanged(scopeType, scopeId);
       this.applyPostCommitContinuousSync(
         scopeType,
@@ -5587,6 +5706,7 @@ export class SessionTaskService {
       );
       return {
         task: skipped,
+        cascadedIds: Array.from(cascadedIds),
         cascadedKeys,
         persisted,
         graphVersion: computeSessionTaskGraphVersion(persisted),
@@ -5595,6 +5715,10 @@ export class SessionTaskService {
       };
     });
 
+    this.cancelPendingApprovalForTask(committed.task.id, 'task_skipped');
+    for (const cascadedId of committed.cascadedIds) {
+      this.cancelPendingApprovalForTask(cascadedId, 'task_skipped');
+    }
     this.emitTasksChanged('work_session', session.id);
     this.applyPostCommitContinuousSync(
       'work_session',
@@ -8521,6 +8645,7 @@ export class SessionTaskService {
         emittedEarlyCancel = true;
       }
       const latestTask = this.store.getSessionTaskById(started.id) ?? started;
+      this.cancelPendingApprovalForTask(started.id, reason ?? 'task_cancelled');
       this.emit({
         kind: 'task_cancelled',
         workSessionId: session.id,

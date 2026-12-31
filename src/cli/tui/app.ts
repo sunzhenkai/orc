@@ -995,6 +995,8 @@ export class OrcTuiController {
             this.renderLiveTick();
           }
         }
+      } else if (ev.kind === 'task_approval_cancelled') {
+        this.handleExternalPermissionResolved(ev.requestId, ev.reason);
       } else if (
         ev.kind === 'task_finished' ||
         ev.kind === 'task_failed' ||
@@ -5450,7 +5452,8 @@ export class OrcTuiController {
           isExpiredByClock ||
           this.activeApprovalEntry !== entry
         ) {
-          const attemptedApprove = outcome === 'allow_once' || outcome === 'allow_kind';
+          const attemptedApprove =
+            outcome === 'allow_once' || outcome === 'allow_kind' || outcome === 'allow_scope';
           if (!entry.settled) {
             this.expireOrInvalidateApproval(
               entry,
@@ -5494,6 +5497,14 @@ export class OrcTuiController {
         maxHeight: () => this.resolveOverlayMaxHeight(),
         onChange: () => this.tui.requestRender(),
         ...(sourceLabel ? { sourceLabel } : {}),
+        ...(entry.workSessionId
+          ? (() => {
+              const wsCwd = this.app.store.getWorkSessionById(entry.workSessionId)?.cwd;
+              return wsCwd ? { cwd: wsCwd } : {};
+            })()
+          : this.domain.defaultCwd
+            ? { cwd: this.domain.defaultCwd }
+            : {}),
         queueStatus: () => {
           const totalPending = this.approvalQueue.length + (this.activeApprovalEntry ? 1 : 0);
           return totalPending > 1 ? `1/${totalPending} pending` : undefined;

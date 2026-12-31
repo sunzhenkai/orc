@@ -1267,7 +1267,21 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
 
     // Track git push failure vs later successful push (red-then-green)
     if (GIT_PUSH_CMD_RE.test(cmdText) || GIT_PUSH_REJECTION_RE.test(outText)) {
-      if (execFailed || GIT_PUSH_REJECTION_RE.test(outText)) {
+      const explicitRejection = GIT_PUSH_REJECTION_RE.test(outText);
+      const isCompoundCmd = /(?:&&|\|\||;|\n)/u.test(cmdText);
+      const pushSucceededBeforeLaterFailure =
+        !explicitRejection &&
+        isCompoundCmd &&
+        (/\bEverything up-to-date\b/iu.test(outText) ||
+          /^\s*(?:[0-9a-f]{7,40}\.\.[0-9a-f]{7,40}|\*\s+\[new branch\])\s+\S+\s*->\s*\S+/imu.test(
+            outText,
+          )) &&
+        !/\b(?:fatal:\s*(?:could not read|repository\b[^\n]*not found|the remote end hung up|unable to access|authentication failed)|error:\s*failed to push|permission denied \(publickey\))/iu.test(
+          outText,
+        );
+      if (pushSucceededBeforeLaterFailure) {
+        unresolvedPushRejection = undefined;
+      } else if (execFailed || explicitRejection) {
         hasExternalSideEffect = true;
         sideEffectReason = sideEffectReason ?? 'Git push rejected (external remote mutation)';
         unresolvedPushRejection =

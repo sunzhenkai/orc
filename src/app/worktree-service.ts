@@ -60,6 +60,14 @@ export interface CleanupSessionWorktreeOptions {
   readonly force?: boolean;
 }
 
+export interface ActiveWorktreeTaskBlocker {
+  readonly taskId: string;
+  readonly taskKey?: string;
+  readonly title: string;
+  readonly status: string;
+  readonly waitingApproval?: boolean;
+}
+
 export interface CleanupSessionWorktreeResult {
   readonly session: WorkSession;
   readonly result: RemoveGitWorktreeResult;
@@ -93,6 +101,9 @@ async function dirExists(dir: string): Promise<boolean> {
 export class WorktreeService {
   private readonly inFlightBySessionId = new Map<string, Promise<EnsureSessionWorktreeResult>>();
   private readonly env: Readonly<Record<string, string | undefined>>;
+  private activeTaskBlockerProvider:
+    | ((workSessionId: string) => readonly ActiveWorktreeTaskBlocker[])
+    | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -101,6 +112,12 @@ export class WorktreeService {
     options: WorktreeServiceOptions = {},
   ) {
     this.env = options.env ?? process.env;
+  }
+
+  setActiveTaskBlockerProvider(
+    provider: (workSessionId: string) => readonly ActiveWorktreeTaskBlocker[],
+  ): void {
+    this.activeTaskBlockerProvider = provider;
   }
 
   getEnvOverride(): boolean | undefined {
@@ -284,6 +301,47 @@ export class WorktreeService {
     const ws = this.workSessions.getWorkSession(sessionRef);
     if (!ws.worktree) {
       throw new Error(`Work session '${ws.code}' has no worktree bound.`);
+    }
+
+    // Lifecycle mutex: refuse to delete a worktree while any worker task for this session is
+    // still active (`in_progress`) or blocked on a pending permission prompt (`waiting_approval`).
+    const blockersById = new Map<string, ActiveWorktreeTaskBlocker>();
+    for (const task of this.store.listSessionTasks('work_session', ws.id)) {
+      if (task.status === 'in_progress' || task.status === 'waiting_approval') {
+        blockersById.set(task.id, {
+          taskId: task.id,
+          ...(task.key ? { taskKey: task.key } : {}),
+          title: task.title,
+          status: task.status,
+          ...(task.status === 'waiting_approval' ? { waitingApproval: true } : {}),
+        });
+      }
+    }
+    if (this.activeTaskBlockerProvider) {
+      for (const live of this.activeTaskBlockerProvider(ws.id)) {
+        blockersById.set(live.taskId, live);
+      }
+    }
+    if (blockersById.size > 0) {
+      const liveStatus = await inspectGitWorktreeStatus(ws.worktree);
+      const summary = Array.from(blockersById.values())
+        .map((b) => {
+          const ref = b.taskKey ?? b.taskId;
+          const tag = b.waitingApproval ? 'waiting_approval' : b.status;
+          return `${ref}(${tag})`;
+        })
+        .join(', ');
+      return {
+        session: ws,
+        result: {
+          ok: false,
+          removedWorktree: false,
+          deletedBranch: false,
+          reason: 'active_tasks_in_flight',
+          message: `WORKTREE_IN_USE: Cannot remove worktree '${ws.worktree.worktreePath}' while task(s) are still active or waiting for approval: ${summary}. Wait for completion or cancel active task(s) first.`,
+          status: liveStatus,
+        },
+      };
     }
 
     const res = await removeGitWorktree({

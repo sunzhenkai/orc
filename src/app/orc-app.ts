@@ -380,6 +380,9 @@ export class OrcApp {
     );
     this.checkpoints = new CheckpointService(this.store, this.workSessions, this.sessionTasks);
     this.sessionTasks.setCheckpoints(this.checkpoints);
+    this.worktrees.setActiveTaskBlockerProvider((workSessionId) =>
+      this.sessionTasks.getActiveWorktreeBlockers(workSessionId),
+    );
     this.workSessions.attachVerificationEvidenceProvider({
       getTaskOutcomeHint: (taskId) => {
         const decision = this.sessionTasks.getTaskOutcomeDecision(taskId);

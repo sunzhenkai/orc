@@ -35,6 +35,7 @@ import type {
   AgentBinding,
   ApprovalScope,
   GreyZoneDangerAssessor,
+  InteractivePermissionAnswer,
   InteractivePermissionPrompt,
   MainReadonlyGuard,
   PermissionMode,
@@ -272,7 +273,7 @@ export async function runInteractiveAskWithTimeout(
   inferredKind: string,
   timeoutMs: number | undefined,
   signal?: AbortSignal,
-): Promise<'allow_once' | 'allow_kind' | 'deny'> {
+): Promise<InteractivePermissionAnswer> {
   if (signal?.aborted) {
     throw new Error('Operation cancelled while waiting for approval.');
   }
@@ -282,7 +283,7 @@ export async function runInteractiveAskWithTimeout(
   }
   const askAbortController = new AbortController();
   const expiresAtMs = hasTimeout ? Date.now() + timeoutMs : undefined;
-  return new Promise<'allow_once' | 'allow_kind' | 'deny'>((resolve, reject) => {
+  return new Promise<InteractivePermissionAnswer>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {

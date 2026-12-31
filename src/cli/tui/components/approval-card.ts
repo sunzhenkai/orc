@@ -1,6 +1,10 @@
 import { matchesKey, wrapTextWithAnsi, type Component } from '@mariozechner/pi-tui';
 import type { PermissionRequest } from 'harnix';
 import {
+  extractSafeRemotePublishScopes,
+  type RemotePublishScopeExtraction,
+} from '../../../domain/permission-policy.js';
+import {
   assessDangerousAction,
   parseDangerousCategoryFromKind,
   type DangerousActionAssessment,
@@ -16,13 +20,14 @@ import {
   sanitizeTerminalLine,
 } from '../theme.js';
 
-export type ApprovalOutcome = 'allow_once' | 'allow_kind' | 'deny';
+export type ApprovalOutcome = 'allow_once' | 'allow_kind' | 'allow_scope' | 'deny';
 
 export interface ApprovalCardOptions {
   readonly maxHeight?: number | (() => number);
   readonly onChange?: () => void;
   readonly sourceLabel?: string;
   readonly queueStatus?: string | (() => string | undefined);
+  readonly cwd?: string;
 }
 
 const DEFAULT_MAX_HEIGHT = 20;
@@ -47,6 +52,12 @@ const DANGER_OPTIONS: readonly ApprovalOptionSpec[] = [
   { key: 'N', outcome: 'deny', labelKey: 'tui.approval.optDeny', descKey: 'tui.approval.optDenyDesc' },
 ];
 
+const DANGER_SCOPED_OPTIONS: readonly ApprovalOptionSpec[] = [
+  { key: 'Y', outcome: 'allow_once', labelKey: 'tui.approval.optAllowOnce', descKey: 'tui.approval.optAllowOnceDesc' },
+  { key: 'S', outcome: 'allow_scope', labelKey: 'tui.approval.optAllowScope', descKey: 'tui.approval.optAllowScopeDesc' },
+  { key: 'N', outcome: 'deny', labelKey: 'tui.approval.optDeny', descKey: 'tui.approval.optDenyDesc' },
+];
+
 /**
  * Interactive inline-overlay security approval card replacing raw `[y/a/n]` prompts.
  * Strictly budgets input preview lines against the active overlay maxHeight so the
@@ -60,6 +71,7 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
   private maxHeightProvider: (() => number) | undefined;
   private readonly dangerAssessment: DangerousActionAssessment | undefined;
   private readonly dangerCategory: DangerousActionCategory | undefined;
+  private readonly remotePublishScope: RemotePublishScopeExtraction | undefined;
   private readonly isDangerous: boolean;
   private readonly activeOptions: readonly ApprovalOptionSpec[];
 
@@ -69,11 +81,22 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
     private readonly onDecision: (outcome: ApprovalOutcome) => void,
     private readonly options?: ApprovalCardOptions,
   ) {
-    this.dangerAssessment = assessDangerousAction(request);
+    this.dangerAssessment = assessDangerousAction(
+      request,
+      options?.cwd ? { cwd: options.cwd } : undefined,
+    );
     this.dangerCategory =
       this.dangerAssessment?.category ?? parseDangerousCategoryFromKind(inferredKind);
     this.isDangerous = this.dangerCategory !== undefined;
-    this.activeOptions = this.isDangerous ? DANGER_OPTIONS : NORMAL_OPTIONS;
+    this.remotePublishScope =
+      this.dangerCategory === 'remote_publish'
+        ? extractSafeRemotePublishScopes(request, options?.cwd)
+        : undefined;
+    this.activeOptions = this.isDangerous
+      ? this.remotePublishScope
+        ? DANGER_SCOPED_OPTIONS
+        : DANGER_OPTIONS
+      : NORMAL_OPTIONS;
 
     if (typeof options?.maxHeight === 'function') {
       this.maxHeightProvider = options.maxHeight;
@@ -132,6 +155,8 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       this.onDecision('allow_once');
     } else if (lower === 'a' && !this.isDangerous) {
       this.onDecision('allow_kind');
+    } else if (lower === 's' && this.remotePublishScope) {
+      this.onDecision('allow_scope');
     } else if (lower === 'n') {
       this.onDecision('deny');
     }
@@ -280,7 +305,10 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
           : palette.amberPill(` ${opt.key} `)
         : palette.surfacePill(` ${opt.key} `);
       const labelText = t(opt.labelKey);
-      const descText = t(opt.descKey);
+      const descText =
+        opt.outcome === 'allow_scope' && this.remotePublishScope
+          ? t(opt.descKey, { scope: sanitizeInlineText(this.remotePublishScope.displayScope) })
+          : t(opt.descKey);
       const label = active ? palette.bold(palette.ink(labelText)) : palette.muted(labelText);
       const cursor = active ? (this.isDangerous ? palette.err('▸ ') : palette.task('▸ ')) : '  ';
       body.push(fitWidth(`${cursor}${badge} ${label}  ${palette.subtle(descText)}`, innerWidth));
@@ -301,8 +329,16 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       : safeSource
         ? `${palette.bold(palette.warn(t('tui.approval.titleSource')))} ${palette.task(safeSource)}`
         : palette.bold(palette.warn(t('tui.approval.titleDefault')));
-    const keyHint = this.isDangerous ? 'Y / N' : 'Y / A / N';
-    const compactKeyHint = this.isDangerous ? '· Y/N' : '· Y/A/N';
+    const keyHint = this.isDangerous
+      ? this.remotePublishScope
+        ? 'Y / S / N'
+        : 'Y / N'
+      : 'Y / A / N';
+    const compactKeyHint = this.isDangerous
+      ? this.remotePublishScope
+        ? '· Y/S/N'
+        : '· Y/N'
+      : '· Y/A/N';
     const rightTitle = safeQueue
       ? `${this.isDangerous ? palette.err(safeQueue) : palette.warn(safeQueue)} ${palette.subtle(compactKeyHint)}`
       : palette.subtle(`${keyHint} · ↑↓ Enter`);

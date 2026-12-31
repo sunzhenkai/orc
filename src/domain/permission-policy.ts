@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import {
   createPermissionHandlerForMode,
   createPolicyPermissionHandler,
@@ -34,7 +35,7 @@ import {
   isStrictReadOnlyShellCommand,
   type ReadOnlyShellOptions,
 } from './readonly-shell.js';
-import { tokenizeQuotedArgs } from './shell-lexer.js';
+import { parseShellCommandAst, type ParsedShellCommand } from './shell-command-ast.js';
 import type {
   PermissionMode,
   PluginToolTier,
@@ -56,9 +57,33 @@ export const DEFAULT_TURN_DANGER_GRANT_TTL_MS = 15 * 60 * 1000;
 const MAX_TURN_DANGER_GRANT_USES = 32;
 const MAX_TURN_DANGER_GRANT_TTL_MS = 60 * 60 * 1000;
 
+export interface TurnDangerGrantScope {
+  /** Normalized repository path (if set, every git push target must match this repo). */
+  readonly repoPath?: string;
+  /** Named git remote (e.g. `origin`). */
+  readonly remote?: string;
+  /** Target branch name (e.g. `main`, `feat/x`). */
+  readonly branch?: string;
+}
+
+export interface DangerScopeTarget {
+  readonly matcher: 'git_push' | 'grepom_push';
+  readonly repoPath?: string;
+  readonly remote?: string;
+  readonly branch?: string;
+  readonly scopeKey: string;
+  readonly label: string;
+}
+
+export interface RemotePublishScopeExtraction {
+  readonly targets: readonly DangerScopeTarget[];
+  readonly displayScope: string;
+}
+
 export interface TurnDangerGrantSpec {
   readonly category: 'remote_publish';
   readonly allowedMatchers: readonly TurnDangerGrantMatcher[];
+  readonly scope?: TurnDangerGrantScope;
   readonly maxUses?: number;
   readonly ttlMs?: number;
   readonly reason?: string;
@@ -68,6 +93,7 @@ export interface TurnDangerGrant {
   readonly workSessionId: string;
   readonly category: 'remote_publish';
   readonly allowedMatchers: readonly TurnDangerGrantMatcher[];
+  readonly scope?: TurnDangerGrantScope;
   readonly maxUses: number;
   readonly usedCount: number;
   readonly expiresAt: number;
@@ -98,7 +124,22 @@ const SAFE_COMPANION_GIT_SUBCOMMANDS = new Set([
   'diff',
   'show',
   'symbolic-ref',
+  'ls-remote',
 ]);
+
+const SAFE_READONLY_PIPE_FILTERS = new Set([
+  'grep',
+  'egrep',
+  'fgrep',
+  'wc',
+  'head',
+  'tail',
+  'cut',
+  'uniq',
+  'tr',
+]);
+
+const SAFE_SIMPLE_INFO_COMMANDS = new Set(['echo', 'printf', 'pwd', 'true']);
 
 const SAFE_GIT_PUSH_LONG_FLAGS = new Set([
   '--set-upstream',
@@ -140,109 +181,61 @@ const SAFE_GREPOM_PUSH_BOOL_FLAGS = new Set([
 const FORBIDDEN_GREPOM_PUSH_FLAG_RE =
   /^(?:--(?:forc|del|mir|pru|exec|config|all)|-[a-zA-Z]*[fd][a-zA-Z]*)/iu;
 
-function splitAndSegmentsRespectingQuotes(commandText: string): string[] | undefined {
-  const trimmed = commandText.trim();
-  if (!trimmed || /[\x00-\x08\x0a-\x1f\x7f]/u.test(trimmed)) return undefined;
-
-  const segments: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]!;
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      current += ch;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '$' || ch === '`') return undefined;
-      if (ch === '\\') {
-        if (i + 1 >= trimmed.length) return undefined;
-        current += ch + trimmed[i + 1]!;
-        i += 1;
-        continue;
-      }
-      if (ch === '"') inDouble = false;
-      current += ch;
-      continue;
-    }
-
-    if (ch === "'") {
-      inSingle = true;
-      current += ch;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      current += ch;
-      continue;
-    }
-    if (ch === '$' || ch === '`' || ch === ';' || ch === '|' || ch === '(' || ch === ')') {
-      return undefined;
-    }
-    if (ch === '&') {
-      if (trimmed[i + 1] === '&') {
-        const seg = current.trim();
-        if (!seg) return undefined;
-        segments.push(seg);
-        current = '';
-        i += 1;
-        continue;
-      }
-      return undefined;
-    }
-    if (ch === '<') return undefined;
-    if (ch === '>') {
-      // Tolerate only harmless stderr redirections (`2>&1` / `2>/dev/null`)
-      const prevIsFd2 =
-        current.endsWith('2') &&
-        (current.length === 1 || /\s/u.test(current[current.length - 2]!));
-      if (prevIsFd2) {
-        const rest = trimmed.slice(i - 1);
-        const match2To1 = /^2>&1(?=$|\s|&&)/u.exec(rest);
-        if (match2To1) {
-          current = current.slice(0, -1);
-          i += match2To1[0].length - 2;
-          continue;
-        }
-        const match2ToNull = /^2>\s*\/dev\/null(?=$|\s|&&)/u.exec(rest);
-        if (match2ToNull) {
-          current = current.slice(0, -1);
-          i += match2ToNull[0].length - 2;
-          continue;
-        }
-      }
-      return undefined;
-    }
-    current += ch;
-  }
-
-  if (inSingle || inDouble) return undefined;
-  const tail = current.trim();
-  if (!tail) return undefined;
-  segments.push(tail);
-  return segments;
+function normalizeScopeRepoPath(rawPath: string | undefined, baseCwd?: string): string | undefined {
+  const trimmed = rawPath?.trim();
+  if (!trimmed) return undefined;
+  return baseCwd ? path.resolve(baseCwd, trimmed) : path.resolve(trimmed);
 }
 
-function tokenizeSegmentSimple(segment: string): string[] | undefined {
-  const tokens = tokenizeQuotedArgs(segment, {
-    whitespace: 'horizontal',
-    keepEmptyQuotes: true,
-    doubleQuoteEscape: 'any',
-    singleQuoteEscape: 'none',
-    unquotedEscape: false,
-    failOnUnclosedQuote: true,
-  });
-  return tokens && tokens.length > 0 ? tokens : undefined;
+function isSafeSetCommand(argv: readonly string[]): boolean {
+  if (argv.length < 2) return false;
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === '-o') {
+      const next = argv[i + 1];
+      if (next !== 'pipefail' && next !== 'errexit' && next !== 'nounset') return false;
+      i += 1;
+      continue;
+    }
+    if (/^-[euo]+$/u.test(arg)) {
+      if (arg.endsWith('o')) {
+        const next = argv[i + 1];
+        if (next !== 'pipefail' && next !== 'errexit' && next !== 'nounset') return false;
+        i += 1;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isSafeReadonlyFilterCommand(argv: readonly string[]): boolean {
+  const head = argv[0];
+  if (!head || !SAFE_READONLY_PIPE_FILTERS.has(head)) return false;
+  if (head === 'grep' || head === 'egrep' || head === 'fgrep') {
+    for (let i = 1; i < argv.length; i += 1) {
+      const arg = argv[i]!;
+      if (
+        arg === '-f' ||
+        arg === '--file' ||
+        arg.startsWith('--file=') ||
+        /^-[a-zA-Z]*f[a-zA-Z]*$/u.test(arg)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function extractGitSubcommand(tokens: readonly string[]): {
   readonly subcommand?: string;
   readonly subArgs: readonly string[];
+  readonly repoOverride?: string;
 } {
   let i = 1;
+  let repoOverride: string | undefined;
   while (i < tokens.length) {
     const tok = tokens[i]!;
     // Strictly reject `-c` and `--config-env` (can inject arbitrary hooks / sshCommand / credential helpers)
@@ -254,8 +247,20 @@ function extractGitSubcommand(tokens: readonly string[]): {
     ) {
       return { subArgs: [] };
     }
+    if (tok === '-C') {
+      const dir = tokens[i + 1];
+      if (!dir) return { subArgs: [] };
+      repoOverride = repoOverride ? path.resolve(repoOverride, dir) : dir;
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith('-C') && tok.length > 2) {
+      const dir = tok.slice(2);
+      repoOverride = repoOverride ? path.resolve(repoOverride, dir) : dir;
+      i += 1;
+      continue;
+    }
     if (
-      tok === '-C' ||
       tok === '--git-dir' ||
       tok === '--work-tree' ||
       tok === '--namespace'
@@ -264,7 +269,6 @@ function extractGitSubcommand(tokens: readonly string[]): {
       continue;
     }
     if (
-      tok.startsWith('-C') ||
       tok.startsWith('--git-dir=') ||
       tok.startsWith('--work-tree=') ||
       tok.startsWith('--namespace=') ||
@@ -277,12 +281,19 @@ function extractGitSubcommand(tokens: readonly string[]): {
     if (tok.startsWith('-')) {
       return { subArgs: [] };
     }
-    return { subcommand: tok, subArgs: tokens.slice(i + 1) };
+    return {
+      subcommand: tok,
+      subArgs: tokens.slice(i + 1),
+      ...(repoOverride ? { repoOverride } : {}),
+    };
   }
   return { subArgs: [] };
 }
 
-function isSafeNonDestructiveGitPushArgs(subArgs: readonly string[]): boolean {
+function extractSafeGitPushTargets(
+  subArgs: readonly string[],
+  repoPath: string | undefined,
+): readonly DangerScopeTarget[] | undefined {
   let endOfOptions = false;
   const positionals: string[] = [];
 
@@ -292,14 +303,15 @@ function isSafeNonDestructiveGitPushArgs(subArgs: readonly string[]): boolean {
       continue;
     }
     if (!endOfOptions && arg.startsWith('-')) {
-      if (FORBIDDEN_GIT_PUSH_LONG_PREFIX_RE.test(arg)) return false;
+      if (FORBIDDEN_GIT_PUSH_LONG_PREFIX_RE.test(arg)) return undefined;
       if (SAFE_GIT_PUSH_LONG_FLAGS.has(arg)) continue;
       if (SAFE_GIT_PUSH_SHORT_FLAGS_RE.test(arg)) continue;
-      return false;
+      return undefined;
     }
     positionals.push(arg);
   }
 
+  let remote: string | undefined;
   if (positionals.length > 0) {
     const repoArg = positionals[0]!;
     if (
@@ -311,10 +323,12 @@ function isSafeNonDestructiveGitPushArgs(subArgs: readonly string[]): boolean {
       /^file:/iu.test(repoArg) ||
       !SAFE_NAMED_GIT_REMOTE_RE.test(repoArg)
     ) {
-      return false;
+      return undefined;
     }
+    remote = repoArg;
   }
 
+  const branches: (string | undefined)[] = [];
   for (let i = 1; i < positionals.length; i += 1) {
     const refspec = positionals[i]!;
     if (
@@ -325,18 +339,50 @@ function isSafeNonDestructiveGitPushArgs(subArgs: readonly string[]): boolean {
       refspec.includes('\\') ||
       /^file:/iu.test(refspec)
     ) {
-      return false;
+      return undefined;
     }
+    const colonIdx = refspec.indexOf(':');
+    const dst = colonIdx >= 0 ? refspec.slice(colonIdx + 1) : refspec;
+    if (!dst) return undefined;
+    const normalizedBranch = dst.replace(/^refs\/heads\//u, '');
+    branches.push(normalizedBranch);
   }
 
-  return true;
+  if (branches.length === 0) {
+    branches.push(undefined);
+  }
+
+  const repoLabel = repoPath ? path.basename(repoPath) : undefined;
+  return branches.map((branch) => {
+    const scopeKey = `remote_publish:git_push:${repoPath ?? '*'}:${remote ?? '*'}:${branch ?? '*'}`;
+    const targetPart = remote
+      ? branch
+        ? `${remote}/${branch}`
+        : remote
+      : branch ?? 'default';
+    const label = repoLabel ? `git push ${targetPart} (${repoLabel})` : `git push ${targetPart}`;
+    return {
+      matcher: 'git_push' as const,
+      ...(repoPath ? { repoPath } : {}),
+      ...(remote ? { remote } : {}),
+      ...(branch ? { branch } : {}),
+      scopeKey,
+      label,
+    };
+  });
 }
 
-function isSafeNonDestructiveGrepomPushArgs(tokens: readonly string[]): boolean {
+function extractSafeGrepomPushTarget(
+  tokens: readonly string[],
+  repoPath: string | undefined,
+): DangerScopeTarget | undefined {
   let sawPush = false;
+  let group: string | undefined;
+  let repo: string | undefined;
+
   for (let i = 1; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
-    if (FORBIDDEN_GREPOM_PUSH_FLAG_RE.test(tok)) return false;
+    if (FORBIDDEN_GREPOM_PUSH_FLAG_RE.test(tok)) return undefined;
     if (!sawPush && tok === 'push') {
       sawPush = true;
       continue;
@@ -344,11 +390,19 @@ function isSafeNonDestructiveGrepomPushArgs(tokens: readonly string[]): boolean 
     if (tok.startsWith('-')) {
       if (SAFE_GREPOM_PUSH_BOOL_FLAGS.has(tok)) continue;
       if (SAFE_GREPOM_PUSH_VALUE_FLAGS.has(tok)) {
-        if (i + 1 >= tokens.length) return false;
+        if (i + 1 >= tokens.length) return undefined;
         const val = tokens[i + 1]!;
-        if (!val || val.startsWith('-') || val.includes('://') || val.includes('@') || /^file:/iu.test(val)) {
-          return false;
+        if (
+          !val ||
+          val.startsWith('-') ||
+          val.includes('://') ||
+          val.includes('@') ||
+          /^file:/iu.test(val)
+        ) {
+          return undefined;
         }
+        if (tok === '-g' || tok === '--group') group = val;
+        if (tok === '-r' || tok === '--repo') repo = val;
         i += 1;
         continue;
       }
@@ -363,10 +417,12 @@ function isSafeNonDestructiveGrepomPushArgs(tokens: readonly string[]): boolean 
           !flagVal.includes('@') &&
           !/^file:/iu.test(flagVal)
         ) {
+          if (flagName === '-g' || flagName === '--group') group = flagVal;
+          if (flagName === '-r' || flagName === '--repo') repo = flagVal;
           continue;
         }
       }
-      return false;
+      return undefined;
     }
     if (
       tok.startsWith(':') ||
@@ -376,10 +432,216 @@ function isSafeNonDestructiveGrepomPushArgs(tokens: readonly string[]): boolean 
       tok.includes('\\') ||
       /^file:/iu.test(tok)
     ) {
+      return undefined;
+    }
+  }
+  if (!sawPush) return undefined;
+  const scopeKey = `remote_publish:grepom_push:${group ?? '*'}:${repo ?? '*'}`;
+  const label = `grepom push${group ? ` -g ${group}` : ''}${repo ? ` -r ${repo}` : ''}`;
+  return {
+    matcher: 'grepom_push',
+    ...(repoPath ? { repoPath } : {}),
+    ...(group ? { remote: group } : {}),
+    ...(repo ? { branch: repo } : {}),
+    scopeKey,
+    label,
+  };
+}
+
+function isCommandAllowedUnderRemotePublishGrant(
+  stmt: ParsedShellCommand,
+  trackedCwd: string | undefined,
+):
+  | {
+      readonly ok: true;
+      readonly nextCwd?: string;
+      readonly pushTargets?: readonly DangerScopeTarget[];
+    }
+  | { readonly ok: false } {
+  const tokens = stmt.argv;
+  if (tokens.length === 0) return { ok: false };
+  const head = tokens[0]!;
+
+  // Pipe consumers must be strictly read-only filters (never push/mutating commands)
+  if (stmt.precededBy === '|') {
+    if (stmt.inlineEnv) return { ok: false };
+    return isSafeReadonlyFilterCommand(tokens) ? { ok: true } : { ok: false };
+  }
+
+  if (head === 'git' || head === '/usr/bin/git' || head === '/bin/git') {
+    if (stmt.inlineEnv) return { ok: false };
+    const { subcommand, subArgs, repoOverride } = extractGitSubcommand(tokens);
+    if (!subcommand) return { ok: false };
+    if (subcommand === 'push') {
+      const targetRepoPath = repoOverride
+        ? normalizeScopeRepoPath(repoOverride, trackedCwd)
+        : normalizeScopeRepoPath(trackedCwd);
+      const targets = extractSafeGitPushTargets(subArgs, targetRepoPath);
+      if (!targets || targets.length === 0) return { ok: false };
+      return { ok: true, pushTargets: targets };
+    }
+    if (SAFE_COMPANION_GIT_SUBCOMMANDS.has(subcommand)) {
+      return { ok: true };
+    }
+    if (subcommand === 'checkout' || subcommand === 'switch') {
+      const hasDangerousFlag = subArgs.some(
+        (a) =>
+          a === '--' ||
+          a === '--force' ||
+          a.startsWith('--force=') ||
+          a === '--discard-changes' ||
+          a === '-f' ||
+          a === '-B' ||
+          (/^-[a-zA-Z]+$/u.test(a) && (a.includes('f') || a.includes('B'))),
+      );
+      return hasDangerousFlag ? { ok: false } : { ok: true };
+    }
+    if (
+      subcommand === 'branch' &&
+      !subArgs.some((a) => /^-[a-zA-Z]*[Df][a-zA-Z]*$/u.test(a) || a === '--force')
+    ) {
+      return { ok: true };
+    }
+    if (
+      subcommand === 'worktree' &&
+      !subArgs.some((a) => /^-[a-zA-Z]*f[a-zA-Z]*$/u.test(a) || a === '--force')
+    ) {
+      return { ok: true };
+    }
+    return { ok: false };
+  }
+
+  if (head === 'grepom') {
+    if (stmt.inlineEnv) return { ok: false };
+    const sub = tokens.slice(1).find((tok) => !tok.startsWith('-'));
+    if (sub === 'push') {
+      const target = extractSafeGrepomPushTarget(tokens, normalizeScopeRepoPath(trackedCwd));
+      if (!target) return { ok: false };
+      return { ok: true, pushTargets: [target] };
+    }
+    if (sub === 'scan' || sub === 'status') {
+      return { ok: true };
+    }
+    return { ok: false };
+  }
+
+  if (head === 'cd') {
+    if (stmt.inlineEnv) return { ok: false };
+    const args = tokens.slice(1);
+    const targetDir = args[0] === '--' ? args[1] : args[0];
+    if (!targetDir || args.length > (args[0] === '--' ? 2 : 1)) {
+      return args.length === 0 ? { ok: true } : { ok: false };
+    }
+    if (targetDir === '-' || targetDir.startsWith('-')) return { ok: false };
+    const resolved = normalizeScopeRepoPath(targetDir, trackedCwd);
+    return { ok: true, ...(resolved ? { nextCwd: resolved } : {}) };
+  }
+
+  if (SAFE_SIMPLE_INFO_COMMANDS.has(head)) {
+    if (stmt.inlineEnv) return { ok: false };
+    return { ok: true };
+  }
+
+  if (head === 'set') {
+    if (stmt.inlineEnv) return { ok: false };
+    return isSafeSetCommand(tokens) ? { ok: true } : { ok: false };
+  }
+
+  if (isSafeReadonlyFilterCommand(tokens)) {
+    if (stmt.inlineEnv) return { ok: false };
+    return { ok: true };
+  }
+
+  return { ok: false };
+}
+
+/**
+ * Extracts verified, non-destructive `remote_publish` (`git_push` / `grepom_push`) targets from a
+ * shell permission request via fail-closed AST auditing. Returns `undefined` if the command
+ * contains any non-allowlisted subcommand, dynamic shell expansion, force/delete push flag, or
+ * non-remote_publish dangerous rule hit.
+ */
+export function extractSafeRemotePublishScopes(
+  request: Pick<PermissionRequest, 'toolName' | 'toolKind' | 'title' | 'input'>,
+  cwd?: string,
+): RemotePublishScopeExtraction | undefined {
+  const allHits = assessAllDangerousActions(request, cwd ? { cwd } : undefined);
+  if (allHits.length === 0) return undefined;
+  for (const hit of allHits) {
+    if (
+      hit.category !== 'remote_publish' ||
+      (hit.matcherId !== 'git_push' && hit.matcherId !== 'grepom_push')
+    ) {
+      return undefined;
+    }
+  }
+
+  const kind = inferToolKind(request.toolName, request.toolKind);
+  if (NON_EXECUTE_TOOL_KINDS_FOR_GRANT.has(kind)) {
+    return undefined;
+  }
+
+  // Strictly extract shell command from executable input fields ONLY (NEVER fall back to display title).
+  const commandText = extractShellCommandFromRequest(request, true);
+  if (!commandText) return undefined;
+  if (FORBIDDEN_GRANT_WRAPPER_RE.test(commandText)) return undefined;
+
+  const parsed = parseShellCommandAst(commandText);
+  if (!parsed.ok) return undefined;
+
+  let trackedCwd = cwd ? path.resolve(cwd) : undefined;
+  const targets: DangerScopeTarget[] = [];
+
+  for (const stmt of parsed.statements) {
+    if (stmt.kind === 'assignment') {
+      continue;
+    }
+    const res = isCommandAllowedUnderRemotePublishGrant(stmt, trackedCwd);
+    if (!res.ok) return undefined;
+    if (res.nextCwd) {
+      trackedCwd = res.nextCwd;
+    }
+    if (res.pushTargets) {
+      targets.push(...res.pushTargets);
+    }
+  }
+
+  if (targets.length === 0) return undefined;
+
+  // Deduplicate by scopeKey while preserving order
+  const deduped: DangerScopeTarget[] = [];
+  const seen = new Set<string>();
+  for (const t of targets) {
+    if (seen.has(t.scopeKey)) continue;
+    seen.add(t.scopeKey);
+    deduped.push(t);
+  }
+  const displayScope =
+    deduped.length === 1
+      ? deduped[0]!.label
+      : `${deduped[0]!.label} (+${deduped.length - 1})`;
+
+  return { targets: deduped, displayScope };
+}
+
+function targetMatchesTurnDangerGrantScope(
+  target: DangerScopeTarget,
+  scope: TurnDangerGrantScope | undefined,
+): boolean {
+  if (!scope) return true;
+  if (scope.repoPath) {
+    const expectedRepo = path.resolve(scope.repoPath);
+    if (!target.repoPath || path.resolve(target.repoPath) !== expectedRepo) {
       return false;
     }
   }
-  return sawPush;
+  if (scope.remote && target.remote !== scope.remote) {
+    return false;
+  }
+  if (scope.branch && target.branch !== scope.branch) {
+    return false;
+  }
+  return true;
 }
 
 function matchesTurnDangerGrantCommand(
@@ -387,6 +649,7 @@ function matchesTurnDangerGrantCommand(
   assessment: DangerousActionAssessment,
   allowedMatchers: readonly TurnDangerGrantMatcher[],
   cwd?: string,
+  scope?: TurnDangerGrantScope,
 ): boolean {
   if (assessment.category !== 'remote_publish' || allowedMatchers.length === 0) {
     return false;
@@ -412,96 +675,22 @@ function matchesTurnDangerGrantCommand(
     return allowedMatchers.includes('orc_github_issue_create');
   }
 
-  const kind = inferToolKind(request.toolName, request.toolKind);
-  if (NON_EXECUTE_TOOL_KINDS_FOR_GRANT.has(kind)) {
-    return false;
+  const extracted = extractSafeRemotePublishScopes(request, cwd);
+  if (!extracted || extracted.targets.length === 0) return false;
+
+  for (const target of extracted.targets) {
+    if (!allowedMatchers.includes(target.matcher)) return false;
+    if (!targetMatchesTurnDangerGrantScope(target, scope)) return false;
   }
 
-  // Strictly extract shell command from executable input fields ONLY (NEVER fall back to display title).
-  const commandText = extractShellCommandFromRequest(request, true);
-  if (!commandText) return false;
-  if (FORBIDDEN_GRANT_WRAPPER_RE.test(commandText)) return false;
-
-  const segments = splitAndSegmentsRespectingQuotes(commandText);
-  if (!segments || segments.length === 0) return false;
-
-  let hasAuthorizedPushSegment = false;
-  for (const seg of segments) {
-    const tokens = tokenizeSegmentSimple(seg);
-    if (!tokens || tokens.length === 0) return false;
-    const head = tokens[0]!;
-
-    if (head === 'git' || head === '/usr/bin/git' || head === '/bin/git') {
-      const { subcommand, subArgs } = extractGitSubcommand(tokens);
-      if (!subcommand) return false;
-      if (subcommand === 'push') {
-        if (!allowedMatchers.includes('git_push')) return false;
-        if (!isSafeNonDestructiveGitPushArgs(subArgs)) return false;
-        hasAuthorizedPushSegment = true;
-        continue;
-      }
-      if (SAFE_COMPANION_GIT_SUBCOMMANDS.has(subcommand)) {
-        continue;
-      }
-      if (subcommand === 'checkout' || subcommand === 'switch') {
-        const hasDangerousFlag = subArgs.some(
-          (a) =>
-            a === '--' ||
-            a === '--force' ||
-            a.startsWith('--force=') ||
-            a === '--discard-changes' ||
-            a === '-f' ||
-            a === '-B' ||
-            (/^-[a-zA-Z]+$/u.test(a) && (a.includes('f') || a.includes('B'))),
-        );
-        if (!hasDangerousFlag) {
-          continue;
-        }
-        return false;
-      }
-      if (
-        subcommand === 'branch' &&
-        !subArgs.some((a) => /^-[a-zA-Z]*[Df][a-zA-Z]*$/u.test(a) || a === '--force')
-      ) {
-        continue;
-      }
-      if (
-        subcommand === 'worktree' &&
-        !subArgs.some((a) => /^-[a-zA-Z]*f[a-zA-Z]*$/u.test(a) || a === '--force')
-      ) {
-        continue;
-      }
-      return false;
-    }
-
-    if (head === 'grepom') {
-      const sub = tokens.slice(1).find((tok) => !tok.startsWith('-'));
-      if (sub === 'push') {
-        if (!allowedMatchers.includes('grepom_push')) return false;
-        if (!isSafeNonDestructiveGrepomPushArgs(tokens)) return false;
-        hasAuthorizedPushSegment = true;
-        continue;
-      }
-      if (sub === 'scan' || sub === 'status') {
-        continue;
-      }
-      return false;
-    }
-
-    if (head === 'cd' || head === 'pwd') {
-      continue;
-    }
-
-    return false;
-  }
-
-  return hasAuthorizedPushSegment;
+  return true;
 }
 
 interface MutableTurnDangerGrant {
   readonly workSessionId: string;
   readonly category: 'remote_publish';
   readonly allowedMatchers: readonly TurnDangerGrantMatcher[];
+  readonly scope?: TurnDangerGrantScope;
   readonly maxUses: number;
   usedCount: number;
   readonly expiresAt: number;
@@ -569,10 +758,22 @@ export class TurnDangerGrantStore {
           ? Math.floor(spec.ttlMs)
           : DEFAULT_TURN_DANGER_GRANT_TTL_MS;
       const ttlMs = Math.max(1_000, Math.min(MAX_TURN_DANGER_GRANT_TTL_MS, rawTtlMs));
+      const normalizedScope: TurnDangerGrantScope | undefined = spec.scope
+        ? {
+            ...(spec.scope.repoPath?.trim()
+              ? { repoPath: path.resolve(spec.scope.repoPath.trim()) }
+              : {}),
+            ...(spec.scope.remote?.trim() ? { remote: spec.scope.remote.trim() } : {}),
+            ...(spec.scope.branch?.trim() ? { branch: spec.scope.branch.trim() } : {}),
+          }
+        : undefined;
       normalized.push({
         workSessionId: trimmedId,
         category: 'remote_publish',
         allowedMatchers: matchers,
+        ...(normalizedScope && Object.keys(normalizedScope).length > 0
+          ? { scope: normalizedScope }
+          : {}),
         maxUses,
         usedCount: 0,
         expiresAt: now + ttlMs,
@@ -612,6 +813,7 @@ export class TurnDangerGrantStore {
           input.assessment,
           grant.allowedMatchers,
           input.cwd,
+          grant.scope,
         )
       ) {
         continue;
@@ -812,11 +1014,13 @@ export interface InteractivePermissionPromptMeta {
   readonly expiresAtMs?: number;
 }
 
+export type InteractivePermissionAnswer = 'allow_once' | 'allow_kind' | 'allow_scope' | 'deny';
+
 export type InteractivePermissionPrompt = (
   request: PermissionRequest,
   inferredKind: string,
   meta?: InteractivePermissionPromptMeta,
-) => Promise<'allow_once' | 'allow_kind' | 'deny'>;
+) => Promise<InteractivePermissionAnswer>;
 
 export interface MainReadonlyGuard {
   /**
@@ -853,8 +1057,16 @@ interface SessionApprovalEntry {
  * - Dangerous action kinds (`danger:*`) are NEVER stored, even if `grant()` is invoked directly.
  * - Hard capacity limit (default 1024 entries) with FIFO eviction to bound memory.
  */
+const ALLOWED_SCOPED_DANGER_KEY_RE =
+  /^remote_publish:(?:git_push|grepom_push):.+$/u;
+const WILDCARD_ONLY_SCOPED_DANGER_KEYS = new Set([
+  'remote_publish:git_push:*:*:*',
+  'remote_publish:grepom_push:*:*',
+]);
+
 export class SessionApprovalStore {
   private readonly entries = new Map<string, SessionApprovalEntry>();
+  private readonly scopedDangerEntries = new Map<string, SessionApprovalEntry>();
   private readonly maxEntries: number;
 
   constructor(maxEntries = MAX_SESSION_APPROVAL_ENTRIES) {
@@ -863,6 +1075,10 @@ export class SessionApprovalStore {
 
   get size(): number {
     return this.entries.size;
+  }
+
+  get dangerScopeSize(): number {
+    return this.scopedDangerEntries.size;
   }
 
   private buildKey(scope: ApprovalScope | undefined, kind: string): string {
@@ -897,12 +1113,60 @@ export class SessionApprovalStore {
   }
 
   /**
+   * Checks a narrow, target-scoped `remote_publish` approval (e.g. `remote_publish:git_push:<repo>:<remote>:<branch>`).
+   * Strictly isolated from `allow_kind` (`grant()`/`has()`), never accepts broad `danger:*` or wildcard-all scopes.
+   */
+  hasDangerScope(scope: ApprovalScope | undefined, dangerScopeKey: string): boolean {
+    const trimmed = dangerScopeKey.trim();
+    if (
+      !trimmed ||
+      !ALLOWED_SCOPED_DANGER_KEY_RE.test(trimmed) ||
+      WILDCARD_ONLY_SCOPED_DANGER_KEYS.has(trimmed)
+    ) {
+      return false;
+    }
+    return this.scopedDangerEntries.has(this.buildKey(scope, trimmed));
+  }
+
+  /**
+   * Records a narrow, target-scoped `remote_publish` approval for the active session/workSession.
+   * Rejects any non-`remote_publish` key or wildcard-all scope.
+   */
+  grantDangerScope(scope: ApprovalScope | undefined, dangerScopeKey: string): boolean {
+    const trimmed = dangerScopeKey.trim();
+    if (
+      !trimmed ||
+      !ALLOWED_SCOPED_DANGER_KEY_RE.test(trimmed) ||
+      WILDCARD_ONLY_SCOPED_DANGER_KEYS.has(trimmed)
+    ) {
+      return false;
+    }
+    const key = this.buildKey(scope, trimmed);
+    if (this.scopedDangerEntries.has(key)) {
+      this.scopedDangerEntries.delete(key);
+    } else if (this.scopedDangerEntries.size >= this.maxEntries) {
+      const oldestKey = this.scopedDangerEntries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.scopedDangerEntries.delete(oldestKey);
+      }
+    }
+    this.scopedDangerEntries.set(key, {
+      scopeKey: key,
+      ...(scope?.workSessionId ? { workSessionId: scope.workSessionId } : {}),
+      ...(scope?.sessionId ? { sessionId: scope.sessionId } : {}),
+      kind: trimmed,
+    });
+    return true;
+  }
+
+  /**
    * Clears cached approvals matching either `workSessionId` OR `sessionId`
    * (or clears all cached approvals when omitted).
    */
   clear(scopeIdOrAll?: string): void {
     if (!scopeIdOrAll) {
       this.entries.clear();
+      this.scopedDangerEntries.clear();
       return;
     }
     const prefix = `${scopeIdOrAll}:`;
@@ -913,6 +1177,15 @@ export class SessionApprovalStore {
         entry.sessionId === scopeIdOrAll
       ) {
         this.entries.delete(key);
+      }
+    }
+    for (const [key, entry] of this.scopedDangerEntries.entries()) {
+      if (
+        key.startsWith(prefix) ||
+        entry.workSessionId === scopeIdOrAll ||
+        entry.sessionId === scopeIdOrAll
+      ) {
+        this.scopedDangerEntries.delete(key);
       }
     }
   }
@@ -1255,6 +1528,7 @@ export function createPermissionPolicyHandler(
   const promptDangerousAction = async (
     request: PermissionRequest,
     assessment: DangerousActionAssessment,
+    eligibleRemotePublishScopes?: RemotePublishScopeExtraction,
   ): Promise<PermissionDecision> => {
     if (!options.onAsk) {
       const optionId = matchOptionId(request, 'reject_once');
@@ -1266,6 +1540,35 @@ export function createPermissionPolicyHandler(
     }
     const dangerKind = formatDangerousInferredKind(assessment.category);
     const answer = await options.onAsk(request, dangerKind);
+    if (answer === 'allow_scope') {
+      const optionId = matchOptionId(request, 'allow_once');
+      if (
+        assessment.category === 'remote_publish' &&
+        eligibleRemotePublishScopes &&
+        eligibleRemotePublishScopes.targets.length > 0 &&
+        options.approvalStore
+      ) {
+        let allGranted = true;
+        for (const target of eligibleRemotePublishScopes.targets) {
+          if (!options.approvalStore.grantDangerScope(approvalScope, target.scopeKey)) {
+            allGranted = false;
+          }
+        }
+        if (allGranted) {
+          return {
+            outcome: 'allow',
+            ...(optionId ? { optionId } : {}),
+            reason: `user_allowed_dangerous_scope:${assessment.category}`,
+          };
+        }
+      }
+      // Non-eligible danger action: fail closed to single-use allow_once without caching.
+      return {
+        outcome: 'allow',
+        ...(optionId ? { optionId } : {}),
+        reason: `user_allowed_dangerous_once:${assessment.category}`,
+      };
+    }
     if (answer === 'allow_once' || answer === 'allow_kind') {
       // Dangerous actions are NEVER cached into SessionApprovalStore; downgrade allow_kind -> allow_once.
       const optionId = matchOptionId(request, 'allow_once');
@@ -1302,7 +1605,26 @@ export function createPermissionPolicyHandler(
         reason: `user_granted_turn_danger:${matchedGrant.category}`,
       };
     }
-    return promptDangerousAction(request, assessment);
+    const extractedScopes =
+      assessment.category === 'remote_publish'
+        ? extractSafeRemotePublishScopes(request, options.cwd)
+        : undefined;
+    if (
+      extractedScopes &&
+      extractedScopes.targets.length > 0 &&
+      options.approvalStore &&
+      extractedScopes.targets.every((target) =>
+        options.approvalStore!.hasDangerScope(approvalScope, target.scopeKey),
+      )
+    ) {
+      const optionId = matchOptionId(request, 'allow_once');
+      return {
+        outcome: 'allow',
+        ...(optionId ? { optionId } : {}),
+        reason: `session_allowed_danger_scope:${assessment.category}`,
+      };
+    }
+    return promptDangerousAction(request, assessment, extractedScopes);
   };
 
   const detectDangerousAction = async (

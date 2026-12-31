@@ -972,6 +972,14 @@ export class WorkSessionRunner {
             toolName: tool.name,
           });
         }
+        // When Layer 2 directly executes and completes a git/grepom push, supersede any
+        // stale worker pending approval for remote_publish in the same WorkSession.
+        if (!options?.isChildTask && !event.isError && this.didOrchestratorPushSucceed(tool, event.content)) {
+          this.sessionTasks.supersedePendingRemotePublishApprovals(
+            run.workSessionId,
+            'superseded_by_orchestrator_push',
+          );
+        }
       }
       const stillRunning = [...run.toolById.values()].filter((t) => t.status === 'running');
       const tail = stillRunning[stillRunning.length - 1];
@@ -1021,6 +1029,50 @@ export class WorkSessionRunner {
       sessionCode: run.view.sessionCode,
       view: this.snapshotView(run),
     });
+  }
+
+  private didOrchestratorPushSucceed(tool: WorkSessionLiveTool, rawContent: unknown): boolean {
+    const inputObj =
+      tool.input && typeof tool.input === 'object' && !Array.isArray(tool.input)
+        ? (tool.input as Record<string, unknown>)
+        : undefined;
+    const cmdCandidate = [
+      typeof inputObj?.['CommandLine'] === 'string' ? inputObj['CommandLine'] : '',
+      typeof inputObj?.['command'] === 'string' ? inputObj['command'] : '',
+      typeof inputObj?.['cmd'] === 'string' ? inputObj['cmd'] : '',
+      tool.title ?? '',
+    ]
+      .find((s) => s.trim().length > 0)
+      ?.trim();
+    if (
+      !cmdCandidate ||
+      !/\b(?:git(?:\s+-[A-Za-z]\s+\S+|\s+--\S+)*\s+push|grepom(?:\s+-\S+)*\s+push)\b/iu.test(
+        cmdCandidate,
+      )
+    ) {
+      return false;
+    }
+    if (typeof rawContent === 'string' && rawContent.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+        const exitCode = parsed['exit_code'] ?? parsed['exitCode'];
+        if (typeof exitCode === 'number' && exitCode !== 0) {
+          return false;
+        }
+        const out = typeof parsed['output'] === 'string' ? parsed['output'] : '';
+        if (/\bCommand exited with code [1-9]\d*\b/iu.test(out)) {
+          return false;
+        }
+      } catch {
+        // Non-JSON content falls through to plain-text check
+      }
+    } else if (
+      typeof rawContent === 'string' &&
+      /\bCommand exited with code [1-9]\d*\b/iu.test(rawContent)
+    ) {
+      return false;
+    }
+    return true;
   }
 
   private async maybeInspectHealth(
