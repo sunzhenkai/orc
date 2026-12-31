@@ -1,6 +1,5 @@
 import { normalizeSafeHttpGetHosts } from './decision.js';
 import {
-  extractKubectlExecInnerTokens,
   isSafeReadOnlyCommandTokens,
   isSafeReadOnlyShellCommand,
   isSafeSenvEnvExportArgs,
@@ -771,15 +770,8 @@ export function isSafeReadOnlyHttpGetCommand(
   ) {
     cmdIdx += 1;
   }
-  let cmdTokens = primaryStage.slice(cmdIdx);
+  const cmdTokens = primaryStage.slice(cmdIdx);
   if (cmdTokens.length < 2 || cmdTokens.some((t) => t.commandSubs.length > 0)) return false;
-
-  if (cmdTokens[0]!.value === 'kubectl') {
-    const extracted = extractKubectlExecInnerTokens(cmdTokens.slice(1));
-    if (!extracted.ok) return false;
-    cmdTokens = [...extracted.innerTokens];
-    if (cmdTokens.length < 2) return false;
-  }
 
   const cmd = cmdTokens[0]!.value;
   const args = cmdTokens.slice(1).map((t) => t.value);
