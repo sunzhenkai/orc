@@ -10,6 +10,13 @@ services:
       # Generate with: openssl rand -hex 32
       ORC_SYNC_BOOTSTRAP_TOKEN: ${ORC_SYNC_BOOTSTRAP_TOKEN:?Set ORC_SYNC_BOOTSTRAP_TOKEN before starting}
       ORC_SYNC_DATA_DIR: /data
+      # Optional: override SQLite with PostgreSQL or MySQL (takes precedence over ORC_SYNC_DATA_DIR).
+      # Requires the corresponding optional dependency (`pg` or `mysql2`) installed in the image.
+      # Examples:
+      #   ORC_SYNC_DB_URL: sqlite:///data/orc-sync.db
+      #   ORC_SYNC_DB_URL: postgres://orc:<password>@postgres:5432/orc_sync
+      #   ORC_SYNC_DB_URL: mysql://orc:<password>@mysql:3306/orc_sync
+      ORC_SYNC_DB_URL: ${ORC_SYNC_DB_URL:-}
     # Bind to loopback by default and terminate TLS with a reverse proxy (Caddy/Nginx/Traefik).
     ports:
       - "127.0.0.1:8787:8787"

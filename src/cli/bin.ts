@@ -7106,6 +7106,10 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     .description(t('cli.cmd.serve'))
     .option('--host <host>', 'Bind host', '127.0.0.1')
     .option('--port <port>', 'Bind port', '8787')
+    .option(
+      '--db-url <url>',
+      'Database URL (sqlite://, file:, :memory:, postgres://, postgresql://, mysql://); overrides --data-dir',
+    )
     .option('--data-dir <dir>', 'Data directory for orc-sync.db (default: ~/.orc-server)')
     .option('--bootstrap-token <token>', 'Operator bootstrap token for device registration')
     .option(
@@ -7118,6 +7122,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
       async (opts: {
         readonly host?: string;
         readonly port?: string;
+        readonly dbUrl?: string;
         readonly dataDir?: string;
         readonly bootstrapToken?: string;
         readonly bootstrapTokenEnv?: string;
@@ -7144,12 +7149,15 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             `Bootstrap token is required. Pass --bootstrap-token <token> or set environment variable '${envVarName}'.`,
           );
         }
+        const dbUrl =
+          opts.dbUrl?.trim() || process.env['ORC_SYNC_DB_URL']?.trim() || undefined;
         const dataDir =
           opts.dataDir?.trim() || process.env['ORC_SYNC_DATA_DIR']?.trim() || undefined;
 
         const handle = await createOrcSyncServer({
           host,
           port,
+          ...(dbUrl ? { dbUrl } : {}),
           ...(dataDir ? { dataDir } : {}),
           bootstrapToken,
           logger: (msg) => {
@@ -7163,13 +7171,15 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             host: handle.host,
             port: handle.port,
             url: handle.url,
-            dbPath: handle.store.dbPath,
+            driver: handle.driver,
+            db: handle.targetDisplay,
+            ...(handle.dbPath !== undefined ? { dbPath: handle.dbPath } : {}),
           });
         } else {
           process.stdout.write(
             `${fmt.green('orc sync server listening')} ${fmt.cyan(handle.url)}\n`,
           );
-          process.stdout.write(`  db: ${handle.store.dbPath}\n`);
+          process.stdout.write(`  db: ${handle.targetDisplay} (${handle.driver})\n`);
           process.stdout.write(`  health: ${handle.url}/api/v1/healthz\n`);
         }
 

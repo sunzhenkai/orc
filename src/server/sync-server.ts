@@ -11,7 +11,11 @@ import {
   type SyncHealthResponse,
   type SyncPushChange,
 } from '../domain/sync.js';
-import { SyncStore } from './sync-store.js';
+import {
+  createSyncStore,
+  type ISyncStore,
+  type SyncStorageDriver,
+} from './storage/index.js';
 
 export const DEFAULT_SYNC_SERVER_HOST = '127.0.0.1';
 export const DEFAULT_SYNC_SERVER_PORT = 8787;
@@ -22,12 +26,17 @@ export interface OrcSyncServerOptions {
   readonly host?: string;
   /** Bind port (default: `8787`; pass `0` for an ephemeral OS-assigned port). */
   readonly port?: number;
-  /** Data directory for `orc-sync.db` when `store` and `dbPath` are omitted. */
+  /**
+   * Database URL (`sqlite://`, `file:`, `:memory:`, `postgres://`, `postgresql://`,
+   * `mysql://`). Takes precedence over `dbPath` and `dataDir`.
+   */
+  readonly dbUrl?: string;
+  /** Data directory for `orc-sync.db` when `store`, `dbUrl`, and `dbPath` are omitted. */
   readonly dataDir?: string;
-  /** Explicit SQLite database path (or `':memory:'`) when `store` is omitted. */
+  /** Explicit SQLite database path (or `':memory:'`) when `store` and `dbUrl` are omitted. */
   readonly dbPath?: string;
-  /** Optional pre-created `SyncStore` (caller retains ownership on `close()`). */
-  readonly store?: SyncStore;
+  /** Optional pre-created `ISyncStore` (caller retains ownership on `close()`). */
+  readonly store?: ISyncStore;
   /** Required operator bootstrap token used by `POST /api/v1/devices/register`. */
   readonly bootstrapToken: string;
   /** Maximum accepted JSON request body size in bytes (default: 2 MiB). */
@@ -38,7 +47,12 @@ export interface OrcSyncServerOptions {
 
 export interface OrcSyncServerHandle {
   readonly server: http.Server;
-  readonly store: SyncStore;
+  readonly store: ISyncStore;
+  readonly driver: SyncStorageDriver;
+  /** Credential-redacted database target safe for logs and CLI output. */
+  readonly targetDisplay: string;
+  /** Resolved SQLite file path (or `':memory:'`); omitted for remote SQL backends. */
+  readonly dbPath?: string;
   readonly host: string;
   readonly port: number;
   readonly url: string;
@@ -172,7 +186,7 @@ function parseCsvParam(raw: string | null): string[] {
 }
 
 export interface OrcSyncRequestHandlerDeps {
-  readonly store: SyncStore;
+  readonly store: ISyncStore;
   readonly bootstrapToken: string;
   readonly maxBodyBytes?: number;
   readonly logger?: (message: string) => void;
@@ -213,7 +227,7 @@ export function createOrcSyncRequestHandler(
         status: 'ok',
         service: 'orc-sync',
         protocolVersion: 'v1',
-        latestSeq: deps.store.getLatestSeq(),
+        latestSeq: await deps.store.getLatestSeq(),
         timestamp: new Date().toISOString(),
       };
       sendJson(res, 200, body);
@@ -256,7 +270,7 @@ export function createOrcSyncRequestHandler(
           : undefined;
 
       try {
-        const registered = deps.store.registerDevice({
+        const registered = await deps.store.registerDevice({
           deviceName,
           ...(deviceId !== undefined ? { deviceId } : {}),
         });
@@ -284,7 +298,7 @@ export function createOrcSyncRequestHandler(
       }
 
       const bearer = extractBearerToken(req);
-      const device = bearer ? deps.store.verifyDeviceToken(bearer) : undefined;
+      const device = bearer ? await deps.store.verifyDeviceToken(bearer) : undefined;
       if (!device) {
         throw new SyncHttpError(401, 'unauthorized', 'Missing or invalid device Bearer token.');
       }
@@ -308,7 +322,7 @@ export function createOrcSyncRequestHandler(
         url.searchParams.get('excludeDomains') ?? url.searchParams.get('exclude_domains'),
       );
 
-      const response = deps.store.listChanges({
+      const response = await deps.store.listChanges({
         since,
         ...(domains.length > 0 ? { domains } : {}),
         ...(excludeDomains.length > 0 ? { excludeDomains } : {}),
@@ -331,7 +345,7 @@ export function createOrcSyncRequestHandler(
       }
 
       const bearer = extractBearerToken(req);
-      const device = bearer ? deps.store.verifyDeviceToken(bearer) : undefined;
+      const device = bearer ? await deps.store.verifyDeviceToken(bearer) : undefined;
       if (!device) {
         throw new SyncHttpError(401, 'unauthorized', 'Missing or invalid device Bearer token.');
       }
@@ -362,7 +376,10 @@ export function createOrcSyncRequestHandler(
       }
 
       try {
-        const result = deps.store.pushChanges(device.id, rawChanges as readonly SyncPushChange[]);
+        const result = await deps.store.pushChanges(
+          device.id,
+          rawChanges as readonly SyncPushChange[],
+        );
         sendJson(res, 200, result);
       } catch (err) {
         if (err instanceof SyncChangeValidationError) {
@@ -409,7 +426,7 @@ function formatListenUrl(host: string, port: number): string {
 }
 
 /**
- * Starts the built-in `node:http` + `node:sqlite` `orc` sync server.
+ * Starts the built-in `node:http` `orc` sync server backed by SQLite, PostgreSQL, or MySQL.
  * Supports `port: 0` (ephemeral OS-assigned port) and graceful idempotent `close()`.
  */
 export async function createOrcSyncServer(
@@ -429,10 +446,11 @@ export async function createOrcSyncServer(
   const ownsStore = !options.store;
   const store =
     options.store ??
-    new SyncStore({
+    (await createSyncStore({
+      ...(options.dbUrl !== undefined ? { dbUrl: options.dbUrl } : {}),
       ...(options.dbPath !== undefined ? { dbPath: options.dbPath } : {}),
       ...(options.dataDir !== undefined ? { dataDir: options.dataDir } : {}),
-    });
+    }));
 
   const handler = createOrcSyncRequestHandler({
     store,
@@ -459,7 +477,7 @@ export async function createOrcSyncServer(
     });
   } catch (err) {
     if (ownsStore) {
-      store.close();
+      await store.close();
     }
     throw err;
   }
@@ -473,14 +491,19 @@ export async function createOrcSyncServer(
     if (closePromise) return closePromise;
     closePromise = new Promise<void>((resolve, reject) => {
       server.close((err) => {
-        if (ownsStore) {
-          store.close();
-        }
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
+        const finalize = (): Promise<void> => (ownsStore ? store.close() : Promise.resolve());
+        void finalize().then(
+          () => {
+            if (err) {
+              reject(err);
+            } else {
+              resolve();
+            }
+          },
+          (closeErr) => {
+            reject(err ?? closeErr);
+          },
+        );
       });
       // Release idle keep-alive sockets (e.g. from native fetch) so close() completes promptly.
       server.closeIdleConnections?.();
@@ -491,6 +514,9 @@ export async function createOrcSyncServer(
   return {
     server,
     store,
+    driver: store.driver,
+    targetDisplay: store.targetDisplay,
+    ...(store.dbPath !== undefined ? { dbPath: store.dbPath } : {}),
     host,
     port: boundPort,
     url,

@@ -618,8 +618,8 @@ describe('S-187 Phase 2 · Two-Device E2E Sync, Isolation, Conflicts & CLI', () 
       );
 
       // Server store must NOT have private-corp at all
-      expect(server.store.getEntity('domain', 'shared-oss')).toBeDefined();
-      expect(server.store.getEntity('domain', 'private-corp')).toBeUndefined();
+      expect(await server.store.getEntity('domain', 'shared-oss')).toBeDefined();
+      expect(await server.store.getEntity('domain', 'private-corp')).toBeUndefined();
 
       // Device B receives shared-oss and never sees private-corp
       await appB.sync.bootstrap({
@@ -743,11 +743,14 @@ describe('S-187 Phase 2 · Two-Device E2E Sync, Isolation, Conflicts & CLI', () 
       expect.arrayContaining([
         '--host',
         '--port',
+        '--db-url',
         '--data-dir',
         '--bootstrap-token',
         '--bootstrap-token-env',
       ]),
     );
+    expect(server.driver).toBe('sqlite');
+    expect(server.targetDisplay).toBe(server.dbPath);
 
     // Seed a custom domain on CLI host A via domain CLI
     await runCliJson(homeCliA, ['domain', 'create', 'cli-dom', '--name', 'CLI Domain', '--json']);
