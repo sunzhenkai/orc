@@ -27,6 +27,7 @@ export function isOrcConfigSection(value: string): value is OrcConfigSection {
 
 export type ParsedOrcCommand =
   | { readonly kind: 'menu' }
+  | { readonly kind: 'help' }
   | {
       readonly kind: 'init';
       /** Explicit user override: true = add, false = skip, undefined = prompt if git repo has missing entries (default add). */
@@ -41,6 +42,12 @@ export type ParsedOrcCommand =
       readonly kind: 'prompt';
       readonly prompt: string;
     };
+
+export function isHelpFlagToken(token: string | undefined): boolean {
+  if (!token) return false;
+  const lower = token.trim().toLowerCase();
+  return lower === 'help' || lower === '--help' || lower === '-h';
+}
 
 /**
  * Parses `$orc <rest>` arguments.
@@ -82,6 +89,10 @@ export function parseOrcCommandArgs(rawRest: string): ParsedOrcCommand {
         ...(dryRun ? { dryRun: true } : {}),
       };
     }
+  }
+
+  if (tokens.length === 1 && isHelpFlagToken(head)) {
+    return { kind: 'help' };
   }
 
   if (head === 'status' && tokens.length === 1) {
@@ -244,9 +255,62 @@ export function normalizeOrcCommand(raw: string): string {
   return `$${trimmed}`;
 }
 
+const HELP_CAPABLE_ORC_COMMANDS: ReadonlySet<string> = new Set([
+  'orc',
+  'role',
+  'roles',
+  'preset',
+  'presets',
+  'agent',
+  'model',
+  'provider',
+  'engine',
+  'domain',
+  'session',
+  'task',
+  'main',
+  'decision',
+  'setting',
+  'settings',
+  'review',
+  'kb',
+  'mcp',
+  'hook',
+  'skill',
+  'wrap',
+  'doctor',
+  'issue',
+  'bug',
+  'worktree',
+  'prompt',
+  'context',
+  'think',
+  'permission',
+  'perm',
+  'output',
+  'lang',
+  'delivery',
+  'board',
+  'sidebar',
+  'usage',
+]);
+
 export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   const normalized = normalizeOrcCommand(raw).replace(/\s+/gu, ' ').toLowerCase();
   if (!normalized.startsWith('$')) return false;
+  const tokens = normalized.slice(1).split(' ').filter(Boolean);
+  const cmdHead = tokens[0] ?? '';
+  if (tokens.length === 2 && HELP_CAPABLE_ORC_COMMANDS.has(cmdHead) && isHelpFlagToken(tokens[1])) {
+    return true;
+  }
+  if (
+    (cmdHead === 'role' || cmdHead === 'roles') &&
+    tokens.length === 3 &&
+    (tokens[1] === 'fallback' || tokens[1] === 'fallbacks' || tokens[1] === 'council') &&
+    isHelpFlagToken(tokens[2])
+  ) {
+    return true;
+  }
   if (
     normalized === '$setting' ||
     normalized === '$settings' ||

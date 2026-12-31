@@ -571,6 +571,7 @@ export async function executeKbSlashCommand(
 }
 
 export type ParsedPostCompletionCommand =
+  | { readonly kind: 'help' }
   | { readonly kind: 'config_show' }
   | { readonly kind: 'toggle_quick_actions'; readonly enabled: boolean }
   | { readonly kind: 'set_issue_repo'; readonly issueRepo: string | null }
@@ -598,6 +599,9 @@ export function parsePostCompletionCommand(rawRest: string): ParsedPostCompletio
   const trimmed = rawRest.trim();
   const tokens = tokenizeCommandArgs(trimmed);
   const head = (tokens[0] ?? '').toLowerCase();
+  if (tokens.length === 1 && (head === 'help' || head === '--help' || head === '-h')) {
+    return { kind: 'help' };
+  }
   if (head === 'config' || head === 'status') {
     return { kind: 'config_show' };
   }

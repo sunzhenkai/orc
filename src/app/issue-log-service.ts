@@ -1342,6 +1342,7 @@ export function renderIssueMarkdown(record: IssueRecord): string {
 
 export type ParsedIssueCommand =
   | { readonly kind: 'overview' }
+  | { readonly kind: 'help' }
   | { readonly kind: 'list'; readonly limit?: number }
   | { readonly kind: 'show'; readonly target: string }
   | { readonly kind: 'errors'; readonly limit?: number }
@@ -1396,6 +1397,10 @@ export function parseIssueCommandArgs(rawRest: string): ParsedIssueCommand {
 
   const tokens = tokenizeQuotedArgs(trimmed);
   const head = (tokens[0] ?? '').toLowerCase();
+
+  if (tokens.length === 1 && (head === 'help' || head === '--help' || head === '-h')) {
+    return { kind: 'help' };
+  }
 
   if (head === 'list' || head === 'ls') {
     const rawLimit = tokens[1];

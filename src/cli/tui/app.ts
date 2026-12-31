@@ -245,6 +245,7 @@ import {
 import {
   formatWorkspaceInitGitignorePrompt,
   formatWorkspaceInitReport,
+  isHelpFlagToken,
   isReadOnlyOrcSlashCommand,
   normalizeAutoRoutedSlashCommand,
   normalizeOrcCommand,
@@ -8011,6 +8012,19 @@ export class OrcTuiController {
   private async handlePostCompletionCommandInUi(rest: string): Promise<void> {
     try {
       const parsed = parsePostCompletionCommand(rest);
+      if (parsed.kind === 'help') {
+        this.feed.addNotice(
+          'info',
+          'Usage: $wrap',
+          '  $wrap [check|memory|better|mb|all] [sessionCode] [:: <note>]\n' +
+            '  $wrap config | status\n' +
+            '  $wrap quick <on|off>\n' +
+            '  $wrap repo <owner/repo|show|none>\n' +
+            '  $wrap hook <unified|wrap|memory|better|skill|orc> [--skill <name|none>] [--extra <text|none>]',
+        );
+        this.refreshUi();
+        return;
+      }
       if (parsed.kind === 'config_show') {
         this.feed.addNotice(
           'info',
@@ -8596,18 +8610,17 @@ export class OrcTuiController {
       },
       isReadOnlyCommand: (cmd: string) => isReadOnlyOrcSlashCommand(cmd),
       executeCommand: async (command: string): Promise<OrcCommandExecutionResult> => {
-        const beforeCount = this.feed.getItems().length;
         const normalized = normalizeOrcCommand(command);
-        await this.handleSlashCommand(normalized);
-        const items = this.feed.getItems().slice(beforeCount);
-        const noticeTexts = items
-          .filter((i): i is Extract<typeof i, { kind: 'notice' }> => i.kind === 'notice')
-          .map((n) => (n.body ? `${n.title}\n${n.body}` : n.title));
-        const hasErr = items.some((i) => i.kind === 'notice' && i.tone === 'err');
+        const { notices } = await this.feed.captureNotices(() =>
+          this.handleSlashCommand(normalized),
+        );
+        const noticeTexts = notices.map((n) => (n.body ? `${n.title}\n${n.body}` : n.title));
+        const hasErr = notices.some((n) => n.tone === 'err');
+        const isReadOnly = isReadOnlyOrcSlashCommand(normalized);
         return {
           ok: !hasErr,
           output: noticeTexts.join('\n') || `Executed ${command}`,
-          stateChanged: true,
+          stateChanged: !hasErr && !isReadOnly,
         };
       },
       selectWorkSession: (sessionRef: string | null) => {
@@ -10555,6 +10568,20 @@ export class OrcTuiController {
     const tokens = splitQuotedArgs(rest);
     const sub = (tokens[0] ?? '').toLowerCase();
 
+    if (isHelpFlagToken(sub)) {
+      this.feed.addNotice(
+        'info',
+        'Usage: $preset',
+        '  $preset list | ls\n' +
+          '  $preset use <name>  (or $preset <name>)\n' +
+          '  $preset save <name> [--label "..."] [--desc "..."]\n' +
+          '  $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|minimal|low|medium|high|xhigh|max>] [--label "..."]\n' +
+          '  $preset remove <name> | move <name> <position> | next',
+      );
+      this.refreshUi();
+      return;
+    }
+
     if (sub === 'list' || sub === 'ls') {
       const presets = this.app.agents.listAgentPresets();
       const activePreset = this.resolveActivePreset();
@@ -12203,6 +12230,21 @@ export class OrcTuiController {
     const tokens = rest.split(/\s+/u).filter(Boolean);
     const sub = (tokens[0] ?? '').toLowerCase();
 
+    if (isHelpFlagToken(sub)) {
+      this.feed.addNotice(
+        'info',
+        'Usage: $role',
+        '  Roles: orchestrator, explorer, oracle, reviewer, council, designer, fixer, helper\n' +
+          '  $role list | show [role] | <role>\n' +
+          '  $role set <role> <preset|harness:id[@model]|inherit> [--effort <off|minimal|low|medium|high|xhigh|max>] [--fallback <spec>...]\n' +
+          '  $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>\n' +
+          '  $role reset <role|all>\n' +
+          '  $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] [--effort <level>] | remove <name> | preset <name> | presets | clear]',
+      );
+      this.refreshUi();
+      return;
+    }
+
     if (sub === 'list' || sub === 'ls') {
       this.renderRoleOverviewNotice();
       this.refreshUi();
@@ -12272,9 +12314,9 @@ export class OrcTuiController {
       const roleArg = actionFirst ? tok2 : tok1;
       const extraArgs = tokens.slice(3);
 
-      if (!roleArg) {
+      if (!roleArg || isHelpFlagToken(tok1) || isHelpFlagToken(tok2)) {
         this.feed.addNotice(
-          'warn',
+          isHelpFlagToken(tok1) || isHelpFlagToken(tok2) ? 'info' : 'warn',
           'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>',
         );
         this.refreshUi();
@@ -12384,6 +12426,14 @@ export class OrcTuiController {
 
     if (sub === 'council') {
       const action = (tokens[1] ?? '').toLowerCase();
+      if (isHelpFlagToken(action)) {
+        this.feed.addNotice(
+          'info',
+          'Usage: $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] [--effort <level>] | remove <name> | preset <name> | presets | clear]',
+        );
+        this.refreshUi();
+        return;
+      }
       if (!action || action === 'list' || action === 'show') {
         this.renderRoleOverviewNotice('council');
         this.refreshUi();
@@ -14307,6 +14357,18 @@ export class OrcTuiController {
       return;
     }
 
+    if (parsed.kind === 'help') {
+      this.feed.addNotice(
+        'info',
+        'Usage: $orc',
+        '  $orc <prompt>                                          Chat directly in Main session (general chat & orc MCP control)\n' +
+          '  $orc init [--gitignore | --no-gitignore | --dry-run]   Initialize workspace (.tmp/ & .worktrees/)\n' +
+          '  $orc config [section] | status                         Inspect current orc configuration',
+      );
+      this.refreshUi();
+      return;
+    }
+
     if (parsed.kind === 'config') {
       const summary = await formatOrcConfigSummary(this.app, this.currentCwd(), parsed.section);
       this.feed.addNotice(
@@ -14940,6 +15002,19 @@ export class OrcTuiController {
 
   private async handleReviewSlashCommand(rest: string): Promise<void> {
     const parsed = parseReviewCommandArgs(rest);
+
+    if (parsed.action === 'help') {
+      this.feed.addNotice(
+        'info',
+        'Usage: $review',
+        '  $review [uncommitted | branch | commit <sha> | range <from>..<to>] [--engine builtin|acp] [--agent <spec>] [--save]\n' +
+          '  $review inspect [--cwd <path>]\n' +
+          '  $review probe [--agent <spec>]\n' +
+          '  $review prefs [show | engine <builtin|acp|clear> | save <on|off> | reset]',
+      );
+      this.refreshUi();
+      return;
+    }
 
     if (parsed.action === 'inspect') {
       const inspection = await this.app.review.inspect({
@@ -16232,6 +16307,15 @@ export class OrcTuiController {
           }
           const parts = rest.split(/\s+/u);
           const name = parts[0]!;
+          if (parts.length === 1 && isHelpFlagToken(name)) {
+            this.feed.addNotice(
+              'info',
+              'Usage: $prompt [templateName [args...]]',
+              'Expand a Markdown prompt template from .orc/prompts/<name>.md or ~/.orc/prompts/<name>.md.',
+            );
+            this.refreshUi();
+            return;
+          }
           const args = rest.slice(name.length).trim();
           const expanded = await this.app.workspace.expandPromptTemplate(
             this.currentCwd(),
@@ -16264,6 +16348,17 @@ export class OrcTuiController {
 
         case 'doctor': {
           const parsed = parseDoctorCommandArgs(rest);
+          if (parsed.kind === 'help') {
+            this.feed.addNotice(
+              'info',
+              'Usage: $doctor',
+              '  $doctor                                         Run environment & harness diagnostics\n' +
+                '  $doctor evolve [--offline|--llm] [--out <file>] [focus]\n' +
+                '  $doctor history [limit] | show [1|id]',
+            );
+            this.refreshUi();
+            return;
+          }
           if (parsed.kind === 'history') {
             const entries = this.app.diagnostics.listEvolutionReports(parsed.limit ?? 20);
             this.feed.addNotice(
@@ -16355,6 +16450,16 @@ export class OrcTuiController {
         case 'bug':
         case 'issue': {
           const parsed = parseIssueCommandArgs(rest);
+          if (parsed.kind === 'help') {
+            this.feed.addNotice(
+              'info',
+              'Usage: $issue',
+              '  $issue [--category bug|unexpected|ux|performance|improvement] [--severity low|medium|high|critical] <description>\n' +
+                '  $issue list [n] | show [1|id] | errors [n] | path',
+            );
+            this.refreshUi();
+            return;
+          }
           if (parsed.kind === 'overview') {
             const stats = this.app.issueLog.summarizeLogStats();
             const recent = this.app.issueLog.listIssues({ limit: 5 });
@@ -16664,6 +16769,15 @@ export class OrcTuiController {
             await this.openModelPicker();
             return;
           }
+          if (isHelpFlagToken(rest)) {
+            this.feed.addNotice(
+              'info',
+              'Usage: $model [all | refresh | <modelId> | <harness:id[@model]>]',
+              'Switch the active model or open the model picker.',
+            );
+            this.refreshUi();
+            return;
+          }
           if (rest.toLowerCase() === 'all') {
             await this.openModelPicker(undefined, { allProviders: true });
             return;
@@ -16718,6 +16832,17 @@ export class OrcTuiController {
           }
           const parts = rest.split(/\s+/u);
           const sub = parts[0]!.toLowerCase();
+          if (parts.length === 1 && isHelpFlagToken(sub)) {
+            this.feed.addNotice(
+              'info',
+              'Usage: $agent',
+              '  $agent                           Open agent picker (Ctrl+G)\n' +
+                '  $agent list | discover | probe [native|pi|acp]\n' +
+                '  $agent <native|pi|preset:<id>|<harness:id[@model]>|<acpAgentId>>',
+            );
+            this.refreshUi();
+            return;
+          }
           if (sub === 'list') {
             const settings = this.app.agents.getHarnixSettings();
             const providers = this.app.agents.listProviders();

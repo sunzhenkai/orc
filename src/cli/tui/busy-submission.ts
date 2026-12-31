@@ -1,4 +1,8 @@
-import { normalizeAutoRoutedSlashCommand, parseOrcCommandArgs } from '../../domain/orc-command.js';
+import {
+  isHelpFlagToken,
+  normalizeAutoRoutedSlashCommand,
+  parseOrcCommandArgs,
+} from '../../domain/orc-command.js';
 import { parseRoleInvocation } from '../../domain/role-mentions.js';
 import { resolveSettingCommand } from '../../domain/setting-command.js';
 import { COMMAND_INVOKE_PREFIX, isSessionContextShorthandCommand } from './commands.js';
@@ -240,7 +244,7 @@ export function classifyBusySubmission(
         };
       }
       const sub = rest.split(/\s+/u)[0]!.toLowerCase();
-      if (sub === 'list' || sub === 'ls') {
+      if (sub === 'list' || sub === 'ls' || isHelpFlagToken(sub)) {
         return { kind: 'immediate', affectsNextTurn: false };
       }
       return { kind: 'immediate', affectsNextTurn: true };
@@ -334,7 +338,7 @@ export function classifyBusySubmission(
             'Interactive $orc menu is unavailable while busy; pass $orc init --gitignore, $orc config, or $orc <prompt>.',
         };
       }
-      if (parsedOrc.kind === 'config') {
+      if (parsedOrc.kind === 'config' || parsedOrc.kind === 'help') {
         return { kind: 'immediate', affectsNextTurn: false };
       }
       if (parsedOrc.kind === 'init') {
@@ -364,7 +368,14 @@ export function classifyBusySubmission(
         };
       }
       const sub = rest.split(/\s+/u)[0]!.toLowerCase();
-      if (sub === 'inspect' || sub === 'status' || sub === 'preview' || sub === 'prefs' || sub === 'pref') {
+      if (
+        isHelpFlagToken(sub) ||
+        sub === 'inspect' ||
+        sub === 'status' ||
+        sub === 'preview' ||
+        sub === 'prefs' ||
+        sub === 'pref'
+      ) {
         return { kind: 'immediate', affectsNextTurn: false };
       }
       if (sub === 'probe') {
@@ -385,6 +396,9 @@ export function classifyBusySubmission(
       return { kind: 'immediate', affectsNextTurn: false };
 
     case 'prompt':
+      if (isHelpFlagToken(rest)) {
+        return { kind: 'immediate', affectsNextTurn: false };
+      }
       return rest
         ? { kind: 'queue' }
         : {
@@ -395,7 +409,7 @@ export function classifyBusySubmission(
 
     case 'domain': {
       const lower = rest.toLowerCase();
-      return lower === 'list' || lower === 'show' || lower.startsWith('show ')
+      return isHelpFlagToken(lower) || lower === 'list' || lower === 'show' || lower.startsWith('show ')
         ? { kind: 'immediate', affectsNextTurn: false }
         : {
             kind: 'blocked',

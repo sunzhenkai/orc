@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { extractCollapsedToolErrorLine } from '../../../domain/tool-error-summary.js';
 import {
   Markdown,
@@ -407,7 +408,20 @@ export class MessageFeedComponent implements Component {
   private compactLongUserMessages = false;
   private mdCache = new Map<string, { text: string; component: Markdown }>();
   private itemRenderCache = new Map<string, CachedFeedItemRender>();
+  private readonly noticeCapture = new AsyncLocalStorage<NoticeFeedItem[]>();
   private seq = 0;
+
+  isCapturingNotices(): boolean {
+    return this.noticeCapture.getStore() !== undefined;
+  }
+
+  async captureNotices<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ readonly result: T; readonly notices: readonly NoticeFeedItem[] }> {
+    const captured: NoticeFeedItem[] = [];
+    const result = await this.noticeCapture.run(captured, fn);
+    return { result, notices: captured };
+  }
 
   setExpandDetails(expand: boolean): void {
     if (this.expandDetails !== expand) {
@@ -822,6 +836,23 @@ export class MessageFeedComponent implements Component {
     options?: AddNoticeOptions,
   ): NoticeFeedItem {
     const normalizedBody = body || undefined;
+    const captured = this.noticeCapture.getStore();
+    if (captured) {
+      if (tone !== 'divider' && options?.dedupKey) {
+        for (let i = captured.length - 1; i >= 0; i -= 1) {
+          const existing = captured[i]!;
+          if (existing.dedupKey === options.dedupKey) {
+            const updated = this.buildNoticeItem(existing.id, tone, title, normalizedBody, options);
+            captured.splice(i, 1);
+            captured.push(updated);
+            return updated;
+          }
+        }
+      }
+      const item = this.buildNoticeItem(this.nextId('ntc'), tone, title, normalizedBody, options);
+      captured.push(item);
+      return item;
+    }
     if (tone !== 'divider') {
       let blockStart = blockEndExclusive;
       while (blockStart > 0 && this.items[blockStart - 1]!.kind === 'notice') {

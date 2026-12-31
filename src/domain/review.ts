@@ -179,6 +179,9 @@ export interface ReviewReport {
 
 export type ParsedReviewCommand =
   | {
+      readonly action: 'help';
+    }
+  | {
       readonly action: 'inspect';
       readonly cwd?: string;
     }
@@ -1052,6 +1055,9 @@ export function parseReviewCommandArgs(raw: string): ParsedReviewCommand {
   }
 
   const head = tokens[0]!.toLowerCase();
+  if (tokens.length === 1 && (head === 'help' || head === '--help' || head === '-h')) {
+    return { action: 'help' };
+  }
   if (head === 'inspect' || head === 'status' || head === 'preview') {
     let cwd: string | undefined;
     for (let i = 1; i < tokens.length; i += 1) {

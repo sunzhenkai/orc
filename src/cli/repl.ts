@@ -2978,7 +2978,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const tokens = rest ? rest.split(/\s+/u) : [];
               const sub = cmdName === 'senv' ? 'senv' : (tokens[0] ?? 'list').toLowerCase();
               const subArgs = cmdName === 'senv' ? tokens : tokens.slice(1);
-              if (sub === 'list' || sub === 'ls') {
+              if (sub === 'help' || sub === '--help' || sub === '-h') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $provider [list | use <id> | add <catalogId> | senv [alias|--all] | refresh | enable|disable|remove <id>]')}\n\n`,
+                );
+              } else if (sub === 'list' || sub === 'ls') {
                 const providers = app.agents.listProviders();
                 const activeId = app.agents.getActiveProviderId();
                 process.stdout.write(
@@ -3116,6 +3120,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
             case 'doctor': {
               const parsed = parseDoctorCommandArgs(rest);
+              if (parsed.kind === 'help') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $doctor | $doctor evolve [--offline|--llm] [--out <file>] [focus] | $doctor history [n] | $doctor show [1|id]')}\n\n`,
+                );
+                continue;
+              }
               if (parsed.kind === 'history') {
                 const entries = app.diagnostics.listEvolutionReports(parsed.limit ?? 20);
                 process.stdout.write(`${formatEvolutionHistory(entries)}\n\n`);
@@ -3207,6 +3217,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             case 'bug':
             case 'issue': {
               const parsed = parseIssueCommandArgs(rest);
+              if (parsed.kind === 'help') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $issue [--category bug|unexpected|ux|performance|improvement] [--severity low|medium|high|critical] <description> | list [n] | show [1|id] | errors [n] | path')}\n\n`,
+                );
+                continue;
+              }
               if (parsed.kind === 'overview') {
                 const stats = app.issueLog.summarizeLogStats();
                 const recent = app.issueLog.listIssues({ limit: 5 });
@@ -3911,7 +3927,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             case 'presets': {
               const tokens = rest ? rest.split(/\s+/u) : [];
               const sub = (tokens[0] ?? 'list').toLowerCase();
-              if (sub === 'list' || sub === 'ls') {
+              if (sub === 'help' || sub === '--help' || sub === '-h') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $preset [list | use <name> | save <name> | add <name> <spec> [--effort <level>] | remove <name> | move <name> <pos> | next]')}\n\n`,
+                );
+              } else if (sub === 'list' || sub === 'ls') {
                 const presets = app.agents.listAgentPresets();
                 const activeId = app.agents.getActiveAgentPresetId();
                 if (presets.length === 0) {
@@ -4057,7 +4077,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                       : (tokens[0] ?? 'list').toLowerCase();
               const subArg = cmdName === 'probe' ? tokens[0] : tokens[1];
 
-              if (sub === 'list' || sub === 'ls') {
+              if (sub === 'help' || sub === '--help' || sub === '-h') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $agent [list | discover | probe [native|pi|acp] | <native|pi|preset:<id>|<harness:id[@model]>|<acpAgentId>>]')}\n\n`,
+                );
+              } else if (sub === 'list' || sub === 'ls') {
                 const settings = app.agents.getHarnixSettings();
                 const providers = app.agents.listProviders();
                 const acpEntries = Object.values(settings.acp.agents);
@@ -4153,7 +4177,11 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 r.configuredFallbacks.length > 0
                   ? `${r.effectiveLabel} -> ${r.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
                   : r.effectiveLabel;
-              if (sub === 'list' || sub === 'ls') {
+              if (sub === 'help' || sub === '--help' || sub === '-h') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $role [list | show <role> | set <role> <spec|inherit> [--effort <level>] [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
+                );
+              } else if (sub === 'list' || sub === 'ls') {
                 const roles = app.roles.listRoles(domain);
                 process.stdout.write(
                   `${renderTable(
@@ -4375,6 +4403,12 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
             case 'wrap': {
               const parsed = parsePostCompletionCommand(rest);
+              if (parsed.kind === 'help') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $wrap [check|memory|better|mb|all] [sessionCode] [:: <note>] | config | quick <on|off> | repo <owner/repo|show|none> | hook <action> [--skill ...] [--extra ...]')}\n\n`,
+                );
+                continue;
+              }
               if (parsed.kind === 'config_show') {
                 process.stdout.write(
                   `${fmt.bold('Post-Completion Workflows ($wrap)')}\n${formatPostCompletionConfigSummary(app.postCompletion.getConfig())}\n\n`,
@@ -4455,6 +4489,13 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             case 'review': {
               const parsed = parseReviewCommandArgs(rest);
               const baseCwd = currentCwd();
+
+              if (parsed.action === 'help') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $review [uncommitted|branch|commit <sha>|range <from>..<to>] [--engine builtin|acp] [--agent <spec>] [--save] | inspect | probe | prefs [...]')}\n\n`,
+                );
+                continue;
+              }
 
               if (parsed.action === 'inspect') {
                 const inspection = await app.review.inspect({
@@ -4773,7 +4814,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
 
             case 'orc': {
               const parsedOrc = parseOrcCommandArgs(rest);
-              if (parsedOrc.kind === 'menu') {
+              if (parsedOrc.kind === 'menu' || parsedOrc.kind === 'help') {
                 out.write(
                   `${fmt.bold('Usage:')}\n` +
                     '  $orc <prompt>                                          Chat directly in Main session (general chat & orc MCP control)\n' +

@@ -1026,6 +1026,7 @@ function renderFullEvolutionReportDocument(input: {
 
 export type ParsedDoctorCommand =
   | { readonly kind: 'inspect' }
+  | { readonly kind: 'help' }
   | {
       readonly kind: 'evolve';
       readonly mode: DoctorEvolutionMode;
@@ -1041,6 +1042,10 @@ export function parseDoctorCommandArgs(rawRest: string): ParsedDoctorCommand {
 
   const tokens = trimmed.split(/\s+/u).filter(Boolean);
   const head = (tokens[0] ?? '').toLowerCase();
+
+  if (head === 'help' || head === '--help' || head === '-h') {
+    return { kind: 'help' };
+  }
 
   if (head === 'history' || head === 'list' || head === 'ls') {
     const rawLimit = tokens[1];

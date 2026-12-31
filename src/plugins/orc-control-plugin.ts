@@ -84,7 +84,7 @@ const ORC_CONTROL_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>>
       reviewPreferences: '{ defaultEngine?, saveByDefault? }',
       domain: '{ action: use|create|update|delete, slug, ... }',
       preset: '{ action: use|save|remove, id, ... }',
-      role: '{ action: set|reset|reset_all, roleId?, spec?, fallbacks?, reasoningEffort? }',
+      role: '{ action: set|reset|reset_all, roleId?, spec?: harness:id[@model]|null, fallbacks?, reasoningEffort?: level|null }',
       decision: '{ enabled?, mode?, agentSpec?, reasoningEffort?, timeoutMs?, minConfidence?, scenarios? }',
       knowledge: '{ action: add|update|remove|default, id, ... }',
       knowledgeRetrieval: '{ enabled?, timeoutMs?, maxWrapupHits?, maxKbHits?, maxContextChars?, maxWorkerBriefChars? }',
