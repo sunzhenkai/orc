@@ -66,7 +66,7 @@ import {
 } from '../domain/types.js';
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
-import type { IssueLogService } from './issue-log-service.js';
+import { redactSensitiveText, type IssueLogService } from './issue-log-service.js';
 
 const DECISION_CONFIG_KEY = 'decision_config';
 
@@ -694,6 +694,7 @@ const DEFAULT_LAUNCH_CLASSIFY_MAX_TOKENS = 256;
 const MAIN_ROUTE_TIMEOUT_CIRCUIT_THRESHOLD = 2;
 const DECISION_CIRCUIT_COOLDOWN_MS = 5 * 60_000;
 const DECISION_PROMPT_BODY_MAX_CHARS = 5_000;
+const DECISION_INVALID_OUTPUT_RAW_TEXT_MAX_CHARS = 400;
 
 interface DecisionCircuitEntry {
   readonly errorKind: string;
@@ -1696,79 +1697,135 @@ export class DecisionService {
             scenarioUserPrompt,
           ].join('\n\n')
         : scenarioUserPrompt;
+    const maxAttempts = spec.scenario === 'handoff_distill' ? 2 : 1;
 
     let shouldInvalidateAcpSlot = false;
     try {
-      const executePromise = this.bridge.execute({
-        sessionId: ephemeralSessionId,
-        cwd: effectiveCwd,
-        input: effectiveUserPrompt,
-        systemPrompt: effectiveSystemPrompt,
-        history: [],
-        tools: [],
-        binding: {
-          ...target.resolved.binding,
-          permissionMode: 'readonly',
-        },
-        settings: target.resolved.settings,
-        ...(target.resolved.provider ? { provider: target.resolved.provider } : {}),
-        reasoningEffort: effectiveEffort,
-        ...(spec.maxTokens !== undefined ? { maxTokens: spec.maxTokens } : {}),
-        signal: controller.signal,
-      });
-      // Prevent unhandled rejection if executePromise rejects after timeout wins the race
-      executePromise.catch(() => {});
-      const response = await Promise.race([executePromise, timeoutPromise]);
-      this.circuitBreakers.delete(circuitTargetKey);
-      if (spec.scenario === 'main_route') {
-        this.resetMainRouteTimeoutState(circuitTargetKey);
-      }
-
-      const rawText = response.result.text ?? '';
-      const jsonObj = extractJsonObjectFromText(rawText);
-      let validated: TOutput | null = null;
-      if (jsonObj) {
-        const parsed = spec.schema.safeParse(jsonObj);
-        if (parsed.success) {
-          validated = parsed.data;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const attemptUserPrompt =
+          isAcpTarget && attempt > 1 && !acpAcquired?.reused
+            ? [
+                '[Stateless Decision Request — ignore all previous turns; follow ONLY the instructions below and output ONLY one valid JSON object]',
+                scenarioSystemPrompt,
+                '---',
+                scenarioUserPrompt,
+              ].join('\n\n')
+            : effectiveUserPrompt;
+        const executePromise = this.bridge.execute({
+          sessionId: ephemeralSessionId,
+          cwd: effectiveCwd,
+          input: attemptUserPrompt,
+          systemPrompt: effectiveSystemPrompt,
+          history: [],
+          tools: [],
+          binding: {
+            ...target.resolved.binding,
+            permissionMode: 'readonly',
+          },
+          settings: target.resolved.settings,
+          ...(target.resolved.provider ? { provider: target.resolved.provider } : {}),
+          reasoningEffort: effectiveEffort,
+          ...(spec.maxTokens !== undefined ? { maxTokens: spec.maxTokens } : {}),
+          signal: controller.signal,
+        });
+        // Prevent unhandled rejection if executePromise rejects after timeout wins the race
+        executePromise.catch(() => {});
+        const response = await Promise.race([executePromise, timeoutPromise]);
+        this.circuitBreakers.delete(circuitTargetKey);
+        if (spec.scenario === 'main_route') {
+          this.resetMainRouteTimeoutState(circuitTargetKey);
         }
-      }
-      if (!validated && spec.parseRawFallback) {
-        validated = spec.parseRawFallback(rawText, input);
-      }
 
-      if (!validated) {
-        const reason = 'invalid_decision_output';
-        const fb = spec.fallback(input, reason);
+        const rawText = response.result.text ?? '';
+        const jsonObj = extractJsonObjectFromText(rawText);
+        let validated: TOutput | null = null;
+        let schemaError: string | undefined;
+        if (jsonObj) {
+          const parsed = spec.schema.safeParse(jsonObj);
+          if (parsed.success) {
+            validated = parsed.data;
+          } else {
+            const summary = parsed.error.issues
+              .slice(0, 3)
+              .map(
+                (issue) =>
+                  `${issue.path.length > 0 ? issue.path.join('.') : '<root>'}: ${issue.message}`,
+              )
+              .join('; ');
+            if (summary) {
+              schemaError = clipInline(summary, 240);
+            }
+          }
+        }
+        if (!validated && spec.parseRawFallback) {
+          validated = spec.parseRawFallback(rawText, input);
+        }
+
+        if (!validated) {
+          const willRetry =
+            attempt < maxAttempts && !controller.signal.aborted && !ctx.signal?.aborted;
+          const redactedRawText = redactSensitiveText(rawText);
+          const rawTextSnippet =
+            redactedRawText.length > DECISION_INVALID_OUTPUT_RAW_TEXT_MAX_CHARS
+              ? `${redactedRawText.slice(0, DECISION_INVALID_OUTPUT_RAW_TEXT_MAX_CHARS - 1)}…`
+              : redactedRawText;
+          this.issueLog?.recordRuntimeError({
+            level: 'warn',
+            source: 'decision',
+            code: 'DECISION_INVALID_OUTPUT',
+            message: `Decision scenario '${spec.scenario}' invalid_decision_output (attempt ${attempt}/${maxAttempts})`,
+            ...(ctx.domainSlug ? { domainSlug: ctx.domainSlug } : {}),
+            ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+            ...(ctx.workSessionId ? { workSessionId: ctx.workSessionId } : {}),
+            agentRef: target.bindingLabel,
+            ...(target.model ? { model: target.model } : {}),
+            metadata: {
+              scenario: spec.scenario,
+              rawText: rawTextSnippet,
+              rawTextLength: rawText.length,
+              hasJsonObject: Boolean(jsonObj),
+              ...(schemaError ? { schemaError } : {}),
+              attempt,
+              maxAttempts,
+            },
+          });
+          if (willRetry) {
+            continue;
+          }
+          break;
+        }
+
+        const processed = spec.postProcess
+          ? spec.postProcess(validated, input, config.minConfidence)
+          : {
+              result: validated,
+              confidence: 'high' as DecisionConfidence,
+              rationale: `${spec.scenario} decided`,
+            };
+
         return finish({
-          result: fb.result,
-          source: 'fallback',
-          confidence: fb.confidence,
-          rationale: fb.rationale,
-          ...(fb.signals ? { signals: fb.signals } : {}),
+          result: processed.result,
+          source: processed.downgradedReason ? 'fallback' : target.source,
+          confidence: processed.confidence,
+          rationale: processed.rationale,
+          ...(processed.signals ? { signals: processed.signals } : {}),
           bindingLabel: target.bindingLabel,
           ...(target.model ? { model: target.model } : {}),
-          fallbackReason: reason,
+          ...(processed.downgradedReason ? { fallbackReason: processed.downgradedReason } : {}),
         });
       }
 
-      const processed = spec.postProcess
-        ? spec.postProcess(validated, input, config.minConfidence)
-        : {
-            result: validated,
-            confidence: 'high' as DecisionConfidence,
-            rationale: `${spec.scenario} decided`,
-          };
-
+      const reason = 'invalid_decision_output';
+      const fb = spec.fallback(input, reason);
       return finish({
-        result: processed.result,
-        source: processed.downgradedReason ? 'fallback' : target.source,
-        confidence: processed.confidence,
-        rationale: processed.rationale,
-        ...(processed.signals ? { signals: processed.signals } : {}),
+        result: fb.result,
+        source: 'fallback',
+        confidence: fb.confidence,
+        rationale: fb.rationale,
+        ...(fb.signals ? { signals: fb.signals } : {}),
         bindingLabel: target.bindingLabel,
         ...(target.model ? { model: target.model } : {}),
-        ...(processed.downgradedReason ? { fallbackReason: processed.downgradedReason } : {}),
+        fallbackReason: reason,
       });
     } catch (err) {
       shouldInvalidateAcpSlot = true;

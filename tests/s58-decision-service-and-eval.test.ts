@@ -952,4 +952,189 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       expect(readonlyAudit.result.requireWorktree).toBe(false);
     });
   });
+
+  describe('invalid_decision_output runtime logging & handoff_distill retry', () => {
+    it('logs truncated redacted rawText snippet, length, hasJsonObject, schemaError, and attempt on invalid_decision_output', async () => {
+      const cwd = makeTempDir('orc-s58-invalid-log-');
+      const longSecretText = `not-json sk-proj-secret1234567890 ${'x'.repeat(500)}`;
+      const bridge = new FakeBridge(async () => ({ text: longSecretText }));
+      const app = createSeededApp(bridge, cwd);
+      app.decisions.updateConfig({
+        mode: 'dedicated',
+        binding: { harnessKind: 'native', providerId: 'fast-llm', model: 'decision-flash' },
+      });
+
+      const outcome = await app.decisions.decideSessionTitle(
+        { goal: 'Investigate invalid output logging' },
+        { domainSlug: 'default', cwd },
+      );
+      expect(outcome.source).toBe('fallback');
+      expect(outcome.fallbackReason).toBe('invalid_decision_output');
+      expect(bridge.calls).toHaveLength(1);
+
+      const errors = app.issueLog.listRuntimeErrors({ source: 'decision', limit: 10 });
+      expect(errors).toHaveLength(1);
+      const err = errors[0]!;
+      expect(err.level).toBe('warn');
+      expect(err.code).toBe('DECISION_INVALID_OUTPUT');
+      expect(err.metadata?.scenario).toBe('session_title');
+      expect(err.metadata?.rawTextLength).toBe(longSecretText.length);
+      expect(err.metadata?.hasJsonObject).toBe(false);
+      expect(err.metadata?.schemaError).toBeUndefined();
+      expect(err.metadata?.attempt).toBe(1);
+      expect(err.metadata?.maxAttempts).toBe(1);
+      const snippet = String(err.metadata?.rawText ?? '');
+      expect(snippet.length).toBeLessThanOrEqual(400);
+      expect(snippet).toContain('[REDACTED_SK]');
+      expect(snippet).not.toContain('sk-proj-secret1234567890');
+    });
+
+    it('retries handoff_distill once on invalid_decision_output and succeeds when attempt 2 is valid', async () => {
+      const cwd = makeTempDir('orc-s58-distill-retry-ok-');
+      let callCount = 0;
+      const bridge = new FakeBridge(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return { text: JSON.stringify({ headline: 123 }) };
+        }
+        return {
+          text: JSON.stringify({
+            headline: 'Recovered on retry',
+            conclusion: 'Valid JSON on second attempt.',
+            confidence: 'high',
+          }),
+        };
+      });
+      const app = createSeededApp(bridge, cwd);
+      app.decisions.updateConfig({
+        mode: 'dedicated',
+        binding: { harnessKind: 'native', providerId: 'fast-llm', model: 'decision-flash' },
+      });
+
+      const outcome = await app.decisions.decideHandoffDistill(
+        {
+          promptBody: 'Summarize completed task output.',
+          systemMarker: ORC_HANDOFF_SUMMARIZER_MARKER,
+          systemPrompt: 'Return concise JSON summary.',
+        },
+        { domainSlug: 'default', cwd },
+      );
+
+      expect(callCount).toBe(2);
+      expect(outcome.source).toBe('decision_llm');
+      expect(outcome.result?.headline).toBe('Recovered on retry');
+
+      const errors = app.issueLog.listRuntimeErrors({ source: 'decision', limit: 10 });
+      expect(errors).toHaveLength(1);
+      expect(errors[0]?.code).toBe('DECISION_INVALID_OUTPUT');
+      expect(errors[0]?.metadata?.scenario).toBe('handoff_distill');
+      expect(errors[0]?.metadata?.hasJsonObject).toBe(true);
+      expect(typeof errors[0]?.metadata?.schemaError).toBe('string');
+      expect(String(errors[0]?.metadata?.schemaError)).toContain('headline');
+      expect(errors[0]?.metadata?.attempt).toBe(1);
+      expect(errors[0]?.metadata?.maxAttempts).toBe(2);
+    });
+
+    it('falls back and logs both attempts when handoff_distill returns invalid_decision_output twice', async () => {
+      const cwd = makeTempDir('orc-s58-distill-retry-fail-');
+      let callCount = 0;
+      const bridge = new FakeBridge(async () => {
+        callCount += 1;
+        return { text: `bad output attempt ${callCount}` };
+      });
+      const app = createSeededApp(bridge, cwd);
+      app.decisions.updateConfig({
+        mode: 'dedicated',
+        binding: { harnessKind: 'native', providerId: 'fast-llm', model: 'decision-flash' },
+      });
+
+      const outcome = await app.decisions.decideHandoffDistill(
+        {
+          promptBody: 'Summarize completed task output.',
+          systemMarker: ORC_HANDOFF_SUMMARIZER_MARKER,
+          systemPrompt: 'Return concise JSON summary.',
+        },
+        { domainSlug: 'default', cwd },
+      );
+
+      expect(callCount).toBe(2);
+      expect(outcome.source).toBe('fallback');
+      expect(outcome.result).toBeNull();
+      expect(outcome.fallbackReason).toBe('invalid_decision_output');
+
+      const errors = app.issueLog.listRuntimeErrors({ source: 'decision', limit: 10 });
+      expect(errors).toHaveLength(2);
+      expect(errors.map((e) => e.metadata?.attempt).sort()).toEqual([1, 2]);
+      expect(errors.every((e) => e.code === 'DECISION_INVALID_OUTPUT')).toBe(true);
+      expect(errors.every((e) => e.level === 'warn')).toBe(true);
+    });
+
+    it('does not retry handoff_distill when caller signal is aborted after attempt 1', async () => {
+      const cwd = makeTempDir('orc-s58-distill-abort-');
+      const abortController = new AbortController();
+      let callCount = 0;
+      const bridge = new FakeBridge(async () => {
+        callCount += 1;
+        return { text: 'not valid json' };
+      });
+      const app = createSeededApp(bridge, cwd);
+      app.decisions.updateConfig({
+        mode: 'dedicated',
+        binding: { harnessKind: 'native', providerId: 'fast-llm', model: 'decision-flash' },
+      });
+
+      const outcome = await app.decisions.decideHandoffDistill(
+        {
+          promptBody: 'Summarize completed task output.',
+          systemMarker: ORC_HANDOFF_SUMMARIZER_MARKER,
+          systemPrompt: 'Return concise JSON summary.',
+          parseFallbackProse: () => {
+            abortController.abort();
+            return null;
+          },
+        },
+        { domainSlug: 'default', cwd, signal: abortController.signal },
+      );
+
+      expect(callCount).toBe(1);
+      expect(outcome.source).toBe('fallback');
+      expect(outcome.fallbackReason).toBe('invalid_decision_output');
+      const errors = app.issueLog.listRuntimeErrors({ source: 'decision', limit: 10 });
+      expect(errors).toHaveLength(1);
+      expect(errors[0]?.metadata?.attempt).toBe(1);
+    });
+
+    it('does not retry non-handoff_distill scenarios on invalid_decision_output', async () => {
+      const cwd = makeTempDir('orc-s58-non-distill-no-retry-');
+      let callCount = 0;
+      const bridge = new FakeBridge(async () => {
+        callCount += 1;
+        return { text: 'plain prose without json' };
+      });
+      const app = createSeededApp(bridge, cwd);
+      app.decisions.updateConfig({
+        mode: 'dedicated',
+        binding: { harnessKind: 'native', providerId: 'fast-llm', model: 'decision-flash' },
+      });
+
+      const outcome = await app.decisions.decideMainRoute(
+        {
+          userInput: '帮我分析一下当前项目架构演进风险并给个方案对比',
+          cwd,
+          activeSessions: [],
+          pendingHandoffs: [],
+        },
+        { domainSlug: 'default', cwd, forceLlm: true },
+      );
+
+      expect(callCount).toBe(1);
+      expect(outcome.source).toBe('fallback');
+      expect(outcome.fallbackReason).toBe('invalid_decision_output');
+      const errors = app.issueLog.listRuntimeErrors({ source: 'decision', limit: 10 });
+      expect(errors).toHaveLength(1);
+      expect(errors[0]?.metadata?.scenario).toBe('main_route');
+      expect(errors[0]?.metadata?.attempt).toBe(1);
+      expect(errors[0]?.metadata?.maxAttempts).toBe(1);
+    });
+  });
 });
