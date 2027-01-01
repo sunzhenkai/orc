@@ -431,16 +431,17 @@ process.stdin.on('end', () => {
       'handoff.created,session.finished',
       '--url',
       `${srv.url}/alert`,
+      '-y',
       '--json',
     ]);
     expect(addRes.exitCode).toBe(0);
     expect(JSON.parse(addRes.stdout)).toMatchObject({ id: 'alerts', enabled: true });
 
-    const disableRes = await runCli(['hook', 'disable', 'alerts', '--json']);
+    const disableRes = await runCli(['hook', 'disable', 'alerts', '-y', '--json']);
     expect(disableRes.exitCode).toBe(0);
     expect(JSON.parse(disableRes.stdout)).toMatchObject({ id: 'alerts', enabled: false });
 
-    const enableRes = await runCli(['hook', 'enable', 'alerts', '--json']);
+    const enableRes = await runCli(['hook', 'enable', 'alerts', '-y', '--json']);
     expect(enableRes.exitCode).toBe(0);
     expect(JSON.parse(enableRes.stdout)).toMatchObject({ id: 'alerts', enabled: true });
 
@@ -452,7 +453,7 @@ process.stdin.on('end', () => {
     expect(listRes.exitCode).toBe(0);
     expect((JSON.parse(listRes.stdout) as { hooks: unknown[] }).hooks).toHaveLength(1);
 
-    const rmRes = await runCli(['hook', 'remove', 'alerts', '--json']);
+    const rmRes = await runCli(['hook', 'remove', 'alerts', '-y', '--json']);
     expect(rmRes.exitCode).toBe(0);
     expect(JSON.parse(rmRes.stdout)).toEqual({ id: 'alerts', removed: true });
   });

@@ -749,6 +749,7 @@ describe('ADR 0023 M2 — Open KnowledgeProviderKind, Lossless Config Preservati
       server.url,
       '--config-json',
       '{"healthPath":"/v2/health"}',
+      '-y',
       '--json',
     ]);
     expect(addHttp.exitCode).toBe(0);
@@ -769,6 +770,7 @@ describe('ADR 0023 M2 — Open KnowledgeProviderKind, Lossless Config Preservati
       'mcp-kb',
       '--server-id',
       'wiki-mcp',
+      '-y',
       '--json',
     ]);
     expect(addMcp.exitCode).toBe(0);

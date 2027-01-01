@@ -9,6 +9,7 @@ import {
   type ParsedPromptTarget,
 } from '../domain/prompt-overrides.js';
 import { fmt, printJson } from './cli-format.js';
+import type { ConfigChangePreview } from './config-confirm.js';
 import { renderTable } from './render.js';
 
 type WithAppFn = <T>(fn: (app: OrcApp) => Promise<T>) => Promise<T>;
@@ -72,11 +73,13 @@ export interface PromptSetCommandOptions {
   readonly mode?: string;
   readonly domain?: string;
   readonly json?: boolean;
+  readonly confirm?: (preview: ConfigChangePreview) => Promise<boolean>;
 }
 
 export interface PromptUnsetCommandOptions {
   readonly domain?: string;
   readonly json?: boolean;
+  readonly confirm?: (preview: ConfigChangePreview) => Promise<boolean>;
 }
 
 export async function runPromptListCommand(
@@ -184,6 +187,25 @@ export async function runPromptSetCommand(
   const content = resolvePromptContentInput(opts);
   await withApp(async (app) => {
     const domain = opts.domain ? app.prompts.resolveDomainRef(opts.domain) : undefined;
+    const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
+    if (opts.confirm) {
+      const existing = app.prompts.getOverrideEntry(parsed, {
+        ...(domain ? { domain } : {}),
+      });
+      const ok = await opts.confirm({
+        action: 'prompt set',
+        target: `${parsed.key} (${scopeLabel})`,
+        changes: [
+          { field: 'mode', before: existing?.mode ?? '(none)', after: mode },
+          {
+            field: 'content',
+            before: existing ? summarizeContent(existing.content) : '(none)',
+            after: summarizeContent(content),
+          },
+        ],
+      });
+      if (!ok) return;
+    }
     const saved = domain
       ? app.prompts.setDomainOverride(domain, parsed, { mode, content })
       : app.prompts.setGlobalOverride(parsed, { mode, content });
@@ -198,7 +220,6 @@ export async function runPromptSetCommand(
       });
       return;
     }
-    const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
     process.stdout.write(
       `${fmt.green(`Updated ${scopeLabel} prompt override '${parsed.key}'`)} (mode=${saved.mode ?? mode})\n`,
     );
@@ -213,6 +234,25 @@ export async function runPromptUnsetCommand(
   const parsed = parsePromptTargetWithHelp(target);
   await withApp(async (app) => {
     const domain = opts.domain ? app.prompts.resolveDomainRef(opts.domain) : undefined;
+    const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
+    if (opts.confirm) {
+      const existing = app.prompts.getOverrideEntry(parsed, {
+        ...(domain ? { domain } : {}),
+      });
+      const ok = await opts.confirm({
+        action: 'prompt unset',
+        target: `${parsed.key} (${scopeLabel})`,
+        danger: true,
+        changes: [
+          {
+            field: 'override',
+            before: existing ? `${existing.mode}: ${summarizeContent(existing.content)}` : '(not set)',
+            after: '(removed)',
+          },
+        ],
+      });
+      if (!ok) return;
+    }
     const removed = domain
       ? app.prompts.unsetDomainOverride(domain, parsed)
       : app.prompts.unsetGlobalOverride(parsed);
@@ -227,7 +267,6 @@ export async function runPromptUnsetCommand(
       });
       return;
     }
-    const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
     if (removed) {
       process.stdout.write(
         `${fmt.green(`Removed ${scopeLabel} prompt override '${parsed.key}'`)}\n`,
