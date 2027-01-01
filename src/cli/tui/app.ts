@@ -1,5 +1,7 @@
 import { sanitizeArtifacts } from '../../domain/handoff-content.js';
+import { runWithConfigAuditContext } from '../../domain/config-audit.js';
 import { isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
+import { executeAuditDollarCommand } from '../audit-command.js';
 import {
   isTaskActivelyExecuting,
   isTaskWaitingUserApproval,
@@ -16316,6 +16318,10 @@ export class OrcTuiController {
   }
 
   private async handleSlashCommand(trimmed: string): Promise<void> {
+    return runWithConfigAuditContext({ source: 'tui' }, () => this.handleSlashCommandInner(trimmed));
+  }
+
+  private async handleSlashCommandInner(trimmed: string): Promise<void> {
     const spaceIdx = trimmed.indexOf(' ');
     const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
     const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
@@ -16400,6 +16406,13 @@ export class OrcTuiController {
         case 'settings':
           await this.handleSettingSlashCommand(rest);
           return;
+
+        case 'audit': {
+          const res = executeAuditDollarCommand(this.app, rest);
+          this.feed.addNotice(res.ok ? 'info' : 'warn', res.title, res.body);
+          this.refreshUi();
+          return;
+        }
 
         case 'main': {
           const res = applyMainSettingCommand(this.app, rest, { allowEffortAlias: true });

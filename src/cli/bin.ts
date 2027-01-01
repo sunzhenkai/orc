@@ -10,7 +10,21 @@ import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type { IpcContextScope, OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
 import type { DiagnosticsReport, DoctorEvolutionMode } from '../app/diagnostics-service.js';
 import type { OrcApp } from '../app/orc-app.js';
+import {
+  runWithConfigAuditContext,
+  type ConfigAuditFilter,
+} from '../domain/config-audit.js';
 import { resolveCliLazyLoadEnabled } from '../domain/efficiency-flags.js';
+import {
+  buildConfigAuditShowPayload,
+  formatConfigAuditDiff,
+  formatConfigAuditEntry,
+  formatConfigAuditList,
+  formatConfigAuditPruneResult,
+  formatConfigAuditRollbackResult,
+  parseConfigAuditEntityType,
+  parseConfigAuditSource,
+} from './audit-command.js';
 import type { ExternalMcpTransportKind } from '../domain/external-mcp.js';
 import type { SyncConflictResolution } from '../domain/sync.js';
 import {
@@ -593,7 +607,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
       process.once('SIGTERM', onSignal);
     }
     try {
-      return await fn(app);
+      return await runWithConfigAuditContext({ source: 'cli' }, () => fn(app));
     } catch (err) {
       app.issueLog.recordRuntimeError({
         source: 'cli',
@@ -8081,6 +8095,185 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           process.stdout.write(
             `${fmt.green(`Resolved conflict ${res.conflict.id}`)} (${res.conflict.entityType}:${res.conflict.entityId}) -> ${res.resolution} (v${res.newVersion})\n`,
           );
+        });
+      },
+    );
+
+  // ---- Config Audit & Rollback ----
+  const auditCmd = program
+    .command('audit')
+    .description('Inspect configuration audit history, diffs, and rollback changes');
+
+  auditCmd
+    .command('list')
+    .description('List recorded configuration audit logs')
+    .option('-e, --entity <type>', 'Filter by entity type (domain|local_domain_override|provider|setting)')
+    .option('-k, --key <key>', 'Filter by entity key')
+    .option('-s, --source <src>', 'Filter by source (cli|repl|tui|mcp|sync|rollback|system)')
+    .option('-b, --batch <id>', 'Filter by batch ID')
+    .option('-n, --limit <n>', 'Maximum number of entries to return', '20')
+    .option('--json', t('cli.opt.json'))
+    .action(
+      async (opts: {
+        readonly entity?: string;
+        readonly key?: string;
+        readonly source?: string;
+        readonly batch?: string;
+        readonly limit?: string;
+        readonly json?: boolean;
+      }) => {
+        await withApp(async (app) => {
+          const parsedLimit = opts.limit !== undefined ? Number.parseInt(opts.limit, 10) : 20;
+          if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
+            throw new Error(`Invalid --limit value '${opts.limit}'. Expected a positive integer.`);
+          }
+          const filter: ConfigAuditFilter = {
+            ...(opts.entity ? { entityType: parseConfigAuditEntityType(opts.entity) } : {}),
+            ...(opts.key ? { entityKey: opts.key } : {}),
+            ...(opts.source ? { source: parseConfigAuditSource(opts.source) } : {}),
+            ...(opts.batch ? { batchId: opts.batch } : {}),
+            limit: parsedLimit,
+          };
+          const entries = app.configAudit.list(filter);
+          if (opts.json) {
+            printJson(
+              entries.map((e) => ({
+                id: e.id,
+                seq: e.seq,
+                createdAt: e.createdAt,
+                entityType: e.entityType,
+                entityKey: e.entityKey,
+                action: e.action,
+                source: e.source,
+                ...(e.actor !== undefined ? { actor: e.actor } : {}),
+                ...(e.reason !== undefined ? { reason: e.reason } : {}),
+                ...(e.batchId !== undefined ? { batchId: e.batchId } : {}),
+                ...(e.rollbackOfId !== undefined ? { rollbackOfId: e.rollbackOfId } : {}),
+                ...(e.summary !== undefined ? { summary: e.summary } : {}),
+              })),
+            );
+            return;
+          }
+          process.stdout.write(`${formatConfigAuditList(entries)}\n`);
+        });
+      },
+    );
+
+  auditCmd
+    .command('show <id>')
+    .description('Show details of a configuration audit entry (masks sensitive values by default)')
+    .option('--raw', 'Show raw unmasked JSON snapshots')
+    .option('--json', t('cli.opt.json'))
+    .action(async (id: string, opts: { readonly raw?: boolean; readonly json?: boolean }) => {
+      await withApp(async (app) => {
+        const entry = app.configAudit.get(id.trim());
+        if (!entry) {
+          throw new Error(`Config audit entry '${id}' not found`);
+        }
+        if (opts.json) {
+          printJson(buildConfigAuditShowPayload(entry, { raw: Boolean(opts.raw) }));
+          return;
+        }
+        process.stdout.write(`${formatConfigAuditEntry(entry, { raw: Boolean(opts.raw) })}\n`);
+      });
+    });
+
+  auditCmd
+    .command('diff <id>')
+    .description('Show field-level diff for a configuration audit entry (sensitive values masked)')
+    .option('--json', t('cli.opt.json'))
+    .action(async (id: string, opts: { readonly json?: boolean }) => {
+      await withApp(async (app) => {
+        const diff = app.configAudit.diff(id.trim());
+        if (!diff) {
+          throw new Error(`Config audit entry '${id}' not found`);
+        }
+        if (opts.json) {
+          const { beforeJson: _b, afterJson: _a, ...entryMeta } = diff.entry;
+          printJson({
+            entry: entryMeta,
+            before: diff.before,
+            after: diff.after,
+            changes: diff.changes,
+          });
+          return;
+        }
+        process.stdout.write(`${formatConfigAuditDiff(diff)}\n`);
+      });
+    });
+
+  auditCmd
+    .command('rollback <id>')
+    .description('Rollback a configuration audit entry or batch (--batch)')
+    .option('--batch', 'Treat <id> as a batch ID and roll back the entire batch in reverse order')
+    .option('--dry-run', 'Preview rollback operations and drift checks without modifying state')
+    .option('--force', 'Override drift conflict checks and force rollback')
+    .option('--reason <text>', 'Reason recorded on the rollback audit entry')
+    .option('--json', t('cli.opt.json'))
+    .action(
+      async (
+        id: string,
+        opts: {
+          readonly batch?: boolean;
+          readonly dryRun?: boolean;
+          readonly force?: boolean;
+          readonly reason?: string;
+          readonly json?: boolean;
+        },
+      ) => {
+        await withApp(async (app) => {
+          const rollbackOpts = {
+            ...(opts.dryRun ? { dryRun: true } : {}),
+            ...(opts.force ? { force: true } : {}),
+            ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
+          };
+          const res = opts.batch
+            ? app.configAudit.rollbackBatch(id.trim(), rollbackOpts)
+            : app.configAudit.rollback(id.trim(), rollbackOpts);
+          if (opts.json) {
+            printJson(res);
+            return;
+          }
+          process.stdout.write(`${formatConfigAuditRollbackResult(res)}\n`);
+        });
+      },
+    );
+
+  auditCmd
+    .command('prune')
+    .description('Prune old configuration audit logs by age and/or max count')
+    .option('--keep-days <n>', 'Delete entries older than N days')
+    .option('--keep-count <n>', 'Retain at most N newest entries')
+    .option('--json', t('cli.opt.json'))
+    .action(
+      async (opts: {
+        readonly keepDays?: string;
+        readonly keepCount?: string;
+        readonly json?: boolean;
+      }) => {
+        await withApp(async (app) => {
+          const keepDays =
+            opts.keepDays !== undefined ? Number.parseInt(opts.keepDays, 10) : undefined;
+          const keepCount =
+            opts.keepCount !== undefined ? Number.parseInt(opts.keepCount, 10) : undefined;
+          if (keepDays === undefined && keepCount === undefined) {
+            throw new Error('Specify at least one of --keep-days <n> or --keep-count <n>.');
+          }
+          if (keepDays !== undefined && (!Number.isFinite(keepDays) || keepDays < 0)) {
+            throw new Error(`Invalid --keep-days value '${opts.keepDays}'.`);
+          }
+          if (keepCount !== undefined && (!Number.isFinite(keepCount) || keepCount < 0)) {
+            throw new Error(`Invalid --keep-count value '${opts.keepCount}'.`);
+          }
+          const res = app.configAudit.prune({
+            ...(keepDays !== undefined ? { keepDays } : {}),
+            ...(keepCount !== undefined ? { keepCount } : {}),
+          });
+          if (opts.json) {
+            printJson(res);
+            return;
+          }
+          process.stdout.write(`${formatConfigAuditPruneResult(res)}\n`);
         });
       },
     );

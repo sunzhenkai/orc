@@ -8,6 +8,17 @@ import {
   parseIssueSeverityStrict,
 } from '../app/issue-log-service.js';
 import {
+  computeConfigAuditDiff,
+  CONFIG_AUDIT_ACTIONS,
+  CONFIG_AUDIT_ENTITY_TYPES,
+  CONFIG_AUDIT_SOURCES,
+  runWithConfigAuditContext,
+  type ConfigAuditAction,
+  type ConfigAuditEntityType,
+  type ConfigAuditFilter,
+  type ConfigAuditSource,
+} from '../domain/config-audit.js';
+import {
   formatWorkspaceInitReport,
   isOrcConfigSection,
   isReadOnlyOrcPluginInvocation,
@@ -110,6 +121,33 @@ const ORC_CONTROL_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>>
       domain: 'Optional domain ref (id, slug, or name)',
       domainId: 'Optional domain id/ref alias',
       effective: 'When true, show merged global + domain effective overrides',
+    },
+  },
+  orc_audit_list: {
+    description: 'List recent configuration audit logs (domains, providers, settings).',
+    paramDescriptions: {
+      entityType: 'Filter by entity type (domain|local_domain_override|provider|setting)',
+      entityKey: 'Filter by entity key',
+      action: 'Filter by action (create|update|delete|rollback)',
+      source: 'Filter by source (cli|repl|tui|mcp|sync|rollback|system)',
+      batchId: 'Filter by batch ID',
+      limit: 'Max entries to return (default: 20)',
+    },
+  },
+  orc_audit_show: {
+    description: 'Show a masked configuration audit entry and its field-level diff.',
+    paramDescriptions: {
+      id: 'Config audit entry ID',
+    },
+  },
+  orc_audit_rollback: {
+    description: 'Rollback a configuration audit entry or batch (supports dryRun/force).',
+    paramDescriptions: {
+      auditId: 'Single config audit entry ID to rollback',
+      batchId: 'Batch ID to rollback in reverse seq order',
+      dryRun: 'Preview rollback without mutating state',
+      force: 'Override drift conflict checks',
+      reason: 'Reason recorded on the rollback audit entry',
     },
   },
   orc_init_workspace: {
@@ -713,6 +751,9 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 };
               }
             }
+            return runWithConfigAuditContext(
+              { source: 'mcp', actor: ctx.mode === 'main' ? 'main' : ctx.mode },
+              () => {
             try {
               const applied: string[] = [];
 
@@ -1629,9 +1670,246 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }
+              },
+            );
           },
         };
         tools.push(updateConfigTool);
+
+        const auditListTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'readonly',
+          name: 'orc_audit_list',
+          description:
+            'List recorded configuration audit logs across domains, local_domain_overrides, providers, and settings.',
+          parameters: {
+            type: 'object',
+            properties: {
+              entityType: {
+                type: 'string',
+                enum: [...CONFIG_AUDIT_ENTITY_TYPES],
+                description: 'Filter by entity type',
+              },
+              entityKey: {
+                type: 'string',
+                description: 'Filter by entity key (domain slug, provider id, or setting key)',
+              },
+              action: {
+                type: 'string',
+                enum: [...CONFIG_AUDIT_ACTIONS],
+                description: 'Filter by audit action',
+              },
+              source: {
+                type: 'string',
+                enum: [...CONFIG_AUDIT_SOURCES],
+                description: 'Filter by origin source',
+              },
+              batchId: {
+                type: 'string',
+                description: 'Filter by batch ID',
+              },
+              limit: {
+                type: 'number',
+                description: 'Maximum number of entries to return (default 20, max 200)',
+              },
+            },
+          },
+          execute(args) {
+            try {
+              const rawLimit = typeof args['limit'] === 'number' ? Math.floor(args['limit']) : 20;
+              const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 20));
+              const filter: ConfigAuditFilter = {
+                ...(typeof args['entityType'] === 'string' && args['entityType'].trim()
+                  ? { entityType: args['entityType'].trim() as ConfigAuditEntityType }
+                  : {}),
+                ...(typeof args['entityKey'] === 'string' && args['entityKey'].trim()
+                  ? { entityKey: args['entityKey'].trim() }
+                  : {}),
+                ...(typeof args['action'] === 'string' && args['action'].trim()
+                  ? { action: args['action'].trim() as ConfigAuditAction }
+                  : {}),
+                ...(typeof args['source'] === 'string' && args['source'].trim()
+                  ? { source: args['source'].trim() as ConfigAuditSource }
+                  : {}),
+                ...(typeof args['batchId'] === 'string' && args['batchId'].trim()
+                  ? { batchId: args['batchId'].trim() }
+                  : {}),
+                limit,
+              };
+              const entries = app.configAudit.list(filter).map((e) => ({
+                id: e.id,
+                seq: e.seq,
+                createdAt: e.createdAt,
+                entityType: e.entityType,
+                entityKey: e.entityKey,
+                action: e.action,
+                source: e.source,
+                ...(e.actor !== undefined ? { actor: e.actor } : {}),
+                ...(e.batchId !== undefined ? { batchId: e.batchId } : {}),
+                ...(e.rollbackOfId !== undefined ? { rollbackOfId: e.rollbackOfId } : {}),
+                ...(e.reason !== undefined ? { reason: e.reason } : {}),
+                ...(e.summary !== undefined ? { summary: e.summary } : {}),
+              }));
+              return {
+                content: JSON.stringify({ ok: true, count: entries.length, entries }, null, 2),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(auditListTool);
+
+        const auditShowTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'readonly',
+          name: 'orc_audit_show',
+          description:
+            'Show details and masked field-level diff for a single configuration audit entry (never exposes raw secrets).',
+          parameters: {
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                description: 'Configuration audit entry ID',
+              },
+            },
+            required: ['id'],
+          },
+          execute(args) {
+            try {
+              const id = typeof args['id'] === 'string' ? args['id'].trim() : '';
+              if (!id) {
+                return { content: 'Missing required argument: id', isError: true };
+              }
+              const entry = app.configAudit.get(id);
+              if (!entry) {
+                return { content: `Config audit entry '${id}' not found`, isError: true };
+              }
+              const diff = computeConfigAuditDiff(entry);
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    entry: {
+                      id: entry.id,
+                      seq: entry.seq,
+                      createdAt: entry.createdAt,
+                      entityType: entry.entityType,
+                      entityKey: entry.entityKey,
+                      action: entry.action,
+                      source: entry.source,
+                      ...(entry.actor !== undefined ? { actor: entry.actor } : {}),
+                      ...(entry.batchId !== undefined ? { batchId: entry.batchId } : {}),
+                      ...(entry.rollbackOfId !== undefined ? { rollbackOfId: entry.rollbackOfId } : {}),
+                      ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
+                      ...(entry.summary !== undefined ? { summary: entry.summary } : {}),
+                    },
+                    before: diff.before,
+                    after: diff.after,
+                    changes: diff.changes,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(auditShowTool);
+
+        const auditRollbackTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'side_effect',
+          name: 'orc_audit_rollback',
+          description:
+            'Rollback a single configuration audit entry (auditId) or an entire batch (batchId) in reverse seq order. Supports dryRun and force.',
+          parameters: {
+            type: 'object',
+            properties: {
+              auditId: {
+                type: 'string',
+                description: 'Single configuration audit entry ID to rollback',
+              },
+              batchId: {
+                type: 'string',
+                description: 'Batch ID to rollback in reverse seq order',
+              },
+              dryRun: {
+                type: 'boolean',
+                description: 'Preview rollback operations and drift checks without modifying state',
+              },
+              force: {
+                type: 'boolean',
+                description: 'Override drift conflict checks and force rollback',
+              },
+              reason: {
+                type: 'string',
+                description: 'Reason recorded on the rollback audit entry',
+              },
+            },
+          },
+          execute(args) {
+            if (ctx.permissionMode === 'readonly') {
+              return {
+                content: 'Blocked orc_audit_rollback in readonly permission mode.',
+                isError: true,
+              };
+            }
+            try {
+              const auditId = typeof args['auditId'] === 'string' ? args['auditId'].trim() : '';
+              const batchId = typeof args['batchId'] === 'string' ? args['batchId'].trim() : '';
+              if (!auditId && !batchId) {
+                return {
+                  content: 'Provide either auditId or batchId to rollback.',
+                  isError: true,
+                };
+              }
+              if (auditId && batchId) {
+                return {
+                  content: 'Provide only one of auditId or batchId, not both.',
+                  isError: true,
+                };
+              }
+              const rollbackOpts = {
+                ...(args['dryRun'] === true ? { dryRun: true } : {}),
+                ...(args['force'] === true ? { force: true } : {}),
+                ...(typeof args['reason'] === 'string' && args['reason'].trim()
+                  ? { reason: args['reason'].trim() }
+                  : {}),
+                actor: ctx.mode === 'main' ? 'main' : ctx.mode,
+              };
+              const res = batchId
+                ? app.configAudit.rollbackBatch(batchId, rollbackOpts)
+                : app.configAudit.rollback(auditId, rollbackOpts);
+              if (!res.dryRun) {
+                ctx.processControl?.onStateChanged?.();
+              }
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    dryRun: res.dryRun,
+                    forced: res.forced,
+                    ...(res.batchId !== undefined ? { batchId: res.batchId } : {}),
+                    items: res.items,
+                    auditEntryIds: res.auditEntries.map((e) => e.id),
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(auditRollbackTool);
 
         const promptControlTool: RegisteredPluginTool = {
           pluginId: 'orc-control',
