@@ -96,6 +96,7 @@ import { VerificationGateError } from '../../domain/verification-gate.js';
 import {
   formatDomainDetailLines,
   parseDomainDeleteSlashArgs,
+  parseDomainRenameSlashArgs,
 } from '../../app/domain-service.js';
 import { executeDomainConfigSlashCommand } from '../domain-config-command.js';
 import {
@@ -17797,6 +17798,28 @@ export class OrcTuiController {
             const name = parts.slice(2).join(' ') || slug;
             const created = this.app.domains.create({ slug, name });
             this.feed.addNotice('ok', `Created domain '${created.slug}' (${created.name})`);
+          } else if (sub === 'rename' || sub === 'mv') {
+            const parsed = parseDomainRenameSlashArgs(parts.slice(1));
+            if (!parsed.oldSlug || !parsed.newSlug) {
+              this.feed.addNotice('warn', t('cli.domain.usage'));
+            } else {
+              const res = this.app.domains.rename(parsed.oldSlug, parsed.newSlug, {
+                ...(parsed.name ? { name: parsed.name } : {}),
+              });
+              if (res.domain.id === this.domain.id) {
+                this.domain = res.domain;
+                this.applyEffectiveDomainPolicy(this.domain);
+                void this.refreshWorkspaceAndDiagnostics();
+              }
+              this.feed.addNotice(
+                'ok',
+                t('cli.domain.renamed', {
+                  oldSlug: res.oldSlug,
+                  newSlug: res.newSlug,
+                  name: res.domain.name,
+                }),
+              );
+            }
           } else if (sub === 'config' || sub === 'policy') {
             const subArgs = rest.slice(parts[0]!.length).trim();
             const res = executeDomainConfigSlashCommand(this.app, subArgs, this.domain.slug);

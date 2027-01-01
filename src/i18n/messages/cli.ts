@@ -99,7 +99,9 @@ export const CLI_EN = {
   'cli.archive.runningRequiresYes':
     "Session '{code}' is currently running{detail}. Pass '--yes' to confirm interrupting and archiving it.",
   'cli.domain.usage':
-    'Usage: $domain [list | show [slug] | use <slug> | new <slug> [name] | config <slug> [options|key=value] | delete <slug> [--reassign-to <slug>] [--force]]',
+    'Usage: $domain [list | show [slug] | use <slug> | new <slug> [name] | rename <oldSlug> <newSlug> [--name <name>] | config <slug> [options|key=value] | delete <slug> [--reassign-to <slug>] [--force]]',
+  'cli.domain.renameDesc': 'Rename a domain slug (and optional display name)',
+  'cli.domain.renamed': "Renamed domain '{oldSlug}' -> '{newSlug}' ({name})",
   'cli.domain.deleted': "Deleted domain '{slug}'",
   'cli.domain.deletedReassigned':
     "Deleted domain '{slug}' (reassigned {workSessions} work session(s), {sessions} session(s) -> '{target}')",
@@ -197,7 +199,9 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.archive.runningRequiresYes':
     "工作会话 '{code}' 正在运行中{detail}；非交互或 JSON 模式下请传 '--yes' 确认中断并归档。",
   'cli.domain.usage':
-    '用法：$domain [list | show [slug] | use <slug> | new <slug> [name] | config <slug> [options|key=value] | delete <slug> [--reassign-to <slug>] [--force]]',
+    '用法：$domain [list | show [slug] | use <slug> | new <slug> [name] | rename <oldSlug> <newSlug> [--name <name>] | config <slug> [options|key=value] | delete <slug> [--reassign-to <slug>] [--force]]',
+  'cli.domain.renameDesc': '重命名工作域标识（及可选显示名称）',
+  'cli.domain.renamed': "已将工作域 '{oldSlug}' 重命名为 '{newSlug}'（{name}）",
   'cli.domain.deleted': "已删除工作域 '{slug}'",
   'cli.domain.deletedReassigned':
     "已删除工作域 '{slug}'（已迁移 {workSessions} 个工作会话、{sessions} 个会话 -> '{target}'）",

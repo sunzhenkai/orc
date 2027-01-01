@@ -20,8 +20,84 @@ import {
   type DomainPolicyPatch,
   type EffectiveDomainPolicy,
   type GlobalDomainPolicyDefaults,
+  type RenameDomainOptions,
+  type RenameDomainResult,
   type UpdateDomainInput,
 } from '../domain/types.js';
+
+export function parseDomainRenameSlashArgs(args: readonly string[]): {
+  readonly oldSlug?: string;
+  readonly newSlug?: string;
+  readonly name?: string;
+} {
+  let oldSlug: string | undefined;
+  let newSlug: string | undefined;
+  let name: string | undefined;
+
+  const stripQuotes = (value: string): string => {
+    const trimmed = value.trim();
+    if (
+      trimmed.length >= 2 &&
+      ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+        (trimmed.startsWith("'") && trimmed.endsWith("'")))
+    ) {
+      return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]?.trim();
+    if (!token) continue;
+    if (token === '--name' || token === '-n') {
+      if (oldSlug && newSlug) {
+        const rest = args.slice(i + 1).join(' ').trim();
+        if (!rest) {
+          throw new Error(`Missing display name after '${token}'.`);
+        }
+        name = stripQuotes(rest);
+        break;
+      }
+      const next = args[i + 1]?.trim();
+      if (!next) {
+        throw new Error(`Missing display name after '${token}'.`);
+      }
+      name = stripQuotes(next);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--name=')) {
+      const val = stripQuotes(token.slice('--name='.length));
+      if (!val) {
+        throw new Error("Missing display name after '--name='.");
+      }
+      name = val;
+      continue;
+    }
+    if (token.startsWith('-n=')) {
+      const val = stripQuotes(token.slice('-n='.length));
+      if (!val) {
+        throw new Error("Missing display name after '-n='.");
+      }
+      name = val;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      throw new Error(`Unknown option '${token}'. Expected '--name <name>' or '-n <name>'.`);
+    }
+    if (!oldSlug) {
+      oldSlug = token;
+    } else if (!newSlug) {
+      newSlug = token;
+    }
+  }
+
+  return {
+    ...(oldSlug ? { oldSlug } : {}),
+    ...(newSlug ? { newSlug } : {}),
+    ...(name ? { name } : {}),
+  };
+}
 
 export function parseDomainDeleteSlashArgs(args: readonly string[]): {
   readonly slug?: string;
@@ -243,6 +319,12 @@ export class DomainService {
       this.notifyChanged();
     }
     return updated;
+  }
+
+  rename(oldSlug: string, newSlug: string, options?: RenameDomainOptions): RenameDomainResult {
+    const result = this.store.renameDomain(oldSlug, newSlug, options);
+    this.notifyChanged();
+    return result;
   }
 
   delete(slug: string, options?: DeleteDomainOptions): DeleteDomainResult {

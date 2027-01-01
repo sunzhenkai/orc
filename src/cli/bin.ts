@@ -960,6 +960,32 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     });
 
   domainCmd
+    .command('rename <oldSlug> <newSlug>')
+    .description(t('cli.domain.renameDesc'))
+    .option('-n, --name <name>', 'Optional new display name')
+    .option('--json', t('cli.opt.json'))
+    .action(async (oldSlug: string, newSlug: string, opts) => {
+      await withApp(async (app) => {
+        const result = app.domains.rename(oldSlug, newSlug, {
+          ...(opts.name ? { name: String(opts.name) } : {}),
+        });
+        if (opts.json) {
+          printJson(result);
+          return;
+        }
+        process.stdout.write(
+          `${fmt.green(
+            t('cli.domain.renamed', {
+              oldSlug: result.oldSlug,
+              newSlug: result.newSlug,
+              name: result.domain.name,
+            }),
+          )}\n`,
+        );
+      });
+    });
+
+  domainCmd
     .command('delete <slug>')
     .description('Delete a domain (guards last/active domain and linked sessions)')
     .option('--reassign-to <slug>', 'Reassign linked sessions and records to another domain')

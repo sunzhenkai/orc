@@ -536,7 +536,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus|search|clear]', description: 'Show, hide, focus, or search the right Sessions Sidebar (Ctrl+T / Ctrl+R / /)' },
 
   // Workspace, Layer 2 Sessions & Layer 3 Tasks
-  { name: 'domain', group: 'Workspace', argumentHint: '[list|show [slug]|use <slug>|new <slug> [name]|delete <slug>]', description: 'Switch, inspect, create, or delete isolated domains and their policies' },
+  { name: 'domain', group: 'Workspace', argumentHint: '[list|show [slug]|use <slug>|new <slug> [name]|rename <oldSlug> <newSlug> [--name <name>]|delete <slug>]', description: 'Switch, inspect, create, rename, or delete isolated domains and their policies' },
   { name: 'session', group: 'Workspace', argumentHint: '[list|show|wrapup [query]|use [query]|exit|new|run|pause|resume|reply|complete|ack|inbox|digest|archive|unarchive|archives|cancel|rename|policy|status]', description: 'Manage, switch, run, reply, complete, digest, archive, pause, resume, inspect wrapups, or cancel work sessions' },
   { name: 'new', group: 'Workspace', argumentHint: '[title]', description: 'Start a fresh single-active Main conversation history' },
   { name: 'task', group: 'Workspace', argumentHint: '[list|add|new|start [--bg] <title> [:: <objective>]|run [<key>] [--bg]|insert|skip|wave|done <key>|assign <key> <spec>|retry <key>|attach <key>|rm <key>]', description: 'Manage hierarchical tasks & executable DAG subtasks inside the active work session' },
@@ -1639,6 +1639,11 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
           value: `use ${slug}`,
           label: `use ${slug}`,
           description: `Switch to domain '${slug}'`,
+        })),
+        ...sources.domainSlugs.map((slug) => ({
+          value: `rename ${slug} `,
+          label: `rename ${slug}`,
+          description: `Rename domain '${slug}' to a new slug (supports --name)`,
         })),
         ...sources.domainSlugs.map((slug) => ({
           value: `delete ${slug}`,
