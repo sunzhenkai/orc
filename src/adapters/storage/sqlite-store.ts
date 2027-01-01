@@ -6,6 +6,12 @@ import type { HarnessKind } from 'harnix';
 import { normalizeLanguagePreference } from '../../domain/i18n.js';
 import { normalizeOutputMode } from '../../domain/output-mode.js';
 import {
+  normalizePromptOverrideMap,
+  PROMPT_OVERRIDES_SETTING_KEY,
+  validatePromptOverrideMap,
+  type PromptOverrideMap,
+} from '../../domain/prompt-overrides.js';
+import {
   DEFAULT_UI_PREFERENCES,
   DEFAULT_WORK_SESSION_POLICY,
   QUICK_ACTION_SOURCES,
@@ -1206,6 +1212,21 @@ export class SqliteStore {
   deleteSetting(key: string): boolean {
     const res = this.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
     return Number(res.changes) > 0;
+  }
+
+  getPromptOverrides(): PromptOverrideMap {
+    const raw = this.getSetting<unknown>(PROMPT_OVERRIDES_SETTING_KEY);
+    return normalizePromptOverrideMap(raw) ?? {};
+  }
+
+  setPromptOverrides(map: PromptOverrideMap | null | undefined): PromptOverrideMap {
+    const validated = map ? validatePromptOverrideMap(map, 'prompts') : undefined;
+    if (!validated) {
+      this.deleteSetting(PROMPT_OVERRIDES_SETTING_KEY);
+      return {};
+    }
+    this.setSetting(PROMPT_OVERRIDES_SETTING_KEY, validated);
+    return validated;
   }
 
   getUiPreferences(): UiPreferences {

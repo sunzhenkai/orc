@@ -16,6 +16,7 @@ import type {
 import { isReadOnlyTaskRunForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import type { McpClientManager } from '../adapters/mcp/mcp-client-manager.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import type { PromptService } from './prompt-service.js';
 import { clipHeadTail } from '../domain/delivery-preflight.js';
 import {
   resolveContextBudgetEnabled,
@@ -30,7 +31,12 @@ import {
   normalizeOutputMode,
   type OutputMode,
 } from '../domain/output-mode.js';
-import { BUILT_IN_ROLE_SPECS, isReadOnlyRole } from '../domain/roles.js';
+import {
+  BUILT_IN_ROLE_SPECS,
+  isReadOnlyRole,
+  isSingleBindingRoleId,
+  type RoleId,
+} from '../domain/roles.js';
 import {
   classifyReadOnlyShellCommand,
   extractShellCommandFromRequest,
@@ -460,6 +466,7 @@ export class ChatService {
   private readonly milestoneHistoryBoundaryBySession = new Map<string, string>();
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
   private readonly preflightTimeoutMs: number;
+  private readonly prompts: PromptService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -477,6 +484,7 @@ export class ChatService {
     options?: {
       readonly env?: Readonly<Record<string, string | undefined>>;
       readonly preflightTimeoutMs?: number;
+      readonly prompts?: PromptService;
     },
   ) {
     this.envOverride = options?.env;
@@ -484,6 +492,7 @@ export class ChatService {
       options?.preflightTimeoutMs !== undefined
         ? Math.max(10, Math.trunc(options.preflightTimeoutMs))
         : DEFAULT_CHAT_PREFLIGHT_TIMEOUT_MS;
+    this.prompts = options?.prompts;
   }
 
   isStablePromptPrefixEnabled(): boolean {
@@ -1277,8 +1286,61 @@ export class ChatService {
     const pluginsReachable =
       resolved.binding.harnessKind !== 'acp' ||
       Boolean(options.mcpServers && options.mcpServers.length > 0);
-    const helperRoleSystemPrompt =
-      isQuickWorkSession && this.roles ? this.roles.buildRoleSystemPrompt('helper') : undefined;
+    const activeScenarioId: 'main_chat' | 'work_session' | 'work_session_quick' | undefined =
+      effectiveAgentMode === 'main'
+        ? 'main_chat'
+        : effectiveAgentMode === 'work_session'
+          ? isQuickWorkSession
+            ? 'work_session_quick'
+            : 'work_session'
+          : undefined;
+    const activeRoleId: RoleId | undefined = (() => {
+      if (!activeScenarioId) return undefined;
+      const defaultRole: RoleId =
+        activeScenarioId === 'main_chat'
+          ? 'main'
+          : activeScenarioId === 'work_session_quick'
+            ? 'helper'
+            : 'orchestrator';
+      if (!this.roles) return defaultRole;
+      try {
+        const scenarioView = this.roles.getScenarioView(activeScenarioId, domain);
+        return scenarioView.effectiveRole !== 'council' ? scenarioView.effectiveRole : defaultRole;
+      } catch {
+        return defaultRole;
+      }
+    })();
+    const activeRolePromptBlock = (() => {
+      if (!activeRoleId) return undefined;
+      if (isQuickWorkSession && this.roles) {
+        return this.roles.buildRoleSystemPrompt(activeRoleId, { domain });
+      }
+      const legacyRoleOverride =
+        this.roles && isSingleBindingRoleId(activeRoleId)
+          ? this.roles.getConfig().roles[activeRoleId]?.systemPromptOverride?.trim()
+          : undefined;
+      if (this.prompts) {
+        const roleOverride = this.prompts.resolvePrompt({
+          target: `role:${activeRoleId}`,
+          domain,
+          basePrompt: '',
+          heading: '## Custom Role Guidance',
+          ...(legacyRoleOverride ? { legacyRoleOverride } : {}),
+        });
+        return roleOverride.applied && roleOverride.prompt.trim()
+          ? roleOverride.prompt
+          : undefined;
+      }
+      return legacyRoleOverride ? `## Custom Role Guidance\n${legacyRoleOverride}` : undefined;
+    })();
+    const domainSystemPromptBlock = domain.systemPrompt?.trim() || undefined;
+    const readonlySafetyGuardrail =
+      effectivePermissionMode === 'readonly'
+        ? [
+            '## Mandatory Safety Guardrail',
+            '- **Strict Read-Only**: Never edit workspace files or execute mutating commands.',
+          ].join('\n')
+        : undefined;
     const normalizedWorkspaceSystemPrompt = this.isStablePromptPrefixEnabled()
       ? normalizeWorktreeContextFileHeaders(
           workspaceSystemPrompt,
@@ -1315,29 +1377,66 @@ export class ChatService {
         return undefined;
       })();
 
-      const staticParts = [
-        domain.systemPrompt,
-        budgetedWorkspaceSystemPrompt,
-        helperRoleSystemPrompt,
+      const staticBasePrompt = [budgetedWorkspaceSystemPrompt, activeRolePromptBlock]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n');
+      const staticTailPrompt = [
         staticPluginPrompt,
         keepOverrideStatic ? options.systemPromptOverride : undefined,
+        readonlySafetyGuardrail,
         outputModeSystemPrompt,
-      ].filter((s): s is string => Boolean(s && s.trim()));
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n');
 
-      staticSystemPrompt = staticParts.length > 0 ? staticParts.join('\n\n') : undefined;
+      const composedScenarioStatic =
+        this.prompts && activeScenarioId
+          ? this.prompts.resolvePrompt({
+              target: `scenario:${activeScenarioId}`,
+              domain,
+              basePrompt: staticBasePrompt,
+              ...(staticTailPrompt ? { safetyTail: staticTailPrompt } : {}),
+            }).prompt
+          : [staticBasePrompt, staticTailPrompt]
+              .filter((s): s is string => Boolean(s && s.trim()))
+              .join('\n\n');
+
+      const composedStatic = [domainSystemPromptBlock, composedScenarioStatic]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n');
+
+      staticSystemPrompt = composedStatic.trim() ? composedStatic : undefined;
       dynamicSystemPrompt = trailingDynamicBlock;
-      systemPromptParts = trailingDynamicBlock
-        ? [...staticParts, trailingDynamicBlock]
-        : staticParts;
+      systemPromptParts = [staticSystemPrompt, trailingDynamicBlock].filter(
+        (s): s is string => Boolean(s && s.trim()),
+      );
     } else {
-      systemPromptParts = [
-        domain.systemPrompt,
-        budgetedWorkspaceSystemPrompt,
-        helperRoleSystemPrompt,
+      const basePrompt = [budgetedWorkspaceSystemPrompt, activeRolePromptBlock]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n');
+      const tailPrompt = [
         pluginsReachable ? pluginBundle?.systemPrompt : undefined,
         options.systemPromptOverride,
+        readonlySafetyGuardrail,
         outputModeSystemPrompt,
-      ].filter((s): s is string => Boolean(s && s.trim()));
+      ]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n');
+      const composedScenario =
+        this.prompts && activeScenarioId
+          ? this.prompts.resolvePrompt({
+              target: `scenario:${activeScenarioId}`,
+              domain,
+              basePrompt,
+              ...(tailPrompt ? { safetyTail: tailPrompt } : {}),
+            }).prompt
+          : [basePrompt, tailPrompt]
+              .filter((s): s is string => Boolean(s && s.trim()))
+              .join('\n\n');
+      const composed = [domainSystemPromptBlock, composedScenario]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('\n\n');
+      systemPromptParts = composed.trim() ? [composed] : [];
     }
     const systemPrompt =
       systemPromptParts.length > 0 ? systemPromptParts.join('\n\n') : undefined;

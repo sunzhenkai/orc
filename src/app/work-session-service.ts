@@ -74,13 +74,14 @@ import {
 import type { ChatService } from './chat-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
+import type { PromptService } from './prompt-service.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 
-const PLAN_SYSTEM_PROMPT = `You are the Lead Solution Architect inside orc (a multi-agent orchestration workbench).
-Your job is to analyze a concrete engineering or workflow problem and produce an actionable, structured Markdown plan.
+const PLAN_SYSTEM_PROMPT_BASE = `You are the Lead Solution Architect inside orc (a multi-agent orchestration workbench).
+Your job is to analyze a concrete engineering or workflow problem and produce an actionable, structured Markdown plan.`;
 
-STRICT OUTPUT REQUIREMENT:
+const PLAN_SYSTEM_PROMPT_CONTRACT_TAIL = `STRICT OUTPUT REQUIREMENT:
 Your Markdown plan MUST contain these exact 4 level-2 headings, each with substantive, concrete content:
 ## 问题分析
 (Root cause, context, constraints, and key assumptions)
@@ -95,6 +96,8 @@ Your Markdown plan MUST contain these exact 4 level-2 headings, each with substa
 (Concrete, checkable criteria and commands/outputs to verify completion)
 
 Do not skip any of the 4 sections. Keep the plan crisp, concrete, and ready for execution.`;
+
+const PLAN_SYSTEM_PROMPT = `${PLAN_SYSTEM_PROMPT_BASE}\n\n${PLAN_SYSTEM_PROMPT_CONTRACT_TAIL}`;
 
 export interface CreateWorkSessionOptions {
   readonly domainSlug?: string;
@@ -200,6 +203,7 @@ export class WorkSessionService {
     private readonly chat: ChatService,
     _bridge?: AgentExecutionPort,
     private readonly decisions?: DecisionService,
+    private readonly prompts?: PromptService,
   ) {}
 
   attachVerificationEvidenceProvider(provider: VerificationEvidenceProvider): void {
@@ -1556,6 +1560,14 @@ export class WorkSessionService {
   ): Promise<{ readonly session: WorkSession; readonly plan: SessionPlan; readonly warnings: readonly string[] }> {
     const warnings: string[] = [];
     const permissionMode: PermissionMode = options.permissionMode ?? 'readonly';
+    const planSystemPrompt = this.prompts
+      ? this.prompts.resolvePrompt({
+          target: 'plan',
+          domainId: ws.domainId,
+          basePrompt: PLAN_SYSTEM_PROMPT_BASE,
+          safetyTail: PLAN_SYSTEM_PROMPT_CONTRACT_TAIL,
+        }).prompt
+      : PLAN_SYSTEM_PROMPT;
 
     try {
       const first = await this.chat.sendMessage({
@@ -1566,7 +1578,7 @@ export class WorkSessionService {
         ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
         permissionMode,
         ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-        systemPromptOverride: PLAN_SYSTEM_PROMPT,
+        systemPromptOverride: planSystemPrompt,
         disableOutputMode: true,
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.onEvent ? { onEvent: options.onEvent } : {}),
@@ -1595,7 +1607,7 @@ export class WorkSessionService {
           ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
           permissionMode,
           ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-          systemPromptOverride: PLAN_SYSTEM_PROMPT,
+          systemPromptOverride: planSystemPrompt,
           disableOutputMode: true,
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.onEvent ? { onEvent: options.onEvent } : {}),

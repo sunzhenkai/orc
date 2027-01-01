@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { isSingleBindingRoleId, type RoleId } from '../domain/roles.js';
 import type { AgentBinding, ReasoningEffort, UiPreferences } from '../domain/types.js';
 import type { AgentService } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
+import type { PromptService } from './prompt-service.js';
 import type { RoleService } from './role-service.js';
 import { isAutoSummaryDisplayInput } from './session-handoff-service.js';
 
@@ -21,6 +23,7 @@ const TAIL_CLIP_CHARS = 3200;
 export interface UserMessageSummarizerOptions {
   readonly timeoutMs?: number;
   readonly roles?: RoleService;
+  readonly prompts?: PromptService;
 }
 
 export interface SummarizeUserMessageInput {
@@ -155,6 +158,7 @@ function hashMessageText(text: string): string {
 export class UserMessageSummarizer {
   private readonly timeoutMs: number;
   private roles: RoleService | undefined;
+  private readonly prompts: PromptService | undefined;
   private readonly cache = new Map<string, string>();
   private cacheLoaded = false;
   private readonly inFlight = new Map<string, Promise<UserMessageSummaryResult>>();
@@ -170,6 +174,7 @@ export class UserMessageSummarizer {
   ) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS;
     this.roles = options.roles;
+    this.prompts = options.prompts;
   }
 
   setRoleService(roles: RoleService): void {
@@ -251,6 +256,7 @@ export class UserMessageSummarizer {
 
     let resolved: ReturnType<AgentService['resolveBinding']> | undefined;
     let effectiveReasoningEffort: ReasoningEffort = 'low';
+    let effectiveRoleId: RoleId = 'decider';
     if (this.roles) {
       try {
         const scenarioExec = this.roles.resolveScenarioExecution('user_message_summary', {
@@ -259,6 +265,9 @@ export class UserMessageSummarizer {
           callerReasoningEffort: 'low',
           ...(input.sessionBinding ? { sessionBinding: input.sessionBinding } : {}),
         });
+        if (scenarioExec.roleId !== 'council') {
+          effectiveRoleId = scenarioExec.roleId;
+        }
         if (!scenarioExec.inherited) {
           resolved = scenarioExec;
           effectiveReasoningEffort = scenarioExec.effectiveReasoningEffort;
@@ -297,7 +306,7 @@ export class UserMessageSummarizer {
     }
 
     const ephemeralSessionId = `user_msg_sum_${key}_${Date.now()}`;
-    const systemPrompt = [
+    const baseSystemPrompt = [
       ORC_USER_MESSAGE_SUMMARIZER_MARKER,
       '你是 orc 主会话用户消息的精简摘要器。把用户发送的较长消息压缩为 1-2 句人话摘要，便于主会话清爽展示（完整原文已保留在目标工作会话中）。',
       '严格要求：',
@@ -306,6 +315,40 @@ export class UserMessageSummarizer {
       '3. 与用户语言保持一致（默认简体中文），保留关键对象名（项目、文件、命令、会话编号、核心要点）。',
       '4. 禁止客套话、禁止“用户想/这条消息要求”等转述前缀、禁止照抄整段引文、禁止编造原文没有的内容。',
     ].join('\n');
+
+    const legacyRoleOverride =
+      this.roles && isSingleBindingRoleId(effectiveRoleId)
+        ? this.roles.getConfig().roles[effectiveRoleId]?.systemPromptOverride?.trim()
+        : undefined;
+    const systemPrompt = this.prompts
+      ? (() => {
+          const afterRole = this.prompts.resolvePrompt({
+            target: `role:${effectiveRoleId}`,
+            domain,
+            basePrompt: baseSystemPrompt,
+            heading: '## Custom Role Guidance',
+            ...(legacyRoleOverride ? { legacyRoleOverride } : {}),
+          });
+          const afterScenario = this.prompts.resolvePrompt({
+            target: 'scenario:user_message_summary',
+            domain,
+            basePrompt: afterRole.prompt,
+          });
+          const usedReplace =
+            afterRole.globalOverride?.mode === 'replace' ||
+            afterRole.domainOverride?.mode === 'replace' ||
+            afterScenario.globalOverride?.mode === 'replace' ||
+            afterScenario.domainOverride?.mode === 'replace';
+          if (!usedReplace) return afterScenario.prompt;
+          const safetyTail = [
+            ORC_USER_MESSAGE_SUMMARIZER_MARKER,
+            'Strict read-only & JSON contract: 只输出一个 JSON 对象：{"summary":"1-2句简短人话总结，不超过120字"}。',
+          ].join('\n');
+          return `${afterScenario.prompt}\n\n${safetyTail}`;
+        })()
+      : legacyRoleOverride
+        ? `${baseSystemPrompt}\n\n## Custom Role Guidance\n${legacyRoleOverride}`
+        : baseSystemPrompt;
 
     const controller = new AbortController();
     this.activeControllers.add(controller);

@@ -87,6 +87,7 @@ const TASK_WORKER_DISALLOWED_TASK_TOOLS = new Set<string>([
  */
 export const WORK_SESSION_DEFERRED_TOOLS: ReadonlySet<string> = new Set<string>([
   'orc_update_config',
+  'orc_prompt',
   'orc_github_issue',
   'orc_record_issue',
   'orc_list_issues',
