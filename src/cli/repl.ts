@@ -21,6 +21,8 @@ import {
   parseDomainRenameSlashArgs,
 } from '../app/domain-service.js';
 import { executeDomainConfigSlashCommand } from './domain-config-command.js';
+import { executeAuditDollarCommand } from './audit-command.js';
+import { runWithConfigAuditContext } from '../domain/config-audit.js';
 import {
   formatEvolutionHistory,
   parseDoctorCommandArgs,
@@ -367,7 +369,11 @@ function formatTaskTreeLines(
   return lines;
 }
 
-export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Promise<void> {
+export function startChatRepl(app: OrcApp, options: ReplOptions = {}): Promise<void> {
+  return runWithConfigAuditContext({ source: 'repl' }, () => startChatReplInner(app, options));
+}
+
+async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promise<void> {
   let domain = app.domains.resolve(options.domainSlug);
   let activeWorkSession: WorkSession | undefined;
 
@@ -1023,6 +1029,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
         '  $worktree [status|list|create|clean|prune|on|off]  Manage WorkSession Git worktrees & default isolation',
         '  $prompt [template] [args] | $tpl:<name>       List or expand custom prompt templates (.orc/prompts/)',
         '  $doctor [evolve [--offline] [--out <file>] [focus] | history | show [1|id]]  Diagnostics & context-based self-evolution',
+        '  $audit [list|show <id>|diff <id>|rollback <id> [--batch] [--dry-run] [--force]|prune]  Config audit history & rollback',
         '  $issue [<desc> | list | show [1|id] | errors | path]  Record problem snapshot to ~/.orc/logs/ (alias: $bug)',
         '  $help | $exit                                 Help / Quit (Ctrl+C cancels active turn; double Ctrl+C exits)',
         '',
@@ -1558,6 +1565,16 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
             case 'help':
               printHelp();
               continue;
+
+            case 'audit': {
+              const res = executeAuditDollarCommand(app, rest);
+              if (res.mutated) {
+                syncReplPrefsFromApp();
+              }
+              const header = res.ok ? fmt.green(res.title) : fmt.yellow(res.title);
+              process.stdout.write(`${header}${res.body ? `\n${res.body}` : ''}\n\n`);
+              continue;
+            }
 
             case 'delivery': {
               const res = applyDeliverySettingCommand(app, rest);

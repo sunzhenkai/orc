@@ -170,6 +170,19 @@ export function classifyBusySubmission(
       return { kind: 'immediate', affectsNextTurn: !isReadOnly };
     }
 
+    case 'audit': {
+      const tokens = rest.trim().split(/\s+/u).filter(Boolean).map((t) => t.toLowerCase());
+      const sub = tokens[0] ?? 'list';
+      const isReadOnly =
+        sub === 'list' ||
+        sub === 'ls' ||
+        sub === 'show' ||
+        sub === 'diff' ||
+        sub === 'help' ||
+        (sub === 'rollback' && tokens.includes('--dry-run'));
+      return { kind: 'immediate', affectsNextTurn: !isReadOnly };
+    }
+
     case 'digest':
       return { kind: 'queue' };
 

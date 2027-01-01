@@ -585,6 +585,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Chat directly in Main session, init workspace (.tmp/.worktrees), or inspect/manage orc config' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
   { name: 'doctor', group: 'System', argumentHint: '[evolve [--offline] [--out <file>] [focus] | history | show [1|id]]', description: 'Run static health diagnostics or context-based self-evolution exploration saved to file' },
+  { name: 'audit', group: 'System', argumentHint: '[list|show <id> [--raw]|diff <id>|rollback <id> [--batch] [--dry-run] [--force]|prune]', description: 'Inspect configuration audit history, diffs, and rollback changes' },
   { name: 'issue', group: 'System', argumentHint: '<description> | list | show [1|id] | errors | path', description: 'Record a problem or unexpected behavior snapshot to ~/.orc/logs/ or inspect issue & runtime error logs' },
   { name: 'expand', group: 'System', description: 'Toggle collapsed thinking, tool cards & session task tree (Ctrl+O)' },
   { name: 'clear', group: 'System', description: 'Clear visible message feed (keeps persisted history)' },
@@ -2280,6 +2281,15 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         { value: 'evolve --offline', label: 'evolve --offline', description: 'Run local heuristic self-evolution report without LLM call' },
         { value: 'history', label: 'history', description: 'List previously saved doctor self-evolution reports' },
         { value: 'show 1', label: 'show 1', description: 'Show the latest saved doctor self-evolution report' },
+      ]);
+    }
+    if (cmdName === 'audit') {
+      return filterItems([
+        { value: 'list', label: 'list', description: 'List recent configuration audit logs' },
+        { value: 'show ', label: 'show <id>', description: 'Show audit entry details (add --raw for unmasked snapshot)' },
+        { value: 'diff ', label: 'diff <id>', description: 'Show masked field-level diff for an audit entry' },
+        { value: 'rollback ', label: 'rollback <id>', description: 'Rollback an audit entry or batch (--batch --dry-run --force)' },
+        { value: 'prune --keep-days 90', label: 'prune', description: 'Prune old configuration audit logs (--keep-days / --keep-count)' },
       ]);
     }
     if (cmdName === 'issue' || cmdName === 'bug') {

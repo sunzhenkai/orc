@@ -469,6 +469,19 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
   ) {
     return true;
   }
+  if (normalized === '$audit' || normalized.startsWith('$audit ')) {
+    const sub = tokens[1] ?? 'list';
+    if (sub === 'show') {
+      return !tokens.includes('--raw');
+    }
+    if (sub === 'list' || sub === 'ls' || sub === 'diff' || sub === 'help') {
+      return true;
+    }
+    if (sub === 'rollback' && tokens.includes('--dry-run')) {
+      return true;
+    }
+    return false;
+  }
   if (normalized.startsWith('$worktree ')) return false;
   return READONLY_ORC_COMMAND_PREFIXES.some(
     (prefix) => normalized === prefix || normalized.startsWith(`${prefix} `),
@@ -477,6 +490,9 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
 
 export const MAIN_ALLOWED_CONTROL_PLUGINS: ReadonlySet<string> = new Set([
   'orc_update_config',
+  'orc_audit_list',
+  'orc_audit_show',
+  'orc_audit_rollback',
   'orc_prompt',
   'orc_init_workspace',
   'orc_exec_command',
@@ -489,6 +505,12 @@ export function isReadOnlyOrcPluginInvocation(
   args?: Record<string, unknown>,
 ): boolean {
   const lower = toolName.toLowerCase();
+  if (lower.endsWith('orc_audit_list') || lower.endsWith('orc_audit_show')) {
+    return true;
+  }
+  if (lower.endsWith('orc_audit_rollback')) {
+    return args?.['dryRun'] === true;
+  }
   if (lower.endsWith('orc_exec_command')) {
     return typeof args?.['command'] === 'string' && isReadOnlyOrcSlashCommand(args['command']);
   }

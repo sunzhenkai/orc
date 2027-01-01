@@ -3,6 +3,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { HarnessKind } from 'harnix';
+import {
+  areCanonicalJsonEqual,
+  buildConfigAuditSummary,
+  canonicalAuditJsonStringify,
+  getConfigAuditContext,
+  isIgnoredAuditSettingKey,
+  runWithConfigAuditContext,
+  type ConfigAuditAction,
+  type ConfigAuditEntityType,
+  type ConfigAuditEntry,
+  type ConfigAuditFilter,
+  type ConfigAuditPruneOptions,
+  type ConfigAuditPruneResult,
+  type ConfigAuditSource,
+} from '../../domain/config-audit.js';
 import { normalizeLanguagePreference } from '../../domain/i18n.js';
 import { normalizeOutputMode } from '../../domain/output-mode.js';
 import {
@@ -650,7 +665,16 @@ export class SqliteStore {
   }
 
   private seedDefaults(): void {
-    this.ensureDefaultDomain();
+    runWithConfigAuditContext({ suppress: true }, () => {
+      this.ensureDefaultDomain();
+    });
+  }
+
+  private withDomainAuditBatch<T>(fn: () => T): T {
+    if (getConfigAuditContext()?.batchId) {
+      return fn();
+    }
+    return runWithConfigAuditContext({ batchId: newId('domb') }, fn);
   }
 
   ensureDefaultDomain(): Domain {
@@ -658,38 +682,55 @@ export class SqliteStore {
     if (existing) return existing;
 
     const now = nowIso();
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
-      const recheck = this.db.prepare('SELECT COUNT(*) AS cnt FROM domains').get() as {
-        cnt: number;
-      };
-      if (asNumber(recheck.cnt) === 0) {
-        this.db
-          .prepare(`
-            INSERT INTO domains (id, slug, name, description, is_active, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-          `)
-          .run(newId('dom'), 'default', 'Default', 'Default workspace domain', 1, now, now);
-        this.db
-          .prepare(`
-            INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(domain_slug) DO UPDATE SET
-              default_cwd = excluded.default_cwd,
-              is_active = excluded.is_active,
-              updated_at = excluded.updated_at
-          `)
-          .run('default', null, 1, now);
-      }
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // Ignore rollback failure
-      }
-      throw err;
-    }
+    this.withDomainAuditBatch(() => {
+      this.runInWriteTransaction(() => {
+        const recheck = this.db.prepare('SELECT COUNT(*) AS cnt FROM domains').get() as {
+          cnt: number;
+        };
+        if (asNumber(recheck.cnt) === 0) {
+          const beforeOverride = this.getRawLocalDomainOverrideSnapshot('default');
+          this.db
+            .prepare(`
+              INSERT INTO domains (id, slug, name, description, is_active, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?)
+            `)
+            .run(newId('dom'), 'default', 'Default', 'Default workspace domain', 1, now, now);
+          this.db
+            .prepare(`
+              INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(domain_slug) DO UPDATE SET
+                default_cwd = excluded.default_cwd,
+                is_active = excluded.is_active,
+                updated_at = excluded.updated_at
+            `)
+            .run('default', null, 1, now);
+
+          const afterDomain = this.getRawDomainSnapshot('default');
+          if (afterDomain) {
+            this.recordConfigAuditIfEnabled({
+              entityType: 'domain',
+              entityKey: 'default',
+              action: 'create',
+              before: { exists: false, value: null },
+              after: { exists: true, value: afterDomain },
+            });
+          }
+          const afterOverride = this.getRawLocalDomainOverrideSnapshot('default');
+          if (afterOverride && !areCanonicalJsonEqual(beforeOverride, afterOverride)) {
+            this.recordConfigAuditIfEnabled({
+              entityType: 'local_domain_override',
+              entityKey: 'default',
+              action: beforeOverride ? 'update' : 'create',
+              before: beforeOverride
+                ? { exists: true, value: beforeOverride }
+                : { exists: false, value: null },
+              after: { exists: true, value: afterOverride },
+            });
+          }
+        }
+      });
+    });
 
     const ensured = this.queryActiveOrFirstDomain();
     if (!ensured) {
@@ -825,8 +866,30 @@ export class SqliteStore {
       throw new Error(`Domain '${slug}' not found`);
     }
     const now = nowIso();
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
+    this.withDomainAuditBatch(() => {
+      this.runInWriteTransaction(() => {
+      const affectedSlugs = new Set<string>([target.slug]);
+      const activeDomains = this.db
+        .prepare('SELECT slug FROM domains WHERE is_active = 1')
+        .all() as Array<{ slug: string }>;
+      for (const row of activeDomains) {
+        affectedSlugs.add(asString(row.slug));
+      }
+      const activeOverrides = this.db
+        .prepare('SELECT domain_slug FROM local_domain_overrides WHERE is_active = 1')
+        .all() as Array<{ domain_slug: string }>;
+      for (const row of activeOverrides) {
+        affectedSlugs.add(asString(row.domain_slug));
+      }
+
+      const sortedSlugs = Array.from(affectedSlugs).sort();
+      const beforeDomains = new Map<string, Record<string, unknown> | null>();
+      const beforeOverrides = new Map<string, Record<string, unknown> | null>();
+      for (const s of sortedSlugs) {
+        beforeDomains.set(s, this.getRawDomainSnapshot(s));
+        beforeOverrides.set(s, this.getRawLocalDomainOverrideSnapshot(s));
+      }
+
       this.db.prepare('UPDATE domains SET is_active = 0').run();
       this.db
         .prepare('UPDATE domains SET is_active = 1, updated_at = ? WHERE id = ?')
@@ -841,15 +904,33 @@ export class SqliteStore {
             updated_at = excluded.updated_at
         `)
         .run(target.slug, target.defaultCwd ?? null, now);
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // Ignore rollback failure
+
+      for (const s of sortedSlugs) {
+        const beforeDomain = beforeDomains.get(s) ?? null;
+        const afterDomain = this.getRawDomainSnapshot(s);
+        if (beforeDomain && afterDomain && !areCanonicalJsonEqual(beforeDomain, afterDomain)) {
+          this.recordConfigAuditIfEnabled({
+            entityType: 'domain',
+            entityKey: s,
+            action: 'update',
+            before: { exists: true, value: beforeDomain },
+            after: { exists: true, value: afterDomain },
+          });
+        }
+        const beforeOverride = beforeOverrides.get(s) ?? null;
+        const afterOverride = this.getRawLocalDomainOverrideSnapshot(s);
+        if (afterOverride && !areCanonicalJsonEqual(beforeOverride, afterOverride)) {
+          this.recordConfigAuditIfEnabled({
+            entityType: 'local_domain_override',
+            entityKey: s,
+            action: beforeOverride ? 'update' : 'create',
+            before: beforeOverride ? { exists: true, value: beforeOverride } : { exists: false, value: null },
+            after: { exists: true, value: afterOverride },
+          });
+        }
       }
-      throw err;
-    }
+      });
+    });
     return this.getDomainById(target.id)!;
   }
 
@@ -867,8 +948,9 @@ export class SqliteStore {
       input.policy !== undefined ? validateDomainPolicy(input.policy) : undefined;
     const id = newId('dom');
     const now = nowIso();
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
+    this.withDomainAuditBatch(() => {
+      this.runInWriteTransaction(() => {
+      const beforeOverride = this.getRawLocalDomainOverrideSnapshot(slug);
       this.db
         .prepare(`
           INSERT INTO domains (
@@ -901,15 +983,29 @@ export class SqliteStore {
             updated_at = excluded.updated_at
         `)
         .run(slug, input.defaultCwd ?? null, now);
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // Ignore rollback failure
+
+      const afterDomain = this.getRawDomainSnapshot(slug);
+      if (afterDomain) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'domain',
+          entityKey: slug,
+          action: 'create',
+          before: { exists: false, value: null },
+          after: { exists: true, value: afterDomain },
+        });
       }
-      throw err;
-    }
+      const afterOverride = this.getRawLocalDomainOverrideSnapshot(slug);
+      if (afterOverride && !areCanonicalJsonEqual(beforeOverride, afterOverride)) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'local_domain_override',
+          entityKey: slug,
+          action: beforeOverride ? 'update' : 'create',
+          before: beforeOverride ? { exists: true, value: beforeOverride } : { exists: false, value: null },
+          after: { exists: true, value: afterOverride },
+        });
+      }
+      });
+    });
     return this.getDomainById(id)!;
   }
 
@@ -968,8 +1064,11 @@ export class SqliteStore {
     }
     const nextPolicy = nextPolicyObj ? JSON.stringify(nextPolicyObj) : null;
 
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
+    this.withDomainAuditBatch(() => {
+      this.runInWriteTransaction(() => {
+      const beforeDomain = this.getRawDomainSnapshot(existing.slug);
+      const beforeOverride = this.getRawLocalDomainOverrideSnapshot(existing.slug);
+
       this.db
         .prepare(`
           UPDATE domains
@@ -999,15 +1098,29 @@ export class SqliteStore {
             updated_at = excluded.updated_at
         `)
         .run(existing.slug, nextCwd, existing.isActive ? 1 : 0, now);
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // Ignore rollback failure
+
+      const afterDomain = this.getRawDomainSnapshot(existing.slug);
+      if (beforeDomain && afterDomain && !areCanonicalJsonEqual(beforeDomain, afterDomain)) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'domain',
+          entityKey: existing.slug,
+          action: 'update',
+          before: { exists: true, value: beforeDomain },
+          after: { exists: true, value: afterDomain },
+        });
       }
-      throw err;
-    }
+      const afterOverride = this.getRawLocalDomainOverrideSnapshot(existing.slug);
+      if (afterOverride && !areCanonicalJsonEqual(beforeOverride, afterOverride)) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'local_domain_override',
+          entityKey: existing.slug,
+          action: beforeOverride ? 'update' : 'create',
+          before: beforeOverride ? { exists: true, value: beforeOverride } : { exists: false, value: null },
+          after: { exists: true, value: afterOverride },
+        });
+      }
+      });
+    });
 
     return this.getDomainById(existing.id)!;
   }
@@ -1045,61 +1158,95 @@ export class SqliteStore {
           : existing.name;
 
     const now = nowIso();
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
-      this.db
-        .prepare('UPDATE domains SET slug = ?, name = ?, updated_at = ? WHERE id = ?')
-        .run(normalizedNew, nextName, now, existing.id);
+    this.withDomainAuditBatch(() => {
+      this.runInWriteTransaction(() => {
+        const beforeOldDomain = this.getRawDomainSnapshot(existing.slug);
+        const beforeOldOverride = this.getRawLocalDomainOverrideSnapshot(existing.slug);
 
-      this.db
-        .prepare('DELETE FROM local_domain_overrides WHERE domain_slug = ?')
-        .run(normalizedNew);
-      const overrideRes = this.db
-        .prepare(
-          'UPDATE local_domain_overrides SET domain_slug = ?, updated_at = ? WHERE domain_slug = ?',
-        )
-        .run(normalizedNew, now, existing.slug);
-      if (Number(overrideRes.changes) === 0) {
         this.db
-          .prepare(`
-            INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
-            VALUES (?, ?, ?, ?)
-          `)
-          .run(normalizedNew, existing.defaultCwd ?? null, existing.isActive ? 1 : 0, now);
-      }
+          .prepare('UPDATE domains SET slug = ?, name = ?, updated_at = ? WHERE id = ?')
+          .run(normalizedNew, nextName, now, existing.id);
 
-      this.db
-        .prepare('UPDATE sync_entity_versions SET domain_slug = ? WHERE domain_slug = ?')
-        .run(normalizedNew, existing.slug);
-      this.db
-        .prepare("DELETE FROM sync_entity_versions WHERE entity_type = 'domain' AND entity_id = ?")
-        .run(normalizedNew);
-      this.db
-        .prepare(
-          "UPDATE sync_entity_versions SET entity_id = ?, domain_slug = ? WHERE entity_type = 'domain' AND entity_id = ?",
-        )
-        .run(normalizedNew, normalizedNew, existing.slug);
+        this.db
+          .prepare('DELETE FROM local_domain_overrides WHERE domain_slug = ?')
+          .run(normalizedNew);
+        const overrideRes = this.db
+          .prepare(
+            'UPDATE local_domain_overrides SET domain_slug = ?, updated_at = ? WHERE domain_slug = ?',
+          )
+          .run(normalizedNew, now, existing.slug);
+        if (Number(overrideRes.changes) === 0) {
+          this.db
+            .prepare(`
+              INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+              VALUES (?, ?, ?, ?)
+            `)
+            .run(normalizedNew, existing.defaultCwd ?? null, existing.isActive ? 1 : 0, now);
+        }
 
-      this.db
-        .prepare('UPDATE sync_conflicts SET domain_slug = ? WHERE domain_slug = ?')
-        .run(normalizedNew, existing.slug);
-      this.db
-        .prepare(
-          "UPDATE sync_conflicts SET entity_id = ?, domain_slug = ? WHERE entity_type = 'domain' AND entity_id = ?",
-        )
-        .run(normalizedNew, normalizedNew, existing.slug);
+        this.db
+          .prepare('UPDATE sync_entity_versions SET domain_slug = ? WHERE domain_slug = ?')
+          .run(normalizedNew, existing.slug);
+        this.db
+          .prepare("DELETE FROM sync_entity_versions WHERE entity_type = 'domain' AND entity_id = ?")
+          .run(normalizedNew);
+        this.db
+          .prepare(
+            "UPDATE sync_entity_versions SET entity_id = ?, domain_slug = ? WHERE entity_type = 'domain' AND entity_id = ?",
+          )
+          .run(normalizedNew, normalizedNew, existing.slug);
 
-      this.renameDomainSlugInSettings(existing.slug, normalizedNew, now);
+        this.db
+          .prepare('UPDATE sync_conflicts SET domain_slug = ? WHERE domain_slug = ?')
+          .run(normalizedNew, existing.slug);
+        this.db
+          .prepare(
+            "UPDATE sync_conflicts SET entity_id = ?, domain_slug = ? WHERE entity_type = 'domain' AND entity_id = ?",
+          )
+          .run(normalizedNew, normalizedNew, existing.slug);
 
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // Ignore rollback failure
-      }
-      throw err;
-    }
+        this.renameDomainSlugInSettings(existing.slug, normalizedNew);
+
+        const afterNewDomain = this.getRawDomainSnapshot(normalizedNew);
+        const afterNewOverride = this.getRawLocalDomainOverrideSnapshot(normalizedNew);
+        if (beforeOldDomain) {
+          this.recordConfigAuditIfEnabled({
+            entityType: 'domain',
+            entityKey: existing.slug,
+            action: 'delete',
+            before: { exists: true, value: beforeOldDomain },
+            after: { exists: false, value: null },
+          });
+        }
+        if (afterNewDomain) {
+          this.recordConfigAuditIfEnabled({
+            entityType: 'domain',
+            entityKey: normalizedNew,
+            action: 'create',
+            before: { exists: false, value: null },
+            after: { exists: true, value: afterNewDomain },
+          });
+        }
+        if (beforeOldOverride) {
+          this.recordConfigAuditIfEnabled({
+            entityType: 'local_domain_override',
+            entityKey: existing.slug,
+            action: 'delete',
+            before: { exists: true, value: beforeOldOverride },
+            after: { exists: false, value: null },
+          });
+        }
+        if (afterNewOverride) {
+          this.recordConfigAuditIfEnabled({
+            entityType: 'local_domain_override',
+            entityKey: normalizedNew,
+            action: 'create',
+            before: { exists: false, value: null },
+            after: { exists: true, value: afterNewOverride },
+          });
+        }
+      });
+    });
 
     const updated = this.getDomainById(existing.id)!;
     return {
@@ -1109,7 +1256,7 @@ export class SqliteStore {
     };
   }
 
-  private renameDomainSlugInSettings(oldSlug: string, newSlug: string, now: string): void {
+  private renameDomainSlugInSettings(oldSlug: string, newSlug: string): void {
     const replaceSlugList = (
       raw: unknown,
     ): { readonly changed: boolean; readonly next: unknown } => {
@@ -1208,9 +1355,7 @@ export class SqliteStore {
         }
       }
       if (docChanged) {
-        this.db
-          .prepare('UPDATE settings SET value_json = ?, updated_at = ? WHERE key = ?')
-          .run(JSON.stringify(doc), now, settingKey);
+        this.setSetting(settingKey, doc);
       }
     };
 
@@ -1244,9 +1389,7 @@ export class SqliteStore {
             }
           }
           if (changed) {
-            this.db
-              .prepare('UPDATE settings SET value_json = ?, updated_at = ? WHERE key = ?')
-              .run(JSON.stringify(doc), now, 'sync_config');
+            this.setSetting('sync_config', doc);
           }
         }
       } catch {
@@ -1289,14 +1432,17 @@ export class SqliteStore {
       }
     }
 
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
+    return this.withDomainAuditBatch(() =>
+      this.runInWriteTransaction(() => {
       const counts = this.getDomainLinkedCounts(target.id);
       if ((counts.workSessions > 0 || counts.sessions > 0) && !dest && !options.force) {
         throw new Error(
           `Domain '${target.slug}' still has ${counts.workSessions} work session(s) and ${counts.sessions} session(s). Reassign them with '--reassign-to <slug>' or pass '--force' to cascade delete.`,
         );
       }
+
+      const beforeDomain = this.getRawDomainSnapshot(target.slug);
+      const beforeOverride = this.getRawLocalDomainOverrideSnapshot(target.slug);
 
       if (dest) {
         this.db
@@ -1331,7 +1477,25 @@ export class SqliteStore {
         .prepare('DELETE FROM local_domain_overrides WHERE domain_slug = ?')
         .run(target.slug);
       this.db.prepare('DELETE FROM domains WHERE id = ?').run(target.id);
-      this.db.exec('COMMIT;');
+
+      if (beforeOverride) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'local_domain_override',
+          entityKey: target.slug,
+          action: 'delete',
+          before: { exists: true, value: beforeOverride },
+          after: { exists: false, value: null },
+        });
+      }
+      if (beforeDomain) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'domain',
+          entityKey: target.slug,
+          action: 'delete',
+          before: { exists: true, value: beforeDomain },
+          after: { exists: false, value: null },
+        });
+      }
 
       return {
         deletedSlug: target.slug,
@@ -1340,14 +1504,8 @@ export class SqliteStore {
         reassignedWorkSessions: dest ? counts.workSessions : 0,
         reassignedSessions: dest ? counts.sessions : 0,
       };
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // Ignore rollback failure
-      }
-      throw err;
-    }
+      }),
+    );
   }
 
   // ---- Providers ----
@@ -1396,55 +1554,88 @@ export class SqliteStore {
     readonly enabled: boolean;
   }): ProviderConfig {
     const now = nowIso();
-    const existing = this.getProvider(input.id);
-    if (existing) {
-      this.db
-        .prepare(`
-          UPDATE providers
-          SET name = ?, kind = ?, base_url = ?, api_key_env = ?, secret_ref = ?,
-              default_model = ?, models_json = ?, enabled = ?, updated_at = ?
-          WHERE id = ?
-        `)
-        .run(
-          input.name,
-          input.kind,
-          input.baseUrl,
-          input.apiKeyEnv ?? null,
-          input.secretRef ?? null,
-          input.defaultModel,
-          JSON.stringify(input.models),
-          input.enabled ? 1 : 0,
-          now,
-          input.id,
-        );
-    } else {
-      this.db
-        .prepare(`
-          INSERT INTO providers (
-            id, name, kind, base_url, api_key_env, secret_ref,
-            default_model, models_json, enabled, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        .run(
-          input.id,
-          input.name,
-          input.kind,
-          input.baseUrl,
-          input.apiKeyEnv ?? null,
-          input.secretRef ?? null,
-          input.defaultModel,
-          JSON.stringify(input.models),
-          input.enabled ? 1 : 0,
-          now,
-          now,
-        );
-    }
-    return this.getProvider(input.id)!;
+    return this.runInWriteTransaction(() => {
+      const before = this.getRawProviderSnapshot(input.id);
+      if (before) {
+        this.db
+          .prepare(`
+            UPDATE providers
+            SET name = ?, kind = ?, base_url = ?, api_key_env = ?, secret_ref = ?,
+                default_model = ?, models_json = ?, enabled = ?, updated_at = ?
+            WHERE id = ?
+          `)
+          .run(
+            input.name,
+            input.kind,
+            input.baseUrl,
+            input.apiKeyEnv ?? null,
+            input.secretRef ?? null,
+            input.defaultModel,
+            JSON.stringify(input.models),
+            input.enabled ? 1 : 0,
+            now,
+            input.id,
+          );
+      } else {
+        this.db
+          .prepare(`
+            INSERT INTO providers (
+              id, name, kind, base_url, api_key_env, secret_ref,
+              default_model, models_json, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            input.id,
+            input.name,
+            input.kind,
+            input.baseUrl,
+            input.apiKeyEnv ?? null,
+            input.secretRef ?? null,
+            input.defaultModel,
+            JSON.stringify(input.models),
+            input.enabled ? 1 : 0,
+            now,
+            now,
+          );
+      }
+      const after = this.getRawProviderSnapshot(input.id);
+      if (!before && after) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'provider',
+          entityKey: input.id,
+          action: 'create',
+          before: { exists: false, value: null },
+          after: { exists: true, value: after },
+        });
+      } else if (before && after && !areCanonicalJsonEqual(before, after)) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'provider',
+          entityKey: input.id,
+          action: 'update',
+          before: { exists: true, value: before },
+          after: { exists: true, value: after },
+        });
+      }
+      return this.getProvider(input.id)!;
+    });
   }
 
   deleteProvider(id: string): boolean {
-    const res = this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
-    return Number(res.changes) > 0;
+    return this.runInWriteTransaction(() => {
+      const before = this.getRawProviderSnapshot(id);
+      const res = this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
+      const deleted = Number(res.changes) > 0;
+      if (deleted && before) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'provider',
+          entityKey: id,
+          action: 'delete',
+          before: { exists: true, value: before },
+          after: { exists: false, value: null },
+        });
+      }
+      return deleted;
+    });
   }
 
   // ---- Settings ----
@@ -1459,17 +1650,79 @@ export class SqliteStore {
 
   setSetting(key: string, value: unknown): void {
     const now = nowIso();
-    this.db
-      .prepare(`
-        INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-      `)
-      .run(key, JSON.stringify(value), now);
+    const serialized = JSON.stringify(value);
+    this.runInWriteTransaction(() => {
+      const shouldAudit = !isIgnoredAuditSettingKey(key);
+      const before = shouldAudit ? this.getRawSettingSnapshot(key) : { exists: false, value: null };
+      this.db
+        .prepare(`
+          INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        `)
+        .run(key, serialized, now);
+      if (shouldAudit) {
+        const afterValue = JSON.parse(serialized) as unknown;
+        if (!before.exists) {
+          this.recordConfigAuditIfEnabled({
+            entityType: 'setting',
+            entityKey: key,
+            action: 'create',
+            before: { exists: false, value: null },
+            after: { exists: true, value: afterValue },
+          });
+        } else {
+          const isSyncCursorOnlyChange = (() => {
+            if (
+              key !== 'sync_config' ||
+              !before.value ||
+              typeof before.value !== 'object' ||
+              Array.isArray(before.value) ||
+              !afterValue ||
+              typeof afterValue !== 'object' ||
+              Array.isArray(afterValue)
+            ) {
+              return false;
+            }
+            const stripCursor = (obj: Record<string, unknown>): Record<string, unknown> => {
+              const { lastSeq: _s, lastSyncAt: _t, ...rest } = obj;
+              return rest;
+            };
+            return areCanonicalJsonEqual(
+              stripCursor(before.value as Record<string, unknown>),
+              stripCursor(afterValue as Record<string, unknown>),
+            );
+          })();
+          if (!isSyncCursorOnlyChange && !areCanonicalJsonEqual(before.value, afterValue)) {
+            this.recordConfigAuditIfEnabled({
+              entityType: 'setting',
+              entityKey: key,
+              action: 'update',
+              before: { exists: true, value: before.value },
+              after: { exists: true, value: afterValue },
+            });
+          }
+        }
+      }
+    });
   }
 
   deleteSetting(key: string): boolean {
-    const res = this.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
-    return Number(res.changes) > 0;
+    return this.runInWriteTransaction(() => {
+      const shouldAudit = !isIgnoredAuditSettingKey(key);
+      const before = shouldAudit ? this.getRawSettingSnapshot(key) : { exists: false, value: null };
+      const res = this.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+      const deleted = Number(res.changes) > 0;
+      if (deleted && shouldAudit && before.exists) {
+        this.recordConfigAuditIfEnabled({
+          entityType: 'setting',
+          entityKey: key,
+          action: 'delete',
+          before: { exists: true, value: before.value },
+          after: { exists: false, value: null },
+        });
+      }
+      return deleted;
+    });
   }
 
   getPromptOverrides(): PromptOverrideMap {
@@ -2901,7 +3154,7 @@ export class SqliteStore {
    * helpers participate cleanly without hitting SQLite's nested-transaction error.
    */
   runInWriteTransaction<T>(fn: () => T): T {
-    if (this.inWriteTransaction) {
+    if (this.inWriteTransaction || this.inImmediateTransaction) {
       const sp = `sp_orc_${++this.savepointSeq}`;
       this.db.exec(`SAVEPOINT ${sp};`);
       try {
@@ -6888,22 +7141,11 @@ export class SqliteStore {
       // 1. Resolve domainSlug -> local domain row (lazy-create minimal placeholder if needed).
       let domain = this.getDomainBySlug(domainSlug);
       if (!domain) {
-        const domId = newId('dom');
-        this.db
-          .prepare(
-            `INSERT INTO domains (
-               id, slug, name, description, default_cwd, system_prompt, default_binding_json,
-               allowed_providers_json, env_passthrough_json, policy_json, is_active, created_at, updated_at
-             ) VALUES (?, ?, ?, '', NULL, NULL, NULL, NULL, NULL, NULL, 0, ?, ?)`,
-          )
-          .run(domId, domainSlug, domainSlug, now, now);
-        this.db
-          .prepare(
-            `INSERT OR IGNORE INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
-             VALUES (?, NULL, 0, ?)`,
-          )
-          .run(domainSlug, now);
-        domain = this.getDomainById(domId)!;
+        domain = this.createDomain({
+          slug: domainSlug,
+          name: domainSlug,
+          description: '',
+        });
       }
 
       const existing = this.getWorkSessionById(payload.id);
@@ -7911,6 +8153,622 @@ export class SqliteStore {
       }
 
       return this.getSessionTaskById(input.taskId)!;
+    });
+  }
+
+  // ---- Config Audit Logs ----
+
+  private getRawDomainSnapshot(slug: string): Record<string, unknown> | null {
+    const row = this.db.prepare('SELECT * FROM domains WHERE slug = ?').get(slug) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return {
+      id: asString(row['id']),
+      slug: asString(row['slug']),
+      name: asString(row['name']),
+      description: asString(row['description']),
+      defaultCwd: asOptString(row['default_cwd']) ?? null,
+      systemPrompt: asOptString(row['system_prompt']) ?? null,
+      defaultBinding: parseJson<AgentBinding>(row['default_binding_json']) ?? null,
+      allowedProviders: parseJson<string[]>(row['allowed_providers_json']) ?? null,
+      envPassthrough: parseJson<string[]>(row['env_passthrough_json']) ?? null,
+      policy: normalizeStoredDomainPolicy(parseJson<unknown>(row['policy_json'])) ?? null,
+      isActive: asNumber(row['is_active']) === 1,
+    };
+  }
+
+  private getRawLocalDomainOverrideSnapshot(slug: string): Record<string, unknown> | null {
+    const row = this.db
+      .prepare('SELECT * FROM local_domain_overrides WHERE domain_slug = ?')
+      .get(slug) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      domainSlug: asString(row['domain_slug']),
+      defaultCwd: asOptString(row['default_cwd']) ?? null,
+      isActive: asNumber(row['is_active']) === 1,
+    };
+  }
+
+  private getRawProviderSnapshot(id: string): Record<string, unknown> | null {
+    const row = this.db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return {
+      id: asString(row['id']),
+      name: asString(row['name']),
+      kind: asString(row['kind']),
+      baseUrl: asString(row['base_url']),
+      apiKeyEnv: asOptString(row['api_key_env']) ?? null,
+      secretRef: asOptString(row['secret_ref']) ?? null,
+      defaultModel: asString(row['default_model']),
+      models: parseJson<string[]>(row['models_json']) ?? [],
+      enabled: asNumber(row['enabled']) === 1,
+    };
+  }
+
+  private getRawSettingSnapshot(key: string): { readonly exists: boolean; readonly value: unknown } {
+    const row = this.db.prepare('SELECT value_json FROM settings WHERE key = ?').get(key) as
+      | { value_json: string }
+      | undefined;
+    if (!row) return { exists: false, value: null };
+    return { exists: true, value: JSON.parse(row.value_json) as unknown };
+  }
+
+  getConfigEntitySnapshot(
+    entityType: ConfigAuditEntityType,
+    entityKey: string,
+  ): { readonly exists: boolean; readonly value: unknown } {
+    switch (entityType) {
+      case 'domain': {
+        const snap = this.getRawDomainSnapshot(entityKey);
+        return snap ? { exists: true, value: snap } : { exists: false, value: null };
+      }
+      case 'local_domain_override': {
+        const snap = this.getRawLocalDomainOverrideSnapshot(entityKey);
+        return snap ? { exists: true, value: snap } : { exists: false, value: null };
+      }
+      case 'provider': {
+        const snap = this.getRawProviderSnapshot(entityKey);
+        return snap ? { exists: true, value: snap } : { exists: false, value: null };
+      }
+      case 'setting':
+        return this.getRawSettingSnapshot(entityKey);
+    }
+  }
+
+  applyConfigEntityRollbackState(
+    entityType: ConfigAuditEntityType,
+    entityKey: string,
+    target: { readonly exists: boolean; readonly value: unknown },
+  ): void {
+    const now = nowIso();
+    switch (entityType) {
+      case 'domain': {
+        if (!target.exists) {
+          const existing = this.getDomainBySlug(entityKey);
+          if (!existing) {
+            return;
+          }
+          const totalRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM domains').get() as {
+            cnt: number;
+          };
+          if (asNumber(totalRow.cnt) <= 1) {
+            throw new Error(
+              `Cannot rollback creation of the last remaining domain '${entityKey}'.`,
+            );
+          }
+          if (existing.isActive) {
+            throw new Error(
+              `Cannot rollback creation of active domain '${entityKey}'. Switch to another domain first.`,
+            );
+          }
+          const counts = this.getDomainLinkedCounts(existing.id);
+          if (counts.workSessions > 0 || counts.sessions > 0) {
+            throw new Error(
+              `Cannot rollback creation of domain '${entityKey}': it still has ${counts.workSessions} work session(s) and ${counts.sessions} session(s). Reassign or remove linked sessions first.`,
+            );
+          }
+          this.db
+            .prepare(`
+              DELETE FROM session_tasks
+              WHERE (scope_type = 'work_session' AND scope_id IN (SELECT id FROM work_sessions WHERE domain_id = ?))
+                 OR (scope_type = 'main' AND scope_id IN (SELECT id FROM sessions WHERE domain_id = ?))
+            `)
+            .run(existing.id, existing.id);
+          this.db
+            .prepare('DELETE FROM local_domain_overrides WHERE domain_slug = ?')
+            .run(existing.slug);
+          this.db.prepare('DELETE FROM domains WHERE id = ?').run(existing.id);
+          return;
+        }
+        const snap = target.value as Record<string, unknown>;
+        const domainId = asOptString(snap['id']) ?? newId('dom');
+        const slug = asOptString(snap['slug']) ?? entityKey;
+        const name = asString(snap['name']);
+        const description = typeof snap['description'] === 'string' ? snap['description'] : '';
+        const defaultCwd = asOptString(snap['defaultCwd']) ?? null;
+        const systemPrompt = asOptString(snap['systemPrompt']) ?? null;
+        const defaultBinding =
+          snap['defaultBinding'] !== null && snap['defaultBinding'] !== undefined
+            ? JSON.stringify(snap['defaultBinding'])
+            : null;
+        const allowedProviders =
+          snap['allowedProviders'] !== null && snap['allowedProviders'] !== undefined
+            ? JSON.stringify(snap['allowedProviders'])
+            : null;
+        const envPassthrough =
+          snap['envPassthrough'] !== null && snap['envPassthrough'] !== undefined
+            ? JSON.stringify(snap['envPassthrough'])
+            : null;
+        const policy =
+          snap['policy'] !== null && snap['policy'] !== undefined
+            ? JSON.stringify(snap['policy'])
+            : null;
+        const isActive = snap['isActive'] ? 1 : 0;
+
+        if (isActive === 1) {
+          this.db.prepare('UPDATE domains SET is_active = 0 WHERE slug != ?').run(slug);
+        }
+
+        this.db
+          .prepare(`
+            INSERT INTO domains (
+              id, slug, name, description, default_cwd, system_prompt,
+              default_binding_json, allowed_providers_json, env_passthrough_json,
+              policy_json, is_active, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+              name = excluded.name,
+              description = excluded.description,
+              default_cwd = excluded.default_cwd,
+              system_prompt = excluded.system_prompt,
+              default_binding_json = excluded.default_binding_json,
+              allowed_providers_json = excluded.allowed_providers_json,
+              env_passthrough_json = excluded.env_passthrough_json,
+              policy_json = excluded.policy_json,
+              is_active = excluded.is_active,
+              updated_at = excluded.updated_at
+          `)
+          .run(
+            domainId,
+            slug,
+            name,
+            description,
+            defaultCwd,
+            systemPrompt,
+            defaultBinding,
+            allowedProviders,
+            envPassthrough,
+            policy,
+            isActive,
+            now,
+            now,
+          );
+        return;
+      }
+      case 'local_domain_override': {
+        if (!target.exists) {
+          this.db
+            .prepare('DELETE FROM local_domain_overrides WHERE domain_slug = ?')
+            .run(entityKey);
+          return;
+        }
+        const snap = target.value as Record<string, unknown>;
+        const domainSlug = asOptString(snap['domainSlug']) ?? entityKey;
+        const defaultCwd = asOptString(snap['defaultCwd']) ?? null;
+        const isActive = snap['isActive'] ? 1 : 0;
+        if (isActive === 1) {
+          this.db
+            .prepare('UPDATE local_domain_overrides SET is_active = 0 WHERE domain_slug != ?')
+            .run(domainSlug);
+        }
+        this.db
+          .prepare(`
+            INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(domain_slug) DO UPDATE SET
+              default_cwd = excluded.default_cwd,
+              is_active = excluded.is_active,
+              updated_at = excluded.updated_at
+          `)
+          .run(domainSlug, defaultCwd, isActive, now);
+        return;
+      }
+      case 'provider': {
+        if (!target.exists) {
+          this.db.prepare('DELETE FROM providers WHERE id = ?').run(entityKey);
+          return;
+        }
+        const snap = target.value as Record<string, unknown>;
+        const id = asOptString(snap['id']) ?? entityKey;
+        const name = asString(snap['name']);
+        const kind = asString(snap['kind']);
+        const baseUrl = asString(snap['baseUrl']);
+        const apiKeyEnv = asOptString(snap['apiKeyEnv']) ?? null;
+        const secretRef = asOptString(snap['secretRef']) ?? null;
+        const defaultModel = asString(snap['defaultModel']);
+        const models = Array.isArray(snap['models']) ? JSON.stringify(snap['models']) : '[]';
+        const enabled = snap['enabled'] ? 1 : 0;
+        this.db
+          .prepare(`
+            INSERT INTO providers (
+              id, name, kind, base_url, api_key_env, secret_ref,
+              default_model, models_json, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              name = excluded.name,
+              kind = excluded.kind,
+              base_url = excluded.base_url,
+              api_key_env = excluded.api_key_env,
+              secret_ref = excluded.secret_ref,
+              default_model = excluded.default_model,
+              models_json = excluded.models_json,
+              enabled = excluded.enabled,
+              updated_at = excluded.updated_at
+          `)
+          .run(
+            id,
+            name,
+            kind,
+            baseUrl,
+            apiKeyEnv,
+            secretRef,
+            defaultModel,
+            models,
+            enabled,
+            now,
+            now,
+          );
+        return;
+      }
+      case 'setting': {
+        if (!target.exists) {
+          this.db.prepare('DELETE FROM settings WHERE key = ?').run(entityKey);
+          return;
+        }
+        this.db
+          .prepare(`
+            INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+              value_json = excluded.value_json,
+              updated_at = excluded.updated_at
+          `)
+          .run(entityKey, JSON.stringify(target.value), now);
+        return;
+      }
+    }
+  }
+
+  /**
+   * Reverts a `renameDomain(oldSlug, newSlug)` operation in place inside the caller's write
+   * transaction without deleting the `domains` row, preserving the single/active domain
+   * invariants and preventing `ON DELETE CASCADE` loss of linked sessions/delegations/logs.
+   */
+  rollbackDomainRenameInPlace(params: {
+    readonly oldSlug: string;
+    readonly newSlug: string;
+    readonly targetDomain: Record<string, unknown>;
+    readonly targetOverride?: Record<string, unknown> | null;
+  }): void {
+    const now = nowIso();
+    const { oldSlug, newSlug, targetDomain, targetOverride } = params;
+    const domainId = asOptString(targetDomain['id']);
+    if (!domainId) {
+      throw new Error(`Cannot rollback domain rename '${newSlug}' -> '${oldSlug}': missing domain id.`);
+    }
+    const existing = this.db.prepare('SELECT id FROM domains WHERE id = ?').get(domainId) as
+      | { id: string }
+      | undefined;
+    if (!existing) {
+      throw new Error(
+        `Cannot rollback domain rename '${newSlug}' -> '${oldSlug}': domain id '${domainId}' no longer exists.`,
+      );
+    }
+
+    const name = asString(targetDomain['name']);
+    const description =
+      typeof targetDomain['description'] === 'string' ? targetDomain['description'] : '';
+    const defaultCwd = asOptString(targetDomain['defaultCwd']) ?? null;
+    const systemPrompt = asOptString(targetDomain['systemPrompt']) ?? null;
+    const defaultBinding =
+      targetDomain['defaultBinding'] !== null && targetDomain['defaultBinding'] !== undefined
+        ? JSON.stringify(targetDomain['defaultBinding'])
+        : null;
+    const allowedProviders =
+      targetDomain['allowedProviders'] !== null && targetDomain['allowedProviders'] !== undefined
+        ? JSON.stringify(targetDomain['allowedProviders'])
+        : null;
+    const envPassthrough =
+      targetDomain['envPassthrough'] !== null && targetDomain['envPassthrough'] !== undefined
+        ? JSON.stringify(targetDomain['envPassthrough'])
+        : null;
+    const policy =
+      targetDomain['policy'] !== null && targetDomain['policy'] !== undefined
+        ? JSON.stringify(targetDomain['policy'])
+        : null;
+    const isActive = targetDomain['isActive'] ? 1 : 0;
+
+    if (isActive === 1) {
+      this.db.prepare('UPDATE domains SET is_active = 0 WHERE id != ?').run(domainId);
+    }
+
+    this.db
+      .prepare(`
+        UPDATE domains
+        SET slug = ?, name = ?, description = ?, default_cwd = ?, system_prompt = ?,
+            default_binding_json = ?, allowed_providers_json = ?, env_passthrough_json = ?,
+            policy_json = ?, is_active = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        oldSlug,
+        name,
+        description,
+        defaultCwd,
+        systemPrompt,
+        defaultBinding,
+        allowedProviders,
+        envPassthrough,
+        policy,
+        isActive,
+        now,
+        domainId,
+      );
+
+    this.db.prepare('DELETE FROM local_domain_overrides WHERE domain_slug = ?').run(newSlug);
+    if (targetOverride) {
+      const ovCwd = asOptString(targetOverride['defaultCwd']) ?? null;
+      const ovActive = targetOverride['isActive'] ? 1 : 0;
+      if (ovActive === 1) {
+        this.db
+          .prepare('UPDATE local_domain_overrides SET is_active = 0 WHERE domain_slug != ?')
+          .run(oldSlug);
+      }
+      this.db
+        .prepare(`
+          INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(domain_slug) DO UPDATE SET
+            default_cwd = excluded.default_cwd,
+            is_active = excluded.is_active,
+            updated_at = excluded.updated_at
+        `)
+        .run(oldSlug, ovCwd, ovActive, now);
+    }
+
+    this.db
+      .prepare('UPDATE sync_entity_versions SET domain_slug = ? WHERE domain_slug = ?')
+      .run(oldSlug, newSlug);
+    this.db
+      .prepare("DELETE FROM sync_entity_versions WHERE entity_type = 'domain' AND entity_id = ?")
+      .run(oldSlug);
+    this.db
+      .prepare(
+        "UPDATE sync_entity_versions SET entity_id = ?, domain_slug = ? WHERE entity_type = 'domain' AND entity_id = ?",
+      )
+      .run(oldSlug, oldSlug, newSlug);
+
+    this.db
+      .prepare('UPDATE sync_conflicts SET domain_slug = ? WHERE domain_slug = ?')
+      .run(oldSlug, newSlug);
+    this.db
+      .prepare(
+        "UPDATE sync_conflicts SET entity_id = ?, domain_slug = ? WHERE entity_type = 'domain' AND entity_id = ?",
+      )
+      .run(oldSlug, oldSlug, newSlug);
+  }
+
+  private mapConfigAuditRow(row: Record<string, unknown>): ConfigAuditEntry {
+    const actor = asOptString(row['actor']);
+    const reason = asOptString(row['reason']);
+    const batchId = asOptString(row['batch_id']);
+    const rollbackOfId = asOptString(row['rollback_of_id']);
+    const summary = asOptString(row['summary']);
+    const beforeJson = typeof row['before_json'] === 'string' ? row['before_json'] : null;
+    const afterJson = typeof row['after_json'] === 'string' ? row['after_json'] : null;
+    return {
+      id: asString(row['id']),
+      seq: asNumber(row['seq']),
+      createdAt: asString(row['created_at']),
+      entityType: asString(row['entity_type']) as ConfigAuditEntityType,
+      entityKey: asString(row['entity_key']),
+      action: asString(row['action']) as ConfigAuditAction,
+      beforeJson,
+      afterJson,
+      source: asString(row['source']) as ConfigAuditSource,
+      ...(actor !== undefined ? { actor } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(batchId !== undefined ? { batchId } : {}),
+      ...(rollbackOfId !== undefined ? { rollbackOfId } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+    };
+  }
+
+  private recordConfigAuditIfEnabled(input: {
+    readonly entityType: ConfigAuditEntityType;
+    readonly entityKey: string;
+    readonly action: ConfigAuditAction;
+    readonly before: { readonly exists: boolean; readonly value: unknown };
+    readonly after: { readonly exists: boolean; readonly value: unknown };
+  }): ConfigAuditEntry | undefined {
+    const ctx = getConfigAuditContext();
+    if (ctx?.suppress) {
+      return undefined;
+    }
+    return this.insertConfigAuditLog({
+      entityType: input.entityType,
+      entityKey: input.entityKey,
+      action: input.action,
+      beforeJson: input.before.exists ? canonicalAuditJsonStringify(input.before.value) : null,
+      afterJson: input.after.exists ? canonicalAuditJsonStringify(input.after.value) : null,
+      source: ctx?.source ?? 'system',
+      ...(ctx?.actor !== undefined ? { actor: ctx.actor } : {}),
+      ...(ctx?.reason !== undefined ? { reason: ctx.reason } : {}),
+      ...(ctx?.batchId !== undefined ? { batchId: ctx.batchId } : {}),
+      ...(ctx?.rollbackOfId !== undefined ? { rollbackOfId: ctx.rollbackOfId } : {}),
+      summary: buildConfigAuditSummary({
+        entityType: input.entityType,
+        entityKey: input.entityKey,
+        action: input.action,
+        before: input.before.exists ? input.before.value : null,
+        after: input.after.exists ? input.after.value : null,
+        ...(ctx?.rollbackOfId !== undefined ? { rollbackOfId: ctx.rollbackOfId } : {}),
+      }),
+    });
+  }
+
+  insertConfigAuditLog(input: {
+    readonly entityType: ConfigAuditEntityType;
+    readonly entityKey: string;
+    readonly action: ConfigAuditAction;
+    readonly beforeJson: string | null;
+    readonly afterJson: string | null;
+    readonly source: ConfigAuditSource;
+    readonly actor?: string;
+    readonly reason?: string;
+    readonly batchId?: string;
+    readonly rollbackOfId?: string;
+    readonly summary?: string;
+    readonly createdAt?: string;
+  }): ConfigAuditEntry {
+    return this.runInWriteTransaction(() => {
+      const id = newId('aud');
+      const createdAt = input.createdAt ?? nowIso();
+      const seqRow = this.db
+        .prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM config_audit_logs')
+        .get() as { next_seq: number };
+      const seq = asNumber(seqRow.next_seq);
+      this.db
+        .prepare(`
+          INSERT INTO config_audit_logs (
+            id, seq, created_at, entity_type, entity_key, action,
+            before_json, after_json, source, actor, reason, batch_id, rollback_of_id, summary
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          id,
+          seq,
+          createdAt,
+          input.entityType,
+          input.entityKey,
+          input.action,
+          input.beforeJson,
+          input.afterJson,
+          input.source,
+          input.actor ?? null,
+          input.reason ?? null,
+          input.batchId ?? null,
+          input.rollbackOfId ?? null,
+          input.summary ?? null,
+        );
+      return this.getConfigAuditLog(id)!;
+    });
+  }
+
+  getConfigAuditLog(id: string): ConfigAuditEntry | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM config_audit_logs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapConfigAuditRow(row) : undefined;
+  }
+
+  listConfigAuditLogs(filter: ConfigAuditFilter = {}): ConfigAuditEntry[] {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter.entityType !== undefined) {
+      conditions.push('entity_type = ?');
+      params.push(filter.entityType);
+    }
+    if (filter.entityKey !== undefined) {
+      conditions.push('entity_key = ?');
+      params.push(filter.entityKey);
+    }
+    if (filter.action !== undefined) {
+      conditions.push('action = ?');
+      params.push(filter.action);
+    }
+    if (filter.source !== undefined) {
+      conditions.push('source = ?');
+      params.push(filter.source);
+    }
+    if (filter.batchId !== undefined) {
+      conditions.push('batch_id = ?');
+      params.push(filter.batchId);
+    }
+    if (filter.since !== undefined) {
+      conditions.push('created_at >= ?');
+      params.push(filter.since);
+    }
+    if (filter.until !== undefined) {
+      conditions.push('created_at <= ?');
+      params.push(filter.until);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limitClause =
+      filter.limit !== undefined && filter.limit > 0
+        ? `LIMIT ${Math.floor(filter.limit)}`
+        : filter.offset !== undefined && filter.offset > 0
+          ? 'LIMIT -1'
+          : '';
+    const offsetClause =
+      filter.offset !== undefined && filter.offset > 0
+        ? `OFFSET ${Math.floor(filter.offset)}`
+        : '';
+
+    const sql = `
+      SELECT * FROM config_audit_logs
+      ${whereClause}
+      ORDER BY seq DESC
+      ${limitClause} ${offsetClause}
+    `;
+    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapConfigAuditRow(r));
+  }
+
+  listConfigAuditLogsByBatch(batchId: string): ConfigAuditEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM config_audit_logs WHERE batch_id = ? ORDER BY seq DESC')
+      .all(batchId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapConfigAuditRow(r));
+  }
+
+  pruneConfigAuditLogs(options: ConfigAuditPruneOptions = {}): ConfigAuditPruneResult {
+    return this.runInWriteTransaction(() => {
+      const nowMs = options.nowMs ?? Date.now();
+      let deleted = 0;
+
+      if (options.keepDays !== undefined && options.keepDays >= 0) {
+        const cutoffIso = new Date(nowMs - options.keepDays * 86_400_000).toISOString();
+        const res = this.db
+          .prepare('DELETE FROM config_audit_logs WHERE created_at < ?')
+          .run(cutoffIso);
+        deleted += Number(res.changes ?? 0);
+      }
+
+      if (options.keepCount !== undefined && options.keepCount >= 0) {
+        const keep = Math.floor(options.keepCount);
+        const res = this.db
+          .prepare(`
+            DELETE FROM config_audit_logs
+            WHERE id NOT IN (
+              SELECT id FROM config_audit_logs ORDER BY seq DESC LIMIT ?
+            )
+          `)
+          .run(keep);
+        deleted += Number(res.changes ?? 0);
+      }
+
+      const remainingRow = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM config_audit_logs')
+        .get() as { cnt: number };
+      return {
+        deleted,
+        remaining: asNumber(remainingRow.cnt),
+      };
     });
   }
 }
