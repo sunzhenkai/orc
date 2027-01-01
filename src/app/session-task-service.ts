@@ -1921,6 +1921,16 @@ export class SessionTaskService {
 
   private resolveTaskFullAssistantOutput(session: WorkSession, task: SessionTask): string {
     if (!task.workerSessionId) {
+      const latestStdCheck = this.store.getLatestTaskAcceptanceResult(task.id, 'standard_check');
+      const persistedOutput =
+        typeof latestStdCheck?.details?.['output'] === 'string'
+          ? latestStdCheck.details['output']
+          : typeof latestStdCheck?.details?.['redactedLog'] === 'string'
+            ? latestStdCheck.details['redactedLog']
+            : undefined;
+      if (persistedOutput && persistedOutput.trim()) {
+        return persistedOutput;
+      }
       return task.summary ?? '';
     }
     const messages = this.store.listMessages(task.workerSessionId);
@@ -8315,6 +8325,7 @@ export class SessionTaskService {
           ]
             .filter(Boolean)
             .join('\n');
+          const persistedLog = checkRes.fullRedactedLog ?? checkRes.redactedLog;
           const rawOutput = [
             '## Summary',
             summary,
@@ -8327,7 +8338,7 @@ export class SessionTaskService {
                   `- fingerprint: ${checkRes.fingerprint.fingerprint} (proofComplete=${checkRes.fingerprint.proofComplete})`,
                 ]
               : []),
-            ...(checkRes.redactedLog ? ['', '## Log (Redacted)', checkRes.redactedLog] : []),
+            ...(persistedLog ? ['', '## Log (Redacted)', persistedLog] : []),
           ].join('\n');
 
           this.consecutiveFailuresBySession.set(session.id, 0);
@@ -8370,6 +8381,8 @@ export class SessionTaskService {
                   durationMs: checkRes.durationMs,
                   cacheHit: checkRes.cacheHit,
                   fingerprint: checkRes.fingerprint?.fingerprint,
+                  ...(persistedLog ? { redactedLog: persistedLog } : {}),
+                  output: rawOutput,
                 },
               },
               {
@@ -8424,6 +8437,7 @@ export class SessionTaskService {
             ? 'Standard check denied by permission policy.'
             : `Standard check failed with exit code ${checkRes.exitCode ?? 'null'}.`);
         let capturedFailure: StructuredFailureEvidence | undefined;
+        const logForParsing = checkRes.fullRedactedLog ?? checkRes.redactedLog;
         if (checkRes.status !== 'denied') {
           const isTaskReadOnly = Boolean(
             (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
@@ -8431,8 +8445,8 @@ export class SessionTaskService {
           );
           capturedFailure =
             partialRerunResult?.latestFailureEvidence ??
-            (checkRes.redactedLog
-              ? extractStructuredFailureEvidence(checkRes.redactedLog, {
+            (logForParsing
+              ? extractStructuredFailureEvidence(logForParsing, {
                   ...(checkRes.command ? { command: checkRes.command } : {}),
                   taskObjective: found.objective,
                   isReadOnly: isTaskReadOnly,
@@ -8451,10 +8465,60 @@ export class SessionTaskService {
           ...(checkRes.redactedLog ? { rawLog: checkRes.redactedLog } : {}),
           maxChars: 600,
         });
-        const failedTask = this.store.updateSessionTask(startedCheck.id, {
-          status: 'failed',
+        const failedRawOutput = [
+          '## Summary',
+          detailError,
+          '',
+          '## Evidence',
+          `- command: ${checkRes.command ?? effectiveSpec.templateId}`,
+          `- status: ${checkRes.status} (exitCode=${checkRes.exitCode ?? 'null'}, timedOut=${checkRes.timedOut}, durationMs=${checkRes.durationMs})`,
+          ...(checkRes.fingerprint
+            ? [
+                `- fingerprint: ${checkRes.fingerprint.fingerprint} (proofComplete=${checkRes.fingerprint.proofComplete})`,
+              ]
+            : []),
+          ...(logForParsing ? ['', '## Log (Redacted)', logForParsing] : []),
+        ].join('\n');
+        const snapAfterFail = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
+        const failSnapToken = snapAfterFail.ok
+          ? snapAfterFail.snapshotDigest
+          : `proof_incomplete:${snapAfterFail.reasonCode}`;
+        const failRunRef = `stdchk_${crypto.randomBytes(6).toString('hex')}`;
+        const failedTask = this.store.commitTaskAttemptTerminalInTx({
+          workSessionId: session.id,
+          taskId: startedCheck.id,
+          expectedAttempt: startedCheck.attempts,
+          expectedStatus: 'in_progress',
+          nextStatus: 'failed',
           error: detailError,
           finishedAt: new Date().toISOString(),
+          acceptanceResults: [
+            {
+              resultKind: 'standard_check',
+              checkId: effectiveSpec.templateId,
+              runRef: failRunRef,
+              specVersion: startedCheck.acceptanceSpec?.specVersion ?? 1,
+              workspaceSnapshot: failSnapToken,
+              status: checkRes.status,
+              errorKind: checkRes.timedOut
+                ? 'check_timeout'
+                : checkRes.status === 'denied'
+                  ? 'permission_denied'
+                  : 'standard_check_failed',
+              details: {
+                templateId: effectiveSpec.templateId,
+                command: checkRes.command,
+                args: checkRes.args ?? [],
+                executed: checkRes.executed,
+                exitCode: checkRes.exitCode,
+                timedOut: checkRes.timedOut,
+                durationMs: checkRes.durationMs,
+                reason: failureMsg,
+                ...(logForParsing ? { redactedLog: logForParsing } : {}),
+                output: failedRawOutput,
+              },
+            },
+          ],
         });
         this.emit({
           kind: 'task_failed',
