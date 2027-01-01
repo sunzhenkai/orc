@@ -47,11 +47,20 @@ import {
   parseBindingSpec,
   type AgentBinding,
   type Domain,
+  type DomainPolicyPatch,
+  type DomainRoleOverridePatch,
   type PermissionMode,
   type ProviderConfig,
   type ReasoningEffort,
 } from '../domain/types.js';
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
+import { DomainService } from './domain-service.js';
+import {
+  formatMutationScope,
+  resolveMutationScope,
+  type MutationScope,
+  type MutationScopeOptions,
+} from './mutation-scope.js';
 import type { PromptService } from './prompt-service.js';
 
 const ROLE_PROFILES_KEY = 'role_profiles';
@@ -75,6 +84,7 @@ export interface ScenarioStatusView {
   readonly readonlyRequired: boolean;
   readonly allowOverride: boolean;
   readonly warning?: string;
+  readonly scope?: string;
 }
 
 export interface ResolveScenarioExecutionOptions {
@@ -109,6 +119,7 @@ export interface RoleStatusView {
   readonly systemPromptOverride?: string;
   readonly effectiveLabel: string;
   readonly inherited: boolean;
+  readonly scope?: string;
   readonly council?: {
     readonly activePreset: string;
     readonly presetNames: readonly string[];
@@ -158,15 +169,58 @@ function formatBindingWithoutPerm(binding: AgentBinding): string {
   return formatBinding(rest);
 }
 
+function stripBindingPerm(binding: AgentBinding): AgentBinding {
+  const { permissionMode: _ignored, ...rest } = binding;
+  return rest;
+}
+
+export interface RoleMutationScopeOptions {
+  readonly domain?: Domain | string;
+  readonly global?: boolean;
+}
+
+function isDomainObject(value: unknown): value is Domain {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof (value as { id?: unknown }).id === 'string' &&
+    typeof (value as { slug?: unknown }).slug === 'string'
+  );
+}
+
 export class RoleService {
   private readonly prompts: PromptService | undefined;
+  private readonly domains: DomainService;
 
   constructor(
     private readonly store: SqliteStore,
     private readonly agents: AgentService,
-    options?: { readonly prompts?: PromptService },
+    options?: { readonly prompts?: PromptService; readonly domains?: DomainService },
   ) {
     this.prompts = options?.prompts;
+    this.domains = options?.domains ?? new DomainService(store);
+  }
+
+  resolveScope(options?: MutationScopeOptions): MutationScope {
+    return resolveMutationScope(this.domains, options);
+  }
+
+  private normalizeScopeArg(
+    domainOrOptions?: Domain | RoleMutationScopeOptions,
+  ): MutationScopeOptions | undefined {
+    if (!domainOrOptions) return undefined;
+    if (isDomainObject(domainOrOptions)) {
+      return { domain: domainOrOptions };
+    }
+    return domainOrOptions;
+  }
+
+  private resolveFreshDomain(domain?: Domain | string): Domain | undefined {
+    if (!domain) return undefined;
+    if (typeof domain === 'string') {
+      return this.domains.resolve(domain);
+    }
+    return this.domains.getById(domain.id) ?? domain;
   }
 
   getConfig(): RoleProfilesConfig {
@@ -266,13 +320,14 @@ export class RoleService {
     domain?: Domain,
     config?: RoleProfilesConfig,
   ): RoleBindingProfile | undefined {
+    const freshDomain = this.resolveFreshDomain(domain);
     const baseProfile = (config ?? this.getConfig()).roles[roleId];
-    const domainOverride = domain?.policy?.roles?.[roleId];
+    const domainOverride = freshDomain?.policy?.roles?.[roleId];
 
     let domainSessionMainBinding: AgentBinding | undefined;
-    if (roleId === 'main' && !domainOverride?.binding && domain?.policy?.session?.mainBinding) {
-      const rawMainBinding = domain.policy.session.mainBinding;
-      const rawMainEffort = domain.policy.session.mainReasoningEffort;
+    if (roleId === 'main' && !domainOverride?.binding && freshDomain?.policy?.session?.mainBinding) {
+      const rawMainBinding = freshDomain.policy.session.mainBinding;
+      const rawMainEffort = freshDomain.policy.session.mainReasoningEffort;
       const sessionEffort =
         rawMainBinding.reasoningEffort ??
         (rawMainEffort && rawMainEffort !== 'inherit' && isReasoningEffort(rawMainEffort)
@@ -284,16 +339,50 @@ export class RoleService {
       };
     }
 
-    if (!domainOverride && !domainSessionMainBinding) {
+    let domainDecisionBinding: AgentBinding | undefined;
+    if (roleId === 'decider' && !domainOverride?.binding && freshDomain?.policy?.decision?.binding) {
+      const rawDeciderBinding = freshDomain.policy.decision.binding;
+      const rawDeciderEffort = freshDomain.policy.decision.reasoningEffort;
+      const deciderEffort =
+        rawDeciderBinding.reasoningEffort ??
+        (rawDeciderEffort && isReasoningEffort(rawDeciderEffort) ? rawDeciderEffort : undefined);
+      domainDecisionBinding = {
+        ...rawDeciderBinding,
+        ...(deciderEffort ? { reasoningEffort: deciderEffort } : {}),
+      };
+    }
+
+    const domainSuppressesGlobalDecider =
+      roleId === 'decider' &&
+      !domainOverride?.binding &&
+      !freshDomain?.policy?.decision?.binding &&
+      (freshDomain?.policy?.decision?.mode === 'auto' ||
+        freshDomain?.policy?.decision?.mode === 'inherit');
+
+    if (
+      !domainOverride &&
+      !domainSessionMainBinding &&
+      !domainDecisionBinding &&
+      !domainSuppressesGlobalDecider
+    ) {
       return baseProfile;
     }
 
+    const domainPrimaryBinding =
+      domainOverride?.binding ?? domainSessionMainBinding ?? domainDecisionBinding;
     const binding =
-      domainOverride?.binding ?? domainSessionMainBinding ?? baseProfile?.binding;
-    const fallbacks =
+      domainPrimaryBinding ??
+      (domainSuppressesGlobalDecider ? undefined : baseProfile?.binding);
+    const rawFallbacks =
       domainOverride?.fallbacks !== undefined
         ? domainOverride.fallbacks
-        : baseProfile?.fallbacks;
+        : domainSuppressesGlobalDecider
+          ? undefined
+          : baseProfile?.fallbacks;
+    const fallbacks =
+      rawFallbacks && rawFallbacks.length > 0 && binding
+        ? this.deduplicateFallbacks(binding, rawFallbacks, freshDomain)
+        : rawFallbacks;
     const systemPromptOverride =
       domainOverride?.systemPromptOverride ?? baseProfile?.systemPromptOverride;
 
@@ -421,8 +510,25 @@ export class RoleService {
     );
   }
 
-  getCouncilConfig(): CouncilConfig {
-    return this.getConfig().council;
+  getCouncilConfig(domain?: Domain): CouncilConfig {
+    const globalCouncil = this.getConfig().council;
+    const freshDomain = this.resolveFreshDomain(domain);
+    const domainCouncil = freshDomain?.policy?.council;
+    if (!domainCouncil) return globalCouncil;
+    const mergedPresets: Record<string, readonly CouncilSeat[]> = {
+      ...globalCouncil.presets,
+      ...(domainCouncil.presets ?? {}),
+    };
+    const activePreset = domainCouncil.activePreset ?? globalCouncil.activePreset;
+    if (!mergedPresets[activePreset]) {
+      mergedPresets[activePreset] = [];
+    }
+    const master = domainCouncil.master ?? globalCouncil.master;
+    return {
+      ...(master ? { master } : {}),
+      activePreset,
+      presets: mergedPresets,
+    };
   }
 
   private formatResolvedFallback(domain?: Domain): string {
@@ -444,7 +550,8 @@ export class RoleService {
     readonly source: 'override' | 'council' | 'oracle' | 'orchestrator' | 'domain';
   } {
     if (override) return { binding: override, source: 'override' };
-    if (config.council.master) return { binding: config.council.master, source: 'council' };
+    const effectiveCouncil = domain ? this.getCouncilConfig(domain) : config.council;
+    if (effectiveCouncil.master) return { binding: effectiveCouncil.master, source: 'council' };
     const oracleBinding = this.resolveEffectiveRoleProfile('oracle', domain, config)?.binding;
     if (oracleBinding) {
       return { binding: oracleBinding, source: 'oracle' };
@@ -461,14 +568,16 @@ export class RoleService {
   }
 
   getRoleView(roleId: RoleId, domain?: Domain): RoleStatusView {
+    const freshDomain = this.resolveFreshDomain(domain);
     const config = this.getConfig();
     const spec = BUILT_IN_ROLE_SPECS[roleId];
 
     if (roleId === 'council') {
-      const activePreset = config.council.activePreset;
-      const seats = config.council.presets[activePreset] ?? [];
+      const council = this.getCouncilConfig(freshDomain);
+      const activePreset = council.activePreset;
+      const seats = council.presets[activePreset] ?? [];
       const enabledSeatCount = seats.filter((s) => s.enabled !== false).length;
-      const masterChoice = this.resolveMasterBindingWithSource(config, undefined, domain);
+      const masterChoice = this.resolveMasterBindingWithSource(config, undefined, freshDomain);
       let effectiveMasterLabel: string;
       if (masterChoice.binding) {
         effectiveMasterLabel =
@@ -476,7 +585,7 @@ export class RoleService {
             ? formatBinding(masterChoice.binding)
             : `${formatBinding(masterChoice.binding)} (from ${masterChoice.source})`;
       } else {
-        effectiveMasterLabel = this.formatResolvedFallback(domain);
+        effectiveMasterLabel = this.formatResolvedFallback(freshDomain);
       }
 
       const effectiveLabel =
@@ -489,13 +598,13 @@ export class RoleService {
         spec,
         permissionPolicy: spec.permissionPolicy,
         configuredFallbacks: [],
-        candidateBindings: this.getRoleCandidateBindings('council', domain),
+        candidateBindings: this.getRoleCandidateBindings('council', freshDomain),
         effectiveLabel,
-        inherited: !config.council.master && enabledSeatCount === 0,
+        inherited: !council.master && enabledSeatCount === 0,
         council: {
           activePreset,
-          presetNames: Object.keys(config.council.presets).sort(),
-          ...(config.council.master ? { masterBinding: config.council.master } : {}),
+          presetNames: Object.keys(council.presets).sort(),
+          ...(council.master ? { masterBinding: council.master } : {}),
           effectiveMasterLabel,
           masterInherited: masterChoice.source !== 'council',
           seats,
@@ -504,13 +613,13 @@ export class RoleService {
       };
     }
 
-    const profile = this.resolveEffectiveRoleProfile(roleId, domain, config);
+    const profile = this.resolveEffectiveRoleProfile(roleId, freshDomain, config);
     const configuredBinding = profile?.binding;
     const configuredFallbacks = profile?.fallbacks ?? [];
-    const candidateBindings = this.getRoleCandidateBindings(roleId, domain);
+    const candidateBindings = this.getRoleCandidateBindings(roleId, freshDomain);
     const effectiveLabel = configuredBinding
       ? formatBinding(configuredBinding)
-      : this.formatResolvedFallback(domain);
+      : this.formatResolvedFallback(freshDomain);
 
     return {
       id: roleId,
@@ -621,20 +730,18 @@ export class RoleService {
     }
   }
 
-  private saveSingleRoleProfile(
+  private saveGlobalSingleRoleProfile(
     roleId: SingleBindingRoleId,
     nextProfile: {
       readonly binding?: AgentBinding;
       readonly fallbacks?: readonly AgentBinding[];
       readonly systemPromptOverride?: string;
     },
-    domain?: Domain,
   ): RoleStatusView {
     const config = this.getConfig();
     const dedupedFallbacks = this.deduplicateFallbacks(
       nextProfile.binding,
       nextProfile.fallbacks ?? [],
-      domain,
     );
     const nextRoles: Partial<Record<SingleBindingRoleId, RoleBindingProfile>> = {
       ...config.roles,
@@ -655,28 +762,133 @@ export class RoleService {
     if (roleId === 'main' || roleId === 'decider') {
       this.syncLegacySettingForRole(roleId, nextProfile.binding);
     }
-    return this.getRoleView(roleId, domain);
+    return {
+      ...this.getRoleView(roleId),
+      scope: 'global',
+    };
+  }
+
+  private saveDomainSingleRoleProfile(
+    roleId: SingleBindingRoleId,
+    domain: Domain,
+    patch: {
+      readonly binding?: AgentBinding | null;
+      readonly fallbacks?: readonly AgentBinding[] | null;
+      readonly systemPromptOverride?: string | null;
+    },
+  ): RoleStatusView {
+    const freshDomain = this.resolveFreshDomain(domain) ?? domain;
+    const existingOverride = freshDomain.policy?.roles?.[roleId];
+    const effectivePrimary =
+      patch.binding === null
+        ? undefined
+        : patch.binding !== undefined
+          ? patch.binding
+          : (existingOverride?.binding ?? this.resolveEffectiveRoleProfile(roleId, freshDomain)?.binding);
+
+    const rolePatch: DomainRoleOverridePatch = {
+      ...(patch.binding !== undefined ? { binding: patch.binding } : {}),
+      ...(patch.fallbacks !== undefined
+        ? {
+            fallbacks:
+              patch.fallbacks === null
+                ? null
+                : this.deduplicateFallbacks(effectivePrimary, patch.fallbacks, freshDomain),
+          }
+        : {}),
+      ...(patch.systemPromptOverride !== undefined
+        ? { systemPromptOverride: patch.systemPromptOverride }
+        : {}),
+    };
+
+    const policyPatch: Record<string, unknown> = {
+      roles: {
+        [roleId]: rolePatch,
+      },
+    };
+
+    if (roleId === 'main' && patch.binding !== undefined) {
+      if (patch.binding === null) {
+        policyPatch['session'] = { mainBinding: null };
+      } else {
+        const cleanBinding = stripBindingPerm(patch.binding);
+        policyPatch['session'] = {
+          mainBinding: cleanBinding,
+          ...(patch.binding.reasoningEffort
+            ? { mainReasoningEffort: patch.binding.reasoningEffort }
+            : {}),
+        };
+      }
+    } else if (roleId === 'decider' && patch.binding !== undefined) {
+      if (patch.binding === null) {
+        policyPatch['decision'] = {
+          binding: null,
+          ...(freshDomain.policy?.decision?.mode === 'dedicated' ? { mode: null } : {}),
+        };
+      } else {
+        const cleanBinding = stripBindingPerm(patch.binding);
+        policyPatch['decision'] = {
+          mode: 'dedicated',
+          binding: cleanBinding,
+          ...(patch.binding.reasoningEffort
+            ? { reasoningEffort: patch.binding.reasoningEffort }
+            : {}),
+        };
+      }
+    }
+
+    const updatedDomain = this.domains.updatePolicy(
+      freshDomain.slug,
+      policyPatch as DomainPolicyPatch,
+    );
+    return {
+      ...this.getRoleView(roleId, updatedDomain),
+      scope: formatMutationScope({ kind: 'domain', domain: updatedDomain }),
+    };
   }
 
   setRoleBinding(
     roleIdRaw: string,
     binding: AgentBinding | null,
     options?: {
-      readonly domain?: Domain;
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
       readonly fallbacks?: readonly AgentBinding[] | null;
       readonly systemPromptOverride?: string | null;
       readonly skipValidation?: boolean;
     },
   ): RoleStatusView {
     const roleId = this.requireSingleBindingRoleId(roleIdRaw);
+    const scope = this.resolveScope(options);
+    const validationDomain = scope.kind === 'domain' ? scope.domain : undefined;
 
     if (binding && !options?.skipValidation) {
-      this.validateBindingIfPresent(binding, options?.domain);
+      this.validateBindingIfPresent(binding, validationDomain);
     }
     if (options?.fallbacks && !options?.skipValidation) {
       for (const fb of options.fallbacks) {
-        this.validateBindingIfPresent(fb, options?.domain);
+        this.validateBindingIfPresent(fb, validationDomain);
       }
+    }
+
+    if (scope.kind === 'domain') {
+      const nextPrompt =
+        options?.systemPromptOverride === null
+          ? null
+          : options?.systemPromptOverride !== undefined
+            ? options.systemPromptOverride.trim() || null
+            : undefined;
+      const nextFallbacks =
+        options?.fallbacks !== undefined
+          ? options.fallbacks
+          : binding === null
+            ? null
+            : undefined;
+      return this.saveDomainSingleRoleProfile(roleId, scope.domain, {
+        binding,
+        ...(nextFallbacks !== undefined ? { fallbacks: nextFallbacks } : {}),
+        ...(nextPrompt !== undefined ? { systemPromptOverride: nextPrompt } : {}),
+      });
     }
 
     const config = this.getConfig();
@@ -695,38 +907,37 @@ export class RoleService {
           ? options.systemPromptOverride.trim() || undefined
           : existing.systemPromptOverride;
 
-    return this.saveSingleRoleProfile(
-      roleId,
-      {
-        ...(nextBinding ? { binding: nextBinding } : {}),
-        fallbacks: nextFallbacks,
-        ...(nextPrompt ? { systemPromptOverride: nextPrompt } : {}),
-      },
-      options?.domain,
-    );
+    return this.saveGlobalSingleRoleProfile(roleId, {
+      ...(nextBinding ? { binding: nextBinding } : {}),
+      fallbacks: nextFallbacks,
+      ...(nextPrompt ? { systemPromptOverride: nextPrompt } : {}),
+    });
   }
 
   setRoleCandidates(
     roleIdRaw: string,
     candidates: readonly AgentBinding[],
     options?: {
-      readonly domain?: Domain;
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
       readonly systemPromptOverride?: string | null;
       readonly skipValidation?: boolean;
     },
   ): RoleStatusView {
     const roleId = this.requireSingleBindingRoleId(roleIdRaw);
+    const scope = this.resolveScope(options);
+    const validationDomain = scope.kind === 'domain' ? scope.domain : undefined;
 
     if (!options?.skipValidation) {
       for (const candidate of candidates) {
-        this.validateBindingIfPresent(candidate, options?.domain);
+        this.validateBindingIfPresent(candidate, validationDomain);
       }
     }
 
     const deduped: AgentBinding[] = [];
     const seen = new Set<string>();
     for (const candidate of candidates) {
-      const key = this.getCanonicalRoleBindingIdentity(candidate, options?.domain);
+      const key = this.getCanonicalRoleBindingIdentity(candidate, validationDomain);
       if (seen.has(key)) continue;
       seen.add(key);
       deduped.push(candidate);
@@ -734,7 +945,7 @@ export class RoleService {
 
     const [primary, ...fallbacks] = deduped;
     return this.setRoleBinding(roleId, primary ?? null, {
-      ...(options?.domain ? { domain: options.domain } : {}),
+      ...(scope.kind === 'domain' ? { domain: scope.domain } : { global: true }),
       fallbacks,
       ...(options?.systemPromptOverride !== undefined
         ? { systemPromptOverride: options.systemPromptOverride }
@@ -747,56 +958,70 @@ export class RoleService {
     roleIdRaw: string,
     fallbacks: readonly AgentBinding[],
     options?: {
-      readonly domain?: Domain;
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
       readonly skipValidation?: boolean;
     },
   ): RoleStatusView {
     const roleId = this.requireSingleBindingRoleId(roleIdRaw);
+    const scope = this.resolveScope(options);
+    const validationDomain = scope.kind === 'domain' ? scope.domain : undefined;
+
     if (!options?.skipValidation) {
       for (const fb of fallbacks) {
-        this.validateBindingIfPresent(fb, options?.domain);
+        this.validateBindingIfPresent(fb, validationDomain);
       }
     }
 
+    if (scope.kind === 'domain') {
+      return this.saveDomainSingleRoleProfile(roleId, scope.domain, { fallbacks });
+    }
+
     const existing = this.getConfig().roles[roleId] ?? {};
-    return this.saveSingleRoleProfile(
-      roleId,
-      {
-        ...(existing.binding ? { binding: existing.binding } : {}),
-        fallbacks,
-        ...(existing.systemPromptOverride
-          ? { systemPromptOverride: existing.systemPromptOverride }
-          : {}),
-      },
-      options?.domain,
-    );
+    return this.saveGlobalSingleRoleProfile(roleId, {
+      ...(existing.binding ? { binding: existing.binding } : {}),
+      fallbacks,
+      ...(existing.systemPromptOverride
+        ? { systemPromptOverride: existing.systemPromptOverride }
+        : {}),
+    });
   }
 
   addRoleFallback(
     roleIdRaw: string,
     binding: AgentBinding,
     options?: {
-      readonly domain?: Domain;
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
       readonly skipValidation?: boolean;
     },
   ): RoleStatusView {
     const roleId = this.requireSingleBindingRoleId(roleIdRaw);
+    const scope = this.resolveScope(options);
+    const targetDomain = scope.kind === 'domain' ? scope.domain : undefined;
+
     if (!options?.skipValidation) {
-      this.validateBindingIfPresent(binding, options?.domain);
+      this.validateBindingIfPresent(binding, targetDomain);
     }
 
-    const existing = this.getConfig().roles[roleId] ?? {};
-    const targetIdentity = this.getCanonicalRoleBindingIdentity(binding, options?.domain);
+    const existing =
+      scope.kind === 'domain'
+        ? (this.resolveEffectiveRoleProfile(roleId, scope.domain) ?? {})
+        : (this.getConfig().roles[roleId] ?? {});
+    const targetIdentity = this.getCanonicalRoleBindingIdentity(binding, targetDomain);
     if (
       existing.binding &&
-      this.getCanonicalRoleBindingIdentity(existing.binding, options?.domain) === targetIdentity
+      this.getCanonicalRoleBindingIdentity(existing.binding, targetDomain) === targetIdentity
     ) {
-      return this.getRoleView(roleId, options?.domain);
+      return {
+        ...this.getRoleView(roleId, targetDomain),
+        scope: formatMutationScope(scope),
+      };
     }
 
     const nextFallbacks = [...(existing.fallbacks ?? [])];
     const existingIdx = nextFallbacks.findIndex(
-      (fb) => this.getCanonicalRoleBindingIdentity(fb, options?.domain) === targetIdentity,
+      (fb) => this.getCanonicalRoleBindingIdentity(fb, targetDomain) === targetIdentity,
     );
     if (existingIdx >= 0) {
       nextFallbacks[existingIdx] = binding;
@@ -804,17 +1029,17 @@ export class RoleService {
       nextFallbacks.push(binding);
     }
 
-    return this.saveSingleRoleProfile(
-      roleId,
-      {
-        ...(existing.binding ? { binding: existing.binding } : {}),
-        fallbacks: nextFallbacks,
-        ...(existing.systemPromptOverride
-          ? { systemPromptOverride: existing.systemPromptOverride }
-          : {}),
-      },
-      options?.domain,
-    );
+    if (scope.kind === 'domain') {
+      return this.saveDomainSingleRoleProfile(roleId, scope.domain, { fallbacks: nextFallbacks });
+    }
+
+    return this.saveGlobalSingleRoleProfile(roleId, {
+      ...(existing.binding ? { binding: existing.binding } : {}),
+      fallbacks: nextFallbacks,
+      ...(existing.systemPromptOverride
+        ? { systemPromptOverride: existing.systemPromptOverride }
+        : {}),
+    });
   }
 
   /**
@@ -825,14 +1050,27 @@ export class RoleService {
     roleIdRaw: string,
     indexOrSpec: number | string | AgentBinding,
     options?: {
-      readonly domain?: Domain;
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
     },
   ): { readonly removed: boolean; readonly view: RoleStatusView } {
     const roleId = this.requireSingleBindingRoleId(roleIdRaw);
-    const existing = this.getConfig().roles[roleId] ?? {};
+    const scope = this.resolveScope(options);
+    const targetDomain = scope.kind === 'domain' ? scope.domain : undefined;
+
+    const existing =
+      scope.kind === 'domain'
+        ? (this.resolveEffectiveRoleProfile(roleId, scope.domain) ?? {})
+        : (this.getConfig().roles[roleId] ?? {});
     const existingFallbacks = existing.fallbacks ?? [];
     if (existingFallbacks.length === 0) {
-      return { removed: false, view: this.getRoleView(roleId, options?.domain) };
+      return {
+        removed: false,
+        view: {
+          ...this.getRoleView(roleId, targetDomain),
+          scope: formatMutationScope(scope),
+        },
+      };
     }
 
     let removeIdx = -1;
@@ -857,9 +1095,9 @@ export class RoleService {
       } else if (trimmed) {
         try {
           const parsed = parseBindingSpec(trimmed);
-          const identity = this.getCanonicalRoleBindingIdentity(parsed, options?.domain);
+          const identity = this.getCanonicalRoleBindingIdentity(parsed, targetDomain);
           removeIdx = existingFallbacks.findIndex(
-            (fb) => this.getCanonicalRoleBindingIdentity(fb, options?.domain) === identity,
+            (fb) => this.getCanonicalRoleBindingIdentity(fb, targetDomain) === identity,
           );
         } catch {
           const lower = trimmed.toLowerCase();
@@ -871,45 +1109,88 @@ export class RoleService {
         }
       }
     } else {
-      const identity = this.getCanonicalRoleBindingIdentity(indexOrSpec, options?.domain);
+      const identity = this.getCanonicalRoleBindingIdentity(indexOrSpec, targetDomain);
       removeIdx = existingFallbacks.findIndex(
-        (fb) => this.getCanonicalRoleBindingIdentity(fb, options?.domain) === identity,
+        (fb) => this.getCanonicalRoleBindingIdentity(fb, targetDomain) === identity,
       );
     }
 
     if (removeIdx < 0) {
-      return { removed: false, view: this.getRoleView(roleId, options?.domain) };
+      return {
+        removed: false,
+        view: {
+          ...this.getRoleView(roleId, targetDomain),
+          scope: formatMutationScope(scope),
+        },
+      };
     }
 
     const nextFallbacks = existingFallbacks.filter((_, idx) => idx !== removeIdx);
-    const view = this.saveSingleRoleProfile(
-      roleId,
-      {
-        ...(existing.binding ? { binding: existing.binding } : {}),
-        fallbacks: nextFallbacks,
-        ...(existing.systemPromptOverride
-          ? { systemPromptOverride: existing.systemPromptOverride }
-          : {}),
-      },
-      options?.domain,
-    );
+    const view =
+      scope.kind === 'domain'
+        ? this.saveDomainSingleRoleProfile(roleId, scope.domain, { fallbacks: nextFallbacks })
+        : this.saveGlobalSingleRoleProfile(roleId, {
+            ...(existing.binding ? { binding: existing.binding } : {}),
+            fallbacks: nextFallbacks,
+            ...(existing.systemPromptOverride
+              ? { systemPromptOverride: existing.systemPromptOverride }
+              : {}),
+          });
     return { removed: true, view };
   }
 
   clearRoleFallbacks(
     roleIdRaw: string,
     options?: {
-      readonly domain?: Domain;
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
     },
   ): RoleStatusView {
     return this.setRoleFallbacks(roleIdRaw, [], {
-      ...(options?.domain ? { domain: options.domain } : {}),
+      ...(options?.domain !== undefined ? { domain: options.domain } : {}),
+      ...(options?.global !== undefined ? { global: options.global } : {}),
       skipValidation: true,
     });
   }
 
-  resetRole(roleIdRaw: string, domain?: Domain): RoleStatusView {
+  resetRole(
+    roleIdRaw: string,
+    domainOrOptions?: Domain | RoleMutationScopeOptions,
+  ): RoleStatusView {
     const roleId = this.requireRoleId(roleIdRaw);
+    const scope = this.resolveScope(this.normalizeScopeArg(domainOrOptions));
+
+    if (scope.kind === 'domain') {
+      const domain = scope.domain;
+      if (roleId === 'council') {
+        const updated = this.domains.updatePolicy(domain.slug, { council: null });
+        return {
+          ...this.getRoleView('council', updated),
+          scope: formatMutationScope({ kind: 'domain', domain: updated }),
+        };
+      }
+      const patch: DomainPolicyPatch = {
+        roles: { [roleId]: null },
+        ...(roleId === 'main' && domain.policy?.session?.mainBinding
+          ? { session: { mainBinding: null } }
+          : {}),
+        ...(roleId === 'decider' &&
+        (domain.policy?.decision?.binding || domain.policy?.decision?.mode === 'dedicated')
+          ? {
+              decision: {
+                binding: null,
+                ...(domain.policy.decision.mode === 'dedicated' ? { mode: null } : {}),
+              },
+            }
+          : {}),
+      };
+      const updated = this.domains.updatePolicy(domain.slug, patch);
+      return {
+        ...this.getRoleView(roleId, updated),
+        scope: formatMutationScope({ kind: 'domain', domain: updated }),
+      };
+    }
+
     const config = this.getConfig();
     if (roleId === 'council') {
       this.saveConfig({
@@ -919,7 +1200,7 @@ export class RoleService {
           presets: { [DEFAULT_COUNCIL_PRESET]: [] },
         },
       });
-      return this.getRoleView('council', domain);
+      return { ...this.getRoleView('council'), scope: 'global' };
     }
     const nextRoles: Partial<Record<SingleBindingRoleId, RoleBindingProfile>> = {
       ...config.roles,
@@ -929,23 +1210,61 @@ export class RoleService {
     if (roleId === 'main' || roleId === 'decider') {
       this.syncLegacySettingForRole(roleId, undefined);
     }
-    return this.getRoleView(roleId, domain);
+    return { ...this.getRoleView(roleId), scope: 'global' };
   }
 
-  resetAllRoles(domain?: Domain): RoleStatusView[] {
+  resetAllRoles(domainOrOptions?: Domain | RoleMutationScopeOptions): RoleStatusView[] {
+    const scope = this.resolveScope(this.normalizeScopeArg(domainOrOptions));
+    if (scope.kind === 'domain') {
+      const domain = scope.domain;
+      const updated = this.domains.updatePolicy(domain.slug, {
+        roles: null,
+        council: null,
+        scenarioTargets: null,
+        scenarioRoles: null,
+        ...(domain.policy?.session?.mainBinding ? { session: { mainBinding: null } } : {}),
+        ...(domain.policy?.decision?.binding || domain.policy?.decision?.mode === 'dedicated'
+          ? {
+              decision: {
+                binding: null,
+                ...(domain.policy.decision.mode === 'dedicated' ? { mode: null } : {}),
+              },
+            }
+          : {}),
+      });
+      const scopeLabel = formatMutationScope({ kind: 'domain', domain: updated });
+      return this.listRoles(updated).map((view) => ({ ...view, scope: scopeLabel }));
+    }
+
     this.saveConfig(DEFAULT_ROLE_PROFILES_CONFIG);
     this.syncLegacySettingForRole('main', undefined);
     this.syncLegacySettingForRole('decider', undefined);
-    return this.listRoles(domain);
+    return this.listRoles().map((view) => ({ ...view, scope: 'global' }));
   }
 
   setCouncilMaster(
     binding: AgentBinding | null,
-    options?: { readonly domain?: Domain; readonly skipValidation?: boolean },
+    options?: {
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
+      readonly skipValidation?: boolean;
+    },
   ): RoleStatusView {
+    const scope = this.resolveScope(options);
+    const validationDomain = scope.kind === 'domain' ? scope.domain : undefined;
     if (binding && !options?.skipValidation) {
-      this.validateBindingIfPresent(binding, options?.domain);
+      this.validateBindingIfPresent(binding, validationDomain);
     }
+    if (scope.kind === 'domain') {
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        council: { master: binding },
+      });
+      return {
+        ...this.getRoleView('council', updated),
+        scope: formatMutationScope({ kind: 'domain', domain: updated }),
+      };
+    }
+
     const config = this.getConfig();
     const nextCouncil: CouncilConfig = {
       ...(binding ? { master: binding } : {}),
@@ -953,7 +1272,7 @@ export class RoleService {
       presets: config.council.presets,
     };
     this.saveConfig({ ...config, council: nextCouncil });
-    return this.getRoleView('council', options?.domain);
+    return { ...this.getRoleView('council'), scope: 'global' };
   }
 
   setCouncilSeat(
@@ -963,7 +1282,8 @@ export class RoleService {
       readonly preset?: string;
       readonly focus?: string;
       readonly enabled?: boolean;
-      readonly domain?: Domain;
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
       readonly skipValidation?: boolean;
     },
   ): RoleStatusView {
@@ -973,19 +1293,48 @@ export class RoleService {
         `Invalid seat name '${seatNameRaw}'. Use 1-32 alphanumeric, '-' or '_' characters (e.g. alpha, claude, codex).`,
       );
     }
+    const scope = this.resolveScope(options);
+    const validationDomain = scope.kind === 'domain' ? scope.domain : undefined;
     if (!options?.skipValidation) {
-      this.validateBindingIfPresent(binding, options?.domain);
+      this.validateBindingIfPresent(binding, validationDomain);
     }
 
-    const config = this.getConfig();
-    const preset = (options?.preset?.trim().toLowerCase() || config.council.activePreset) || DEFAULT_COUNCIL_PRESET;
-    const existingSeats = [...(config.council.presets[preset] ?? [])];
     const nextSeat: CouncilSeat = {
       name,
       binding,
       ...(options?.focus?.trim() ? { focus: options.focus.trim() } : {}),
       enabled: options?.enabled ?? true,
     };
+
+    if (scope.kind === 'domain') {
+      const effectiveCouncil = this.getCouncilConfig(scope.domain);
+      const preset =
+        options?.preset?.trim().toLowerCase() ||
+        effectiveCouncil.activePreset ||
+        DEFAULT_COUNCIL_PRESET;
+      const existingSeats = [...(effectiveCouncil.presets[preset] ?? [])];
+      const idx = existingSeats.findIndex((s) => s.name.toLowerCase() === name.toLowerCase());
+      if (idx >= 0) {
+        existingSeats[idx] = nextSeat;
+      } else {
+        existingSeats.push(nextSeat);
+      }
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        council: {
+          presets: {
+            [preset]: existingSeats,
+          },
+        },
+      });
+      return {
+        ...this.getRoleView('council', updated),
+        scope: formatMutationScope({ kind: 'domain', domain: updated }),
+      };
+    }
+
+    const config = this.getConfig();
+    const preset = (options?.preset?.trim().toLowerCase() || config.council.activePreset) || DEFAULT_COUNCIL_PRESET;
+    const existingSeats = [...(config.council.presets[preset] ?? [])];
     const idx = existingSeats.findIndex((s) => s.name.toLowerCase() === name.toLowerCase());
     if (idx >= 0) {
       existingSeats[idx] = nextSeat;
@@ -1003,14 +1352,45 @@ export class RoleService {
         },
       },
     });
-    return this.getRoleView('council', options?.domain);
+    return { ...this.getRoleView('council'), scope: 'global' };
   }
 
   removeCouncilSeat(
     seatNameRaw: string,
-    options?: { readonly preset?: string; readonly domain?: Domain },
+    options?: {
+      readonly preset?: string;
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
+    },
   ): { readonly removed: boolean; readonly view: RoleStatusView } {
     const name = seatNameRaw.trim().toLowerCase();
+    const scope = this.resolveScope(options);
+
+    if (scope.kind === 'domain') {
+      const effectiveCouncil = this.getCouncilConfig(scope.domain);
+      const preset = options?.preset?.trim().toLowerCase() || effectiveCouncil.activePreset;
+      const existingSeats = effectiveCouncil.presets[preset] ?? [];
+      const filtered = existingSeats.filter((s) => s.name.toLowerCase() !== name);
+      const removed = filtered.length !== existingSeats.length;
+      let targetDomain = scope.domain;
+      if (removed) {
+        targetDomain = this.domains.updatePolicy(scope.domain.slug, {
+          council: {
+            presets: {
+              [preset]: filtered,
+            },
+          },
+        });
+      }
+      return {
+        removed,
+        view: {
+          ...this.getRoleView('council', targetDomain),
+          scope: formatMutationScope({ kind: 'domain', domain: targetDomain }),
+        },
+      };
+    }
+
     const config = this.getConfig();
     const preset = options?.preset?.trim().toLowerCase() || config.council.activePreset;
     const existingSeats = config.council.presets[preset] ?? [];
@@ -1028,10 +1408,32 @@ export class RoleService {
         },
       });
     }
-    return { removed, view: this.getRoleView('council', options?.domain) };
+    return { removed, view: { ...this.getRoleView('council'), scope: 'global' } };
   }
 
-  clearCouncilSeats(options?: { readonly preset?: string; readonly domain?: Domain }): RoleStatusView {
+  clearCouncilSeats(options?: {
+    readonly preset?: string;
+    readonly domain?: Domain | string;
+    readonly global?: boolean;
+  }): RoleStatusView {
+    const scope = this.resolveScope(options);
+
+    if (scope.kind === 'domain') {
+      const effectiveCouncil = this.getCouncilConfig(scope.domain);
+      const preset = options?.preset?.trim().toLowerCase() || effectiveCouncil.activePreset;
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        council: {
+          presets: {
+            [preset]: [],
+          },
+        },
+      });
+      return {
+        ...this.getRoleView('council', updated),
+        scope: formatMutationScope({ kind: 'domain', domain: updated }),
+      };
+    }
+
     const config = this.getConfig();
     const preset = options?.preset?.trim().toLowerCase() || config.council.activePreset;
     this.saveConfig({
@@ -1044,20 +1446,53 @@ export class RoleService {
         },
       },
     });
-    return this.getRoleView('council', options?.domain);
+    return { ...this.getRoleView('council'), scope: 'global' };
   }
 
   useCouncilPreset(
     presetNameRaw: string,
-    domain?: Domain,
-    options?: { readonly create?: boolean },
+    domainOrOptions?: Domain | (RoleMutationScopeOptions & { readonly create?: boolean }),
+    options?: { readonly create?: boolean; readonly domain?: Domain | string; readonly global?: boolean },
   ): RoleStatusView {
     const preset = presetNameRaw.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(preset)) {
       throw new Error(`Invalid council preset name '${presetNameRaw}'.`);
     }
+    const baseScopeOpts = this.normalizeScopeArg(domainOrOptions);
+    const mergedScopeOpts: MutationScopeOptions = {
+      ...(baseScopeOpts?.domain !== undefined ? { domain: baseScopeOpts.domain } : {}),
+      ...(baseScopeOpts?.global !== undefined ? { global: baseScopeOpts.global } : {}),
+      ...(options?.domain !== undefined ? { domain: options.domain } : {}),
+      ...(options?.global !== undefined ? { global: options.global } : {}),
+    };
+    const create =
+      options?.create ??
+      (!isDomainObject(domainOrOptions) ? domainOrOptions?.create : undefined) ??
+      false;
+    const scope = this.resolveScope(mergedScopeOpts);
+
+    if (scope.kind === 'domain') {
+      const effectiveCouncil = this.getCouncilConfig(scope.domain);
+      if (!effectiveCouncil.presets[preset] && !create) {
+        const known = Object.keys(effectiveCouncil.presets).join(', ');
+        throw new Error(
+          `Council preset '${preset}' not found. Available presets: ${known || 'default'}. Pass --create to create a new preset.`,
+        );
+      }
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        council: {
+          activePreset: preset,
+          ...(effectiveCouncil.presets[preset] ? {} : { presets: { [preset]: [] } }),
+        },
+      });
+      return {
+        ...this.getRoleView('council', updated),
+        scope: formatMutationScope({ kind: 'domain', domain: updated }),
+      };
+    }
+
     const config = this.getConfig();
-    if (!config.council.presets[preset] && !options?.create) {
+    if (!config.council.presets[preset] && !create) {
       const known = Object.keys(config.council.presets).join(', ');
       throw new Error(
         `Council preset '${preset}' not found. Available presets: ${known || 'default'}. Pass --create to create a new preset.`,
@@ -1075,15 +1510,15 @@ export class RoleService {
         presets,
       },
     });
-    return this.getRoleView('council', domain);
+    return { ...this.getRoleView('council'), scope: 'global' };
   }
 
-  listCouncilPresets(): Array<{
+  listCouncilPresets(domain?: Domain): Array<{
     readonly name: string;
     readonly isActive: boolean;
     readonly seats: readonly CouncilSeat[];
   }> {
-    const council = this.getCouncilConfig();
+    const council = this.getCouncilConfig(domain);
     return Object.entries(council.presets)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([name, seats]) => ({
@@ -1178,7 +1613,7 @@ export class RoleService {
     const config = this.getConfig();
     const roleBinding = isSingleBindingRoleId(roleId)
       ? this.resolveEffectiveRoleProfile(roleId, options.domain, config)?.binding
-      : config.council.master;
+      : this.getCouncilConfig(options.domain).master;
     const chosenBinding =
       options.overrideBinding ??
       options.preferredBinding ??
@@ -1232,15 +1667,16 @@ export class RoleService {
     readonly callerReasoningEffort?: ReasoningEffort;
   }): ResolvedCouncilPlan {
     const config = this.getConfig();
-    const preset = options.preset?.trim().toLowerCase() || config.council.activePreset;
+    const council = this.getCouncilConfig(options.domain);
+    const preset = options.preset?.trim().toLowerCase() || council.activePreset;
 
     let rawSeats: readonly CouncilSeat[];
     if (options.seatOverrides && options.seatOverrides.length > 0) {
       rawSeats = options.seatOverrides.filter((s) => s.enabled !== false);
     } else {
-      const presetSeats = config.council.presets[preset];
+      const presetSeats = council.presets[preset];
       if (options.preset && !presetSeats) {
-        const known = Object.keys(config.council.presets).join(', ');
+        const known = Object.keys(council.presets).join(', ');
         throw new Error(
           `Council preset '${preset}' not found. Available presets: ${known || 'default'}.`,
         );
@@ -1387,7 +1823,7 @@ export class RoleService {
     return isReadOnlyRole(roleId);
   }
 
-  private evaluateScenarioTarget(scenarioId: LlmScenarioId): {
+  private evaluateScenarioTarget(scenarioId: LlmScenarioId, domain?: Domain): {
     readonly targetKind: ScenarioTargetKind;
     readonly targetOverride?: ScenarioTargetOverride;
     readonly effectiveRole: RoleId;
@@ -1401,6 +1837,94 @@ export class RoleService {
     readonly warning?: string;
   } {
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
+    const freshDomain = this.resolveFreshDomain(domain);
+    const domainScenarioTargets = freshDomain?.policy?.scenarioTargets;
+    const domainScenarioRoles = freshDomain?.policy?.scenarioRoles;
+
+    const evaluateRawTarget = (rawTarget: unknown) => {
+      const validation = validateScenarioTargetOverride(scenarioId, rawTarget);
+      if (!validation.ok) {
+        return {
+          targetKind: 'default' as const,
+          effectiveRole: spec.defaultRole,
+          overridden: false,
+          warning: `Invalid scenario target override for '${scenarioId}': ${validation.error} Falling back to default role '${spec.defaultRole}'.`,
+        };
+      }
+      const target = validation.target;
+      if (target.kind === 'role') {
+        const overridden = target.roleId !== spec.defaultRole;
+        return {
+          targetKind: overridden ? ('role' as const) : ('default' as const),
+          ...(overridden ? { targetOverride: target, overrideRole: target.roleId } : {}),
+          effectiveRole: target.roleId,
+          overridden,
+        };
+      }
+      if (target.kind === 'preset') {
+        const preset = this.agents.getAgentPreset(target.presetId);
+        if (!preset) {
+          return {
+            targetKind: 'preset' as const,
+            targetOverride: target,
+            presetId: target.presetId,
+            presetMissing: true,
+            effectiveRole: spec.defaultRole,
+            overridden: true,
+            warning: `Scenario '${scenarioId}' references missing agent preset '${target.presetId}'. Falling back to default role '${spec.defaultRole}'.`,
+          };
+        }
+        return {
+          targetKind: 'preset' as const,
+          targetOverride: target,
+          presetId: preset.id,
+          presetLabel: preset.label ?? preset.id,
+          presetMissing: false,
+          preset,
+          effectiveRole: spec.defaultRole,
+          overridden: true,
+        };
+      }
+      return {
+        targetKind: 'binding' as const,
+        targetOverride: target,
+        directBinding: target.binding,
+        effectiveRole: spec.defaultRole,
+        overridden: true,
+      };
+    };
+
+    if (
+      domainScenarioTargets &&
+      Object.prototype.hasOwnProperty.call(domainScenarioTargets, scenarioId) &&
+      domainScenarioTargets[scenarioId] !== undefined
+    ) {
+      return evaluateRawTarget(domainScenarioTargets[scenarioId]);
+    }
+
+    if (
+      domainScenarioRoles &&
+      Object.prototype.hasOwnProperty.call(domainScenarioRoles, scenarioId) &&
+      domainScenarioRoles[scenarioId] !== undefined
+    ) {
+      const domainRole = domainScenarioRoles[scenarioId]!;
+      const validation = validateScenarioRoleOverride(scenarioId, domainRole);
+      if (validation.ok) {
+        const overridden = validation.roleId !== spec.defaultRole;
+        return {
+          targetKind: overridden ? 'role' : 'default',
+          ...(overridden
+            ? {
+                targetOverride: { kind: 'role' as const, roleId: validation.roleId },
+                overrideRole: validation.roleId,
+              }
+            : {}),
+          effectiveRole: validation.roleId,
+          overridden,
+        };
+      }
+    }
+
     const raw = this.store.getSetting<unknown>(ROLE_PROFILES_KEY);
     const rawObj =
       raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -1425,57 +1949,7 @@ export class RoleService {
       rawScenarioTargets[scenarioId] !== undefined &&
       rawScenarioTargets[scenarioId] !== null
     ) {
-      const rawTarget = rawScenarioTargets[scenarioId];
-      const validation = validateScenarioTargetOverride(scenarioId, rawTarget);
-      if (!validation.ok) {
-        return {
-          targetKind: 'default',
-          effectiveRole: spec.defaultRole,
-          overridden: false,
-          warning: `Invalid scenario target override for '${scenarioId}': ${validation.error} Falling back to default role '${spec.defaultRole}'.`,
-        };
-      }
-      const target = validation.target;
-      if (target.kind === 'role') {
-        const overridden = target.roleId !== spec.defaultRole;
-        return {
-          targetKind: overridden ? 'role' : 'default',
-          ...(overridden ? { targetOverride: target, overrideRole: target.roleId } : {}),
-          effectiveRole: target.roleId,
-          overridden,
-        };
-      }
-      if (target.kind === 'preset') {
-        const preset = this.agents.getAgentPreset(target.presetId);
-        if (!preset) {
-          return {
-            targetKind: 'preset',
-            targetOverride: target,
-            presetId: target.presetId,
-            presetMissing: true,
-            effectiveRole: spec.defaultRole,
-            overridden: true,
-            warning: `Scenario '${scenarioId}' references missing agent preset '${target.presetId}'. Falling back to default role '${spec.defaultRole}'.`,
-          };
-        }
-        return {
-          targetKind: 'preset',
-          targetOverride: target,
-          presetId: preset.id,
-          presetLabel: preset.label ?? preset.id,
-          presetMissing: false,
-          preset,
-          effectiveRole: spec.defaultRole,
-          overridden: true,
-        };
-      }
-      return {
-        targetKind: 'binding',
-        targetOverride: target,
-        directBinding: target.binding,
-        effectiveRole: spec.defaultRole,
-        overridden: true,
-      };
+      return evaluateRawTarget(rawScenarioTargets[scenarioId]);
     }
 
     if (
@@ -1610,19 +2084,30 @@ export class RoleService {
     return candidate;
   }
 
+  getScenarioTargets(domain?: Domain): Partial<Record<LlmScenarioId, ScenarioTargetOverride>> {
+    const freshDomain = this.resolveFreshDomain(domain);
+    const globalTargets = this.getConfig().scenarioTargets ?? {};
+    const domainTargets = freshDomain?.policy?.scenarioTargets ?? {};
+    return {
+      ...globalTargets,
+      ...domainTargets,
+    };
+  }
+
   getScenarioView(scenario: string | LlmScenarioId, domain?: Domain): ScenarioStatusView {
+    const freshDomain = this.resolveFreshDomain(domain);
     const scenarioId = parseLlmScenarioIdStrict(scenario);
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
-    const evaluated = this.evaluateScenarioTarget(scenarioId);
+    const evaluated = this.evaluateScenarioTarget(scenarioId, freshDomain);
 
     const presetDisallowedInDomain = Boolean(
-      domain &&
+      freshDomain &&
         evaluated.targetKind === 'preset' &&
         evaluated.preset &&
-        !isAgentPresetAllowedInDomain(evaluated.preset, domain.slug),
+        !isAgentPresetAllowedInDomain(evaluated.preset, freshDomain.slug),
     );
     if (presetDisallowedInDomain) {
-      const bindingLabel = this.getRoleView(evaluated.effectiveRole, domain).effectiveLabel;
+      const bindingLabel = this.getRoleView(evaluated.effectiveRole, freshDomain).effectiveLabel;
       return {
         id: scenarioId,
         spec,
@@ -1642,7 +2127,7 @@ export class RoleService {
     } else if (evaluated.targetKind === 'binding' && evaluated.directBinding) {
       bindingLabel = formatBinding(evaluated.directBinding);
     } else {
-      bindingLabel = this.getRoleView(evaluated.effectiveRole, domain).effectiveLabel;
+      bindingLabel = this.getRoleView(evaluated.effectiveRole, freshDomain).effectiveLabel;
     }
 
     return {
@@ -1669,14 +2154,14 @@ export class RoleService {
     return LLM_SCENARIO_IDS.map((scenarioId) => this.getScenarioView(scenarioId, domain));
   }
 
-  getScenarioRole(scenario: string | LlmScenarioId): RoleId {
-    return this.getScenarioView(scenario).effectiveRole;
+  getScenarioRole(scenario: string | LlmScenarioId, domain?: Domain): RoleId {
+    return this.getScenarioView(scenario, domain).effectiveRole;
   }
 
   setScenarioTarget(
     scenario: string | LlmScenarioId,
     target: ScenarioTargetOverride,
-    domain?: Domain,
+    domainOrOptions?: Domain | RoleMutationScopeOptions,
   ): ScenarioStatusView {
     const scenarioId = parseLlmScenarioIdStrict(scenario);
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
@@ -1684,6 +2169,9 @@ export class RoleService {
     if (!validation.ok) {
       throw new Error(validation.error);
     }
+
+    const scope = this.resolveScope(this.normalizeScopeArg(domainOrOptions));
+    const validationDomain = scope.kind === 'domain' ? scope.domain : undefined;
 
     if (validation.target.kind === 'preset') {
       const preset = this.agents.getAgentPreset(validation.target.presetId);
@@ -1694,7 +2182,38 @@ export class RoleService {
         );
       }
     } else if (validation.target.kind === 'binding') {
-      this.validateBindingIfPresent(validation.target.binding, domain);
+      this.validateBindingIfPresent(validation.target.binding, validationDomain);
+    }
+
+    if (scope.kind === 'domain') {
+      const globalConfig = this.getConfig();
+      const hasGlobalOverride =
+        Boolean(globalConfig.scenarioTargets?.[scenarioId]) ||
+        Boolean(globalConfig.scenarioRoles?.[scenarioId]);
+
+      let targetPatch: ScenarioTargetOverride | null;
+      let rolePatch: SingleBindingRoleId | null;
+      if (validation.target.kind === 'role') {
+        if (validation.target.roleId === spec.defaultRole && !hasGlobalOverride) {
+          targetPatch = null;
+          rolePatch = null;
+        } else {
+          targetPatch = validation.target;
+          rolePatch = validation.target.roleId;
+        }
+      } else {
+        targetPatch = validation.target;
+        rolePatch = null;
+      }
+
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        scenarioTargets: { [scenarioId]: targetPatch },
+        scenarioRoles: { [scenarioId]: rolePatch },
+      });
+      return {
+        ...this.getScenarioView(scenarioId, updated),
+        scope: formatMutationScope({ kind: 'domain', domain: updated }),
+      };
     }
 
     const config = this.getConfig();
@@ -1723,11 +2242,27 @@ export class RoleService {
       scenarioTargets: nextScenarioTargets,
       scenarioRoles: nextScenarioRoles,
     });
-    return this.getScenarioView(scenarioId, domain);
+    return { ...this.getScenarioView(scenarioId), scope: 'global' };
   }
 
-  resetScenarioTarget(scenario: string | LlmScenarioId, domain?: Domain): ScenarioStatusView {
+  resetScenarioTarget(
+    scenario: string | LlmScenarioId,
+    domainOrOptions?: Domain | RoleMutationScopeOptions,
+  ): ScenarioStatusView {
     const scenarioId = parseLlmScenarioIdStrict(scenario);
+    const scope = this.resolveScope(this.normalizeScopeArg(domainOrOptions));
+
+    if (scope.kind === 'domain') {
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        scenarioTargets: { [scenarioId]: null },
+        scenarioRoles: { [scenarioId]: null },
+      });
+      return {
+        ...this.getScenarioView(scenarioId, updated),
+        scope: formatMutationScope({ kind: 'domain', domain: updated }),
+      };
+    }
+
     const config = this.getConfig();
     const nextScenarioTargets: Partial<Record<LlmScenarioId, ScenarioTargetOverride>> = {
       ...(config.scenarioTargets ?? {}),
@@ -1742,30 +2277,55 @@ export class RoleService {
       scenarioTargets: nextScenarioTargets,
       scenarioRoles: nextScenarioRoles,
     });
-    return this.getScenarioView(scenarioId, domain);
+    return { ...this.getScenarioView(scenarioId), scope: 'global' };
   }
 
-  resetAllScenarioTargets(domain?: Domain): ScenarioStatusView[] {
+  resetAllScenarioTargets(
+    domainOrOptions?: Domain | RoleMutationScopeOptions,
+  ): ScenarioStatusView[] {
+    const scope = this.resolveScope(this.normalizeScopeArg(domainOrOptions));
+    if (scope.kind === 'domain') {
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        scenarioTargets: null,
+        scenarioRoles: null,
+      });
+      const scopeLabel = formatMutationScope({ kind: 'domain', domain: updated });
+      return this.listScenarios(updated).map((view) => ({ ...view, scope: scopeLabel }));
+    }
+
     const config = this.getConfig();
     this.saveConfig({ ...config, scenarioTargets: {}, scenarioRoles: {} });
-    return this.listScenarios(domain);
+    return this.listScenarios().map((view) => ({ ...view, scope: 'global' }));
   }
 
-  setScenarioRole(scenario: string | LlmScenarioId, roleId: string): ScenarioStatusView {
+  setScenarioRole(
+    scenario: string | LlmScenarioId,
+    roleId: string,
+    domainOrOptions?: Domain | RoleMutationScopeOptions,
+  ): ScenarioStatusView {
     const scenarioId = parseLlmScenarioIdStrict(scenario);
     const validation = validateScenarioRoleOverride(scenarioId, roleId);
     if (!validation.ok) {
       throw new Error(validation.error);
     }
-    return this.setScenarioTarget(scenarioId, { kind: 'role', roleId: validation.roleId });
+    return this.setScenarioTarget(
+      scenarioId,
+      { kind: 'role', roleId: validation.roleId },
+      domainOrOptions,
+    );
   }
 
-  resetScenarioRole(scenario: string | LlmScenarioId): ScenarioStatusView {
-    return this.resetScenarioTarget(scenario);
+  resetScenarioRole(
+    scenario: string | LlmScenarioId,
+    domainOrOptions?: Domain | RoleMutationScopeOptions,
+  ): ScenarioStatusView {
+    return this.resetScenarioTarget(scenario, domainOrOptions);
   }
 
-  resetAllScenarioRoles(): ScenarioStatusView[] {
-    return this.resetAllScenarioTargets();
+  resetAllScenarioRoles(
+    domainOrOptions?: Domain | RoleMutationScopeOptions,
+  ): ScenarioStatusView[] {
+    return this.resetAllScenarioTargets(domainOrOptions);
   }
 
   resolveScenarioExecution(
@@ -1774,7 +2334,7 @@ export class RoleService {
   ): ResolvedScenarioExecution {
     const scenarioId = parseLlmScenarioIdStrict(scenario);
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
-    const evaluated = this.evaluateScenarioTarget(scenarioId);
+    const evaluated = this.evaluateScenarioTarget(scenarioId, options.domain);
     if (evaluated.warning) {
       options.onWarning?.(evaluated.warning);
     }

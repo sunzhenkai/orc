@@ -444,8 +444,9 @@ export class UsageService {
       attributeBinding(uiPrefs.mainBinding, 'main');
     }
 
-    // 4. Roles & council seats
-    const roleViews = this.roles.listRoles();
+    // 4. Roles & council seats (effective for active domain)
+    const activeDomain = this.store.getActiveDomain();
+    const roleViews = this.roles.listRoles(activeDomain);
     for (const role of roleViews) {
       if (role.id === 'council' && role.council) {
         if (role.council.masterBinding) {

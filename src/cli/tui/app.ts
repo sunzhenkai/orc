@@ -74,7 +74,10 @@ import {
   redactSensitiveText,
 } from '../../app/issue-log-service.js';
 import type { MainRunnerEvent } from '../../app/main-session-runner.js';
-import { executeDecisionSlashCommand } from '../../app/decision-service.js';
+import {
+  formatMutationScopeTag,
+  type MutationScopeOptions,
+} from '../../app/mutation-scope.js';
 import {
   formatWorkSessionRunningSummary,
   inspectWorkSessionRunningState,
@@ -140,7 +143,11 @@ import {
   applyLanguageSettingCommand,
   applyMainSettingCommand,
   applyOutputSettingCommand,
+  executeScopedDecisionSlashCommand,
+  extractMutationScopeFlags,
+  extractMutationScopeFromTokens,
   parseScenarioSetArgs,
+  resolveInteractiveMutationScope,
 } from '../setting-command-helpers.js';
 import {
   parseReviewCommandArgs,
@@ -4598,29 +4605,45 @@ export class OrcTuiController {
 
   private applyAgentPreset(
     preset: AgentPreset,
-    options?: { readonly silent?: boolean },
+    options?: {
+      readonly silent?: boolean;
+      readonly scopeOpts?: MutationScopeOptions;
+    },
   ): void {
-    const { binding } = this.app.agents.activateAgentPreset(preset.id, {
-      domain: this.domain,
+    const resolvedScope = resolveInteractiveMutationScope(
+      this.app,
+      options?.scopeOpts,
+      this.domain,
+    );
+    const { binding, scope } = this.app.agents.activateAgentPreset(preset.id, {
+      ...resolvedScope.scopeOpts,
       permissionMode: this.permissionMode,
     });
-    this.bindingOverride = binding;
-    this.bindingOverrideFromPreset = true;
-    this.reasoningEffort = preset.reasoningEffort;
-    this.activePresetId = preset.id;
-    if (preset.binding.harnessKind === 'native' || preset.binding.harnessKind === 'pi') {
-      this.llmHarnessKind = preset.binding.harnessKind;
-      this.app.updateUiPreferences({
+    const isLocalScope = scope.kind === 'global' || scope.domain.id === this.domain.id;
+    this.app.updateScopedPreferences(
+      {
         reasoningEffort: preset.reasoningEffort,
-        llmHarnessKind: preset.binding.harnessKind,
-      });
-    } else {
-      this.app.updateUiPreferences({ reasoningEffort: preset.reasoningEffort });
+        ...(scope.kind === 'global' &&
+        (preset.binding.harnessKind === 'native' || preset.binding.harnessKind === 'pi')
+          ? { llmHarnessKind: preset.binding.harnessKind }
+          : {}),
+      },
+      resolvedScope.scopeOpts,
+    );
+    if (isLocalScope) {
+      this.bindingOverride = binding;
+      this.bindingOverrideFromPreset = true;
+      this.reasoningEffort = preset.reasoningEffort;
+      this.activePresetId = preset.id;
+      if (preset.binding.harnessKind === 'native' || preset.binding.harnessKind === 'pi') {
+        this.llmHarnessKind = preset.binding.harnessKind;
+      }
+      this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
     }
     if (!options?.silent) {
       this.feed.addNotice(
         'ok',
-        `Active preset → ${preset.id} (${formatAgentPresetSpec(preset)})`,
+        `Active preset → ${preset.id} (${formatAgentPresetSpec(preset)}) ${formatMutationScopeTag(scope)}`,
         undefined,
         { dedupKey: 'pref:preset' },
       );
@@ -4699,21 +4722,30 @@ export class OrcTuiController {
     this.refreshUi();
   }
 
-  private cycleReasoningEffort(): void {
+  private cycleReasoningEffort(scopeOpts?: MutationScopeOptions): string {
     const idx = EFFORT_CYCLE.indexOf(this.reasoningEffort);
-    this.reasoningEffort = EFFORT_CYCLE[(idx + 1) % EFFORT_CYCLE.length]!;
-    if (this.activeWorkSession && !this.attachedTask) {
-      this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, this.reasoningEffort);
+    const nextEffort = EFFORT_CYCLE[(idx + 1) % EFFORT_CYCLE.length]!;
+    const resolvedScope = resolveInteractiveMutationScope(this.app, scopeOpts, this.domain);
+    const updated = this.app.updateScopedPreferences(
+      { reasoningEffort: nextEffort },
+      resolvedScope.scopeOpts,
+    );
+    if (updated.scope.kind === 'global' || updated.scope.domain.id === this.domain.id) {
+      this.reasoningEffort = nextEffort;
+      this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+      if (this.activeWorkSession && !this.attachedTask) {
+        this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, this.reasoningEffort);
+      }
+      if (this.bindingOverride) {
+        this.bindingOverride = {
+          ...this.bindingOverride,
+          reasoningEffort: this.reasoningEffort,
+        };
+      }
     }
-    if (this.bindingOverride) {
-      this.bindingOverride = {
-        ...this.bindingOverride,
-        reasoningEffort: this.reasoningEffort,
-      };
-    }
-    this.app.updateUiPreferences({ reasoningEffort: this.reasoningEffort });
     this.syncActivePresetState();
     this.refreshUi();
+    return formatMutationScopeTag(updated.scope);
   }
 
   private buildWorkSessionOverrideBinding(isQuickTarget: boolean): AgentBinding | undefined {
@@ -4760,22 +4792,30 @@ export class OrcTuiController {
     this.ipcServer?.clearSessionAllowedTiers(idOrWorkSessionId);
   }
 
-  private setPermissionMode(mode: PermissionMode): void {
-    this.permissionMode = mode;
-    this.clearPermissionApprovals();
-    this.app.updateUiPreferences({ permissionMode: mode });
-    if (this.bindingOverride) {
-      this.bindingOverride = {
-        ...this.bindingOverride,
-        permissionMode: mode,
-      };
+  private setPermissionMode(mode: PermissionMode, scopeOpts?: MutationScopeOptions): string {
+    const resolvedScope = resolveInteractiveMutationScope(this.app, scopeOpts, this.domain);
+    const updated = this.app.updateScopedPreferences(
+      { permissionMode: mode },
+      resolvedScope.scopeOpts,
+    );
+    if (updated.scope.kind === 'global' || updated.scope.domain.id === this.domain.id) {
+      this.permissionMode = mode;
+      this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+      this.clearPermissionApprovals();
+      if (this.bindingOverride) {
+        this.bindingOverride = {
+          ...this.bindingOverride,
+          permissionMode: mode,
+        };
+      }
+      if (this.activeWorkSession) {
+        this.activeWorkSession = this.app.workSessions.setPermissionMode(
+          this.activeWorkSession.id,
+          mode,
+        );
+      }
     }
-    if (this.activeWorkSession) {
-      this.activeWorkSession = this.app.workSessions.setPermissionMode(
-        this.activeWorkSession.id,
-        mode,
-      );
-    }
+    return formatMutationScopeTag(updated.scope);
   }
 
   toggleTaskSidebar(explicit?: boolean): void {
@@ -8080,16 +8120,22 @@ export class OrcTuiController {
 
   private async handlePostCompletionCommandInUi(rest: string): Promise<void> {
     try {
-      const parsed = parsePostCompletionCommand(rest);
+      const extracted = extractMutationScopeFlags(rest);
+      const resolvedScope = resolveInteractiveMutationScope(
+        this.app,
+        extracted.scopeOpts,
+        this.domain,
+      );
+      const parsed = parsePostCompletionCommand(extracted.rest);
       if (parsed.kind === 'help') {
         this.feed.addNotice(
           'info',
           'Usage: $wrap',
           '  $wrap [check|memory|better|mb|all] [sessionCode] [:: <note>]\n' +
             '  $wrap config | status\n' +
-            '  $wrap quick <on|off>\n' +
-            '  $wrap repo <owner/repo|show|none>\n' +
-            '  $wrap hook <unified|wrap|memory|better|skill|orc> [--skill <name|none>] [--extra <text|none>]',
+            '  $wrap quick <on|off> --global\n' +
+            '  $wrap repo <owner/repo|show|none> --global\n' +
+            '  $wrap hook <unified|wrap|memory|better|skill|orc> [--skill <name|none>] [--extra <text|none>] --global',
         );
         this.refreshUi();
         return;
@@ -8103,29 +8149,41 @@ export class OrcTuiController {
         this.refreshUi();
         return;
       }
-      if (parsed.kind === 'toggle_quick_actions') {
-        const next = this.app.postCompletion.updateConfig({
-          showDoneQuickActions: parsed.enabled,
-        });
-        this.feed.addNotice(
-          'ok',
-          `Done quick actions → ${next.showDoneQuickActions ? 'on' : 'off'}`,
-        );
-        this.refreshUi();
-        return;
-      }
-      if (parsed.kind === 'set_issue_repo') {
-        const next = this.app.postCompletion.updateConfig({
-          issueRepo: parsed.issueRepo,
-        });
-        this.feed.addNotice(
-          'ok',
-          `orc GitHub Issue repo → ${next.issueRepo ?? 'off (local only)'}`,
-        );
-        this.refreshUi();
-        return;
-      }
-      if (parsed.kind === 'set_hook') {
+      if (
+        parsed.kind === 'toggle_quick_actions' ||
+        parsed.kind === 'set_issue_repo' ||
+        parsed.kind === 'set_hook'
+      ) {
+        if (resolvedScope.scope.kind !== 'global') {
+          this.feed.addNotice(
+            'warn',
+            'Post-completion config ($wrap quick/repo/hook) is global-only; pass --global to update global defaults.',
+          );
+          this.refreshUi();
+          return;
+        }
+        if (parsed.kind === 'toggle_quick_actions') {
+          const next = this.app.postCompletion.updateConfig({
+            showDoneQuickActions: parsed.enabled,
+          });
+          this.feed.addNotice(
+            'ok',
+            `Done quick actions → ${next.showDoneQuickActions ? 'on' : 'off'} ${resolvedScope.scopeTag}`,
+          );
+          this.refreshUi();
+          return;
+        }
+        if (parsed.kind === 'set_issue_repo') {
+          const next = this.app.postCompletion.updateConfig({
+            issueRepo: parsed.issueRepo,
+          });
+          this.feed.addNotice(
+            'ok',
+            `orc GitHub Issue repo → ${next.issueRepo ?? 'off (local only)'} ${resolvedScope.scopeTag}`,
+          );
+          this.refreshUi();
+          return;
+        }
         const next = this.app.postCompletion.updateConfig({
           hook: {
             action: parsed.action,
@@ -8138,7 +8196,7 @@ export class OrcTuiController {
         const spec = POST_COMPLETION_ACTION_SPECS[parsed.action];
         this.feed.addNotice(
           'ok',
-          `Updated local hook for $${spec.command}`,
+          `Updated local hook for $${spec.command} ${resolvedScope.scopeTag}`,
           formatPostCompletionConfigSummary(next),
         );
         this.refreshUi();
@@ -8537,7 +8595,7 @@ export class OrcTuiController {
               this.activeWorkSession?.id;
             return isReadOnlyTaskRunInvocation(this.app, targetId, toolName, args);
           },
-          getDangerGuard: () => this.app.getUiPreferences().dangerGuard,
+          getDangerGuard: () => this.app.getEffectiveUiPreferences(this.domain).dangerGuard,
           assessGreyZoneDanger: createIpcGreyZoneDangerAssessor(this.app, () => ({
             domainId: this.domain.id,
             cwd: this.currentCwd(),
@@ -8668,7 +8726,7 @@ export class OrcTuiController {
           reasoningEffort: this.reasoningEffort,
           mainReasoningEffort: this.mainReasoningEffort,
           outputMode: this.outputMode,
-          language: this.app.getUiPreferences().language,
+          language: this.app.getEffectiveUiPreferences(this.domain).language,
           effectiveLocale: getActiveLocale(),
           tasksSummary: {
             scopeType: taskScope.scopeType,
@@ -8853,16 +8911,25 @@ export class OrcTuiController {
     this.openOverlay(modal, '78%');
   }
 
-  setDefaultSessionStyle(style: SessionStyle): void {
-    this.defaultSessionStyle = style;
-    this.app.updateUiPreferences({ defaultSessionStyle: style });
+  setDefaultSessionStyle(style: SessionStyle, scopeOpts?: MutationScopeOptions): string {
+    const resolvedScope = resolveInteractiveMutationScope(this.app, scopeOpts, this.domain);
+    const updated = this.app.updateScopedPreferences(
+      { defaultSessionStyle: style },
+      resolvedScope.scopeOpts,
+    );
+    const scopeTag = formatMutationScopeTag(updated.scope);
+    if (updated.scope.kind === 'global' || updated.scope.domain.id === this.domain.id) {
+      this.defaultSessionStyle = style;
+      this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+    }
     this.feed.addNotice(
       'ok',
-      `Default WorkSession style → ${style === 'sage' ? 'Sage' : 'Orchestrator'}`,
+      `Default WorkSession style → ${style === 'sage' ? 'Sage' : 'Orchestrator'} ${scopeTag}`,
       style === 'sage' ? t('tui.switch.sageNotice') : t('tui.switch.orchestratorNotice'),
       { dedupKey: 'pref:style', transient: true },
     );
     this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+    return scopeTag;
   }
 
   private buildBoardData(
@@ -10246,7 +10313,7 @@ export class OrcTuiController {
     value: string,
     discoveredById: ReadonlyMap<string, DiscoveredLocalAgent>,
     targetSubtaskKey?: string,
-    options?: { readonly chainModelEffort?: boolean },
+    options?: { readonly chainModelEffort?: boolean; readonly global?: boolean },
   ): Promise<void> {
     if (value === '__save_preset__') {
       this.composer.editor.setText('$preset save ');
@@ -10417,19 +10484,33 @@ export class OrcTuiController {
       }
 
       // Main session agent switch
+      const isGlobalScope = options?.global === true;
+      const scopeTag = isGlobalScope
+        ? '[scope: global]'
+        : formatMutationScopeTag({ kind: 'domain', domain: this.domain });
       if (value === 'builtin:native' || value === 'builtin:pi') {
         const kind = value.slice(8) as LlmHarnessKind;
         this.llmHarnessKind = kind;
-        this.app.updateUiPreferences({ llmHarnessKind: kind });
-        this.app.agents.setDefaultHarnessKind(kind);
+        if (isGlobalScope) {
+          this.app.updateUiPreferences({ llmHarnessKind: kind });
+          this.app.agents.setDefaultHarnessKind(kind);
+        }
         const activeProv = this.app.agents.getActiveProvider();
         if (activeProv) {
-          this.bindingOverride = {
+          const nextBinding: AgentBinding = {
             harnessKind: kind,
             providerId: activeProv.id,
             model: activeProv.defaultModel,
             permissionMode: this.permissionMode,
           };
+          if (!isGlobalScope) {
+            this.app.updateScopedPreferences(
+              { mainBinding: nextBinding },
+              { domain: this.domain },
+            );
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          }
+          this.bindingOverride = nextBinding;
           this.bindingOverrideFromPreset = false;
           this.syncActivePresetState();
           void this.refreshWorkspaceAndDiagnostics();
@@ -10442,7 +10523,7 @@ export class OrcTuiController {
               onCancelModel: () => {
                 this.feed.addNotice(
                   'ok',
-                  `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
+                  `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel}) ${scopeTag}`,
                   'Run $model to choose another model from this provider.',
                   { dedupKey: 'pref:agent' },
                 );
@@ -10453,7 +10534,7 @@ export class OrcTuiController {
           }
           this.feed.addNotice(
             'ok',
-            `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
+            `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel}) ${scopeTag}`,
             'Run $model to choose another model from this provider.',
             { dedupKey: 'pref:agent' },
           );
@@ -10462,7 +10543,7 @@ export class OrcTuiController {
           this.bindingOverrideFromPreset = false;
           this.feed.addNotice(
             'warn',
-            `Switched default engine → ${kind}, but no LLM provider is configured yet.`,
+            `Switched ${isGlobalScope ? 'default ' : ''}engine → ${kind}, but no LLM provider is configured yet. ${scopeTag}`,
             'Run $provider to add from models.dev or import from senv.',
             { dedupKey: 'pref:agent' },
           );
@@ -10475,21 +10556,31 @@ export class OrcTuiController {
           const disc = discoveredById.get(id);
           if (!disc) throw new Error(`Discovered ACP agent '${id}' not found.`);
           discName = disc.name;
-          this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: true });
-          this.app.agents.setDefaultHarnessKind('acp');
-        } else {
+          this.app.agents.syncDiscoveredAcpAgent(disc, { setAsDefault: isGlobalScope });
+          if (isGlobalScope) {
+            this.app.agents.setDefaultHarnessKind('acp');
+          }
+        } else if (isGlobalScope) {
           this.app.agents.updateHarnixSettings({ defaultKind: 'acp', acp: { defaultAgentId: id } });
         }
         const prevModel =
           this.bindingOverride?.harnessKind === 'acp' && this.bindingOverride.acpAgentId === id
             ? this.bindingOverride.model
             : undefined;
-        this.bindingOverride = {
+        const nextBinding: AgentBinding = {
           harnessKind: 'acp',
           acpAgentId: id,
           ...(prevModel ? { model: prevModel } : {}),
           permissionMode: this.permissionMode,
         };
+        if (!isGlobalScope) {
+          this.app.updateScopedPreferences(
+            { mainBinding: nextBinding },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+        }
+        this.bindingOverride = nextBinding;
         this.bindingOverrideFromPreset = false;
         this.syncActivePresetState();
         void this.refreshWorkspaceAndDiagnostics();
@@ -10510,20 +10601,28 @@ export class OrcTuiController {
             fallbackEffortOnLoadError: true,
             onComplete: ({ model, effort, effortChosen }) => {
               const finalEffort = effort ?? keptEffort;
-              if (effortChosen && effort) {
-                this.reasoningEffort = effort;
-                this.app.updateUiPreferences({ reasoningEffort: effort });
-                if (this.activeWorkSession && !this.attachedTask) {
-                  this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, effort);
-                }
-              }
-              this.bindingOverride = {
+              const completeBinding: AgentBinding = {
                 harnessKind: 'acp',
                 acpAgentId: id,
                 ...(model ? { model } : {}),
                 reasoningEffort: finalEffort,
                 permissionMode: this.permissionMode,
               };
+              if (effortChosen && effort) {
+                this.reasoningEffort = effort;
+                if (this.activeWorkSession && !this.attachedTask) {
+                  this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, effort);
+                }
+              }
+              this.app.updateScopedPreferences(
+                {
+                  ...(effortChosen && effort ? { reasoningEffort: effort } : {}),
+                  ...(!isGlobalScope ? { mainBinding: completeBinding } : {}),
+                },
+                { domain: this.domain },
+              );
+              this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+              this.bindingOverride = completeBinding;
               this.bindingOverrideFromPreset = false;
               this.syncActivePresetState();
               const prefix = isConnect ? `Synced & connected` : `Connected`;
@@ -10531,7 +10630,7 @@ export class OrcTuiController {
               const suffix = effortChosen
                 ? `· think:${finalEffort}`
                 : `(kept think:${keptEffort})`;
-              this.feed.addNotice('ok', `${prefix} → ${target} ${suffix}`, undefined, {
+              this.feed.addNotice('ok', `${prefix} → ${target} ${suffix} ${scopeTag}`, undefined, {
                 dedupKey: 'pref:agent',
               });
               this.refreshUi();
@@ -10542,7 +10641,7 @@ export class OrcTuiController {
                 : `Connected ACP agent → acp:${id}`;
               this.feed.addNotice(
                 'ok',
-                `${verb} (default model · kept think:${keptEffort})`,
+                `${verb} (default model · kept think:${keptEffort}) ${scopeTag}`,
                 `Run $model to pick models supported by ${id}.`,
                 { dedupKey: 'pref:agent' },
               );
@@ -10694,7 +10793,16 @@ export class OrcTuiController {
       return;
     }
 
-    const tokens = splitQuotedArgs(rest);
+    const rawTokens = splitQuotedArgs(rest);
+    const extracted = extractMutationScopeFromTokens(rawTokens);
+    const resolvedScope = resolveInteractiveMutationScope(
+      this.app,
+      extracted.scopeOpts,
+      this.domain,
+    );
+    const targetDomain =
+      resolvedScope.scope.kind === 'domain' ? resolvedScope.scope.domain : this.domain;
+    const tokens = extracted.tokens;
     const sub = (tokens[0] ?? '').toLowerCase();
 
     if (isHelpFlagToken(sub)) {
@@ -10702,8 +10810,8 @@ export class OrcTuiController {
         'info',
         'Usage: $preset',
         '  $preset list | ls [--all]\n' +
-          '  $preset use <name>  (or $preset <name>)\n' +
-          '  $preset save <name> [--label "..."] [--desc "..."] [--domains <csv>]\n' +
+          '  $preset use <name> [--global | --domain <slug>]  (or $preset <name>)\n' +
+          '  $preset save <name> [--label "..."] [--desc "..."] [--domains <csv>] [--global | --domain <slug>]\n' +
           '  $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|minimal|low|medium|high|xhigh|max>] [--label "..."] [--domains <csv>]\n' +
           '  $preset remove <name> | move <name> <position> | next',
       );
@@ -10715,15 +10823,15 @@ export class OrcTuiController {
       const showAll = tokens.includes('--all') || tokens.includes('-a');
       const presets = showAll
         ? this.app.agents.listAgentPresets()
-        : this.app.agents.listAgentPresets({ domainSlug: this.domain.slug });
+        : this.app.agents.listAgentPresets({ domainSlug: targetDomain.slug });
       const activePreset = this.resolveActivePreset();
       if (presets.length === 0) {
         this.feed.addNotice(
           'info',
-          `Agent + Model + Effort Presets (0${showAll ? '' : ` · domain:${this.domain.slug}`})`,
+          `Agent + Model + Effort Presets (0${showAll ? '' : ` · domain:${targetDomain.slug}`})`,
           showAll
             ? 'No presets saved yet.\n  $preset save <name> [--label "..."]\n  $preset add <name> <native|pi|acp>:<id>[@model] --effort <off|minimal|low|medium|high|xhigh|max>'
-            : `No presets available for domain '${this.domain.slug}'.\n  Run '$preset list --all' to view all domains or add one with '$preset add'.`,
+            : `No presets available for domain '${targetDomain.slug}'.\n  Run '$preset list --all' to view all domains or add one with '$preset add'.`,
         );
       } else {
         const lines = presets.map((p, idx) => {
@@ -10736,7 +10844,7 @@ export class OrcTuiController {
         });
         this.feed.addNotice(
           'info',
-          `Agent + Model + Effort Presets (${presets.length} · ${showAll ? 'all domains' : `domain:${this.domain.slug}`} · Shift+Tab cycles)`,
+          `Agent + Model + Effort Presets (${presets.length} · ${showAll ? 'all domains' : `domain:${targetDomain.slug}`} · Shift+Tab cycles)`,
           lines.join('\n'),
         );
       }
@@ -10752,7 +10860,7 @@ export class OrcTuiController {
     if (sub === 'use') {
       const id = tokens[1];
       if (!id) {
-        this.feed.addNotice('warn', 'Usage: $preset use <name>');
+        this.feed.addNotice('warn', 'Usage: $preset use <name> [--global | --domain <slug>]');
         this.refreshUi();
         return;
       }
@@ -10760,7 +10868,7 @@ export class OrcTuiController {
       if (!preset) {
         throw new Error(`Agent preset '${id}' not found. Run $preset list to inspect saved presets.`);
       }
-      this.applyAgentPreset(preset);
+      this.applyAgentPreset(preset, { scopeOpts: resolvedScope.scopeOpts });
       return;
     }
 
@@ -10825,12 +10933,21 @@ export class OrcTuiController {
         reasoningEffort: this.reasoningEffort,
         ...(description ? { description } : {}),
         ...(domainsOpt !== undefined ? { domains: domainsOpt } : {}),
-        ...(allowedInCurrentDomain ? { domain: this.domain, activate: true } : {}),
+        ...(allowedInCurrentDomain ? { domain: targetDomain } : {}),
       });
+      let activatedScopeTag = '';
       if (allowedInCurrentDomain) {
-        this.bindingOverride = toAgentPresetBinding(saved, { permissionMode: this.permissionMode });
-        this.bindingOverrideFromPreset = true;
-        this.activePresetId = saved.id;
+        const activated = this.app.agents.activateAgentPreset(saved.id, {
+          ...resolvedScope.scopeOpts,
+          permissionMode: this.permissionMode,
+        });
+        activatedScopeTag = ` ${formatMutationScopeTag(activated.scope)}`;
+        if (activated.scope.kind === 'global' || activated.scope.domain.id === this.domain.id) {
+          this.bindingOverride = toAgentPresetBinding(saved, { permissionMode: this.permissionMode });
+          this.bindingOverrideFromPreset = true;
+          this.activePresetId = saved.id;
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+        }
       } else {
         this.syncActivePresetState();
       }
@@ -10838,7 +10955,7 @@ export class OrcTuiController {
         saved.domains && saved.domains.length > 0 ? ` [domains: ${saved.domains.join(', ')}]` : '';
       this.feed.addNotice(
         'ok',
-        `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}${scopeTag}`,
+        `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}${scopeTag}${activatedScopeTag}`,
         'Use Shift+Tab to cycle presets, or pick it in $agent and $role.',
       );
       this.refreshUi();
@@ -10950,7 +11067,7 @@ export class OrcTuiController {
     // Bare shorthand: `$preset <id>` switches directly if `<id>` is a saved preset
     const directPreset = this.app.agents.getAgentPreset(sub);
     if (directPreset && tokens.length === 1) {
-      this.applyAgentPreset(directPreset);
+      this.applyAgentPreset(directPreset, { scopeOpts: resolvedScope.scopeOpts });
       return;
     }
 
@@ -11253,34 +11370,33 @@ export class OrcTuiController {
                 );
               } else {
                 const finalEffort = chosenEffort ?? keptEffort;
-                if (chosenEffort) {
-                  this.reasoningEffort = chosenEffort;
-                  this.app.updateUiPreferences({ reasoningEffort: chosenEffort });
-                }
-                if (parsed.providerId) {
-                  this.app.agents.useProvider(parsed.providerId);
-                  if (parsed.model) {
-                    this.app.agents.updateHarnixSettings(
-                      parsed.harnessKind === 'pi'
-                        ? { pi: { providerInstanceId: parsed.providerId, model: parsed.model } }
-                        : { native: { providerInstanceId: parsed.providerId, model: parsed.model } },
-                    );
-                  }
-                }
-                this.bindingOverride = {
+                const nextBinding: AgentBinding = {
                   ...parsed,
                   reasoningEffort: finalEffort,
                 };
+                if (chosenEffort) {
+                  this.reasoningEffort = chosenEffort;
+                }
+                const updated = this.app.updateScopedPreferences(
+                  {
+                    mainBinding: nextBinding,
+                    ...(chosenEffort ? { reasoningEffort: chosenEffort } : {}),
+                  },
+                  { domain: this.domain },
+                );
+                this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+                this.bindingOverride = nextBinding;
                 this.bindingOverrideFromPreset = false;
                 if (chosenEffort && this.activeWorkSession && !this.attachedTask) {
                   this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, chosenEffort);
                 }
                 this.syncActivePresetState();
+                const scopeTag = formatMutationScopeTag(updated.scope);
                 this.feed.addNotice(
                   'ok',
                   chosenEffort
-                    ? `Active model → ${formatBinding(this.bindingOverride)}`
-                    : `Active model → ${formatBinding(parsed)} (kept think:${keptEffort})`,
+                    ? `Active model → ${formatBinding(this.bindingOverride)} ${scopeTag}`
+                    : `Active model → ${formatBinding(parsed)} (kept think:${keptEffort}) ${scopeTag}`,
                   undefined,
                   { dedupKey: 'pref:model' },
                 );
@@ -11352,31 +11468,40 @@ export class OrcTuiController {
         ...(pickerOpts?.forceRefresh ? { forceRefresh: true } : {}),
         onComplete: ({ model, effort, effortChosen }) => {
           const finalEffort = effort ?? keptEffort;
-          if (effortChosen && effort) {
-            this.reasoningEffort = effort;
-            this.app.updateUiPreferences({ reasoningEffort: effort });
-            if (this.activeWorkSession && !this.attachedTask) {
-              this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, effort);
-            }
-          }
-          this.bindingOverride = {
+          const nextBinding: AgentBinding = {
             harnessKind: 'acp',
             acpAgentId: acpId,
             ...(model ? { model } : {}),
             reasoningEffort: finalEffort,
             permissionMode: this.permissionMode,
           };
+          if (effortChosen && effort) {
+            this.reasoningEffort = effort;
+            if (this.activeWorkSession && !this.attachedTask) {
+              this.sessionReasoningEffortOverrides.set(this.activeWorkSession.id, effort);
+            }
+          }
+          const updated = this.app.updateScopedPreferences(
+            {
+              mainBinding: nextBinding,
+              ...(effortChosen && effort ? { reasoningEffort: effort } : {}),
+            },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          this.bindingOverride = nextBinding;
           this.bindingOverrideFromPreset = false;
           this.syncActivePresetState();
+          const scopeTag = formatMutationScopeTag(updated.scope);
           this.feed.addNotice(
             'ok',
             effortChosen
               ? model
-                ? `Active model → acp:${acpId}@${model} · think:${finalEffort}`
-                : `Model reset to acp:${acpId} default · think:${finalEffort}`
+                ? `Active model → acp:${acpId}@${model} · think:${finalEffort} ${scopeTag}`
+                : `Model reset to acp:${acpId} default · think:${finalEffort} ${scopeTag}`
               : model
-                ? `Active model → acp:${acpId}@${model} (kept think:${keptEffort})`
-                : `Model reset to acp:${acpId} default (kept think:${keptEffort})`,
+                ? `Active model → acp:${acpId}@${model} (kept think:${keptEffort}) ${scopeTag}`
+                : `Model reset to acp:${acpId} default (kept think:${keptEffort}) ${scopeTag}`,
             undefined,
             { dedupKey: 'pref:model' },
           );
@@ -11462,7 +11587,33 @@ export class OrcTuiController {
         }
         if (picked.value.startsWith('use:')) {
           const targetId = picked.value.slice(4);
-          this.activateProviderInUi(targetId);
+          const prov = this.app.agents.getProvider(targetId);
+          if (prov) {
+            const nextBinding: AgentBinding = {
+              harnessKind: this.llmHarnessKind,
+              providerId: prov.id,
+              model: prov.defaultModel,
+              permissionMode: this.permissionMode,
+            };
+            const updated = this.app.updateScopedPreferences(
+              { mainBinding: nextBinding },
+              { domain: this.domain },
+            );
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+            this.bindingOverride = nextBinding;
+            this.bindingOverrideFromPreset = false;
+            this.syncActivePresetState();
+            this.feed.addNotice(
+              'ok',
+              `Active model → ${formatBinding(nextBinding)} ${formatMutationScopeTag(updated.scope)}`,
+              'To change the global default provider for all domains, run `$provider use <id> --global`.',
+            );
+            void this.refreshWorkspaceAndDiagnostics();
+            this.refreshUi();
+          } else {
+            this.feed.addNotice('err', `Provider '${targetId}' not found.`);
+            this.refreshUi();
+          }
           options?.onReturn?.();
         }
       },
@@ -11479,8 +11630,19 @@ export class OrcTuiController {
     this.openOverlay(modal, '84%');
   }
 
-  private activateProviderInUi(providerId: string): void {
+  private activateProviderInUi(
+    providerId: string,
+    options?: { readonly global?: boolean },
+  ): void {
     try {
+      if (options?.global !== true) {
+        this.feed.addNotice(
+          'err',
+          "Refusing to switch the global default LLM provider without --global (this affects all domains inheriting the global default). Pass '$provider use <id> --global' to update the global default, or use '$model <id>' / '$role set main <spec>' for the active domain.",
+        );
+        this.refreshUi();
+        return;
+      }
       const prov = this.app.agents.useProvider(providerId);
       this.bindingOverride = {
         harnessKind: this.llmHarnessKind,
@@ -11492,7 +11654,7 @@ export class OrcTuiController {
       this.syncActivePresetState();
       this.feed.addNotice(
         'ok',
-        `Active provider → ${prov.id} (${prov.defaultModel}, ${prov.models.length} models)`,
+        `Active provider → ${prov.id} (${prov.defaultModel}, ${prov.models.length} models) [scope: global]`,
         'Run $model to pick models from this provider.',
       );
       void this.refreshWorkspaceAndDiagnostics();
@@ -11545,14 +11707,7 @@ export class OrcTuiController {
       (picked) => {
         this.closeOverlay();
         try {
-          const added = this.app.agents.addProviderFromCatalog(picked.value, { activate: true });
-          this.bindingOverride = {
-            harnessKind: this.llmHarnessKind,
-            providerId: added.id,
-            model: added.defaultModel,
-            permissionMode: this.permissionMode,
-          };
-          this.bindingOverrideFromPreset = false;
+          const added = this.app.agents.addProviderFromCatalog(picked.value, { activate: false });
           const envNote = added.apiKeyEnv
             ? process.env[added.apiKeyEnv]?.trim()
               ? `Using env ${added.apiKeyEnv} (detected).`
@@ -11560,8 +11715,8 @@ export class OrcTuiController {
             : 'Configure API credentials before sending requests.';
           this.feed.addNotice(
             'ok',
-            `Added & activated '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
-            `${envNote}\nRun $model to choose a model from ${added.id}.`,
+            `Added provider '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
+            `${envNote}\nRun $model all to pick a model for this domain, or $provider use ${added.id} --global to set as global default.`,
           );
           void this.refreshWorkspaceAndDiagnostics();
         } catch (err) {
@@ -12145,9 +12300,10 @@ export class OrcTuiController {
         this.closeOverlay();
         if (picked.value === 'reset') {
           const updated = this.app.roles.resetScenarioTarget(scenarioView.id, this.domain);
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           this.feed.addNotice(
             'ok',
-            `Reset scenario '${updated.id}' → @${updated.effectiveRole} (default)`,
+            `Reset scenario '${updated.id}' → @${updated.effectiveRole} (default) [scope: domain:${this.domain.slug}]`,
           );
           this.refreshUi();
           this.openScenarioMappingsPicker(options);
@@ -12210,7 +12366,11 @@ export class OrcTuiController {
             { kind: 'role', roleId: rolePick.value },
             this.domain,
           );
-          this.feed.addNotice('ok', this.formatScenarioSummaryNotice(updated));
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          this.feed.addNotice(
+            'ok',
+            `${this.formatScenarioSummaryNotice(updated)} [scope: domain:${this.domain.slug}]`,
+          );
         } catch (err) {
           this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
         }
@@ -12263,7 +12423,11 @@ export class OrcTuiController {
             { kind: 'preset', presetId: picked.value },
             this.domain,
           );
-          this.feed.addNotice('ok', this.formatScenarioSummaryNotice(updated));
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          this.feed.addNotice(
+            'ok',
+            `${this.formatScenarioSummaryNotice(updated)} [scope: domain:${this.domain.slug}]`,
+          );
         } catch (err) {
           this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
         }
@@ -12309,7 +12473,11 @@ export class OrcTuiController {
                 { kind: 'binding', binding: resolvedBinding },
                 this.domain,
               );
-              this.feed.addNotice('ok', this.formatScenarioSummaryNotice(updated));
+              this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+              this.feed.addNotice(
+                'ok',
+                `${this.formatScenarioSummaryNotice(updated)} [scope: domain:${this.domain.slug}]`,
+              );
               this.refreshUi();
               this.openScenarioMappingsPicker(options);
             } catch (err) {
@@ -12445,7 +12613,11 @@ export class OrcTuiController {
         if (picked.value.action === 'reset_inherit') {
           try {
             const updated = this.app.roles.setRoleBinding(roleId, null, { domain: this.domain });
-            this.feed.addNotice('ok', `Reset @${roleId} → ${updated.effectiveLabel}`);
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+            this.feed.addNotice(
+              'ok',
+              `Reset @${roleId} → ${updated.effectiveLabel} [scope: domain:${this.domain.slug}]`,
+            );
           } catch (err) {
             this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
           }
@@ -12456,7 +12628,7 @@ export class OrcTuiController {
         if (picked.value.action === 'add_fallback') {
           const candidates = this.buildCandidateBindingItems({ includeInherit: false });
           const subModal = new FuzzyPickerModal(
-            `Add Fallback Candidate for @${roleId}`,
+            `Add Fallback Candidate for @${roleId} [domain:${this.domain.slug}]`,
             candidates,
             (choice) => {
               this.closeOverlay();
@@ -12465,9 +12637,10 @@ export class OrcTuiController {
                   const updated = this.app.roles.addRoleFallback(roleId, choice.value.binding, {
                     domain: this.domain,
                   });
+                  this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
                   this.feed.addNotice(
                     'ok',
-                    `Added fallback to @${roleId} → ${this.formatRoleCandidateChain(updated)}`,
+                    `Added fallback to @${roleId} → ${this.formatRoleCandidateChain(updated)} [scope: domain:${this.domain.slug}]`,
                   );
                 } catch (err) {
                   this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -12495,9 +12668,10 @@ export class OrcTuiController {
               const updated = this.app.roles.setRoleFallbacks(roleId, reordered, {
                 domain: this.domain,
               });
+              this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
               this.feed.addNotice(
                 'ok',
-                `Reordered @${roleId} fallbacks → ${this.formatRoleCandidateChain(updated)}`,
+                `Reordered @${roleId} fallbacks → ${this.formatRoleCandidateChain(updated)} [scope: domain:${this.domain.slug}]`,
               );
             } catch (err) {
               this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -12512,10 +12686,11 @@ export class OrcTuiController {
             const res = this.app.roles.removeRoleFallback(roleId, picked.value.index, {
               domain: this.domain,
             });
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
             this.feed.addNotice(
               res.removed ? 'ok' : 'warn',
               res.removed
-                ? `Removed fallback from @${roleId} → ${this.formatRoleCandidateChain(res.view)}`
+                ? `Removed fallback from @${roleId} → ${this.formatRoleCandidateChain(res.view)} [scope: domain:${this.domain.slug}]`
                 : `Fallback #${picked.value.index + 1} not found.`,
             );
           } catch (err) {
@@ -12528,7 +12703,11 @@ export class OrcTuiController {
         if (picked.value.action === 'clear_fallbacks') {
           try {
             const updated = this.app.roles.clearRoleFallbacks(roleId, { domain: this.domain });
-            this.feed.addNotice('ok', `Cleared fallbacks on @${roleId} → ${updated.effectiveLabel}`);
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+            this.feed.addNotice(
+              'ok',
+              `Cleared fallbacks on @${roleId} → ${updated.effectiveLabel} [scope: domain:${this.domain.slug}]`,
+            );
           } catch (err) {
             this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
           }
@@ -12554,16 +12733,16 @@ export class OrcTuiController {
     options?: { readonly onReturn?: () => void },
   ): void {
     const spec = BUILT_IN_ROLE_SPECS[roleId];
-    const currentBinding = this.app.roles.getRoleBinding(roleId);
+    const currentBinding = this.app.roles.getRoleBinding(roleId, this.domain);
     const items = this.buildCandidateBindingItems({
       includeInherit: true,
       ...(currentBinding ? { currentBinding } : {}),
     });
     const subtitle = currentBinding
-      ? `Now: ${formatBinding(currentBinding)} · Agent → model+effort`
-      : 'Preset = 1-click · Agent → model+effort';
+      ? `Scope: domain:${this.domain.slug} · Now: ${formatBinding(currentBinding)} · Agent → model+effort`
+      : `Scope: domain:${this.domain.slug} · Preset = 1-click · Agent → model+effort`;
     const modal = new FuzzyPickerModal(
-      `Bind @${roleId} (${spec.name} · ${spec.titleZh})`,
+      `Bind @${roleId} (${spec.name} · ${spec.titleZh}) [domain:${this.domain.slug}]`,
       items,
       (picked) => {
         this.closeOverlay();
@@ -12574,12 +12753,20 @@ export class OrcTuiController {
             try {
               if (resolvedBinding === null) {
                 const view = this.app.roles.resetRole(roleId, this.domain);
-                this.feed.addNotice('ok', `Reset @${roleId} → ${view.effectiveLabel}`);
+                this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+                this.feed.addNotice(
+                  'ok',
+                  `Reset @${roleId} → ${view.effectiveLabel} [scope: domain:${this.domain.slug}]`,
+                );
               } else {
                 const view = this.app.roles.setRoleBinding(roleId, resolvedBinding, {
                   domain: this.domain,
                 });
-                this.feed.addNotice('ok', `Bound @${roleId} → ${view.effectiveLabel}`);
+                this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+                this.feed.addNotice(
+                  'ok',
+                  `Bound @${roleId} → ${view.effectiveLabel} [scope: domain:${this.domain.slug}]`,
+                );
               }
             } catch (err) {
               this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -12657,7 +12844,11 @@ export class OrcTuiController {
         }
         if (picked.value.action === 'remove_seat') {
           this.app.roles.removeCouncilSeat(picked.value.name, { domain: this.domain });
-          this.feed.addNotice('ok', `Removed Council seat '${picked.value.name}'.`);
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          this.feed.addNotice(
+            'ok',
+            `Removed Council seat '${picked.value.name}'. [scope: domain:${this.domain.slug}]`,
+          );
           this.refreshUi();
           if (options?.onReturn) {
             this.openCouncilManagerPicker(options);
@@ -12671,7 +12862,7 @@ export class OrcTuiController {
               ...(council.masterBinding ? { currentBinding: council.masterBinding } : {}),
             });
             const subModal = new FuzzyPickerModal(
-              'Select Council Master (harness+model)',
+              `Select Council Master (harness+model) [domain:${this.domain.slug}]`,
               candidates,
               (choice) => {
                 this.closeOverlay();
@@ -12683,9 +12874,10 @@ export class OrcTuiController {
                       const updated = this.app.roles.setCouncilMaster(resolvedBinding, {
                         domain: this.domain,
                       });
+                      this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
                       this.feed.addNotice(
                         'ok',
-                        `Council master → ${updated.council?.effectiveMasterLabel ?? 'default'}`,
+                        `Council master → ${updated.council?.effectiveMasterLabel ?? 'default'} [scope: domain:${this.domain.slug}]`,
                       );
                     } catch (err) {
                       this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -12717,7 +12909,7 @@ export class OrcTuiController {
         const openAddSeat = (): void => {
           const candidates = this.buildCandidateBindingItems({ includeInherit: false });
           const subModal = new FuzzyPickerModal(
-            `Add Councillor Seat to '${council.activePreset}'`,
+            `Add Councillor Seat to '${council.activePreset}' [domain:${this.domain.slug}]`,
             candidates,
             (choice) => {
               this.closeOverlay();
@@ -12740,9 +12932,10 @@ export class OrcTuiController {
                     this.app.roles.setCouncilSeat(seatName, resolvedBinding, {
                       domain: this.domain,
                     });
+                    this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
                     this.feed.addNotice(
                       'ok',
-                      `Added Council seat [${seatName}] → ${formatBinding(resolvedBinding)}`,
+                      `Added Council seat [${seatName}] → ${formatBinding(resolvedBinding)} [scope: domain:${this.domain.slug}]`,
                     );
                   } catch (err) {
                     this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
@@ -12824,7 +13017,16 @@ export class OrcTuiController {
       this.openRoleStudioPicker();
       return;
     }
-    const tokens = rest.split(/\s+/u).filter(Boolean);
+    const rawTokens = rest.split(/\s+/u).filter(Boolean);
+    const extracted = extractMutationScopeFromTokens(rawTokens);
+    const resolvedScope = resolveInteractiveMutationScope(
+      this.app,
+      extracted.scopeOpts,
+      this.domain,
+    );
+    const targetDomain =
+      resolvedScope.scope.kind === 'domain' ? resolvedScope.scope.domain : this.domain;
+    const tokens = extracted.tokens;
     const sub = (tokens[0] ?? '').toLowerCase();
 
     if (isHelpFlagToken(sub)) {
@@ -12833,11 +13035,11 @@ export class OrcTuiController {
         'Usage: $role',
         '  Roles: main, orchestrator, decider, explorer, oracle, reviewer, council, designer, fixer, helper\n' +
           '  $role list | show [role] | <role>\n' +
-          '  $role set <role> <preset|harness:id[@model]|inherit> [--effort <off|minimal|low|medium|high|xhigh|max>] [--fallback <spec>...]\n' +
-          '  $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>\n' +
-          '  $role scenarios | scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>>\n' +
-          '  $role reset <role|all>\n' +
-          '  $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] [--effort <level>] | remove <name> | preset <name> | presets | clear]',
+          '  $role set <role> <preset|harness:id[@model]|inherit> [--effort <off|minimal|low|medium|high|xhigh|max>] [--fallback <spec>...] [--global | --domain <slug>]\n' +
+          '  $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>> [--global | --domain <slug>]\n' +
+          '  $role scenarios | scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>> [--global | --domain <slug>]\n' +
+          '  $role reset <role|all> [--global | --domain <slug>]\n' +
+          '  $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] [--effort <level>] | remove <name> | preset <name> | presets | clear] [--global | --domain <slug>]',
       );
       this.refreshUi();
       return;
@@ -12867,7 +13069,7 @@ export class OrcTuiController {
       if (!roleArg || !specArg) {
         this.feed.addNotice(
           'warn',
-          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer|helper> <preset|harness:id[@model]|inherit> [--effort <level>] [--fallback <spec>...]',
+          'Usage: $role set <orchestrator|explorer|oracle|reviewer|designer|fixer|helper> <preset|harness:id[@model]|inherit> [--effort <level>] [--fallback <spec>...] [--global | --domain <slug>]',
         );
         this.refreshUi();
         return;
@@ -12895,10 +13097,14 @@ export class OrcTuiController {
           ? fallbackSpecs.map((s) => this.app.agents.resolveBindingOrPresetSpec(s).binding)
           : undefined;
       const updated = this.app.roles.setRoleBinding(roleArg, binding, {
-        domain: this.domain,
+        ...resolvedScope.scopeOpts,
         ...(fallbacks !== undefined ? { fallbacks } : {}),
       });
-      this.feed.addNotice('ok', `Role @${updated.id} → ${this.formatRoleCandidateChain(updated)}`);
+      this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+      this.feed.addNotice(
+        'ok',
+        `Role @${updated.id} → ${this.formatRoleCandidateChain(updated)} ${resolvedScope.scopeTag}`,
+      );
       this.refreshUi();
       return;
     }
@@ -12915,7 +13121,7 @@ export class OrcTuiController {
       if (!roleArg || isHelpFlagToken(tok1) || isHelpFlagToken(tok2)) {
         this.feed.addNotice(
           isHelpFlagToken(tok1) || isHelpFlagToken(tok2) ? 'info' : 'warn',
-          'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>',
+          'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>> [--global | --domain <slug>]',
         );
         this.refreshUi();
         return;
@@ -12929,32 +13135,37 @@ export class OrcTuiController {
         const binding = this.app.agents.resolveBindingOrPresetSpec(extraArgs[0], {
           ...(effort ? { reasoningEffort: effort } : {}),
         }).binding;
-        const updated = this.app.roles.addRoleFallback(roleArg, binding, { domain: this.domain });
+        const updated = this.app.roles.addRoleFallback(roleArg, binding, resolvedScope.scopeOpts);
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           'ok',
-          `Added fallback to @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+          `Added fallback to @${updated.id} → ${this.formatRoleCandidateChain(updated)} ${resolvedScope.scopeTag}`,
         );
         this.refreshUi();
         return;
       }
       if ((action === 'remove' || action === 'rm') && extraArgs[0]) {
-        const res = this.app.roles.removeRoleFallback(roleArg, extraArgs[0], {
-          domain: this.domain,
-        });
+        const res = this.app.roles.removeRoleFallback(
+          roleArg,
+          extraArgs[0],
+          resolvedScope.scopeOpts,
+        );
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           res.removed ? 'ok' : 'warn',
           res.removed
-            ? `Removed fallback from @${res.view.id} → ${this.formatRoleCandidateChain(res.view)}`
+            ? `Removed fallback from @${res.view.id} → ${this.formatRoleCandidateChain(res.view)} ${resolvedScope.scopeTag}`
             : `Fallback '${extraArgs[0]}' not found on @${res.view.id}.`,
         );
         this.refreshUi();
         return;
       }
       if (action === 'clear') {
-        const updated = this.app.roles.clearRoleFallbacks(roleArg, { domain: this.domain });
+        const updated = this.app.roles.clearRoleFallbacks(roleArg, resolvedScope.scopeOpts);
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           'ok',
-          `Cleared fallbacks on @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+          `Cleared fallbacks on @${updated.id} → ${this.formatRoleCandidateChain(updated)} ${resolvedScope.scopeTag}`,
         );
         this.refreshUi();
         return;
@@ -12980,12 +13191,15 @@ export class OrcTuiController {
                     ...(effort ? { reasoningEffort: effort } : {}),
                   }).binding,
               );
-        const updated = this.app.roles.setRoleFallbacks(roleArg, bindings, {
-          domain: this.domain,
-        });
+        const updated = this.app.roles.setRoleFallbacks(
+          roleArg,
+          bindings,
+          resolvedScope.scopeOpts,
+        );
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           'ok',
-          `Updated fallbacks for @${updated.id} → ${this.formatRoleCandidateChain(updated)}`,
+          `Updated fallbacks for @${updated.id} → ${this.formatRoleCandidateChain(updated)} ${resolvedScope.scopeTag}`,
         );
         this.refreshUi();
         return;
@@ -12998,7 +13212,7 @@ export class OrcTuiController {
       }
       this.feed.addNotice(
         'warn',
-        'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>>',
+        'Usage: $role fallback <role> <add <spec> [--effort <level>] | remove <index|spec> | clear | set <specs...>> [--global | --domain <slug>]',
       );
       this.refreshUi();
       return;
@@ -13007,7 +13221,9 @@ export class OrcTuiController {
     if (sub === 'scenarios' || sub === 'scenario') {
       const action = sub === 'scenarios' ? 'list' : (tokens[1] ?? 'list').toLowerCase();
       if (action === 'list' || action === 'ls' || action === 'show') {
-        const scenarios = this.app.roles.listScenarios(this.domain);
+        const scenarios = this.app.roles.listScenarios(
+          resolvedScope.scope.kind === 'global' ? undefined : targetDomain,
+        );
         const lines = scenarios.map((s) => {
           const target =
             s.targetKind === 'preset'
@@ -13026,7 +13242,11 @@ export class OrcTuiController {
                   : 'default';
           return `  ${s.id} → ${target} [${s.readonlyRequired ? 'RO' : 'RW'}, ${status}] · ${s.bindingLabel}`;
         });
-        this.feed.addNotice('info', `Scenario Target Mappings (${scenarios.length})`, lines.join('\n'));
+        this.feed.addNotice(
+          'info',
+          `Scenario Target Mappings (${scenarios.length}) ${resolvedScope.scopeTag}`,
+          lines.join('\n'),
+        );
         this.refreshUi();
         return;
       }
@@ -13045,15 +13265,23 @@ export class OrcTuiController {
           }
           if (target.kind === 'binding') {
             this.app.agents.resolveBinding({
-              domain: this.domain,
+              domain: targetDomain,
               overrideBinding: target.binding,
               ...(BUILT_IN_SCENARIO_SPECS[scenarioId].readonlyRequired
                 ? { permissionModeOverride: 'readonly' as const }
                 : {}),
             });
           }
-          const updated = this.app.roles.setScenarioTarget(scenarioId, target, this.domain);
-          this.feed.addNotice('ok', this.formatScenarioSummaryNotice(updated));
+          const updated = this.app.roles.setScenarioTarget(
+            scenarioId,
+            target,
+            resolvedScope.scopeOpts,
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          this.feed.addNotice(
+            'ok',
+            `${this.formatScenarioSummaryNotice(updated)} ${resolvedScope.scopeTag}`,
+          );
         } catch (err) {
           this.feed.addNotice('err', err instanceof Error ? err.message : String(err));
         }
@@ -13062,13 +13290,18 @@ export class OrcTuiController {
       }
       if (action === 'reset' && tokens[2]) {
         if (tokens[2].toLowerCase() === 'all') {
-          this.app.roles.resetAllScenarioTargets(this.domain);
-          this.feed.addNotice('ok', 'Reset all scenario target overrides to defaults.');
-        } else {
-          const updated = this.app.roles.resetScenarioTarget(tokens[2], this.domain);
+          this.app.roles.resetAllScenarioTargets(resolvedScope.scopeOpts);
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           this.feed.addNotice(
             'ok',
-            `Reset scenario '${updated.id}' → @${updated.effectiveRole} (default)`,
+            `Reset all scenario target overrides to defaults. ${resolvedScope.scopeTag}`,
+          );
+        } else {
+          const updated = this.app.roles.resetScenarioTarget(tokens[2], resolvedScope.scopeOpts);
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          this.feed.addNotice(
+            'ok',
+            `Reset scenario '${updated.id}' → @${updated.effectiveRole} (default) ${resolvedScope.scopeTag}`,
           );
         }
         this.refreshUi();
@@ -13076,7 +13309,7 @@ export class OrcTuiController {
       }
       this.feed.addNotice(
         'warn',
-        'Usage: $role scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>>',
+        'Usage: $role scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>> [--global | --domain <slug>]',
       );
       this.refreshUi();
       return;
@@ -13085,19 +13318,24 @@ export class OrcTuiController {
     if (sub === 'reset') {
       const target = (tokens[1] ?? '').toLowerCase();
       if (!target) {
-        this.feed.addNotice('warn', 'Usage: $role reset <role|all>');
+        this.feed.addNotice('warn', 'Usage: $role reset <role|all> [--global | --domain <slug>]');
         this.refreshUi();
         return;
       }
       if (target === 'all') {
-        this.app.roles.resetAllRoles(this.domain);
+        this.app.roles.resetAllRoles(resolvedScope.scopeOpts);
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           'ok',
-          'Reset all 10 built-in roles, scenario overrides, and Council seats to defaults.',
+          `Reset all 10 built-in roles, scenario overrides, and Council seats to defaults. ${resolvedScope.scopeTag}`,
         );
       } else {
-        const updated = this.app.roles.resetRole(target, this.domain);
-        this.feed.addNotice('ok', `Reset @${updated.id} → ${updated.effectiveLabel}`);
+        const updated = this.app.roles.resetRole(target, resolvedScope.scopeOpts);
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+        this.feed.addNotice(
+          'ok',
+          `Reset @${updated.id} → ${updated.effectiveLabel} ${resolvedScope.scopeTag}`,
+        );
       }
       this.refreshUi();
       return;
@@ -13108,7 +13346,7 @@ export class OrcTuiController {
       if (isHelpFlagToken(action)) {
         this.feed.addNotice(
           'info',
-          'Usage: $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] [--effort <level>] | remove <name> | preset <name> | presets | clear]',
+          'Usage: $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] [--effort <level>] | remove <name> | preset <name> | presets | clear] [--global | --domain <slug>]',
         );
         this.refreshUi();
         return;
@@ -13131,8 +13369,12 @@ export class OrcTuiController {
         return;
       }
       if (action === 'preset' && tokens[2]) {
-        const updated = this.app.roles.useCouncilPreset(tokens[2], this.domain);
-        this.feed.addNotice('ok', `Council active preset → '${updated.council?.activePreset}'`);
+        const updated = this.app.roles.useCouncilPreset(tokens[2], resolvedScope.scopeOpts);
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+        this.feed.addNotice(
+          'ok',
+          `Council active preset → '${updated.council?.activePreset}' ${resolvedScope.scopeTag}`,
+        );
         this.refreshUi();
         return;
       }
@@ -13142,10 +13384,11 @@ export class OrcTuiController {
           spec.toLowerCase() === 'inherit'
             ? null
             : this.app.agents.resolveBindingOrPresetSpec(spec).binding;
-        const updated = this.app.roles.setCouncilMaster(binding, { domain: this.domain });
+        const updated = this.app.roles.setCouncilMaster(binding, resolvedScope.scopeOpts);
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           'ok',
-          `Council master → ${updated.council?.effectiveMasterLabel ?? 'default'}`,
+          `Council master → ${updated.council?.effectiveMasterLabel ?? 'default'} ${resolvedScope.scopeTag}`,
         );
         this.refreshUi();
         return;
@@ -13166,13 +13409,14 @@ export class OrcTuiController {
           ...(effort ? { reasoningEffort: effort } : {}),
         }).binding;
         this.app.roles.setCouncilSeat(seatName, binding, {
-          domain: this.domain,
+          ...resolvedScope.scopeOpts,
           ...(preset ? { preset } : {}),
           ...(focus ? { focus } : {}),
         });
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           'ok',
-          `Added Council seat [${seatName}] → ${formatBinding(binding)}${preset ? ` (preset: ${preset})` : ''}`,
+          `Added Council seat [${seatName}] → ${formatBinding(binding)}${preset ? ` (preset: ${preset})` : ''} ${resolvedScope.scopeTag}`,
         );
         this.refreshUi();
         return;
@@ -13181,12 +13425,15 @@ export class OrcTuiController {
         const presetIdx = tokens.indexOf('--preset');
         const preset = presetIdx >= 0 ? tokens[presetIdx + 1] : undefined;
         const res = this.app.roles.removeCouncilSeat(tokens[2], {
-          domain: this.domain,
+          ...resolvedScope.scopeOpts,
           ...(preset ? { preset } : {}),
         });
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           res.removed ? 'ok' : 'warn',
-          res.removed ? `Removed Council seat '${tokens[2]}'.` : `Seat '${tokens[2]}' not found.`,
+          res.removed
+            ? `Removed Council seat '${tokens[2]}'. ${resolvedScope.scopeTag}`
+            : `Seat '${tokens[2]}' not found.`,
         );
         this.refreshUi();
         return;
@@ -13195,16 +13442,17 @@ export class OrcTuiController {
         const presetIdx = tokens.indexOf('--preset');
         const preset = presetIdx >= 0 ? tokens[presetIdx + 1] : undefined;
         this.app.roles.clearCouncilSeats({
-          domain: this.domain,
+          ...resolvedScope.scopeOpts,
           ...(preset ? { preset } : {}),
         });
-        this.feed.addNotice('ok', 'Cleared Council seats.');
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+        this.feed.addNotice('ok', `Cleared Council seats. ${resolvedScope.scopeTag}`);
         this.refreshUi();
         return;
       }
       this.feed.addNotice(
         'warn',
-        'Usage: $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] | remove <name> | preset <name> | presets | clear]',
+        'Usage: $role council [list | master <spec|inherit> | add <name> <spec> [--preset <p>] | remove <name> | preset <name> | presets | clear] [--global | --domain <slug>]',
       );
       this.refreshUi();
       return;
@@ -15315,10 +15563,14 @@ export class OrcTuiController {
       switch (itemId) {
         case 'lang': {
           const langOrder: readonly LanguagePreference[] = ['auto', 'zh-CN', 'en-US'];
-          const curPref = this.app.getUiPreferences().language;
+          const curPref = this.app.getEffectiveUiPreferences(this.domain).language;
           const nextPref = langOrder[(langOrder.indexOf(curPref) + 1) % langOrder.length]!;
-          this.app.updateUiPreferences({ language: nextPref });
-          this.app.syncActiveLocale(this.options.language);
+          const updated = this.app.updateScopedPreferences(
+            { language: nextPref },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          this.app.syncActiveLocale(this.options.language, this.domain);
           this.launchDeck.invalidate();
           this.missionStrip.invalidate();
           this.taskSidebar.invalidate();
@@ -15330,99 +15582,130 @@ export class OrcTuiController {
           aboutText = undefined;
           refreshModalData(modal);
           const nextLangDisplay = nextPref === 'auto' ? t('tui.settings.auto') : nextPref;
-          modal.showSavedFeedback(`${t('tui.settings.item.lang.label')} → ${nextLangDisplay}`);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.lang.label')} → ${nextLangDisplay} ${formatMutationScopeTag(updated.scope)}`,
+          );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
         case 'output': {
           this.outputMode = toggleOutputMode(this.outputMode);
-          this.app.updateUiPreferences({ outputMode: this.outputMode });
+          const updated = this.app.updateScopedPreferences(
+            { outputMode: this.outputMode },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
-          modal.showSavedFeedback(`${t('tui.settings.item.output.label')} → ${this.outputMode}`);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.output.label')} → ${this.outputMode} ${formatMutationScopeTag(updated.scope)}`,
+          );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
         case 'permission': {
           const nextMode =
             PERM_CYCLE[(PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length]!;
-          this.setPermissionMode(nextMode);
+          const scopeTag = this.setPermissionMode(nextMode);
           invalidateOverview();
           refreshModalData(modal);
-          modal.showSavedFeedback(`${t('tui.settings.item.permission.label')} → ${nextMode}`);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.permission.label')} → ${nextMode} ${scopeTag}`,
+          );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
         case 'dangerGuard': {
-          const nextGuard = !this.app.getUiPreferences().dangerGuard;
-          this.app.updateUiPreferences({ dangerGuard: nextGuard });
+          const nextGuard = !this.app.getEffectiveUiPreferences(this.domain).dangerGuard;
+          const updated = this.app.updateScopedPreferences(
+            { dangerGuard: nextGuard },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
           modal.showSavedFeedback(
-            `${t('tui.settings.item.dangerGuard.label')} → ${formatOnOff(nextGuard)}`,
+            `${t('tui.settings.item.dangerGuard.label')} → ${formatOnOff(nextGuard)} ${formatMutationScopeTag(updated.scope)}`,
           );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
         case 'delivery': {
-          const curDelivery = this.app.getUiPreferences().deliveryMode;
+          const curDelivery = this.app.getEffectiveUiPreferences(this.domain).deliveryMode;
           const nextDelivery =
             curDelivery === 'auto_local_confirm_remote'
               ? 'confirm_all'
               : 'auto_local_confirm_remote';
-          this.app.updateUiPreferences({ deliveryMode: nextDelivery });
+          const updated = this.app.updateScopedPreferences(
+            { deliveryMode: nextDelivery },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
-          modal.showSavedFeedback(`${t('tui.settings.item.delivery.label')} → ${nextDelivery}`);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.delivery.label')} → ${nextDelivery} ${formatMutationScopeTag(updated.scope)}`,
+          );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
         case 'context': {
           this.injectWorkspaceContext = !this.injectWorkspaceContext;
-          this.app.updateUiPreferences({ injectWorkspaceContext: this.injectWorkspaceContext });
+          const updated = this.app.updateScopedPreferences(
+            { injectWorkspaceContext: this.injectWorkspaceContext },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
           modal.showSavedFeedback(
-            `${t('tui.settings.item.context.label')} → ${formatOnOff(this.injectWorkspaceContext)}`,
+            `${t('tui.settings.item.context.label')} → ${formatOnOff(this.injectWorkspaceContext)} ${formatMutationScopeTag(updated.scope)}`,
           );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
         case 'worktree': {
-          const nextWt = !this.app.worktrees.getPreferenceEnabled();
-          this.app.worktrees.setPreferenceEnabled(nextWt);
+          const nextWt = !this.app.getEffectiveUiPreferences(this.domain).useWorktree;
+          this.app.worktrees.setPreferenceEnabled(nextWt, { domain: this.domain });
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
           modal.showSavedFeedback(
-            `${t('tui.settings.item.worktree.label')} → ${formatOnOff(nextWt)}`,
+            `${t('tui.settings.item.worktree.label')} → ${formatOnOff(nextWt)} [scope: domain:${this.domain.slug}]`,
           );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
         case 'main_think': {
           const effortCycle: readonly MainReasoningEffort[] = [...EFFORT_CYCLE, 'inherit'];
-          const curEffort = this.app.getUiPreferences().mainReasoningEffort;
+          const curEffort = this.app.getEffectiveUiPreferences(this.domain).mainReasoningEffort;
           const nextEffort =
             effortCycle[(effortCycle.indexOf(curEffort) + 1) % effortCycle.length]!;
           this.mainReasoningEffort = nextEffort;
-          this.app.updateUiPreferences({ mainReasoningEffort: nextEffort });
+          const updated = this.app.updateScopedPreferences(
+            { mainReasoningEffort: nextEffort },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
           const nextEffortDisplay =
             nextEffort === 'inherit' ? t('tui.settings.inherit') : nextEffort;
           modal.showSavedFeedback(
-            `${t('tui.settings.item.mainThink.label')} → ${nextEffortDisplay}`,
+            `${t('tui.settings.item.mainThink.label')} → ${nextEffortDisplay} ${formatMutationScopeTag(updated.scope)}`,
           );
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
         case 'main_style': {
-          const curStyle = this.app.getUiPreferences().defaultSessionStyle;
+          const curStyle = this.app.getEffectiveUiPreferences(this.domain).defaultSessionStyle;
           const nextStyle: SessionStyle = curStyle === 'sage' ? 'orchestrator' : 'sage';
-          this.setDefaultSessionStyle(nextStyle);
+          const scopeTag = this.setDefaultSessionStyle(nextStyle);
           invalidateOverview();
           refreshModalData(modal);
-          modal.showSavedFeedback(`${t('tui.settings.item.mainStyle.label')} → ${nextStyle}`);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.mainStyle.label')} → ${nextStyle} ${scopeTag}`,
+          );
           return;
         }
         case 'main_binding': {
@@ -15461,48 +15744,60 @@ export class OrcTuiController {
           return;
         }
         case 'review_engine': {
-          const curEngine = this.app.review.getPreferences().defaultEngine;
+          const curEngine = this.app.review.getEffectivePreferences(this.domain).defaultEngine;
           const nextEngine =
             curEngine === undefined ? 'builtin' : curEngine === 'builtin' ? 'acp' : null;
-          this.app.review.updatePreferences({ defaultEngine: nextEngine });
+          const res = this.app.review.updateScopedPreferences(
+            { defaultEngine: nextEngine },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
           modal.showSavedFeedback(
-            `${t('tui.settings.item.reviewEngine.label')} → ${nextEngine ?? t('tui.settings.auto')}`,
+            `${t('tui.settings.item.reviewEngine.label')} → ${nextEngine ?? t('tui.settings.auto')} ${formatMutationScopeTag(res.scope)}`,
           );
           return;
         }
         case 'review_save': {
-          const nextSave = !(this.app.review.getPreferences().saveByDefault ?? false);
-          this.app.review.updatePreferences({ saveByDefault: nextSave });
+          const nextSave = !(this.app.review.getEffectivePreferences(this.domain).saveByDefault ?? false);
+          const res = this.app.review.updateScopedPreferences(
+            { saveByDefault: nextSave },
+            { domain: this.domain },
+          );
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
           modal.showSavedFeedback(
-            `${t('tui.settings.item.reviewSave.label')} → ${formatOnOff(nextSave)}`,
+            `${t('tui.settings.item.reviewSave.label')} → ${formatOnOff(nextSave)} ${formatMutationScopeTag(res.scope)}`,
           );
           return;
         }
         case 'decision_enabled': {
           const curEnabled = this.app.decisions.getEffectiveStatus(this.domain.slug).config.enabled;
-          this.app.decisions.updateConfig({ enabled: !curEnabled });
+          this.app.decisions.updateConfig({ enabled: !curEnabled }, { domain: this.domain });
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
           modal.showSavedFeedback(
-            `${t('tui.settings.item.decisionEnabled.label')} → ${formatOnOff(!curEnabled)}`,
+            `${t('tui.settings.item.decisionEnabled.label')} → ${formatOnOff(!curEnabled)} [scope: domain:${this.domain.slug}]`,
           );
           return;
         }
         case 'decision_mode': {
-          const decisionCfg = this.app.decisions.getConfig();
+          const decisionCfg = this.app.decisions.getEffectiveConfig(this.domain);
           const modes: readonly DecisionMode[] = decisionCfg.binding
             ? ['auto', 'inherit', 'dedicated']
             : ['auto', 'inherit'];
           const curIdx = modes.indexOf(decisionCfg.mode);
           const nextMode = modes[(curIdx + 1) % modes.length]!;
-          this.app.decisions.updateConfig({ mode: nextMode });
+          this.app.decisions.updateConfig({ mode: nextMode }, { domain: this.domain });
+          this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
           invalidateOverview();
           refreshModalData(modal);
-          modal.showSavedFeedback(`${t('tui.settings.item.decisionMode.label')} → ${nextMode}`);
+          modal.showSavedFeedback(
+            `${t('tui.settings.item.decisionMode.label')} → ${nextMode} [scope: domain:${this.domain.slug}]`,
+          );
           return;
         }
         case 'wrap_quick': {
@@ -15511,7 +15806,7 @@ export class OrcTuiController {
           invalidateOverview();
           refreshModalData(modal);
           modal.showSavedFeedback(
-            `${t('tui.settings.item.wrapQuick.label')} → ${formatOnOff(!curQuick)}`,
+            `${t('tui.settings.item.wrapQuick.label')} → ${formatOnOff(!curQuick)} [scope: global]`,
           );
           return;
         }
@@ -15771,7 +16066,13 @@ export class OrcTuiController {
   }
 
   private async handleReviewSlashCommand(rest: string): Promise<void> {
-    const parsed = parseReviewCommandArgs(rest);
+    const extracted = extractMutationScopeFlags(rest);
+    const resolvedScope = resolveInteractiveMutationScope(
+      this.app,
+      extracted.scopeOpts,
+      this.domain,
+    );
+    const parsed = parseReviewCommandArgs(extracted.rest);
 
     if (parsed.action === 'help') {
       this.feed.addNotice(
@@ -15840,27 +16141,38 @@ export class OrcTuiController {
 
     if (parsed.action === 'prefs') {
       if (parsed.subAction === 'reset') {
-        this.app.review.resetPreferences();
-        this.feed.addNotice('ok', 'Review preferences reset to defaults (engine=builtin, save=off).');
-        this.refreshUi();
-        return;
-      }
-      if (parsed.subAction === 'set') {
-        const updated = this.app.review.updatePreferences({
-          ...(parsed.defaultEngine !== undefined ? { defaultEngine: parsed.defaultEngine } : {}),
-          ...(parsed.saveByDefault !== undefined ? { saveByDefault: parsed.saveByDefault } : {}),
-        });
+        const res = this.app.review.resetScopedPreferences(resolvedScope.scopeOpts);
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
         this.feed.addNotice(
           'ok',
-          `Review prefs updated → engine=${updated.defaultEngine ?? 'builtin (default)'} · save=${updated.saveByDefault ? 'on' : 'off'}`,
+          `Review preferences reset to defaults (engine=builtin, save=off). ${formatMutationScopeTag(res.scope)}`,
         );
         this.refreshUi();
         return;
       }
-      const prefs = this.app.review.getPreferences();
+      if (parsed.subAction === 'set') {
+        const res = this.app.review.updateScopedPreferences(
+          {
+            ...(parsed.defaultEngine !== undefined ? { defaultEngine: parsed.defaultEngine } : {}),
+            ...(parsed.saveByDefault !== undefined ? { saveByDefault: parsed.saveByDefault } : {}),
+          },
+          resolvedScope.scopeOpts,
+        );
+        this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+        this.feed.addNotice(
+          'ok',
+          `Review prefs updated → engine=${res.preferences.defaultEngine ?? 'builtin (default)'} · save=${res.preferences.saveByDefault ? 'on' : 'off'} ${formatMutationScopeTag(res.scope)}`,
+        );
+        this.refreshUi();
+        return;
+      }
+      const prefs =
+        resolvedScope.scope.kind === 'domain'
+          ? this.app.review.getEffectivePreferences(resolvedScope.scope.domain)
+          : this.app.review.getPreferences();
       this.feed.addNotice(
         'info',
-        'Review Preferences',
+        `Review Preferences ${resolvedScope.scopeTag}`,
         `defaultEngine: ${prefs.defaultEngine ?? 'builtin (default)'}\nsaveByDefault: ${prefs.saveByDefault ? 'on' : 'off'}`,
       );
       this.refreshUi();
@@ -16402,7 +16714,10 @@ export class OrcTuiController {
           return;
 
         case 'main': {
-          const res = applyMainSettingCommand(this.app, rest, { allowEffortAlias: true });
+          const res = applyMainSettingCommand(this.app, rest, {
+            allowEffortAlias: true,
+            activeDomain: this.domain,
+          });
           if (res.kind === 'empty' || res.kind === 'show') {
             const prefs = res.prefs;
             const mainScenario = this.app.roles.getScenarioView('main_chat', this.domain);
@@ -16417,56 +16732,69 @@ export class OrcTuiController {
               `Dedicated Main agent: ${mainBindingLabel ?? '(inherit domain default)'}`,
               `Auto-offload budget: ${prefs.mainOffloadMaxReadonlySteps} readonly steps / ${Math.round(prefs.mainOffloadMaxElapsedMs / 1000)}s`,
             ];
-            this.feed.addNotice('info', 'Main Session Configuration', lines.join('\n'));
+            this.feed.addNotice(
+              'info',
+              `Main Session Configuration ${res.scopeTag}`,
+              lines.join('\n'),
+            );
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
           if (res.kind === 'think') {
-            this.mainReasoningEffort = res.effort;
-            this.feed.addNotice('ok', `Main reasoning effort → ${res.effort}`, undefined, {
-              dedupKey: 'pref:main-think',
-            });
+            if (res.scope.kind === 'global' || res.scope.domain.id === this.domain.id) {
+              this.mainReasoningEffort = res.effort;
+              this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+            }
+            this.feed.addNotice(
+              'ok',
+              `Main reasoning effort → ${res.effort} ${res.scopeTag}`,
+              undefined,
+              { dedupKey: 'pref:main-think' },
+            );
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
           if (res.kind === 'style') {
-            this.setDefaultSessionStyle(res.style);
+            this.setDefaultSessionStyle(res.style, res.scopeOpts);
             return;
           }
           if (res.kind === 'agent_inherit') {
-            this.feed.addNotice('ok', 'Main agent → inherited domain default');
+            if (res.scope.kind === 'domain' && res.scope.domain.id === this.domain.id) {
+              this.domain = res.scope.domain;
+            }
+            this.feed.addNotice('ok', `Main agent → inherited domain default ${res.scopeTag}`);
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
           if (res.kind === 'agent_binding') {
-            this.feed.addNotice('ok', `Main agent → ${res.bindingLabel}`);
+            if (res.scope.kind === 'domain' && res.scope.domain.id === this.domain.id) {
+              this.domain = res.scope.domain;
+            }
+            this.feed.addNotice('ok', `Main agent → ${res.bindingLabel} ${res.scopeTag}`);
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
           const usageMsg =
             res.usage === 'think'
-              ? 'Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit>'
+              ? 'Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit> [--global | --domain <slug>]'
               : res.usage === 'style'
-                ? 'Usage: $main style <sage|orchestrator>'
+                ? 'Usage: $main style <sage|orchestrator> [--global | --domain <slug>]'
                 : res.usage === 'agent'
-                  ? 'Usage: $main agent <preset|harness:id[@model]|inherit>'
-                  : 'Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>]';
+                  ? 'Usage: $main agent <preset|harness:id[@model]|inherit> [--global | --domain <slug>]'
+                  : 'Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>] [--global | --domain <slug>]';
           this.feed.addNotice('warn', usageMsg);
           this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
           return;
         }
 
         case 'decision': {
-          const res = await executeDecisionSlashCommand(
-            this.app.decisions,
-            this.app.store,
-            rest,
-            {
-              domainSlug: this.domain.slug,
-              domainId: this.domain.id,
-              cwd: this.activeWorkSession?.cwd ?? this.mainSession.cwd,
-            },
-          );
+          const res = await executeScopedDecisionSlashCommand(this.app, rest, {
+            domain: this.domain,
+            cwd: this.activeWorkSession?.cwd ?? this.mainSession.cwd,
+          });
+          if (res.scope.kind === 'domain' && res.scope.domain.id === this.domain.id) {
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          }
           this.feed.addNotice(
             res.ok ? (res.mutated ? 'ok' : 'info') : 'warn',
             res.title,
@@ -16633,23 +16961,32 @@ export class OrcTuiController {
         }
 
         case 'worktree': {
-          const parsedWt = parseWorktreeSlashArgs(rest);
+          const extractedWt = extractMutationScopeFlags(rest);
+          const resolvedWtScope = resolveInteractiveMutationScope(
+            this.app,
+            extractedWt.scopeOpts,
+            this.domain,
+          );
+          const parsedWt = parseWorktreeSlashArgs(extractedWt.rest);
           if (parsedWt.action === 'usage') {
             this.feed.addNotice(
               'warn',
               parsedWt.error ??
-                'Usage: $worktree [status [session] | list | create [session] [--base <ref>] | clean [session] [--keep-branch] [--force] | prune | on | off]',
+                'Usage: $worktree [status [session] | list | create [session] [--base <ref>] | clean [session] [--keep-branch] [--force] | prune | on | off] [--global | --domain <slug>]',
             );
             this.refreshUi();
             return;
           }
           if (parsedWt.action === 'mode') {
-            this.app.worktrees.setPreferenceEnabled(parsedWt.enabled);
-            const effective = this.app.worktrees.isAutoWorktreeEnabled();
+            this.app.worktrees.setPreferenceEnabled(parsedWt.enabled, resolvedWtScope.scopeOpts);
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+            const effective = this.app.worktrees.isAutoWorktreeEnabled(
+              resolvedWtScope.scope.kind === 'domain' ? resolvedWtScope.scope.domain : undefined,
+            );
             const envOv = this.app.worktrees.getEnvOverride();
             this.feed.addNotice(
               'ok',
-              `Default auto-worktree: ${parsedWt.enabled ? 'on' : 'off'}${envOv !== undefined ? ` (effective: ${effective ? 'on' : 'off'} via ORC_WORKTREE)` : ''}`,
+              `Default auto-worktree: ${parsedWt.enabled ? 'on' : 'off'}${envOv !== undefined ? ` (effective: ${effective ? 'on' : 'off'} via ORC_WORKTREE)` : ''} ${resolvedWtScope.scopeTag}`,
             );
             this.refreshUi();
             return;
@@ -16828,11 +17165,11 @@ export class OrcTuiController {
         }
 
         case 'delivery': {
-          const res = applyDeliverySettingCommand(this.app, rest);
+          const res = applyDeliverySettingCommand(this.app, rest, this.domain);
           if (res.kind === 'show') {
             this.feed.addNotice(
               'info',
-              t('delivery.current', { mode: res.deliveryMode }),
+              `${t('delivery.current', { mode: res.deliveryMode })} ${res.scopeTag}`,
               t('delivery.usage'),
               { dedupKey: 'pref:delivery' },
             );
@@ -16844,9 +17181,12 @@ export class OrcTuiController {
             this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
             return;
           }
+          if (res.scope.kind === 'domain' && res.scope.domain.id === this.domain.id) {
+            this.domain = res.scope.domain;
+          }
           this.feed.addNotice(
             'ok',
-            t('delivery.updated', { mode: res.deliveryMode }),
+            `${t('delivery.updated', { mode: res.deliveryMode })} ${res.scopeTag}`,
             res.deliveryMode === 'auto_local_confirm_remote'
               ? t('cmd.arg.deliveryAutoLocal')
               : t('cmd.arg.deliveryConfirmAll'),
@@ -16857,60 +17197,92 @@ export class OrcTuiController {
         }
 
         case 'think': {
-          if (!rest) {
-            this.cycleReasoningEffort();
-            this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`, undefined, {
-              dedupKey: 'pref:effort',
-            });
-            this.refreshUi();
-            return;
-          }
-          if (!EFFORT_CYCLE.includes(rest as ReasoningEffort)) {
-            this.feed.addNotice('warn', 'Usage: $think [off | minimal | low | medium | high | xhigh | max]');
-            this.refreshUi();
-            return;
-          }
-          this.reasoningEffort = rest as ReasoningEffort;
-          if (!this.activeWorkSession && !this.attachedTask) {
-            this.mainReasoningEffort = this.reasoningEffort;
-          } else if (this.activeWorkSession && !this.attachedTask) {
-            this.sessionReasoningEffortOverrides.set(
-              this.activeWorkSession.id,
-              this.reasoningEffort,
+          const extracted = extractMutationScopeFlags(rest);
+          const resolvedScope = resolveInteractiveMutationScope(
+            this.app,
+            extracted.scopeOpts,
+            this.domain,
+          );
+          if (!extracted.rest) {
+            const scopeTag = this.cycleReasoningEffort(resolvedScope.scopeOpts);
+            this.feed.addNotice(
+              'ok',
+              `Reasoning effort → ${this.reasoningEffort} ${scopeTag}`,
+              undefined,
+              { dedupKey: 'pref:effort' },
             );
+            this.refreshUi();
+            return;
           }
-          if (this.bindingOverride) {
-            this.bindingOverride = {
-              ...this.bindingOverride,
-              reasoningEffort: this.reasoningEffort,
-            };
+          if (!EFFORT_CYCLE.includes(extracted.rest as ReasoningEffort)) {
+            this.feed.addNotice(
+              'warn',
+              'Usage: $think [off | minimal | low | medium | high | xhigh | max] [--global | --domain <slug>]',
+            );
+            this.refreshUi();
+            return;
           }
-          this.app.updateUiPreferences({
-            reasoningEffort: this.reasoningEffort,
-            ...(!this.activeWorkSession && !this.attachedTask
-              ? { mainReasoningEffort: this.mainReasoningEffort }
-              : {}),
-          });
+          const nextEffort = extracted.rest as ReasoningEffort;
+          const updated = this.app.updateScopedPreferences(
+            {
+              reasoningEffort: nextEffort,
+              ...(!this.activeWorkSession && !this.attachedTask
+                ? { mainReasoningEffort: nextEffort }
+                : {}),
+            },
+            resolvedScope.scopeOpts,
+          );
+          if (updated.scope.kind === 'global' || updated.scope.domain.id === this.domain.id) {
+            this.reasoningEffort = nextEffort;
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+            if (!this.activeWorkSession && !this.attachedTask) {
+              this.mainReasoningEffort = this.reasoningEffort;
+            } else if (this.activeWorkSession && !this.attachedTask) {
+              this.sessionReasoningEffortOverrides.set(
+                this.activeWorkSession.id,
+                this.reasoningEffort,
+              );
+            }
+            if (this.bindingOverride) {
+              this.bindingOverride = {
+                ...this.bindingOverride,
+                reasoningEffort: this.reasoningEffort,
+              };
+            }
+          }
           this.syncActivePresetState();
-          this.feed.addNotice('ok', `Reasoning effort → ${this.reasoningEffort}`, undefined, {
-            dedupKey: 'pref:effort',
-          });
+          this.feed.addNotice(
+            'ok',
+            `Reasoning effort → ${nextEffort} ${formatMutationScopeTag(updated.scope)}`,
+            undefined,
+            { dedupKey: 'pref:effort' },
+          );
           this.refreshUi();
           return;
         }
 
         case 'permission':
         case 'perm': {
-          const permTokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
+          const extracted = extractMutationScopeFlags(rest);
+          const resolvedScope = resolveInteractiveMutationScope(
+            this.app,
+            extracted.scopeOpts,
+            this.domain,
+          );
+          const permTokens = extracted.tokens;
           const permSub = (permTokens[0] ?? '').toLowerCase();
           if (permSub === 'guard') {
             const guardArg = (permTokens[1] ?? '').toLowerCase();
-            const currentGuard = this.app.getUiPreferences().dangerGuard;
+            const currentGuard = (
+              resolvedScope.scope.kind === 'domain'
+                ? this.app.getEffectiveUiPreferences(resolvedScope.scope.domain)
+                : this.app.getUiPreferences()
+            ).dangerGuard;
             if (guardArg === 'status' || guardArg === 'show') {
               this.feed.addNotice(
                 'info',
-                `Dangerous-action guard: ${currentGuard ? 'on' : 'off'}`,
-                'Use $permission guard on|off to toggle per-call confirmation for high-risk commands.',
+                `Dangerous-action guard: ${currentGuard ? 'on' : 'off'} ${resolvedScope.scopeTag}`,
+                'Use $permission guard on|off [--global | --domain <slug>] to toggle per-call confirmation for high-risk commands.',
                 { dedupKey: 'pref:danger-guard' },
               );
               this.refreshUi();
@@ -16924,14 +17296,23 @@ export class OrcTuiController {
             } else if (guardArg === 'off' || guardArg === 'false' || guardArg === 'disable') {
               nextGuard = false;
             } else {
-              this.feed.addNotice('warn', 'Usage: $permission guard [on | off | status]');
+              this.feed.addNotice(
+                'warn',
+                'Usage: $permission guard [on | off | status] [--global | --domain <slug>]',
+              );
               this.refreshUi();
               return;
             }
-            this.app.updateUiPreferences({ dangerGuard: nextGuard });
+            const updated = this.app.updateScopedPreferences(
+              { dangerGuard: nextGuard },
+              resolvedScope.scopeOpts,
+            );
+            if (updated.scope.kind === 'domain' && updated.scope.domain.id === this.domain.id) {
+              this.domain = updated.scope.domain;
+            }
             this.feed.addNotice(
               nextGuard ? 'ok' : 'warn',
-              `Dangerous-action guard → ${nextGuard ? 'on' : 'off'}`,
+              `Dangerous-action guard → ${nextGuard ? 'on' : 'off'} ${formatMutationScopeTag(updated.scope)}`,
               nextGuard
                 ? 'High-risk commands require explicit per-call confirmation in ask & auto modes.'
                 : 'High-risk confirmation guard disabled (normal permission mode rules still apply).',
@@ -16942,18 +17323,21 @@ export class OrcTuiController {
           }
 
           let nextMode: PermissionMode;
-          if (!rest) {
+          if (!extracted.rest) {
             const nextIdx = (PERM_CYCLE.indexOf(this.permissionMode) + 1) % PERM_CYCLE.length;
             nextMode = PERM_CYCLE[nextIdx]!;
           } else if (PERM_CYCLE.includes(permSub as PermissionMode) && permTokens.length === 1) {
             nextMode = permSub as PermissionMode;
           } else {
-            this.feed.addNotice('warn', 'Usage: $permission [readonly | ask | auto | guard [on | off]]');
+            this.feed.addNotice(
+              'warn',
+              'Usage: $permission [readonly | ask | auto | guard [on | off]] [--global | --domain <slug>]',
+            );
             this.refreshUi();
             return;
           }
-          this.setPermissionMode(nextMode);
-          this.feed.addNotice('ok', `Permission mode → ${this.permissionMode}`, undefined, {
+          const scopeTag = this.setPermissionMode(nextMode, resolvedScope.scopeOpts);
+          this.feed.addNotice('ok', `Permission mode → ${nextMode} ${scopeTag}`, undefined, {
             dedupKey: 'pref:permission',
           });
           this.refreshUi();
@@ -16961,16 +17345,19 @@ export class OrcTuiController {
         }
 
         case 'output': {
-          const res = applyOutputSettingCommand(this.app, this.outputMode, rest);
+          const res = applyOutputSettingCommand(this.app, this.outputMode, rest, this.domain);
           if (res.kind === 'invalid') {
-            this.feed.addNotice('warn', 'Usage: $output [standard | minimal]');
+            this.feed.addNotice('warn', 'Usage: $output [standard | minimal] [--global | --domain <slug>]');
             this.refreshUi();
             return;
           }
-          this.outputMode = res.outputMode;
+          if (res.scope.kind === 'global' || res.scope.domain.id === this.domain.id) {
+            this.outputMode = res.outputMode;
+            this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+          }
           this.feed.addNotice(
             'ok',
-            `Output mode → ${formatOutputModeDescription(this.outputMode)}`,
+            `Output mode → ${formatOutputModeDescription(res.outputMode)} ${res.scopeTag}`,
             undefined,
             { dedupKey: 'pref:output' },
           );
@@ -16979,11 +17366,19 @@ export class OrcTuiController {
         }
 
         case 'lang': {
-          const res = applyLanguageSettingCommand(this.app, rest, this.options.language);
+          const res = applyLanguageSettingCommand(
+            this.app,
+            rest,
+            this.options.language,
+            this.domain,
+          );
           if (res.kind === 'show') {
-            this.feed.addNotice('info', formatLanguageStatus(res.info), undefined, {
-              dedupKey: 'pref:lang',
-            });
+            this.feed.addNotice(
+              'info',
+              `${formatLanguageStatus(res.info)} ${res.scopeTag}`,
+              undefined,
+              { dedupKey: 'pref:lang' },
+            );
             this.refreshUi();
             return;
           }
@@ -16991,6 +17386,9 @@ export class OrcTuiController {
             this.feed.addNotice('warn', t('lang.usage'));
             this.refreshUi();
             return;
+          }
+          if (res.scope.kind === 'domain' && res.scope.domain.id === this.domain.id) {
+            this.domain = res.scope.domain;
           }
           this.launchDeck.invalidate();
           this.missionStrip.invalidate();
@@ -17000,10 +17398,10 @@ export class OrcTuiController {
           this.feed.invalidate();
           this.feed.addNotice(
             'ok',
-            t('lang.updated', {
+            `${t('lang.updated', {
               localeName: formatLocaleName(res.effectiveLocale, res.effectiveLocale),
               pref: res.preference,
-            }),
+            })} ${res.scopeTag}`,
             undefined,
             { dedupKey: 'pref:lang' },
           );
@@ -17012,18 +17410,28 @@ export class OrcTuiController {
         }
 
         case 'context': {
-          if (rest === 'on') {
-            this.injectWorkspaceContext = true;
-            this.app.updateUiPreferences({ injectWorkspaceContext: true });
-            this.feed.addNotice('ok', 'Workspace context file auto-injection enabled.', undefined, {
-              dedupKey: 'pref:context',
-            });
-          } else if (rest === 'off') {
-            this.injectWorkspaceContext = false;
-            this.app.updateUiPreferences({ injectWorkspaceContext: false });
-            this.feed.addNotice('ok', 'Workspace context file auto-injection disabled.', undefined, {
-              dedupKey: 'pref:context',
-            });
+          const extracted = extractMutationScopeFlags(rest);
+          const resolvedScope = resolveInteractiveMutationScope(
+            this.app,
+            extracted.scopeOpts,
+            this.domain,
+          );
+          if (extracted.rest === 'on' || extracted.rest === 'off') {
+            const nextVal = extracted.rest === 'on';
+            const updated = this.app.updateScopedPreferences(
+              { injectWorkspaceContext: nextVal },
+              resolvedScope.scopeOpts,
+            );
+            if (updated.scope.kind === 'global' || updated.scope.domain.id === this.domain.id) {
+              this.injectWorkspaceContext = nextVal;
+              this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+            }
+            this.feed.addNotice(
+              'ok',
+              `Workspace context file auto-injection ${nextVal ? 'enabled' : 'disabled'}. ${formatMutationScopeTag(updated.scope)}`,
+              undefined,
+              { dedupKey: 'pref:context' },
+            );
           } else {
             await this.refreshWorkspaceAndDiagnostics();
             const ws = this.workspaceSnapshot;
@@ -17370,8 +17778,25 @@ export class OrcTuiController {
             return;
           }
 
-          if (sub === 'use' && parts[1]) {
-            this.activateProviderInUi(parts[1]);
+          if (sub === 'use') {
+            const extracted = extractMutationScopeFromTokens(parts.slice(1));
+            const targetId = extracted.tokens[0]?.trim();
+            if (!targetId) {
+              this.feed.addNotice('warn', 'Usage: $provider use <id> --global');
+              this.refreshUi();
+              return;
+            }
+            if (extracted.scopeOpts.domain !== undefined) {
+              this.feed.addNotice(
+                'err',
+                "$provider use updates the global default LLM provider and cannot be combined with --domain. Pass --global to update the global default, or use '$model <id>' / '$role set main <spec>' for the active domain.",
+              );
+              this.refreshUi();
+              return;
+            }
+            this.activateProviderInUi(targetId, {
+              ...(extracted.scopeOpts.global === true ? { global: true } : {}),
+            });
             return;
           }
 
@@ -17421,22 +17846,56 @@ export class OrcTuiController {
           }
 
           if (sub === 'add' && parts[1]) {
-            this.setBusy(true, `Loading ${parts[1]} from models.dev`);
+            const extracted = extractMutationScopeFromTokens(parts.slice(1));
+            const wantsActivate = extracted.tokens.includes('--activate');
+            const cleanTokens = extracted.tokens.filter(
+              (tok) => tok !== '--activate' && tok !== '--no-activate',
+            );
+            const catalogId = cleanTokens[0]?.trim();
+            if (!catalogId) {
+              this.feed.addNotice('warn', 'Usage: $provider add <catalogId> [--global]');
+              this.refreshUi();
+              return;
+            }
+            if (extracted.scopeOpts.domain !== undefined) {
+              this.feed.addNotice(
+                'err',
+                'Cannot combine $provider add with --domain. Pass --global to also activate globally, or omit --global to register without activating.',
+              );
+              this.refreshUi();
+              return;
+            }
+            if (wantsActivate && extracted.scopeOpts.global !== true) {
+              this.feed.addNotice(
+                'err',
+                "Refusing to activate the global default LLM provider without --global. Pass '$provider add <catalogId> --global' to activate globally, or omit --activate to only register.",
+              );
+              this.refreshUi();
+              return;
+            }
+            const shouldActivate = extracted.scopeOpts.global === true;
+            this.setBusy(true, `Loading ${catalogId} from models.dev`);
             try {
               await this.app.agents.ensureCatalogLoaded(true);
-              const added = this.app.agents.addProviderFromCatalog(parts[1], { activate: true });
-              this.bindingOverride = {
-                harnessKind: this.llmHarnessKind,
-                providerId: added.id,
-                model: added.defaultModel,
-                permissionMode: this.permissionMode,
-              };
-              this.bindingOverrideFromPreset = false;
-              this.syncActivePresetState();
+              const added = this.app.agents.addProviderFromCatalog(catalogId, {
+                activate: shouldActivate,
+              });
+              if (shouldActivate) {
+                this.bindingOverride = {
+                  harnessKind: this.llmHarnessKind,
+                  providerId: added.id,
+                  model: added.defaultModel,
+                  permissionMode: this.permissionMode,
+                };
+                this.bindingOverrideFromPreset = false;
+                this.syncActivePresetState();
+              }
               this.feed.addNotice(
                 'ok',
-                `Added & activated '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
-                added.apiKeyEnv ? `Key env: ${added.apiKeyEnv}. Run $model to pick a model.` : undefined,
+                shouldActivate
+                  ? `Added & activated '${added.id}' (${added.models.length} models, default ${added.defaultModel}) [scope: global]`
+                  : `Added provider '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
+                added.apiKeyEnv ? `Key env: ${added.apiKeyEnv}. Run $model all to pick a model.` : undefined,
               );
             } finally {
               this.setBusy(false);
@@ -17446,11 +17905,21 @@ export class OrcTuiController {
           }
 
           if (sub === 'senv') {
-            const args = parts.slice(1);
+            const extracted = extractMutationScopeFromTokens(parts.slice(1));
+            if (extracted.scopeOpts.domain !== undefined) {
+              this.feed.addNotice(
+                'err',
+                'Cannot combine $provider senv with --domain. Omit --domain to import providers, or pass --global to also activate the first imported provider globally.',
+              );
+              this.refreshUi();
+              return;
+            }
+            const args = [...extracted.tokens];
             if (args.length === 0) {
               await this.openSenvImportPicker();
               return;
             }
+            const shouldActivate = extracted.scopeOpts.global === true;
             const syncAll = args.includes('--all') || args[0] === 'all';
             const aliases = syncAll ? undefined : args.filter((a) => a !== 'sync');
             this.setBusy(
@@ -17462,9 +17931,9 @@ export class OrcTuiController {
             try {
               const res = await this.app.agents.syncProvidersFromSenv({
                 ...(aliases && aliases.length > 0 ? { aliases } : {}),
-                activate: true,
+                activate: shouldActivate,
               });
-              const active = res.synced[0];
+              const active = shouldActivate ? res.synced[0] : undefined;
               if (active) {
                 this.bindingOverride = {
                   harnessKind: this.llmHarnessKind,
@@ -17480,8 +17949,8 @@ export class OrcTuiController {
                 .join('\n');
               this.feed.addNotice(
                 'ok',
-                `Imported ${res.synced.length} provider(s) from senv${active ? ` · active → ${active.id}` : ''}`,
-                `${body}\n\nRun $model to pick from ${active?.id ?? 'active provider'} (${active?.models.length ?? 0} models).`,
+                `Imported ${res.synced.length} provider(s) from senv${active ? ` · active → ${active.id} [scope: global]` : ''}`,
+                `${body}\n\nRun $model all to pick a model for this domain${active ? '' : ', or $provider use <id> --global to change the global default'}.`,
               );
             } finally {
               this.setBusy(false);
@@ -17492,7 +17961,7 @@ export class OrcTuiController {
 
           this.feed.addNotice(
             'warn',
-            'Usage: $provider [list | use <id> | catalog [q] | add <catalogId> | senv [alias|--all] | refresh | enable|disable|remove <id>]',
+            'Usage: $provider [list | use <id> --global | catalog [q] | add <catalogId> [--global] | senv [alias|--all] [--global] | refresh | enable|disable|remove <id>]',
           );
           this.refreshUi();
           return;
@@ -17505,7 +17974,25 @@ export class OrcTuiController {
         }
 
         case 'engine': {
-          if (!rest) {
+          const extracted = extractMutationScopeFlags(rest);
+          if (extracted.scopeOpts.domain !== undefined) {
+            this.feed.addNotice(
+              'err',
+              "$engine updates the global default LLM engine and cannot be combined with --domain. Pass --global to update the global default, or use '$role set main <spec>' for the active domain.",
+            );
+            this.refreshUi();
+            return;
+          }
+          if (extracted.scopeOpts.global !== true) {
+            this.feed.addNotice(
+              'err',
+              "Refusing to switch the global default LLM engine without --global (this affects all domains inheriting the global default). Pass '$engine [native|pi|acp] --global' to update the global default, or use '$role set main <spec>' for the active domain.",
+            );
+            this.refreshUi();
+            return;
+          }
+          const targetEngine = extracted.rest.toLowerCase();
+          if (!targetEngine) {
             const next: LlmHarnessKind = this.llmHarnessKind === 'native' ? 'pi' : 'native';
             this.llmHarnessKind = next;
             this.app.updateUiPreferences({ llmHarnessKind: next });
@@ -17514,99 +18001,129 @@ export class OrcTuiController {
               this.bindingOverride = { ...this.bindingOverride, harnessKind: next };
             }
             this.syncActivePresetState();
-            this.feed.addNotice('ok', `LLM engine switched → ${next}`, undefined, {
+            this.feed.addNotice('ok', `LLM engine switched → ${next} [scope: global]`, undefined, {
               dedupKey: 'pref:engine',
             });
             this.refreshUi();
             return;
           }
-          if (rest === 'native' || rest === 'pi') {
-            this.llmHarnessKind = rest;
-            this.app.updateUiPreferences({ llmHarnessKind: rest });
-            this.app.agents.setDefaultHarnessKind(rest);
+          if (targetEngine === 'native' || targetEngine === 'pi') {
+            this.llmHarnessKind = targetEngine;
+            this.app.updateUiPreferences({ llmHarnessKind: targetEngine });
+            this.app.agents.setDefaultHarnessKind(targetEngine);
             if (this.bindingOverride && this.bindingOverride.harnessKind !== 'acp') {
-              this.bindingOverride = { ...this.bindingOverride, harnessKind: rest };
+              this.bindingOverride = { ...this.bindingOverride, harnessKind: targetEngine };
             }
             this.syncActivePresetState();
-            this.feed.addNotice('ok', `LLM engine → ${rest}`, undefined, {
+            this.feed.addNotice('ok', `LLM engine → ${targetEngine} [scope: global]`, undefined, {
               dedupKey: 'pref:engine',
             });
             this.refreshUi();
             return;
           }
-          if (rest === 'acp') {
+          if (targetEngine === 'acp') {
             this.app.agents.setDefaultHarnessKind('acp');
             this.bindingOverride = undefined;
             this.bindingOverrideFromPreset = false;
             this.syncActivePresetState();
-            this.feed.addNotice('ok', 'Default harness → acp', undefined, {
+            this.feed.addNotice('ok', 'Default harness → acp [scope: global]', undefined, {
               dedupKey: 'pref:engine',
             });
             this.refreshUi();
             return;
           }
-          this.feed.addNotice('warn', 'Usage: $engine [native | pi | acp]');
+          this.feed.addNotice('warn', 'Usage: $engine [native | pi | acp] --global');
           this.refreshUi();
           return;
         }
 
         case 'model': {
-          if (!rest) {
+          const extracted = extractMutationScopeFlags(rest);
+          const modelArg = extracted.rest;
+          if (!modelArg) {
             await this.openModelPicker();
             return;
           }
-          if (isHelpFlagToken(rest)) {
+          if (isHelpFlagToken(modelArg)) {
             this.feed.addNotice(
               'info',
-              'Usage: $model [all | refresh | <modelId> | <harness:id[@model]>]',
-              'Switch the active model or open the model picker.',
+              'Usage: $model [all | refresh | <modelId> | <harness:id[@model]>] [--global | --domain <slug>]',
+              'Switch the active model for the current domain (default) or global default (--global), or open the model picker.',
             );
             this.refreshUi();
             return;
           }
-          if (rest.toLowerCase() === 'all') {
+          if (modelArg.toLowerCase() === 'all') {
             await this.openModelPicker(undefined, { allProviders: true });
             return;
           }
-          if (rest.toLowerCase() === 'refresh') {
+          if (modelArg.toLowerCase() === 'refresh') {
             await this.openModelPicker(undefined, { forceRefresh: true });
             return;
           }
-          if (rest.includes(':')) {
-            this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
-            this.bindingOverrideFromPreset = false;
-            if (this.bindingOverride.providerId) {
-              this.app.agents.useProvider(this.bindingOverride.providerId);
-            }
+          const resolvedScope = resolveInteractiveMutationScope(
+            this.app,
+            extracted.scopeOpts,
+            this.domain,
+          );
+          let nextBinding: AgentBinding;
+          if (modelArg.includes(':')) {
+            nextBinding = parseBindingSpec(modelArg, { permissionMode: this.permissionMode });
           } else {
             // Bare model id: update model on the currently active agent
             const active = this.resolveActiveBindingInfo();
             if (active.harnessKind === 'acp' && active.acpAgentId) {
-              this.bindingOverride = {
+              nextBinding = {
                 harnessKind: 'acp',
                 acpAgentId: active.acpAgentId,
-                model: rest,
+                model: modelArg,
                 permissionMode: this.permissionMode,
               };
-              this.bindingOverrideFromPreset = false;
             } else {
               const provId = active.providerId ?? this.app.agents.getActiveProviderId();
               if (!provId) {
                 throw new Error('No active provider configured. Run $provider first.');
               }
-              this.bindingOverride = {
+              nextBinding = {
                 harnessKind: this.llmHarnessKind,
                 providerId: provId,
-                model: rest,
+                model: modelArg,
                 permissionMode: this.permissionMode,
               };
-              this.bindingOverrideFromPreset = false;
             }
           }
-          this.syncActivePresetState();
-          this.feed.addNotice('ok', `Active model → ${formatBinding(this.bindingOverride)}`, undefined, {
-            dedupKey: 'pref:model',
-          });
+          if (resolvedScope.scope.kind === 'global') {
+            if (nextBinding.providerId) {
+              this.app.agents.useProvider(nextBinding.providerId);
+              if (nextBinding.model && (nextBinding.harnessKind === 'native' || nextBinding.harnessKind === 'pi')) {
+                this.app.agents.updateHarnixSettings(
+                  nextBinding.harnessKind === 'pi'
+                    ? { pi: { providerInstanceId: nextBinding.providerId, model: nextBinding.model } }
+                    : { native: { providerInstanceId: nextBinding.providerId, model: nextBinding.model } },
+                );
+              }
+            }
+            this.bindingOverride = nextBinding;
+            this.bindingOverrideFromPreset = false;
+            this.syncActivePresetState();
+          } else {
+            this.app.updateScopedPreferences(
+              { mainBinding: nextBinding },
+              resolvedScope.scopeOpts,
+            );
+            if (resolvedScope.scope.domain.id === this.domain.id) {
+              this.domain = this.app.domains.getById(this.domain.id) ?? this.domain;
+              this.bindingOverride = nextBinding;
+              this.bindingOverrideFromPreset = false;
+              this.syncActivePresetState();
+            }
+          }
+          this.feed.addNotice(
+            'ok',
+            `Active model → ${formatBinding(nextBinding)} ${resolvedScope.scopeTag}`,
+            undefined,
+            { dedupKey: 'pref:model' },
+          );
           this.refreshUi();
           return;
         }
@@ -17616,15 +18133,17 @@ export class OrcTuiController {
             await this.openAgentPicker();
             return;
           }
-          const parts = rest.split(/\s+/u);
-          const sub = parts[0]!.toLowerCase();
+          const extracted = extractMutationScopeFlags(rest);
+          const parts = extracted.tokens;
+          const sub = (parts[0] ?? '').toLowerCase();
           if (parts.length === 1 && isHelpFlagToken(sub)) {
             this.feed.addNotice(
               'info',
               'Usage: $agent',
-              '  $agent                           Open agent picker\n' +
+              '  $agent                                     Open agent picker\n' +
                 '  $agent list | discover | probe [native|pi|acp]\n' +
-                '  $agent <native|pi|preset:<id>|<harness:id[@model]>|<acpAgentId>>',
+                '  $agent <preset:<id>> [--global | --domain <slug>]\n' +
+                '  $agent <native|pi|<harness:id[@model]>|<acpAgentId>> --global',
             );
             this.refreshUi();
             return;
@@ -17678,41 +18197,70 @@ export class OrcTuiController {
             }
             return;
           }
-          const lower = rest.toLowerCase();
-          if (lower === 'native' || lower === 'pi') {
-            await this.applyAgentSelection(`builtin:${lower}`, new Map());
-            return;
-          }
-          const explicitPresetId = parsePresetReference(rest);
+          const targetArg = extracted.rest;
+          const explicitPresetId = parsePresetReference(targetArg);
           if (explicitPresetId !== undefined) {
             const preset = this.app.agents.getAgentPreset(explicitPresetId);
             if (!preset) {
               throw new Error(`Agent preset '${explicitPresetId}' not found. Run $preset list to inspect saved presets.`);
             }
-            this.applyAgentPreset(preset);
+            this.applyAgentPreset(preset, { scopeOpts: extracted.scopeOpts });
             return;
           }
-          if (rest.includes(':')) {
-            this.bindingOverride = parseBindingSpec(rest, { permissionMode: this.permissionMode });
+          const savedPreset = !targetArg.includes(':')
+            ? this.app.agents.getAgentPreset(targetArg)
+            : undefined;
+          if (savedPreset) {
+            this.applyAgentPreset(savedPreset, { scopeOpts: extracted.scopeOpts });
+            return;
+          }
+          if (extracted.scopeOpts.domain !== undefined) {
+            this.feed.addNotice(
+              'err',
+              "$agent updates the global default agent and cannot be combined with --domain. Pass --global to update the global default, or use '$role set main <spec>' / '$model <id>' for the active domain.",
+            );
+            this.refreshUi();
+            return;
+          }
+          if (extracted.scopeOpts.global !== true) {
+            this.feed.addNotice(
+              'err',
+              "Refusing to switch the global default agent without --global (this affects all domains inheriting the global default). Pass '$agent <target> --global' to update the global default, or use '$role set main <spec>' / '$model <id>' for the active domain.",
+            );
+            this.refreshUi();
+            return;
+          }
+          const lower = targetArg.toLowerCase();
+          if (lower === 'native' || lower === 'pi') {
+            await this.applyAgentSelection(`builtin:${lower}`, new Map(), undefined, { global: true });
+            return;
+          }
+          if (targetArg.includes(':')) {
+            this.bindingOverride = parseBindingSpec(targetArg, { permissionMode: this.permissionMode });
             this.bindingOverrideFromPreset = false;
             if (this.bindingOverride.providerId) {
               this.app.agents.useProvider(this.bindingOverride.providerId);
+              if (
+                this.bindingOverride.model &&
+                (this.bindingOverride.harnessKind === 'native' || this.bindingOverride.harnessKind === 'pi')
+              ) {
+                this.app.agents.updateHarnixSettings(
+                  this.bindingOverride.harnessKind === 'pi'
+                    ? { pi: { providerInstanceId: this.bindingOverride.providerId, model: this.bindingOverride.model } }
+                    : { native: { providerInstanceId: this.bindingOverride.providerId, model: this.bindingOverride.model } },
+                );
+              }
             }
             this.syncActivePresetState();
-            this.feed.addNotice('ok', `Active agent → ${formatBinding(this.bindingOverride)}`, undefined, {
+            this.feed.addNotice('ok', `Active agent → ${formatBinding(this.bindingOverride)} [scope: global]`, undefined, {
               dedupKey: 'pref:agent',
             });
             this.refreshUi();
             return;
           }
-          const savedPreset = this.app.agents.getAgentPreset(rest);
-          if (savedPreset) {
-            this.applyAgentPreset(savedPreset);
-            return;
-          }
-          // Convenience shorthand: `$agent opencode` -> connect local ACP agent directly
+          // Convenience shorthand: `$agent opencode --global` -> connect local ACP agent directly
           const settings = this.app.agents.getHarnixSettings();
-          if (!settings.acp.agents[rest] && this.discoveredAcpAgents.length === 0) {
+          if (!settings.acp.agents[targetArg] && this.discoveredAcpAgents.length === 0) {
             this.setBusy(true, 'Scanning local ACP agents');
             try {
               const res = await this.app.agents.discoverLocalAgents({ sync: false });
@@ -17724,13 +18272,13 @@ export class OrcTuiController {
             }
           }
           const discMap = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
-          if (settings.acp.agents[rest]) {
-            await this.applyAgentSelection(`acp:${rest}`, discMap);
-          } else if (discMap.has(rest) && discMap.get(rest)!.status !== 'not_found') {
-            await this.applyAgentSelection(`connect:${rest}`, discMap);
+          if (settings.acp.agents[targetArg]) {
+            await this.applyAgentSelection(`acp:${targetArg}`, discMap, undefined, { global: true });
+          } else if (discMap.has(targetArg) && discMap.get(targetArg)!.status !== 'not_found') {
+            await this.applyAgentSelection(`connect:${targetArg}`, discMap, undefined, { global: true });
           } else {
             throw new Error(
-              `Unknown agent '${rest}'. Use $agent to browse native, pi, and local ACP agents.`,
+              `Unknown agent '${targetArg}'. Use $agent to browse native, pi, and local ACP agents.`,
             );
           }
           return;

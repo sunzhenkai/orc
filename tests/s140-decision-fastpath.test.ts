@@ -288,7 +288,7 @@ describe('S-140 P0-3: decision danger_guard fast_path, scenarioTimeouts, and con
     const reopened = createOrcApp({ dbPath, homeDir: dir, bridge: reopenedBridge });
     openApps.push(reopened);
 
-    const persistedCfg = reopened.decisions.getConfig();
+    const persistedCfg = reopened.decisions.getEffectiveConfig();
     expect(persistedCfg.safeHttpGetHosts).toEqual(['api.internal.test', '*.corp.example']);
     expect(persistedCfg.scenarioTimeouts).toEqual({ handoff_distill: 15000 });
 

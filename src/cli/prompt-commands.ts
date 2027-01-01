@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { OrcApp } from '../app/orc-app.js';
 import {
+  formatMutationScope,
+  formatMutationScopeTag,
+} from '../app/mutation-scope.js';
+import {
   ALL_PROMPT_TARGET_KEYS,
   DEFAULT_PROMPT_OVERRIDE_MODE,
   parsePromptOverrideModeStrict,
@@ -71,11 +75,13 @@ export interface PromptSetCommandOptions {
   readonly file?: string;
   readonly mode?: string;
   readonly domain?: string;
+  readonly global?: boolean;
   readonly json?: boolean;
 }
 
 export interface PromptUnsetCommandOptions {
   readonly domain?: string;
+  readonly global?: boolean;
   readonly json?: boolean;
 }
 
@@ -183,15 +189,23 @@ export async function runPromptSetCommand(
   const mode = parsePromptOverrideModeStrict(opts.mode ?? DEFAULT_PROMPT_OVERRIDE_MODE);
   const content = resolvePromptContentInput(opts);
   await withApp(async (app) => {
-    const domain = opts.domain ? app.prompts.resolveDomainRef(opts.domain) : undefined;
-    const saved = domain
-      ? app.prompts.setDomainOverride(domain, parsed, { mode, content })
-      : app.prompts.setGlobalOverride(parsed, { mode, content });
-    const scope = domain ? 'domain' : 'global';
+    const resolvedDomain =
+      opts.domain && !opts.global ? app.prompts.resolveDomainRef(opts.domain) : undefined;
+    const { scope, override: saved } = app.prompts.setOverride(
+      parsed,
+      { mode, content },
+      {
+        ...(opts.global ? { global: true } : {}),
+        ...(opts.domain ? { domain: resolvedDomain ?? opts.domain } : {}),
+      },
+    );
+    const scopeStr = formatMutationScope(scope);
+    const scopeTag = formatMutationScopeTag(scope);
+    const domain = scope.kind === 'domain' ? scope.domain : undefined;
     if (opts.json) {
       printJson({
         ok: true,
-        scope,
+        scope: scopeStr,
         target: parsed.key,
         ...(domain ? { domainId: domain.id, domainSlug: domain.slug } : {}),
         override: saved,
@@ -200,7 +214,7 @@ export async function runPromptSetCommand(
     }
     const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
     process.stdout.write(
-      `${fmt.green(`Updated ${scopeLabel} prompt override '${parsed.key}'`)} (mode=${saved.mode ?? mode})\n`,
+      `${fmt.green(`Updated ${scopeLabel} prompt override '${parsed.key}'`)} (mode=${saved.mode ?? mode}) ${scopeTag}\n`,
     );
   });
 }
@@ -212,16 +226,20 @@ export async function runPromptUnsetCommand(
 ): Promise<void> {
   const parsed = parsePromptTargetWithHelp(target);
   await withApp(async (app) => {
-    const domain = opts.domain ? app.prompts.resolveDomainRef(opts.domain) : undefined;
-    const removed = domain
-      ? app.prompts.unsetDomainOverride(domain, parsed)
-      : app.prompts.unsetGlobalOverride(parsed);
-    const scope = domain ? 'domain' : 'global';
+    const resolvedDomain =
+      opts.domain && !opts.global ? app.prompts.resolveDomainRef(opts.domain) : undefined;
+    const { scope, removed } = app.prompts.unsetOverride(parsed, {
+      ...(opts.global ? { global: true } : {}),
+      ...(opts.domain ? { domain: resolvedDomain ?? opts.domain } : {}),
+    });
+    const scopeStr = formatMutationScope(scope);
+    const scopeTag = formatMutationScopeTag(scope);
+    const domain = scope.kind === 'domain' ? scope.domain : undefined;
     if (opts.json) {
       printJson({
         ok: true,
         removed,
-        scope,
+        scope: scopeStr,
         target: parsed.key,
         ...(domain ? { domainId: domain.id, domainSlug: domain.slug } : {}),
       });
@@ -230,11 +248,11 @@ export async function runPromptUnsetCommand(
     const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
     if (removed) {
       process.stdout.write(
-        `${fmt.green(`Removed ${scopeLabel} prompt override '${parsed.key}'`)}\n`,
+        `${fmt.green(`Removed ${scopeLabel} prompt override '${parsed.key}'`)} ${scopeTag}\n`,
       );
     } else {
       process.stdout.write(
-        `${fmt.dim(`No ${scopeLabel} prompt override was set for '${parsed.key}'.`)}\n`,
+        `${fmt.dim(`No ${scopeLabel} prompt override was set for '${parsed.key}'.`)} ${scopeTag}\n`,
       );
     }
   });

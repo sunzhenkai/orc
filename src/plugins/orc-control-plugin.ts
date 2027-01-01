@@ -1,5 +1,9 @@
 import path from 'node:path';
 import type { HarnessKind } from 'harnix';
+import {
+  formatMutationScope,
+  type MutationScopeOptions,
+} from '../app/mutation-scope.js';
 import type { OrcApp } from '../app/orc-app.js';
 import {
   ISSUE_CATEGORIES,
@@ -79,31 +83,33 @@ const ORC_CONTROL_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>>
     paramDescriptions: { section: 'Config section (default: "all")', cwd: null },
   },
   orc_update_config: {
-    description: 'Update orc config (preferences, harness/provider/role/domain/decision/knowledge/postCompletion).',
+    description: 'Update orc config (domain-default; pass scope:"global" for global defaults).',
     paramDescriptions: {
-      preferences: 'Prefs patch: defaultSessionStyle, mainReasoningEffort, showSessionSidebar, deliveryMode, dangerGuard, outputMode, useWorktree, permissionMode, reasoningEffort',
-      defaultHarness: 'Default harness kind',
-      activeProviderId: 'Active provider id',
+      scope: '"domain"|"global"',
+      preferences: 'defaultSessionStyle, mainReasoningEffort, showSessionSidebar, outputMode, useWorktree, permissionMode, reasoningEffort',
+      defaultHarness: 'Default harness (global)',
+      activeProviderId: 'Active provider (global)',
       providerEnabled: '{ id, enabled }',
-      acpDefaultAgentId: 'Default ACP agent id',
+      acpDefaultAgentId: 'Default ACP agent (global)',
       acpReadonlyOnly: 'ACP readonlyOnly guard',
       acpTimeouts: '{ agentId, promptTimeoutMs?, idleTimeoutMs?, initTimeoutMs?, idleTimeoutAction? }',
       reviewPreferences: '{ defaultEngine?, saveByDefault? }',
-      domain: '{ action: use|create|update|delete, slug, ... }',
+      domain: 'Domain slug or { action, slug, ... }',
       preset: '{ action: use|save|remove, id, ... }',
-      role: '{ action: set|reset|reset_all, roleId?, spec?: harness:id[@model]|null, fallbacks?, reasoningEffort?: level|null }',
+      role: '{ action: set|reset|reset_all, roleId?, spec?: harness:id[@model]|null, fallbacks?, reasoningEffort? }',
       decision: '{ enabled?, mode?, agentSpec?, reasoningEffort?, timeoutMs?, minConfidence?, scenarios? }',
       knowledge: '{ action: add|update|remove|default, id, ... }',
       knowledgeRetrieval: '{ enabled?, timeoutMs?, maxWrapupHits?, maxKbHits?, maxContextChars?, maxWorkerBriefChars? }',
-      postCompletion: '{ showDoneQuickActions?, issueRepo?, hook?, hooks? }',
+      postCompletion: '{ enabled?, requireTrackerUpdate? | showDoneQuickActions?, issueRepo?, hook?, hooks? }',
       wrap: 'Alias for postCompletion',
       prompt: '{ action: set|unset, target, content?, mode?, domain?, domainId? }',
     },
   },
   orc_prompt: {
-    description: 'List, inspect, set, or unset global and per-domain custom prompt overrides.',
+    description: 'List, inspect, set, or unset global and per-domain custom prompt overrides (domain-default).',
     paramDescriptions: {
       action: 'prompt_list | prompt_get | prompt_set | prompt_unset',
+      scope: '"domain"|"global"',
       target: 'Prompt target (scenario:<id>, role:<id>, council:seat, council:master, plan)',
       content: 'Prompt override text for prompt_set',
       mode: 'append | prepend | replace',
@@ -174,8 +180,9 @@ export async function buildOrcConfigSnapshot(
     cwd: path.resolve(cwd),
   };
 
+  const activeDomain = app.domains.getActive();
   if (include('preferences')) {
-    out['preferences'] = app.getUiPreferences();
+    out['preferences'] = app.getEffectiveUiPreferences(activeDomain);
   }
 
   if (include('agents')) {
@@ -257,7 +264,7 @@ export async function buildOrcConfigSnapshot(
         reasoningEffort: r.configuredBinding?.reasoningEffort ?? null,
         systemPromptOverride: r.systemPromptOverride ?? null,
       })),
-      council: app.roles.getCouncilConfig(),
+      council: app.roles.getCouncilConfig(domain),
     };
   }
 
@@ -319,14 +326,13 @@ export async function buildOrcConfigSnapshot(
   }
 
   if (include('review')) {
-    out['review'] = app.review.getPreferences();
+    out['review'] = app.review.getEffectivePreferences(activeDomain);
   }
 
   if (include('knowledge')) {
-    const activeDomain = app.domains.getActive();
     out['knowledge'] = {
       ...app.knowledge.getSanitizedConfigSnapshot(activeDomain.slug),
-      retrieval: app.knowledgeRetrieval.getSanitizedConfigSnapshot(),
+      retrieval: app.knowledgeRetrieval.getSanitizedConfigSnapshot(activeDomain.slug),
     };
   }
 
@@ -351,17 +357,17 @@ export async function formatOrcConfigSummary(
     return JSON.stringify(snap, null, 2);
   }
 
-  const prefs = app.getUiPreferences();
-  const settings = app.agents.getHarnixSettings();
   const activeDomain = app.domains.getActive();
+  const prefs = app.getEffectiveUiPreferences(activeDomain);
+  const settings = app.agents.getHarnixSettings();
   const domains = app.domains.list();
   const providers = app.agents.listProviders();
   const presets = app.agents.getAgentPresetsConfig();
   const roles = app.roles.listRoles(activeDomain);
   const decisionStatus = app.decisions.getEffectiveStatus(activeDomain.slug);
-  const reviewPrefs = app.review.getPreferences();
+  const reviewPrefs = app.review.getEffectivePreferences(activeDomain);
   const kbCfg = app.knowledge.getRegistryConfig();
-  const krCfg = app.knowledgeRetrieval.getConfig();
+  const krCfg = app.knowledgeRetrieval.getConfig(activeDomain.slug);
   const wrapCfg = app.postCompletion.getConfig();
   const ws = await app.workspace.inspectWorkspaceInit(cwd);
 
@@ -375,7 +381,7 @@ export async function formatOrcConfigSummary(
     : 'not a git repo';
 
   const envWt = app.worktrees.getEnvOverride();
-  const wtEffective = app.worktrees.isAutoWorktreeEnabled();
+  const wtEffective = app.worktrees.isAutoWorktreeEnabled(activeDomain);
   const wtLabel = `${wtEffective ? 'on' : 'off'}${envWt !== undefined ? ' (env)' : ''}`;
   const roleLines =
     roles.length > 0
@@ -588,6 +594,12 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
           parameters: {
             type: 'object',
             properties: {
+              scope: {
+                type: 'string',
+                enum: ['domain', 'global'],
+                description:
+                  'Target mutation scope: "domain" (default, writes to active or specified domain policy) or "global" (mutates global defaults; required for defaultHarness, activeProviderId, acpDefaultAgentId).',
+              },
               preferences: {
                 type: 'object',
                 description:
@@ -596,11 +608,11 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               defaultHarness: {
                 type: 'string',
                 enum: ['native', 'pi', 'acp'],
-                description: 'Switch default harness kind',
+                description: 'Switch default harness kind (requires scope: "global")',
               },
               activeProviderId: {
                 type: 'string',
-                description: 'Switch active LLM provider id',
+                description: 'Switch active LLM provider id (requires scope: "global")',
               },
               providerEnabled: {
                 type: 'object',
@@ -608,7 +620,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               },
               acpDefaultAgentId: {
                 type: 'string',
-                description: 'Set default ACP agent id',
+                description: 'Set default ACP agent id (requires scope: "global")',
               },
               acpReadonlyOnly: {
                 type: 'boolean',
@@ -625,9 +637,9 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   'Update code review defaults: { defaultEngine?: "builtin"|"acp"|null, saveByDefault?: boolean }',
               },
               domain: {
-                type: 'object',
+                type: ['string', 'object'],
                 description:
-                  'Manage domains: { action: "use"|"create"|"update"|"delete", slug, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders?, envPassthrough?, policy?: DomainPolicy|null, reassignTo?, force? }',
+                  'Target domain slug (string) when scoping domain-overridable updates, OR manage domains: { action: "use"|"create"|"update"|"delete", slug, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders?, envPassthrough?, policy?: DomainPolicy|null, reassignTo?, force? }',
               },
               preset: {
                 type: 'object',
@@ -716,9 +728,109 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
             try {
               const applied: string[] = [];
 
+              let explicitScope: 'domain' | 'global' | undefined;
+              if (args['scope'] !== undefined) {
+                const rawScope =
+                  typeof args['scope'] === 'string' ? args['scope'].trim().toLowerCase() : '';
+                if (rawScope !== 'domain' && rawScope !== 'global') {
+                  throw new Error(
+                    `Invalid scope '${String(args['scope'])}'. Expected 'domain' or 'global'.`,
+                  );
+                }
+                explicitScope = rawScope;
+              }
+
+              let targetDomainSlug: string | undefined;
+              if (typeof args['domain'] === 'string') {
+                targetDomainSlug = args['domain'].trim();
+                if (!targetDomainSlug) {
+                  throw new Error("Invalid domain ''. Expected a non-empty domain slug.");
+                }
+              }
+
+              if (explicitScope === 'global' && targetDomainSlug) {
+                throw new Error(
+                  `Cannot combine scope='global' with domain='${targetDomainSlug}'.`,
+                );
+              }
+
+              const mutationScope = app.resolveMutationScope({
+                ...(explicitScope === 'global' ? { global: true } : {}),
+                ...(targetDomainSlug ? { domain: targetDomainSlug } : {}),
+                defaultScope: 'domain',
+              });
+              const scopeOpts: MutationScopeOptions =
+                mutationScope.kind === 'global'
+                  ? { global: true }
+                  : { domain: mutationScope.domain };
+              const scopeLabel = formatMutationScope(mutationScope);
+
+              const globalOnlyTargets: string[] = [];
+              if (typeof args['defaultHarness'] === 'string' && args['defaultHarness'].trim()) {
+                globalOnlyTargets.push('defaultHarness');
+              }
+              if (typeof args['activeProviderId'] === 'string' && args['activeProviderId'].trim()) {
+                globalOnlyTargets.push('activeProviderId');
+              }
+              if (
+                typeof args['acpDefaultAgentId'] === 'string' &&
+                args['acpDefaultAgentId'].trim()
+              ) {
+                globalOnlyTargets.push('acpDefaultAgentId');
+              }
+              if (typeof args['acpReadonlyOnly'] === 'boolean') {
+                globalOnlyTargets.push('acpReadonlyOnly');
+              }
+              if (asPlainObject(args['acpTimeouts'])) {
+                globalOnlyTargets.push('acpTimeouts');
+              }
+              if (asPlainObject(args['providerEnabled'])) {
+                globalOnlyTargets.push('providerEnabled');
+              }
+              const kbGuardArg = asPlainObject(args['knowledge']);
+              if (kbGuardArg) {
+                const kbAction = String(kbGuardArg['action'] ?? '').trim().toLowerCase();
+                if (kbAction === 'default' || kbAction === 'update' || kbAction === 'remove') {
+                  globalOnlyTargets.push(`knowledge.${kbAction}`);
+                } else if (kbAction === 'add') {
+                  const kbDomains = Array.isArray(kbGuardArg['domains'])
+                    ? kbGuardArg['domains'].map((d) => String(d).trim()).filter(Boolean)
+                    : [];
+                  if (kbDomains.length === 0) {
+                    globalOnlyTargets.push('knowledge.add (without domains)');
+                  }
+                }
+              }
+              if (globalOnlyTargets.length > 0 && explicitScope !== 'global') {
+                return {
+                  content: `Mutating global defaults (${globalOnlyTargets.join(', ')}) requires explicit scope: "global".`,
+                  isError: true,
+                };
+              }
+
               const prefsArg = asPlainObject(args['preferences']);
+              if (prefsArg && mutationScope.kind === 'domain') {
+                const globalOnlyPrefKeys: string[] = [];
+                if (prefsArg['expandDetails'] !== undefined) {
+                  globalOnlyPrefKeys.push('expandDetails');
+                }
+                if (prefsArg['showSessionSidebar'] !== undefined) {
+                  globalOnlyPrefKeys.push('showSessionSidebar');
+                }
+                if (prefsArg['llmHarnessKind'] !== undefined) {
+                  globalOnlyPrefKeys.push('llmHarnessKind');
+                }
+                if (globalOnlyPrefKeys.length > 0) {
+                  return {
+                    content: `Mutating global-only preferences (${globalOnlyPrefKeys.join(', ')}) requires explicit scope: "global".`,
+                    isError: true,
+                  };
+                }
+              }
               if (prefsArg) {
-                const patch: Partial<UiPreferences> = {};
+                const patch: Partial<Omit<UiPreferences, 'mainBinding'>> & {
+                  mainBinding?: AgentBinding | null | undefined;
+                } = {};
                 if (prefsArg['defaultSessionStyle'] !== undefined) {
                   (patch as Record<string, unknown>)['defaultSessionStyle'] =
                     parseSessionStyleStrict(String(prefsArg['defaultSessionStyle']));
@@ -736,7 +848,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   const spec = prefsArg['mainBindingSpec'];
                   (patch as Record<string, unknown>)['mainBinding'] =
                     spec === null || String(spec).trim() === ''
-                      ? undefined
+                      ? null
                       : parseBindingSpec(String(spec));
                 }
                 if (prefsArg['mainOffloadMaxReadonlySteps'] !== undefined) {
@@ -799,7 +911,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     normalizeSafeReadonlyScripts(rawScripts);
                 }
                 if (Object.keys(patch).length > 0) {
-                  app.updateUiPreferences(patch);
+                  app.updateScopedPreferences(patch, scopeOpts);
                   applied.push(`preferences(${Object.keys(patch).join(',')})`);
                 }
               }
@@ -888,10 +1000,13 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   typeof reviewArg['saveByDefault'] === 'boolean'
                     ? reviewArg['saveByDefault']
                     : undefined;
-                app.review.updatePreferences({
-                  ...(defaultEngine !== undefined ? { defaultEngine } : {}),
-                  ...(saveByDefault !== undefined ? { saveByDefault } : {}),
-                });
+                app.review.updateScopedPreferences(
+                  {
+                    ...(defaultEngine !== undefined ? { defaultEngine } : {}),
+                    ...(saveByDefault !== undefined ? { saveByDefault } : {}),
+                  },
+                  scopeOpts,
+                );
                 applied.push('reviewPreferences');
               }
 
@@ -1014,9 +1129,10 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 const action = String(presetArg['action'] ?? '').trim().toLowerCase();
                 const id = typeof presetArg['id'] === 'string' ? presetArg['id'].trim() : '';
                 if (!id) throw new Error('preset operation requires id.');
-                const activeDomain = app.domains.getActive();
+                const targetDomain =
+                  mutationScope.kind === 'domain' ? mutationScope.domain : app.domains.getActive();
                 if (action === 'use') {
-                  const res = app.agents.activateAgentPreset(id, { domain: activeDomain });
+                  const res = app.agents.activateAgentPreset(id, scopeOpts);
                   applied.push(`preset.use(${res.preset.id})`);
                 } else if (action === 'save') {
                   const spec =
@@ -1026,7 +1142,10 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   const effort = parseReasoningEffortStrict(
                     typeof presetArg['reasoningEffort'] === 'string'
                       ? presetArg['reasoningEffort']
-                      : app.getUiPreferences().reasoningEffort,
+                      : (mutationScope.kind === 'domain'
+                          ? app.getEffectiveUiPreferences(mutationScope.domain)
+                          : app.getUiPreferences()
+                        ).reasoningEffort,
                   );
                   const rawDomains = presetArg['domains'];
                   let presetDomains: readonly string[] | null | undefined;
@@ -1050,11 +1169,11 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                       : presetDomains !== undefined
                         ? presetDomains
                         : app.agents.getAgentPreset(id)?.domains;
-                  const allowedInActiveDomain =
+                  const allowedInTargetDomain =
                     !effectiveDomains ||
                     effectiveDomains.length === 0 ||
                     effectiveDomains.some(
-                      (d) => d.toLowerCase() === activeDomain.slug.toLowerCase(),
+                      (d) => d.toLowerCase() === targetDomain.slug.toLowerCase(),
                     );
                   const activate =
                     typeof presetArg['activate'] === 'boolean' ? presetArg['activate'] : undefined;
@@ -1067,9 +1186,11 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                       ? { description: presetArg['description'] }
                       : {}),
                     ...(presetDomains !== undefined ? { domains: presetDomains } : {}),
-                    ...(activate !== undefined ? { activate } : {}),
-                    ...(allowedInActiveDomain || activate ? { domain: activeDomain } : {}),
+                    ...(allowedInTargetDomain || activate ? { domain: targetDomain } : {}),
                   });
+                  if (activate === true) {
+                    app.agents.activateAgentPreset(saved.id, scopeOpts);
+                  }
                   applied.push(`preset.save(${saved.id})`);
                 } else if (action === 'remove') {
                   const res = app.agents.removeAgentPreset(id);
@@ -1087,15 +1208,14 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               const roleArg = asPlainObject(args['role']);
               if (roleArg) {
                 const action = String(roleArg['action'] ?? '').trim().toLowerCase();
-                const activeDomain = app.domains.getActive();
                 if (action === 'reset_all') {
-                  app.roles.resetAllRoles(activeDomain);
+                  app.roles.resetAllRoles(scopeOpts);
                   applied.push('role.reset_all');
                 } else if (action === 'reset') {
                   const roleId =
                     typeof roleArg['roleId'] === 'string' ? roleArg['roleId'].trim() : '';
                   if (!roleId) throw new Error('role.reset requires roleId.');
-                  app.roles.resetRole(roleId, activeDomain);
+                  app.roles.resetRole(roleId, scopeOpts);
                   applied.push(`role.reset(${roleId})`);
                 } else if (action === 'set') {
                   const roleId =
@@ -1144,10 +1264,12 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                       binding = resolved;
                     }
                   } else if (rawSpec === undefined) {
-                    const existing = app.roles.getRoleView(
-                      app.roles.requireRoleId(roleId),
-                      activeDomain,
-                    ).configuredBinding;
+                    const requiredRoleId = app.roles.requireRoleId(roleId);
+                    const existing =
+                      mutationScope.kind === 'domain'
+                        ? app.roles.getRoleView(requiredRoleId, mutationScope.domain)
+                            .configuredBinding
+                        : app.roles.getRoleView(requiredRoleId).configuredBinding;
                     if (existing) {
                       if (reasoningEffort === null) {
                         const { reasoningEffort: _cleared, ...withoutEffort } = existing;
@@ -1198,7 +1320,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                         ? roleArg['systemPromptOverride']
                         : undefined;
                   app.roles.setRoleBinding(roleId, binding, {
-                    domain: activeDomain,
+                    ...scopeOpts,
                     ...(fallbacks !== undefined ? { fallbacks } : {}),
                     ...(promptOverride !== undefined
                       ? { systemPromptOverride: promptOverride }
@@ -1214,16 +1336,13 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
 
               const decisionArg = asPlainObject(args['decision']);
               if (decisionArg) {
-                const activeDomain = app.domains.getActive();
                 if (decisionArg['agentSpec'] !== undefined) {
                   const rawSpec = decisionArg['agentSpec'];
                   if (rawSpec === null || String(rawSpec).trim() === '') {
-                    app.decisions.updateConfig({ mode: 'auto', binding: null });
+                    app.decisions.updateConfig({ mode: 'auto', binding: null }, scopeOpts);
                     applied.push('decision.agent(auto)');
                   } else {
-                    const updated = app.decisions.setAgentBinding(String(rawSpec), {
-                      domain: activeDomain,
-                    });
+                    const updated = app.decisions.setAgentBinding(String(rawSpec), scopeOpts);
                     applied.push(
                       `decision.agent(${updated.binding ? formatBinding(updated.binding) : updated.mode})`,
                     );
@@ -1329,7 +1448,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   }
                 }
                 if (Object.keys(dPatch).length > 0) {
-                  app.decisions.updateConfig(dPatch);
+                  app.decisions.updateConfig(dPatch, scopeOpts);
                   applied.push(`decision(${Object.keys(dPatch).join(',')})`);
                 }
                 void DECISION_SCENARIOS;
@@ -1481,80 +1600,119 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     'Invalid knowledgeRetrieval patch. Expected at least one of: enabled, timeoutMs, maxWrapupHits, maxKbHits, maxContextChars, maxWorkerBriefChars, useDecisionQuery, includeQuickExternalKb.',
                   );
                 }
-                app.knowledgeRetrieval.updateConfig(krPatch);
+                if (mutationScope.kind === 'domain') {
+                  app.domains.updatePolicy(mutationScope.domain.slug, {
+                    knowledgeRetrieval: krPatch,
+                  });
+                } else {
+                  app.knowledgeRetrieval.updateConfig(krPatch);
+                }
                 applied.push(`knowledgeRetrieval(${Object.keys(krPatch).join(',')})`);
               }
 
               const postArg = asPlainObject(args['postCompletion']) ?? asPlainObject(args['wrap']);
               if (postArg) {
                 const hookObj = asPlainObject(postArg['hook']);
+                const hooksMap = asPlainObject(postArg['hooks']);
                 const hasIssueRepo = Object.prototype.hasOwnProperty.call(postArg, 'issueRepo');
-                const issueRepoVal =
-                  postArg['issueRepo'] === null
-                    ? null
-                    : typeof postArg['issueRepo'] === 'string'
-                      ? postArg['issueRepo']
-                      : undefined;
-                if (
+                const hasGlobalOnlyPostFields =
                   typeof postArg['showDoneQuickActions'] === 'boolean' ||
                   hasIssueRepo ||
-                  hookObj
-                ) {
-                  app.postCompletion.updateConfig({
-                    ...(typeof postArg['showDoneQuickActions'] === 'boolean'
-                      ? { showDoneQuickActions: postArg['showDoneQuickActions'] }
-                      : {}),
-                    ...(hasIssueRepo ? { issueRepo: issueRepoVal ?? null } : {}),
-                    ...(hookObj
-                      ? {
-                          hook: {
-                            action: parsePostCompletionActionStrict(String(hookObj['action'] ?? '')),
-                            ...(hookObj['skillName'] === null
-                              ? { skillName: null }
-                              : typeof hookObj['skillName'] === 'string'
-                                ? { skillName: hookObj['skillName'] }
-                                : {}),
-                            ...(hookObj['extraInstructions'] === null
-                              ? { extraInstructions: null }
-                              : typeof hookObj['extraInstructions'] === 'string'
-                                ? { extraInstructions: hookObj['extraInstructions'] }
-                                : {}),
-                          },
-                        }
-                      : {}),
+                  Boolean(hookObj) ||
+                  Boolean(hooksMap);
+                const hasDomainPostFields =
+                  typeof postArg['enabled'] === 'boolean' ||
+                  typeof postArg['requireTrackerUpdate'] === 'boolean';
+
+                if (mutationScope.kind === 'domain') {
+                  if (hasGlobalOnlyPostFields) {
+                    throw new Error(
+                      'Mutating global postCompletion settings (showDoneQuickActions, issueRepo, hook, hooks) requires explicit scope: "global". Domain-scoped postCompletion supports: enabled, requireTrackerUpdate.',
+                    );
+                  }
+                  if (!hasDomainPostFields) {
+                    throw new Error(
+                      'Invalid domain postCompletion patch. Expected enabled or requireTrackerUpdate (or pass scope: "global" for showDoneQuickActions/issueRepo/hook/hooks).',
+                    );
+                  }
+                  app.domains.updatePolicy(mutationScope.domain.slug, {
+                    postCompletion: {
+                      ...(typeof postArg['enabled'] === 'boolean'
+                        ? { enabled: postArg['enabled'] }
+                        : {}),
+                      ...(typeof postArg['requireTrackerUpdate'] === 'boolean'
+                        ? { requireTrackerUpdate: postArg['requireTrackerUpdate'] }
+                        : {}),
+                    },
                   });
-                }
-                const hooksMap = asPlainObject(postArg['hooks']);
-                if (hooksMap) {
-                  for (const [actionKey, rawHook] of Object.entries(hooksMap)) {
-                    const action = parsePostCompletionActionStrict(actionKey);
-                    if (rawHook === null) {
-                      app.postCompletion.updateConfig({
-                        hook: { action, skillName: null, extraInstructions: null },
-                      });
-                    } else {
-                      const entry = asPlainObject(rawHook);
-                      if (entry) {
+                  applied.push('postCompletion');
+                } else {
+                  const issueRepoVal =
+                    postArg['issueRepo'] === null
+                      ? null
+                      : typeof postArg['issueRepo'] === 'string'
+                        ? postArg['issueRepo']
+                        : undefined;
+                  if (
+                    typeof postArg['showDoneQuickActions'] === 'boolean' ||
+                    hasIssueRepo ||
+                    hookObj
+                  ) {
+                    app.postCompletion.updateConfig({
+                      ...(typeof postArg['showDoneQuickActions'] === 'boolean'
+                        ? { showDoneQuickActions: postArg['showDoneQuickActions'] }
+                        : {}),
+                      ...(hasIssueRepo ? { issueRepo: issueRepoVal ?? null } : {}),
+                      ...(hookObj
+                        ? {
+                            hook: {
+                              action: parsePostCompletionActionStrict(String(hookObj['action'] ?? '')),
+                              ...(hookObj['skillName'] === null
+                                ? { skillName: null }
+                                : typeof hookObj['skillName'] === 'string'
+                                  ? { skillName: hookObj['skillName'] }
+                                  : {}),
+                              ...(hookObj['extraInstructions'] === null
+                                ? { extraInstructions: null }
+                                : typeof hookObj['extraInstructions'] === 'string'
+                                  ? { extraInstructions: hookObj['extraInstructions'] }
+                                  : {}),
+                            },
+                          }
+                        : {}),
+                    });
+                  }
+                  if (hooksMap) {
+                    for (const [actionKey, rawHook] of Object.entries(hooksMap)) {
+                      const action = parsePostCompletionActionStrict(actionKey);
+                      if (rawHook === null) {
                         app.postCompletion.updateConfig({
-                          hook: {
-                            action,
-                            ...(entry['skillName'] === null
-                              ? { skillName: null }
-                              : typeof entry['skillName'] === 'string'
-                                ? { skillName: entry['skillName'] }
-                                : {}),
-                            ...(entry['extraInstructions'] === null
-                              ? { extraInstructions: null }
-                              : typeof entry['extraInstructions'] === 'string'
-                                ? { extraInstructions: entry['extraInstructions'] }
-                                : {}),
-                          },
+                          hook: { action, skillName: null, extraInstructions: null },
                         });
+                      } else {
+                        const entry = asPlainObject(rawHook);
+                        if (entry) {
+                          app.postCompletion.updateConfig({
+                            hook: {
+                              action,
+                              ...(entry['skillName'] === null
+                                ? { skillName: null }
+                                : typeof entry['skillName'] === 'string'
+                                  ? { skillName: entry['skillName'] }
+                                  : {}),
+                              ...(entry['extraInstructions'] === null
+                                ? { extraInstructions: null }
+                                : typeof entry['extraInstructions'] === 'string'
+                                  ? { extraInstructions: entry['extraInstructions'] }
+                                  : {}),
+                            },
+                          });
+                        }
                       }
                     }
                   }
+                  applied.push('postCompletion');
                 }
-                applied.push('postCompletion');
               }
 
               const promptArg = asPlainObject(args['prompt']);
@@ -1575,7 +1733,11 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   (typeof promptArg['domain'] === 'string' && promptArg['domain'].trim()) ||
                   (typeof promptArg['domainId'] === 'string' && promptArg['domainId'].trim()) ||
                   undefined;
-                const domain = domainRef ? app.prompts.resolveDomainRef(domainRef) : undefined;
+                const domain = domainRef
+                  ? app.prompts.resolveDomainRef(domainRef)
+                  : mutationScope.kind === 'domain'
+                    ? mutationScope.domain
+                    : undefined;
                 if (action === 'set' || action === 'prompt_set') {
                   const content =
                     typeof promptArg['content'] === 'string' ? promptArg['content'] : '';
@@ -1618,8 +1780,12 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 content: JSON.stringify(
                   {
                     ok: true,
+                    scope: scopeLabel,
                     applied,
-                    preferences: app.getUiPreferences(),
+                    preferences:
+                      mutationScope.kind === 'domain'
+                        ? app.getEffectiveUiPreferences(mutationScope.domain)
+                        : app.getUiPreferences(),
                   },
                   null,
                   2,
@@ -1646,6 +1812,12 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 type: 'string',
                 enum: ['prompt_list', 'prompt_get', 'prompt_set', 'prompt_unset'],
                 description: 'Operation: prompt_list | prompt_get | prompt_set | prompt_unset',
+              },
+              scope: {
+                type: 'string',
+                enum: ['domain', 'global'],
+                description:
+                  'Target scope for prompt_set/prompt_unset: "domain" (default, writes to active or specified domain) or "global" (writes global prompt_overrides)',
               },
               target: {
                 type: 'string',
@@ -1696,6 +1868,24 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 (typeof args['domain'] === 'string' && args['domain'].trim()) ||
                 (typeof args['domainId'] === 'string' && args['domainId'].trim()) ||
                 undefined;
+              let explicitScope: 'domain' | 'global' | undefined;
+              if (args['scope'] !== undefined) {
+                const rawScope =
+                  typeof args['scope'] === 'string' ? args['scope'].trim().toLowerCase() : '';
+                if (rawScope !== 'domain' && rawScope !== 'global') {
+                  return {
+                    content: `Invalid scope '${String(args['scope'])}'. Expected 'domain' or 'global'.`,
+                    isError: true,
+                  };
+                }
+                explicitScope = rawScope;
+              }
+              if (explicitScope === 'global' && domainRef) {
+                return {
+                  content: `Cannot combine scope='global' with domain='${domainRef}'.`,
+                  isError: true,
+                };
+              }
               const effective = args['effective'] === true;
 
               if (normalizedAction === 'prompt_list') {
@@ -1767,10 +1957,18 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     isError: true,
                   };
                 }
-                if (ctx.mode === 'work_session' && !domainRef) {
+                const resolvedDomainRef = domainRef
+                  ? app.prompts.resolveDomainRef(domainRef)
+                  : undefined;
+                const mutationScope = app.resolveMutationScope({
+                  ...(explicitScope === 'global' ? { global: true } : {}),
+                  ...(resolvedDomainRef ? { domain: resolvedDomainRef } : {}),
+                  defaultScope: 'domain',
+                });
+                if (ctx.mode === 'work_session' && mutationScope.kind === 'global') {
                   return {
                     content:
-                      'WorkSession agents cannot modify global prompt overrides. Pass domain/domainId for a domain-scoped override, or update global prompts from Main.',
+                      'WorkSession agents cannot modify global prompt overrides. Pass domain/domainId (or omit scope) for a domain-scoped override, or update global prompts from Main.',
                     isError: true,
                   };
                 }
@@ -1789,8 +1987,8 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     isError: true,
                   };
                 }
-                const domain = domainRef ? app.prompts.resolveDomainRef(domainRef) : undefined;
-                const scope = domain ? 'domain' : 'global';
+                const domain = mutationScope.kind === 'domain' ? mutationScope.domain : undefined;
+                const scope = formatMutationScope(mutationScope);
 
                 if (normalizedAction === 'prompt_set') {
                   const content = typeof args['content'] === 'string' ? args['content'] : '';

@@ -355,7 +355,7 @@ describe('Chained Agent -> Model -> Effort interactive selection', () => {
       term.sendInput('high');
       term.sendInput('\r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
       const dockText = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(dockText).toContain('acp:antigravity@gemini-4-neon');
 

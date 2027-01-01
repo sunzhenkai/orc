@@ -56,6 +56,11 @@ import {
 } from '../domain/types.js';
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
+import {
+  resolveMutationScope,
+  type MutationScope,
+  type MutationScopeOptions,
+} from './mutation-scope.js';
 import type { RoleService } from './role-service.js';
 
 const REVIEW_PREFERENCES_KEY = 'review_preferences';
@@ -216,10 +221,63 @@ export class ReviewService {
     return normalizeReviewPreferences(raw);
   }
 
-  updatePreferences(patch: {
-    readonly defaultEngine?: ReviewEngine | null;
-    readonly saveByDefault?: boolean;
-  }): ReviewPreferences {
+  getEffectivePreferences(domainOrSlug?: Domain | string): ReviewPreferences {
+    const base = this.getPreferences();
+    let domain: Domain | undefined;
+    if (typeof domainOrSlug === 'object' && domainOrSlug !== null) {
+      domain = this.domains.getById(domainOrSlug.id) ?? domainOrSlug;
+    } else if (typeof domainOrSlug === 'string' && domainOrSlug.trim()) {
+      domain = this.domains.resolve(domainOrSlug);
+    } else {
+      domain = this.domains.getActive();
+    }
+    const override = domain?.policy?.review;
+    if (!override) return base;
+    const effectiveEngine =
+      override.engine !== undefined
+        ? normalizeReviewPreferences({ defaultEngine: override.engine }).defaultEngine
+        : base.defaultEngine;
+    return {
+      ...(effectiveEngine ? { defaultEngine: effectiveEngine } : {}),
+      saveByDefault: override.saveByDefault ?? base.saveByDefault ?? false,
+    };
+  }
+
+  updateScopedPreferences(
+    patch: {
+      readonly defaultEngine?: ReviewEngine | null;
+      readonly saveByDefault?: boolean;
+    },
+    scopeOpts?: MutationScopeOptions,
+  ): {
+    readonly scope: MutationScope;
+    readonly preferences: ReviewPreferences;
+    readonly domain?: Domain;
+  } {
+    const scope = resolveMutationScope(this.domains, scopeOpts);
+    if (scope.kind === 'domain') {
+      const reviewPatch: {
+        engine?: string | null;
+        saveByDefault?: boolean | null;
+      } = {};
+      if (patch.defaultEngine === null) {
+        reviewPatch.engine = null;
+      } else if (patch.defaultEngine !== undefined) {
+        reviewPatch.engine = parseReviewEngineStrict(patch.defaultEngine);
+      }
+      if (patch.saveByDefault !== undefined) {
+        reviewPatch.saveByDefault = patch.saveByDefault;
+      }
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        review: reviewPatch,
+      });
+      return {
+        scope: { kind: 'domain', domain: updated },
+        preferences: this.getEffectivePreferences(updated),
+        domain: updated,
+      };
+    }
+
     const current = this.getPreferences();
     const nextEngine =
       patch.defaultEngine === null
@@ -234,13 +292,42 @@ export class ReviewService {
       saveByDefault: nextSave,
     };
     this.store.setSetting(REVIEW_PREFERENCES_KEY, next);
-    return next;
+    return { scope, preferences: next };
   }
 
-  resetPreferences(): ReviewPreferences {
+  updatePreferences(
+    patch: {
+      readonly defaultEngine?: ReviewEngine | null;
+      readonly saveByDefault?: boolean;
+    },
+    scopeOpts?: MutationScopeOptions,
+  ): ReviewPreferences {
+    return this.updateScopedPreferences(patch, scopeOpts).preferences;
+  }
+
+  resetScopedPreferences(scopeOpts?: MutationScopeOptions): {
+    readonly scope: MutationScope;
+    readonly preferences: ReviewPreferences;
+    readonly domain?: Domain;
+  } {
+    const scope = resolveMutationScope(this.domains, scopeOpts);
+    if (scope.kind === 'domain') {
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        review: { engine: null, saveByDefault: null },
+      });
+      return {
+        scope: { kind: 'domain', domain: updated },
+        preferences: this.getEffectivePreferences(updated),
+        domain: updated,
+      };
+    }
     const next: ReviewPreferences = { ...DEFAULT_REVIEW_PREFERENCES };
     this.store.setSetting(REVIEW_PREFERENCES_KEY, next);
-    return next;
+    return { scope, preferences: next };
+  }
+
+  resetPreferences(scopeOpts?: MutationScopeOptions): ReviewPreferences {
+    return this.resetScopedPreferences(scopeOpts).preferences;
   }
 
   async inspect(options?: {
@@ -642,7 +729,7 @@ export class ReviewService {
       );
     }
 
-    const prefs = this.getPreferences();
+    const prefs = this.getEffectivePreferences(domain);
     const engine: ReviewEngine = options.engine ?? prefs.defaultEngine ?? 'builtin';
     const { resolved, effectiveReasoningEffort, effectiveRoleId } = this.resolveTargetExecution(
       domain,

@@ -105,7 +105,7 @@ describe('S-116: Main session orc-control IPC exemption & orc_update_config role
         mainHeaders,
       );
       expect(execRes.result.isError).toBe(false);
-      expect(app.roles.getRoleView('reviewer').configuredBinding).toMatchObject({
+      expect(app.roles.getRoleView('reviewer', app.domains.getActive()).configuredBinding).toMatchObject({
         harnessKind: 'native',
         providerId: 'openai',
         model: 'gpt-4o',
@@ -127,7 +127,7 @@ describe('S-116: Main session orc-control IPC exemption & orc_update_config role
         mainHeaders,
       );
       expect(updRes.result.isError).toBe(false);
-      expect(app.roles.getRoleView('reviewer').configuredBinding?.reasoningEffort).toBe('xhigh');
+      expect(app.roles.getRoleView('reviewer', app.domains.getActive()).configuredBinding?.reasoningEffort).toBe('xhigh');
 
       // 3. Main session can invoke orc_init_workspace & orc_record_issue
       const initRes = await callIpcTool(

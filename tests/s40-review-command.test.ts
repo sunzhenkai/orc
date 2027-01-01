@@ -819,7 +819,11 @@ describe('s40: first-class review command (builtin way2cr + ACP native review)',
     expect(probeJson.capabilities[0]?.supported).toBe(true);
 
     const prefsSetCli = await captureCli(['review', 'prefs', 'set', '--engine', 'acp', '--save', 'on', '--json']);
-    expect(JSON.parse(prefsSetCli.stdout)).toEqual({ defaultEngine: 'acp', saveByDefault: true });
+    expect(JSON.parse(prefsSetCli.stdout)).toMatchObject({
+      defaultEngine: 'acp',
+      saveByDefault: true,
+      scope: 'domain:default',
+    });
     await captureCli(['review', 'prefs', 'reset', '--json']);
 
     // ---- 2. REPL interactive disambiguation test ----

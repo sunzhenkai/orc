@@ -72,6 +72,7 @@ describe('PromptService end-to-end wiring across scenarios, roles, council, plan
 
     // Legacy systemPromptOverride fallback
     app.roles.setRoleBinding('fixer', null, {
+      global: true,
       systemPromptOverride: 'LEGACY_FIXER_RULE',
     });
     expect(app.roles.buildRoleSystemPrompt('fixer', { domain })).toContain('LEGACY_FIXER_RULE');

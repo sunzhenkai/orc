@@ -1,4 +1,5 @@
 import { assertValidGithubRepoSlug } from '../adapters/github/github-issue-client.js';
+import { formatMutationScope } from '../app/mutation-scope.js';
 import type { OrcApp } from '../app/orc-app.js';
 import { formatKnowledgeSourcesList } from '../app/knowledge-service.js';
 import {
@@ -9,6 +10,12 @@ import {
   parseKnowledgeWriteModeStrict,
   type KnowledgeSearchMode,
 } from '../domain/knowledge.js';
+import type { KnowledgeRetrievalConfigPatch } from '../domain/types.js';
+import {
+  extractMutationScopeFromTokens,
+  resolveInteractiveMutationScope,
+  resolveRegistryScopeGuard,
+} from './setting-command-helpers.js';
 import {
   normalizePostCompletionActions,
   parsePostCompletionAction,
@@ -112,10 +119,10 @@ export async function executeKbSlashCommand(
         title: 'Usage: $kb add',
         body: [
           'Usage:',
-          '  $kb add <id> --kind llmwiki --url <https://wiki.example.com> [--api-key-env LLMWIKI_API_KEY | --secret-ref senv:env:<group>/<key>] [--ca-cert <pem>] [--space <id>] [--domain-space <domain>=<space>] [--domains <a,b>] [--visibility private|shared|public]',
-          '  $kb add <id> --kind local-markdown --dir <./docs/wiki> [--domains <a,b>] [--visibility private|shared|public]',
-          '  $kb add <id> --kind http-kb --url <https://kb.example.com/api> [--config-json <json>] [--ca-cert <pem>] [--api-key-env <VAR> | --secret-ref <ref>]',
-          '  $kb add <id> --kind mcp-kb --server-id <mcpServerId> [--config-json <json>]',
+          '  $kb add <id> --kind llmwiki --url <https://wiki.example.com> (--domain <slug> | --domains <a,b> | --global) [--api-key-env LLMWIKI_API_KEY | --secret-ref senv:env:<group>/<key>] [--ca-cert <pem>] [--space <id>] [--domain-space <domain>=<space>] [--visibility private|shared|public]',
+          '  $kb add <id> --kind local-markdown --dir <./docs/wiki> (--domain <slug> | --domains <a,b> | --global) [--visibility private|shared|public]',
+          '  $kb add <id> --kind http-kb --url <https://kb.example.com/api> (--domain <slug> | --domains <a,b> | --global) [--config-json <json>] [--ca-cert <pem>] [--api-key-env <VAR> | --secret-ref <ref>]',
+          '  $kb add <id> --kind mcp-kb --server-id <mcpServerId> (--domain <slug> | --domains <a,b> | --global) [--config-json <json>]',
         ].join('\n'),
       };
     }
@@ -131,7 +138,8 @@ export async function executeKbSlashCommand(
     let caCertEnv: string | undefined;
     let defaultSpace: string | undefined;
     const domainSpaces: Record<string, string> = {};
-    let domains: string[] | undefined;
+    const domains: string[] = [];
+    let globalFlag = false;
     let visibilityRaw: string | undefined;
     let writeModeRaw: string | undefined;
     let serverId: string | undefined;
@@ -186,11 +194,18 @@ export async function executeKbSlashCommand(
           domainSpaces[dom] = sp;
           break;
         }
+        case '-d':
+        case '--domain':
         case '--domains':
-          domains = next()
-            .split(',')
-            .map((d) => d.trim())
-            .filter(Boolean);
+          domains.push(
+            ...next()
+              .split(',')
+              .map((d) => d.trim())
+              .filter(Boolean),
+          );
+          break;
+        case '--global':
+          globalFlag = true;
           break;
         case '--visibility':
           visibilityRaw = next();
@@ -211,6 +226,11 @@ export async function executeKbSlashCommand(
           throw new Error(`Unknown option '${tok}' for $kb add.`);
       }
     }
+
+    const registryScope = resolveRegistryScopeGuard({
+      domains,
+      global: globalFlag,
+    });
 
     let parsedConfig: Record<string, unknown> | undefined;
     if (configJsonRaw !== undefined) {
@@ -251,7 +271,9 @@ export async function executeKbSlashCommand(
       ...(caCertEnv ? { caCertEnv } : {}),
       ...(defaultSpace ? { defaultSpace } : {}),
       ...(Object.keys(domainSpaces).length > 0 ? { domainSpaces } : {}),
-      ...(domains && domains.length > 0 ? { domains } : {}),
+      ...(registryScope.domains && registryScope.domains.length > 0
+        ? { domains: [...registryScope.domains] }
+        : {}),
       ...(visibilityRaw ? { visibility: parseKnowledgeVisibilityStrict(visibilityRaw) } : {}),
       ...(writeModeRaw ? { defaultWriteMode: parseKnowledgeWriteModeStrict(writeModeRaw) } : {}),
       ...(parsedConfig ? { config: parsedConfig } : {}),
@@ -267,7 +289,7 @@ export async function executeKbSlashCommand(
     return {
       ok: true,
       stateChanged: true,
-      title: `Added knowledge source '${created.id}' (${created.kind})`,
+      title: `Added knowledge source '${created.id}' (${created.kind}) ${registryScope.scopeTag}`,
       body: `target=${target}  visibility=${created.visibility}  auth=${formatKnowledgeKeySource(created)}`,
       data: created,
     };
@@ -305,15 +327,26 @@ export async function executeKbSlashCommand(
   }
 
   if (sub === 'default' || sub === 'use') {
-    const id = tokens[1]?.trim();
+    const extracted = extractMutationScopeFromTokens(tokens.slice(1));
+    const id = extracted.tokens[0]?.trim();
     if (!id) {
-      return { ok: false, title: 'Usage', body: 'Usage: $kb default <id>' };
+      return { ok: false, title: 'Usage', body: 'Usage: $kb default <id> --global' };
+    }
+    if (extracted.scopeOpts.domain !== undefined) {
+      throw new Error(
+        '$kb default sets the global default knowledge source and cannot be combined with --domain. Pass --global to update the global default.',
+      );
+    }
+    if (extracted.scopeOpts.global !== true) {
+      throw new Error(
+        'Refusing to change the global default knowledge source without --global (this affects all domains). Pass --global to update the global default.',
+      );
     }
     const def = app.knowledge.setDefaultSource(id);
     return {
       ok: true,
       stateChanged: true,
-      title: `Default knowledge source set to '${def.id}'`,
+      title: `Default knowledge source set to '${def.id}' [scope: global]`,
       body: `kind=${def.kind}  target=${def.baseUrl ?? def.rootDir ?? '-'}`,
       data: def,
     };
@@ -440,33 +473,48 @@ export async function executeKbSlashCommand(
   }
 
   if (sub === 'retrieval' || sub === 'preflight') {
-    const action = (tokens[1] ?? 'show').toLowerCase();
-    const val = (tokens[2] ?? '').trim().toLowerCase();
+    const extracted = extractMutationScopeFromTokens(tokens.slice(1));
+    const activeDomain = app.domains.resolve(options.domainSlug);
+    const resolvedScope = resolveInteractiveMutationScope(app, extracted.scopeOpts, activeDomain);
+    const targetDomainSlug =
+      resolvedScope.scope.kind === 'domain' ? resolvedScope.scope.domain.slug : undefined;
+    const action = (extracted.tokens[0] ?? 'show').toLowerCase();
+    const val = (extracted.tokens[1] ?? '').trim().toLowerCase();
     const formatCfg = () => {
-      const cfg = app.knowledgeRetrieval.getConfig();
+      const cfg = app.knowledgeRetrieval.getConfig(targetDomainSlug);
       return [
         `enabled=${cfg.enabled ? 'on' : 'off'}  timeout=${cfg.timeoutMs}ms  decisionQuery=${cfg.useDecisionQuery ? 'on' : 'off'}  quickExternalKb=${cfg.includeQuickExternalKb ? 'on' : 'off'}`,
         `maxWrapupHits=${cfg.maxWrapupHits}  maxKbHits=${cfg.maxKbHits}  maxContextChars=${cfg.maxContextChars}  maxWorkerBriefChars=${cfg.maxWorkerBriefChars}`,
       ].join('\n');
     };
+    const applyRetrievalPatch = (patch: KnowledgeRetrievalConfigPatch) => {
+      if (resolvedScope.scope.kind === 'domain') {
+        app.domains.updatePolicy(resolvedScope.scope.domain.slug, {
+          knowledgeRetrieval: patch,
+        });
+        return app.knowledgeRetrieval.getConfig(resolvedScope.scope.domain.slug);
+      }
+      return app.knowledgeRetrieval.updateConfig(patch);
+    };
+    const scopeLabel = formatMutationScope(resolvedScope.scope);
 
     if (action === 'show' || action === 'status') {
       return {
         ok: true,
-        title: 'Knowledge Retrieval Configuration',
+        title: `Knowledge Retrieval Configuration ${resolvedScope.scopeTag}`,
         body: formatCfg(),
-        data: app.knowledgeRetrieval.getSanitizedConfigSnapshot(),
+        data: app.knowledgeRetrieval.getSanitizedConfigSnapshot(targetDomainSlug),
       };
     }
     if (action === 'on' || action === 'enable' || action === 'off' || action === 'disable') {
       const enabled = action === 'on' || action === 'enable';
-      const updated = app.knowledgeRetrieval.updateConfig({ enabled });
+      const updated = applyRetrievalPatch({ enabled });
       return {
         ok: true,
         stateChanged: true,
-        title: `Knowledge retrieval → ${updated.enabled ? 'on' : 'off'}`,
+        title: `Knowledge retrieval → ${updated.enabled ? 'on' : 'off'} ${resolvedScope.scopeTag}`,
         body: formatCfg(),
-        data: updated,
+        data: { ...updated, scope: scopeLabel },
       };
     }
     if (action === 'timeout') {
@@ -475,16 +523,16 @@ export async function executeKbSlashCommand(
         return {
           ok: false,
           title: 'Usage',
-          body: 'Usage: $kb retrieval timeout <ms> (clamped 500..15000)',
+          body: 'Usage: $kb retrieval timeout <ms> [--global | --domain <slug>] (clamped 500..15000)',
         };
       }
-      const updated = app.knowledgeRetrieval.updateConfig({ timeoutMs: ms });
+      const updated = applyRetrievalPatch({ timeoutMs: ms });
       return {
         ok: true,
         stateChanged: true,
-        title: `Knowledge retrieval timeout → ${updated.timeoutMs}ms`,
+        title: `Knowledge retrieval timeout → ${updated.timeoutMs}ms ${resolvedScope.scopeTag}`,
         body: formatCfg(),
-        data: updated,
+        data: { ...updated, scope: scopeLabel },
       };
     }
     if (action === 'decision' || action === 'decision-query' || action === 'decision_query') {
@@ -492,18 +540,18 @@ export async function executeKbSlashCommand(
         return {
           ok: false,
           title: 'Usage',
-          body: 'Usage: $kb retrieval decision <on|off>',
+          body: 'Usage: $kb retrieval decision <on|off> [--global | --domain <slug>]',
         };
       }
-      const updated = app.knowledgeRetrieval.updateConfig({
+      const updated = applyRetrievalPatch({
         useDecisionQuery: val === 'on' || val === 'true',
       });
       return {
         ok: true,
         stateChanged: true,
-        title: `Knowledge retrieval decision query → ${updated.useDecisionQuery ? 'on' : 'off'}`,
+        title: `Knowledge retrieval decision query → ${updated.useDecisionQuery ? 'on' : 'off'} ${resolvedScope.scopeTag}`,
         body: formatCfg(),
-        data: updated,
+        data: { ...updated, scope: scopeLabel },
       };
     }
     if (action === 'quick-kb' || action === 'quick_kb' || action === 'quick-external-kb') {
@@ -511,18 +559,18 @@ export async function executeKbSlashCommand(
         return {
           ok: false,
           title: 'Usage',
-          body: 'Usage: $kb retrieval quick-kb <on|off>',
+          body: 'Usage: $kb retrieval quick-kb <on|off> [--global | --domain <slug>]',
         };
       }
-      const updated = app.knowledgeRetrieval.updateConfig({
+      const updated = applyRetrievalPatch({
         includeQuickExternalKb: val === 'on' || val === 'true',
       });
       return {
         ok: true,
         stateChanged: true,
-        title: `Knowledge retrieval $quick external KB → ${updated.includeQuickExternalKb ? 'on' : 'off'}`,
+        title: `Knowledge retrieval $quick external KB → ${updated.includeQuickExternalKb ? 'on' : 'off'} ${resolvedScope.scopeTag}`,
         body: formatCfg(),
-        data: updated,
+        data: { ...updated, scope: scopeLabel },
       };
     }
     if (
@@ -536,7 +584,7 @@ export async function executeKbSlashCommand(
         return {
           ok: false,
           title: 'Usage',
-          body: `Usage: $kb retrieval ${action} <number>`,
+          body: `Usage: $kb retrieval ${action} <number> [--global | --domain <slug>]`,
         };
       }
       const patch =
@@ -547,19 +595,19 @@ export async function executeKbSlashCommand(
             : action === 'max-context'
               ? { maxContextChars: n }
               : { maxWorkerBriefChars: n };
-      const updated = app.knowledgeRetrieval.updateConfig(patch);
+      const updated = applyRetrievalPatch(patch);
       return {
         ok: true,
         stateChanged: true,
-        title: `Updated knowledge retrieval ${action}`,
+        title: `Updated knowledge retrieval ${action} ${resolvedScope.scopeTag}`,
         body: formatCfg(),
-        data: updated,
+        data: { ...updated, scope: scopeLabel },
       };
     }
     return {
       ok: false,
       title: 'Usage: $kb retrieval',
-      body: 'Usage: $kb retrieval [show | on | off | timeout <ms> | decision <on|off> | quick-kb <on|off> | max-wrapups <n> | max-kb <n> | max-context <n> | max-worker <n>]',
+      body: 'Usage: $kb retrieval [show | on | off | timeout <ms> | decision <on|off> | quick-kb <on|off> | max-wrapups <n> | max-kb <n> | max-context <n> | max-worker <n>] [--global | --domain <slug>]',
     };
   }
 

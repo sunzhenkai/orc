@@ -792,7 +792,7 @@ describe('Slice 53: On-Demand Git Worktree Isolation & End-to-End Pipeline', () 
       const updateCfg = controlBundle.tools.find((t) => t.name === 'orc_update_config')!;
       const getCfg = controlBundle.tools.find((t) => t.name === 'orc_get_config')!;
       await updateCfg.execute({ preferences: { useWorktree: false } }, execCtx);
-      expect(app.getUiPreferences().useWorktree).toBe(false);
+      expect(app.getEffectiveUiPreferences().useWorktree).toBe(false);
       const cfgSnap = JSON.parse(
         (await getCfg.execute({ section: 'preferences' }, execCtx)).content,
       ) as { preferences: { useWorktree: boolean } };

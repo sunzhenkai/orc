@@ -52,6 +52,8 @@ import {
   type DecisionSource,
   type DecisionStatsSummary,
   type Domain,
+  type DomainDecisionPolicyPatch,
+  type DomainPolicyPatch,
   type HandoffDistillDecision,
   type HandoffDistillDeliverable,
   type KnowledgeQueryDecision,
@@ -69,6 +71,11 @@ import { isRoleId, isSingleBindingRoleId, type RoleId } from '../domain/roles.js
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
 import { redactSensitiveText, type IssueLogService } from './issue-log-service.js';
+import {
+  resolveMutationScope,
+  type MutationScope,
+  type MutationScopeOptions,
+} from './mutation-scope.js';
 import type { PromptService } from './prompt-service.js';
 import type { RoleService } from './role-service.js';
 
@@ -1202,7 +1209,7 @@ export class DecisionService {
     const base = this.getConfig();
     let domain: Domain | undefined;
     if (typeof domainOrSlug === 'object' && domainOrSlug !== null) {
-      domain = domainOrSlug;
+      domain = this.domains.getById(domainOrSlug.id) ?? domainOrSlug;
     } else if (typeof domainOrSlug === 'string' && domainOrSlug.trim()) {
       domain = this.domains.get(domainOrSlug) ?? this.domains.resolve(domainOrSlug);
     } else {
@@ -1211,7 +1218,9 @@ export class DecisionService {
     const override = domain?.policy?.decision;
     if (!override) return base;
 
-    const mergedBinding = override.binding ?? base.binding;
+    const suppressGlobalBinding =
+      !override.binding && (override.mode === 'auto' || override.mode === 'inherit');
+    const mergedBinding = suppressGlobalBinding ? undefined : (override.binding ?? base.binding);
     const rawMode = override.mode ?? base.mode;
     const mode: DecisionMode = rawMode === 'dedicated' && !mergedBinding ? 'auto' : rawMode;
     const mergedScenarioTimeouts: Partial<Record<DecisionScenario, number>> = {
@@ -1219,8 +1228,9 @@ export class DecisionService {
       ...(override.scenarioTimeouts ?? {}),
     };
 
+    const { binding: _baseBinding, ...baseWithoutBinding } = base;
     return normalizeDecisionConfig({
-      ...base,
+      ...baseWithoutBinding,
       ...(override.enabled !== undefined ? { enabled: override.enabled } : {}),
       mode,
       ...(mergedBinding ? { binding: mergedBinding } : {}),
@@ -1239,12 +1249,143 @@ export class DecisionService {
     });
   }
 
-  updateConfig(
+  updateScopedConfig(
     patch: Omit<DecisionConfigPatch, 'safeHttpGetHosts' | 'scenarioTimeouts'> & {
       readonly safeHttpGetHosts?: readonly string[] | null;
       readonly scenarioTimeouts?: Partial<Record<DecisionScenario, number | null>> | null;
     },
-  ): DecisionConfig {
+    scopeOpts?: MutationScopeOptions,
+  ): {
+    readonly scope: MutationScope;
+    readonly config: DecisionConfig;
+    readonly domain?: Domain;
+  } {
+    const scope = resolveMutationScope(this.domains, scopeOpts);
+
+    if (scope.kind === 'domain') {
+      const domain = scope.domain;
+      const effective = this.getEffectiveConfig(domain);
+      const nextBinding =
+        patch.binding === null
+          ? undefined
+          : patch.binding !== undefined
+            ? stripBindingPermission(patch.binding)
+            : effective.binding;
+
+      let nextMode: DecisionMode | undefined = patch.mode;
+      if (patch.binding && patch.mode === undefined) {
+        nextMode = 'dedicated';
+      } else if (
+        patch.binding === null &&
+        patch.mode === undefined &&
+        effective.mode === 'dedicated'
+      ) {
+        nextMode = 'auto';
+      }
+      const effectiveMode = nextMode ?? effective.mode;
+      if (effectiveMode === 'dedicated' && !nextBinding) {
+        throw new Error(
+          "Decision mode 'dedicated' requires an explicit binding (e.g. `$decision agent native:provider@model`).",
+        );
+      }
+
+      const decisionPatch: Record<string, unknown> = {};
+      if (patch.enabled !== undefined) decisionPatch['enabled'] = patch.enabled;
+      if (nextMode !== undefined) decisionPatch['mode'] = nextMode;
+      if (patch.binding === null) {
+        decisionPatch['binding'] = null;
+      } else if (patch.binding !== undefined) {
+        decisionPatch['binding'] = stripBindingPermission(patch.binding);
+      }
+      if (patch.reasoningEffort !== undefined) {
+        decisionPatch['reasoningEffort'] = patch.reasoningEffort;
+      }
+      if (patch.timeoutMs !== undefined) {
+        decisionPatch['timeoutMs'] = clampDecisionTimeoutMs(patch.timeoutMs);
+      }
+      if (patch.minConfidence !== undefined) {
+        decisionPatch['minConfidence'] = patch.minConfidence;
+      }
+      if (patch.auditEnabled !== undefined) {
+        decisionPatch['auditEnabled'] = patch.auditEnabled;
+      }
+      if (patch.scenarios !== undefined) {
+        decisionPatch['scenarios'] = patch.scenarios;
+      }
+      if (patch.safeHttpGetHosts === null) {
+        decisionPatch['safeHttpGetHosts'] = [];
+      } else if (patch.safeHttpGetHosts !== undefined) {
+        decisionPatch['safeHttpGetHosts'] = normalizeSafeHttpGetHosts(patch.safeHttpGetHosts);
+      }
+      if (patch.scenarioTimeouts === null) {
+        decisionPatch['scenarioTimeouts'] = null;
+      } else if (patch.scenarioTimeouts !== undefined) {
+        const timeoutPatch: Partial<Record<DecisionScenario, number | null>> = {};
+        for (const key of DECISION_SCENARIOS) {
+          if (!Object.prototype.hasOwnProperty.call(patch.scenarioTimeouts, key)) continue;
+          const rawVal = patch.scenarioTimeouts[key];
+          if (rawVal === null || rawVal === undefined || !Number.isFinite(rawVal) || rawVal <= 0) {
+            timeoutPatch[key] = null;
+          } else {
+            timeoutPatch[key] = clampDecisionTimeoutMs(rawVal);
+          }
+        }
+        decisionPatch['scenarioTimeouts'] = timeoutPatch;
+      }
+
+      const policyPatch: Record<string, unknown> = {
+        decision: decisionPatch as DomainDecisionPolicyPatch,
+      };
+
+      if (patch.binding !== undefined || patch.reasoningEffort !== undefined) {
+        if (patch.binding === null) {
+          policyPatch['roles'] = { decider: { binding: null } };
+        } else {
+          const baseBinding =
+            patch.binding !== undefined
+              ? stripBindingPermission(patch.binding)
+              : domain.policy?.roles?.decider?.binding ?? domain.policy?.decision?.binding;
+          if (baseBinding) {
+            const syncedBinding: AgentBinding = {
+              ...baseBinding,
+              ...(patch.reasoningEffort !== undefined
+                ? { reasoningEffort: patch.reasoningEffort }
+                : {}),
+            };
+            policyPatch['roles'] = { decider: { binding: syncedBinding } };
+          }
+        }
+      }
+
+      const updatedDomain = this.domains.updatePolicy(
+        domain.slug,
+        policyPatch as DomainPolicyPatch,
+      );
+
+      if (
+        patch.binding !== undefined ||
+        patch.mode !== undefined ||
+        patch.enabled !== undefined
+      ) {
+        this.circuitBreakers.clear();
+        this.mainRouteTimeoutStreaks.clear();
+        this.mainRouteTimeoutCircuits.clear();
+      } else if (
+        patch.reasoningEffort !== undefined ||
+        patch.timeoutMs !== undefined ||
+        patch.scenarioTimeouts !== undefined
+      ) {
+        this.mainRouteTimeoutStreaks.clear();
+        this.mainRouteTimeoutCircuits.clear();
+      }
+
+      return {
+        scope: { kind: 'domain', domain: updatedDomain },
+        config: this.getEffectiveConfig(updatedDomain),
+        domain: updatedDomain,
+      };
+    }
+
     const current = this.getConfig();
     const nextBinding =
       patch.binding === null
@@ -1315,7 +1456,7 @@ export class DecisionService {
     this.store.setSetting(DECISION_CONFIG_KEY, next);
     if (this.roles && (patch.binding !== undefined || patch.reasoningEffort !== undefined)) {
       if (patch.binding === null) {
-        this.roles.setRoleBinding('decider', null, { skipValidation: true });
+        this.roles.setRoleBinding('decider', null, { global: true, skipValidation: true });
       } else {
         const existingDecider = this.roles.getRoleProfile('decider');
         const baseBinding =
@@ -1330,6 +1471,7 @@ export class DecisionService {
               : {}),
           };
           this.roles.setRoleBinding('decider', syncedBinding, {
+            global: true,
             skipValidation: true,
           });
         }
@@ -1351,40 +1493,62 @@ export class DecisionService {
       this.mainRouteTimeoutStreaks.clear();
       this.mainRouteTimeoutCircuits.clear();
     }
-    return next;
+    return { scope, config: next };
+  }
+
+  updateConfig(
+    patch: Omit<DecisionConfigPatch, 'safeHttpGetHosts' | 'scenarioTimeouts'> & {
+      readonly safeHttpGetHosts?: readonly string[] | null;
+      readonly scenarioTimeouts?: Partial<Record<DecisionScenario, number | null>> | null;
+    },
+    scopeOpts?: MutationScopeOptions,
+  ): DecisionConfig {
+    return this.updateScopedConfig(patch, scopeOpts).config;
   }
 
   setAgentBinding(
     specOrMode: string,
-    options?: { readonly domain?: Domain },
+    options?: { readonly domain?: Domain | string; readonly global?: boolean },
   ): DecisionConfig {
     const cleaned = specOrMode.trim();
     const lower = cleaned.toLowerCase();
     if (!cleaned) {
       throw new Error('Missing agent spec or mode (expected <spec|preset|inherit|auto>).');
     }
+    const scope = resolveMutationScope(this.domains, options);
+    const scopeOpts: MutationScopeOptions =
+      scope.kind === 'domain' ? { domain: scope.domain } : { global: true };
     if (lower === 'inherit' || lower === 'default') {
-      return this.updateConfig({ mode: 'inherit', binding: null });
+      return this.updateConfig({ mode: 'inherit', binding: null }, scopeOpts);
     }
     if (lower === 'auto' || lower === 'clear' || lower === 'reset') {
-      return this.updateConfig({ mode: 'auto', binding: null });
+      return this.updateConfig({ mode: 'auto', binding: null }, scopeOpts);
     }
-    const resolved = this.agents.resolveBindingOrPresetSpec(cleaned);
-    const domain = options?.domain ?? this.domains.getActive();
+    const resolved = this.agents.resolveBindingOrPresetSpec(cleaned, {
+      ...(scope.kind === 'domain' ? { domain: scope.domain } : {}),
+    });
+    const validationDomain = scope.kind === 'domain' ? scope.domain : this.domains.getActive();
     // Validate that binding resolves cleanly against configured providers/ACP agents
     this.agents.resolveBinding({
-      domain,
+      domain: validationDomain,
       overrideBinding: resolved.binding,
       permissionModeOverride: 'readonly',
     });
-    return this.updateConfig({
-      mode: 'dedicated',
-      binding: stripBindingPermission(resolved.binding),
-    });
+    return this.updateConfig(
+      {
+        mode: 'dedicated',
+        binding: stripBindingPermission(resolved.binding),
+      },
+      scopeOpts,
+    );
   }
 
-  setScenarioEnabled(scenario: DecisionScenario, enabled: boolean): DecisionConfig {
-    return this.updateConfig({ scenarios: { [scenario]: enabled } });
+  setScenarioEnabled(
+    scenario: DecisionScenario,
+    enabled: boolean,
+    scopeOpts?: MutationScopeOptions,
+  ): DecisionConfig {
+    return this.updateConfig({ scenarios: { [scenario]: enabled } }, scopeOpts);
   }
 
   // ---- Target resolution ----

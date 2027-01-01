@@ -194,7 +194,7 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
     try {
       try {
         const cli1 = buildCli(() => createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() }));
-        await cli1.parseAsync(['lang', 'zh', '--json'], { from: 'user' });
+        await cli1.parseAsync(['lang', 'zh', '--global', '--json'], { from: 'user' });
         const parsed = JSON.parse(chunks.join('')) as {
           locale: string;
           preference: string;
@@ -210,7 +210,7 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
       // Reopen fresh app -> persisted zh-CN restored automatically
       const reopened = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
       try {
-        expect(reopened.getUiPreferences().language).toBe('zh-CN');
+        expect(reopened.getEffectiveUiPreferences().language).toBe('zh-CN');
         expect(getActiveLocale()).toBe('zh-CN');
         const zhHelp = buildCli(() => reopened).helpInformation();
         expect(zhHelp).toContain('司枢 orc');
@@ -276,7 +276,7 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
 
         // Hot-switch to Simplified Chinese
         await ctrl.handleSubmit('$lang zh');
-        expect(app.getUiPreferences().language).toBe('zh-CN');
+        expect(app.getEffectiveUiPreferences().language).toBe('zh-CN');
         expect(getActiveLocale()).toBe('zh-CN');
         const zhScreen = stripAnsi(ctrl.tui.render(120).join('\n'));
         expect(zhScreen).toContain('◆ 工作会话');

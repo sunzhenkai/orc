@@ -628,7 +628,7 @@ describe('Slice 22: Right Sessions Sidebar, Adaptive Statusline & WorkSession Pe
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       await ctrl.handleSubmit('$permission auto');
       expect(ctrl.getPermissionMode()).toBe('auto');
-      expect(app.getUiPreferences().permissionMode).toBe('auto');
+      expect(app.getEffectiveUiPreferences().permissionMode).toBe('auto');
 
       // Manual $session new inherits 'auto'
       await ctrl.handleSubmit('$session new --preset ship Auto Session :: Execute with auto');
@@ -879,14 +879,12 @@ describe('Slice 22: Right Sessions Sidebar, Adaptive Statusline & WorkSession Pe
         reasoningEffort: 'low',
       });
       term.sendInput('\x1b[9;2u');
-      expect(app.agents.getActiveAgentPresetId()).toBe('p-high');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
+      expect(app.domains.getActive().policy?.session?.mainBinding?.providerId).toBe('openai');
       term.sendInput('\x1b[9;2:3u');
-      expect(app.agents.getActiveAgentPresetId()).toBe('p-high');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
       term.sendInput('\x1b[9;2:2u');
-      expect(app.agents.getActiveAgentPresetId()).toBe('p-high');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
 
       // Ctrl+B no longer opens or closes Board; open via $board and verify Ctrl+B does not close it
       term.sendInput('\x1b[98;5u');

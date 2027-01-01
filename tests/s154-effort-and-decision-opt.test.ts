@@ -780,7 +780,7 @@ describe('S-154 T5: WorkSession reasoningEffort precedence & Decision timeout/ci
       }
     };
     input.write('$think low\n');
-    await waitUntil(() => app.getUiPreferences().reasoningEffort === 'low');
+    await waitUntil(() => app.getEffectiveUiPreferences().reasoningEffort === 'low');
     input.write('在 REPL 中验证 think low 优先于 fallbackPreset\n');
     await waitUntil(() => captured.length > beforeReplCalls);
     expect(captured.at(-1)?.reasoningEffort).toBe('low');

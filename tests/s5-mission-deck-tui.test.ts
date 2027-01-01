@@ -208,10 +208,10 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       const ctrl = new OrcTuiController(app, { cwd: projectDir, terminal: term });
       const runPromise = ctrl.run();
 
-      // 1. Shift+Tab cycles saved agent+model+effort presets: none -> deep (high)
+      // 1. Shift+Tab cycles saved agent+model+effort presets: none -> deep (high) in active domain
       term.sendInput('\x1b[Z');
-      expect(app.agents.getActiveAgentPresetId()).toBe('deep');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.domains.getActive().policy?.session?.mainBinding?.model).toBe('gpt-4o');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
 
       // 2. Local shell !! injects output into next chat turn
       await ctrl.handleSubmit('!! printf "SHELL_PROBE_OK"');

@@ -262,7 +262,7 @@ describe('S-188 Phase 4 Batch 1 (D1 prompt slim & D2 tool schema slim)', () => {
       { runId: 'r1', sessionId: wsOn.transcriptSessionId, signal: new AbortController().signal },
     );
     expect(execRes.isError).toBe(false);
-    expect(appOn.getUiPreferences().outputMode).toBe('minimal');
+    expect(appOn.getEffectiveUiPreferences().outputMode).toBe('minimal');
 
     // Rollback ORC_EXP_TOOL_SCHEMA_SLIM=0 preserves exact legacy descriptions
     expect(updateOff.description).toContain('Update orc configuration cleanly and notify the live orc process');

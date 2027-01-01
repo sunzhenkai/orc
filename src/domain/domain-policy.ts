@@ -47,11 +47,22 @@ import {
   type PromptOverrideMapPatch,
 } from './prompt-overrides.js';
 import {
+  DEFAULT_COUNCIL_PRESET,
+  DEFAULT_ROLE_PROFILES_CONFIG,
   getRoleBindingIdentity,
   sanitizeRoleBinding,
   SINGLE_BINDING_ROLE_IDS,
+  type CouncilConfig,
+  type CouncilSeat,
   type SingleBindingRoleId,
 } from './roles.js';
+import {
+  LLM_SCENARIO_IDS,
+  validateScenarioRoleOverride,
+  validateScenarioTargetOverride,
+  type LlmScenarioId,
+  type ScenarioTargetOverride,
+} from './scenarios.js';
 import {
   clampMainOffloadElapsedMs,
   clampMainOffloadSteps,
@@ -95,6 +106,11 @@ const MAX_GUIDELINES_CHARS = 4_000;
 const MAX_ROLE_FALLBACKS = 16;
 const MAX_ROLE_SYSTEM_PROMPT_CHARS = 8_000;
 const MAX_SAFE_HTTP_GET_HOSTS = 128;
+const MAX_COUNCIL_PRESETS = 32;
+const MAX_COUNCIL_SEATS = 16;
+const MAX_COUNCIL_FOCUS_CHARS = 240;
+const COUNCIL_PRESET_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+const COUNCIL_SEAT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/u;
 const REVIEW_ENGINE_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,63}$/u;
 
 const ALLOWED_POLICY_KEYS = new Set([
@@ -105,10 +121,16 @@ const ALLOWED_POLICY_KEYS = new Set([
   'guidelines',
   'session',
   'roles',
+  'scenarioTargets',
+  'scenarioRoles',
+  'council',
   'decision',
   'knowledgeRetrieval',
   'prompts',
 ]);
+const ALLOWED_SCENARIO_KEYS = new Set<string>(LLM_SCENARIO_IDS);
+const ALLOWED_COUNCIL_KEYS = new Set(['master', 'activePreset', 'presets']);
+const ALLOWED_COUNCIL_SEAT_KEYS = new Set(['name', 'binding', 'focus', 'enabled']);
 const ALLOWED_DELIVERY_KEYS = new Set([
   'mode',
   'mergeStrategy',
@@ -215,6 +237,20 @@ export interface DomainRoleOverride {
 
 export type DomainRolesPolicy = Readonly<Partial<Record<SingleBindingRoleId, DomainRoleOverride>>>;
 
+export type DomainScenarioTargetsPolicy = Readonly<
+  Partial<Record<LlmScenarioId, ScenarioTargetOverride>>
+>;
+
+export type DomainScenarioRolesPolicy = Readonly<
+  Partial<Record<LlmScenarioId, SingleBindingRoleId>>
+>;
+
+export interface DomainCouncilPolicy {
+  readonly master?: AgentBinding;
+  readonly activePreset?: string;
+  readonly presets?: Readonly<Record<string, readonly CouncilSeat[]>>;
+}
+
 export interface DomainDecisionPolicy {
   readonly enabled?: boolean;
   readonly mode?: DecisionMode;
@@ -247,6 +283,9 @@ export interface DomainPolicy {
   readonly guidelines?: string;
   readonly session?: DomainSessionPolicy;
   readonly roles?: DomainRolesPolicy;
+  readonly scenarioTargets?: DomainScenarioTargetsPolicy;
+  readonly scenarioRoles?: DomainScenarioRolesPolicy;
+  readonly council?: DomainCouncilPolicy;
   readonly decision?: DomainDecisionPolicy;
   readonly knowledgeRetrieval?: DomainKnowledgeRetrievalPolicy;
   readonly prompts?: PromptOverrideMap;
@@ -300,6 +339,20 @@ export type DomainRolesPolicyPatch = Readonly<
   Partial<Record<SingleBindingRoleId, DomainRoleOverridePatch | null>>
 >;
 
+export type DomainScenarioTargetsPolicyPatch = Readonly<
+  Partial<Record<LlmScenarioId, ScenarioTargetOverride | null>>
+>;
+
+export type DomainScenarioRolesPolicyPatch = Readonly<
+  Partial<Record<LlmScenarioId, SingleBindingRoleId | null>>
+>;
+
+export interface DomainCouncilPolicyPatch {
+  readonly master?: AgentBinding | null;
+  readonly activePreset?: string | null;
+  readonly presets?: Readonly<Record<string, readonly CouncilSeat[] | null>> | null;
+}
+
 export interface DomainDecisionPolicyPatch {
   readonly enabled?: boolean | null;
   readonly mode?: DecisionMode | null;
@@ -332,6 +385,9 @@ export interface DomainPolicyPatch {
   readonly guidelines?: string | null;
   readonly session?: DomainSessionPolicyPatch | null;
   readonly roles?: DomainRolesPolicyPatch | null;
+  readonly scenarioTargets?: DomainScenarioTargetsPolicyPatch | null;
+  readonly scenarioRoles?: DomainScenarioRolesPolicyPatch | null;
+  readonly council?: DomainCouncilPolicyPatch | null;
   readonly decision?: DomainDecisionPolicyPatch | null;
   readonly knowledgeRetrieval?: DomainKnowledgeRetrievalPolicyPatch | null;
   readonly prompts?: PromptOverrideMapPatch | null;
@@ -352,6 +408,9 @@ export interface GlobalDomainPolicyDefaults {
   readonly postCompletionRequireTrackerUpdate?: boolean;
   readonly session?: DomainSessionPolicy;
   readonly roles?: DomainRolesPolicy;
+  readonly scenarioTargets?: DomainScenarioTargetsPolicy;
+  readonly scenarioRoles?: DomainScenarioRolesPolicy;
+  readonly council?: CouncilConfig;
   readonly decision?: Partial<DecisionConfig>;
   readonly knowledgeRetrieval?: Partial<KnowledgeRetrievalConfig>;
 }
@@ -392,6 +451,9 @@ export interface EffectiveDomainPolicy {
     readonly mainOffloadMaxElapsedMs: number;
   };
   readonly roles: DomainRolesPolicy;
+  readonly scenarioTargets: DomainScenarioTargetsPolicy;
+  readonly scenarioRoles: DomainScenarioRolesPolicy;
+  readonly council: CouncilConfig;
   readonly decision: DecisionConfig;
   readonly knowledgeRetrieval: KnowledgeRetrievalConfig;
   readonly guidelines?: string;
@@ -698,6 +760,15 @@ export function isEmptyDomainPolicy(policy: DomainPolicy | undefined): boolean {
   const hasGuidelines = Boolean(policy.guidelines && policy.guidelines.trim().length > 0);
   const hasSession = policy.session !== undefined && Object.keys(policy.session).length > 0;
   const hasRoles = policy.roles !== undefined && Object.keys(policy.roles).length > 0;
+  const hasScenarioTargets =
+    policy.scenarioTargets !== undefined && Object.keys(policy.scenarioTargets).length > 0;
+  const hasScenarioRoles =
+    policy.scenarioRoles !== undefined && Object.keys(policy.scenarioRoles).length > 0;
+  const hasCouncil =
+    policy.council !== undefined &&
+    (policy.council.master !== undefined ||
+      policy.council.activePreset !== undefined ||
+      (policy.council.presets !== undefined && Object.keys(policy.council.presets).length > 0));
   const hasDecision = policy.decision !== undefined && Object.keys(policy.decision).length > 0;
   const hasKnowledgeRetrieval =
     policy.knowledgeRetrieval !== undefined &&
@@ -711,6 +782,9 @@ export function isEmptyDomainPolicy(policy: DomainPolicy | undefined): boolean {
     !hasGuidelines &&
     !hasSession &&
     !hasRoles &&
+    !hasScenarioTargets &&
+    !hasScenarioRoles &&
+    !hasCouncil &&
     !hasDecision &&
     !hasKnowledgeRetrieval &&
     !hasPrompts
@@ -890,6 +964,98 @@ export function normalizeStoredDomainPolicy(raw: unknown): DomainPolicy | undefi
     }
   }
 
+  let scenarioTargets: DomainScenarioTargetsPolicy | undefined;
+  if (isPlainRecord(raw['scenarioTargets'])) {
+    const rawTargets = raw['scenarioTargets'];
+    const nextTargets: Partial<Record<LlmScenarioId, ScenarioTargetOverride>> = {};
+    for (const scenarioId of LLM_SCENARIO_IDS) {
+      const entry = rawTargets[scenarioId];
+      if (entry === undefined || entry === null) continue;
+      const validation = validateScenarioTargetOverride(scenarioId, entry);
+      if (validation.ok) {
+        nextTargets[scenarioId] = validation.target;
+      }
+    }
+    if (Object.keys(nextTargets).length > 0) {
+      scenarioTargets = nextTargets;
+    }
+  }
+
+  let scenarioRoles: DomainScenarioRolesPolicy | undefined;
+  if (isPlainRecord(raw['scenarioRoles'])) {
+    const rawScRoles = raw['scenarioRoles'];
+    const nextScRoles: Partial<Record<LlmScenarioId, SingleBindingRoleId>> = {};
+    for (const scenarioId of LLM_SCENARIO_IDS) {
+      const entry = rawScRoles[scenarioId];
+      if (typeof entry !== 'string') continue;
+      const validation = validateScenarioRoleOverride(scenarioId, entry);
+      if (validation.ok) {
+        nextScRoles[scenarioId] = validation.roleId;
+      }
+    }
+    if (Object.keys(nextScRoles).length > 0) {
+      scenarioRoles = nextScRoles;
+    }
+  }
+
+  let council: DomainCouncilPolicy | undefined;
+  if (isPlainRecord(raw['council'])) {
+    const c = raw['council'];
+    const master = sanitizeRoleBinding(c['master']);
+    const rawActivePreset =
+      typeof c['activePreset'] === 'string' ? c['activePreset'].trim().toLowerCase() : '';
+    const activePreset =
+      rawActivePreset && COUNCIL_PRESET_NAME_PATTERN.test(rawActivePreset)
+        ? rawActivePreset
+        : undefined;
+    let presets: Record<string, readonly CouncilSeat[]> | undefined;
+    if (isPlainRecord(c['presets'])) {
+      const nextPresets: Record<string, readonly CouncilSeat[]> = {};
+      for (const [presetKey, rawSeats] of Object.entries(c['presets'])) {
+        const presetName = presetKey.trim().toLowerCase();
+        if (!COUNCIL_PRESET_NAME_PATTERN.test(presetName)) continue;
+        if (!Array.isArray(rawSeats)) continue;
+        const seats: CouncilSeat[] = [];
+        const seenNames = new Set<string>();
+        for (const rawSeat of rawSeats) {
+          if (!isPlainRecord(rawSeat)) continue;
+          const seatName = typeof rawSeat['name'] === 'string' ? rawSeat['name'].trim() : '';
+          if (!seatName || !COUNCIL_SEAT_NAME_PATTERN.test(seatName)) continue;
+          const lowerSeat = seatName.toLowerCase();
+          if (seenNames.has(lowerSeat)) continue;
+          const seatBinding = sanitizeRoleBinding(rawSeat['binding']);
+          if (!seatBinding) continue;
+          seenNames.add(lowerSeat);
+          const focus =
+            typeof rawSeat['focus'] === 'string'
+              ? rawSeat['focus'].trim().slice(0, MAX_COUNCIL_FOCUS_CHARS) || undefined
+              : undefined;
+          const enabled = typeof rawSeat['enabled'] === 'boolean' ? rawSeat['enabled'] : true;
+          seats.push({
+            name: seatName,
+            binding: seatBinding,
+            ...(focus ? { focus } : {}),
+            enabled,
+          });
+          if (seats.length >= MAX_COUNCIL_SEATS) break;
+        }
+        nextPresets[presetName] = seats;
+        if (Object.keys(nextPresets).length >= MAX_COUNCIL_PRESETS) break;
+      }
+      if (Object.keys(nextPresets).length > 0) {
+        presets = nextPresets;
+      }
+    }
+    const nextCouncil: DomainCouncilPolicy = {
+      ...(master ? { master } : {}),
+      ...(activePreset ? { activePreset } : {}),
+      ...(presets ? { presets } : {}),
+    };
+    if (Object.keys(nextCouncil).length > 0) {
+      council = nextCouncil;
+    }
+  }
+
   let decision: DomainDecisionPolicy | undefined;
   if (isPlainRecord(raw['decision'])) {
     const d = raw['decision'];
@@ -1006,6 +1172,9 @@ export function normalizeStoredDomainPolicy(raw: unknown): DomainPolicy | undefi
     ...(guidelines ? { guidelines } : {}),
     ...(session ? { session } : {}),
     ...(roles ? { roles } : {}),
+    ...(scenarioTargets ? { scenarioTargets } : {}),
+    ...(scenarioRoles ? { scenarioRoles } : {}),
+    ...(council ? { council } : {}),
     ...(decision ? { decision } : {}),
     ...(knowledgeRetrieval ? { knowledgeRetrieval } : {}),
     ...(prompts ? { prompts } : {}),
@@ -1420,6 +1589,172 @@ export function validateDomainPolicy(raw: unknown): DomainPolicy | undefined {
     }
   }
 
+  let scenarioTargets: DomainScenarioTargetsPolicy | undefined;
+  if (raw['scenarioTargets'] !== undefined && raw['scenarioTargets'] !== null) {
+    if (!isPlainRecord(raw['scenarioTargets'])) {
+      throw new Error("Invalid 'scenarioTargets' policy: expected an object keyed by scenario ID.");
+    }
+    const st = raw['scenarioTargets'];
+    assertAllowedKeys(st, ALLOWED_SCENARIO_KEYS, 'scenarioTargets');
+    const nextTargets: Partial<Record<LlmScenarioId, ScenarioTargetOverride>> = {};
+    for (const scenarioId of LLM_SCENARIO_IDS) {
+      const entry = st[scenarioId];
+      if (entry === undefined || entry === null) continue;
+      const validation = validateScenarioTargetOverride(scenarioId, entry);
+      if (!validation.ok) {
+        throw new Error(`Invalid 'scenarioTargets.${scenarioId}': ${validation.error}`);
+      }
+      nextTargets[scenarioId] = validation.target;
+    }
+    if (Object.keys(nextTargets).length > 0) {
+      scenarioTargets = nextTargets;
+    }
+  }
+
+  let scenarioRoles: DomainScenarioRolesPolicy | undefined;
+  if (raw['scenarioRoles'] !== undefined && raw['scenarioRoles'] !== null) {
+    if (!isPlainRecord(raw['scenarioRoles'])) {
+      throw new Error("Invalid 'scenarioRoles' policy: expected an object keyed by scenario ID.");
+    }
+    const sr = raw['scenarioRoles'];
+    assertAllowedKeys(sr, ALLOWED_SCENARIO_KEYS, 'scenarioRoles');
+    const nextScRoles: Partial<Record<LlmScenarioId, SingleBindingRoleId>> = {};
+    for (const scenarioId of LLM_SCENARIO_IDS) {
+      const entry = sr[scenarioId];
+      if (entry === undefined || entry === null) continue;
+      if (typeof entry !== 'string') {
+        throw new Error(`Invalid 'scenarioRoles.${scenarioId}': expected a string role ID.`);
+      }
+      const validation = validateScenarioRoleOverride(scenarioId, entry);
+      if (!validation.ok) {
+        throw new Error(`Invalid 'scenarioRoles.${scenarioId}': ${validation.error}`);
+      }
+      nextScRoles[scenarioId] = validation.roleId;
+    }
+    if (Object.keys(nextScRoles).length > 0) {
+      scenarioRoles = nextScRoles;
+    }
+  }
+
+  let council: DomainCouncilPolicy | undefined;
+  if (raw['council'] !== undefined && raw['council'] !== null) {
+    if (!isPlainRecord(raw['council'])) {
+      throw new Error("Invalid 'council' policy: expected an object.");
+    }
+    const c = raw['council'];
+    assertAllowedKeys(c, ALLOWED_COUNCIL_KEYS, 'council');
+
+    const master =
+      c['master'] !== undefined && c['master'] !== null
+        ? validateAgentBindingStrict(c['master'], 'council.master')
+        : undefined;
+
+    let activePreset: string | undefined;
+    if (c['activePreset'] !== undefined && c['activePreset'] !== null) {
+      if (typeof c['activePreset'] !== 'string') {
+        throw new Error("Invalid 'council.activePreset': expected a string.");
+      }
+      const cleaned = c['activePreset'].trim().toLowerCase();
+      if (!COUNCIL_PRESET_NAME_PATTERN.test(cleaned)) {
+        throw new Error(`Invalid 'council.activePreset': '${c['activePreset']}'.`);
+      }
+      activePreset = cleaned;
+    }
+
+    let presets: Record<string, readonly CouncilSeat[]> | undefined;
+    if (c['presets'] !== undefined && c['presets'] !== null) {
+      if (!isPlainRecord(c['presets'])) {
+        throw new Error("Invalid 'council.presets': expected an object keyed by preset name.");
+      }
+      const entries = Object.entries(c['presets']);
+      if (entries.length > MAX_COUNCIL_PRESETS) {
+        throw new Error(
+          `Invalid 'council.presets': too many presets (${entries.length}, max ${MAX_COUNCIL_PRESETS}).`,
+        );
+      }
+      const nextPresets: Record<string, readonly CouncilSeat[]> = {};
+      for (const [presetKey, rawSeats] of entries) {
+        if (rawSeats === undefined || rawSeats === null) continue;
+        const presetName = presetKey.trim().toLowerCase();
+        if (!COUNCIL_PRESET_NAME_PATTERN.test(presetName)) {
+          throw new Error(`Invalid 'council.presets' key '${presetKey}'.`);
+        }
+        if (!Array.isArray(rawSeats)) {
+          throw new Error(
+            `Invalid 'council.presets.${presetName}': expected an array of seats.`,
+          );
+        }
+        if (rawSeats.length > MAX_COUNCIL_SEATS) {
+          throw new Error(
+            `Invalid 'council.presets.${presetName}': too many seats (${rawSeats.length}, max ${MAX_COUNCIL_SEATS}).`,
+          );
+        }
+        const seats: CouncilSeat[] = [];
+        const seenNames = new Set<string>();
+        for (let i = 0; i < rawSeats.length; i += 1) {
+          const rawSeat = rawSeats[i];
+          const seatPath = `council.presets.${presetName}[${i}]`;
+          if (!isPlainRecord(rawSeat)) {
+            throw new Error(`Invalid '${seatPath}': expected a seat object.`);
+          }
+          assertAllowedKeys(rawSeat, ALLOWED_COUNCIL_SEAT_KEYS, seatPath);
+          if (typeof rawSeat['name'] !== 'string' || !rawSeat['name'].trim()) {
+            throw new Error(`Invalid '${seatPath}.name': expected a non-empty string.`);
+          }
+          const seatName = rawSeat['name'].trim();
+          if (!COUNCIL_SEAT_NAME_PATTERN.test(seatName)) {
+            throw new Error(`Invalid '${seatPath}.name': '${seatName}'.`);
+          }
+          const lowerSeat = seatName.toLowerCase();
+          if (seenNames.has(lowerSeat)) {
+            throw new Error(`Duplicate council seat name '${seatName}' in preset '${presetName}'.`);
+          }
+          seenNames.add(lowerSeat);
+          const seatBinding = validateAgentBindingStrict(rawSeat['binding'], `${seatPath}.binding`);
+          let focus: string | undefined;
+          if (rawSeat['focus'] !== undefined) {
+            if (typeof rawSeat['focus'] !== 'string') {
+              throw new Error(`Invalid '${seatPath}.focus': expected a string.`);
+            }
+            const trimmedFocus = rawSeat['focus'].trim();
+            if (trimmedFocus.length > MAX_COUNCIL_FOCUS_CHARS) {
+              throw new Error(
+                `Invalid '${seatPath}.focus': exceeds ${MAX_COUNCIL_FOCUS_CHARS} characters.`,
+              );
+            }
+            if (trimmedFocus) focus = trimmedFocus;
+          }
+          let enabled = true;
+          if (rawSeat['enabled'] !== undefined) {
+            if (typeof rawSeat['enabled'] !== 'boolean') {
+              throw new Error(`Invalid '${seatPath}.enabled': expected a boolean.`);
+            }
+            enabled = rawSeat['enabled'];
+          }
+          seats.push({
+            name: seatName,
+            binding: seatBinding,
+            ...(focus ? { focus } : {}),
+            enabled,
+          });
+        }
+        nextPresets[presetName] = seats;
+      }
+      if (Object.keys(nextPresets).length > 0) {
+        presets = nextPresets;
+      }
+    }
+
+    const nextCouncil: DomainCouncilPolicy = {
+      ...(master ? { master } : {}),
+      ...(activePreset ? { activePreset } : {}),
+      ...(presets ? { presets } : {}),
+    };
+    if (Object.keys(nextCouncil).length > 0) {
+      council = nextCouncil;
+    }
+  }
+
   let decision: DomainDecisionPolicy | undefined;
   if (raw['decision'] !== undefined && raw['decision'] !== null) {
     if (!isPlainRecord(raw['decision'])) {
@@ -1663,6 +1998,9 @@ export function validateDomainPolicy(raw: unknown): DomainPolicy | undefined {
     ...(guidelines ? { guidelines } : {}),
     ...(session ? { session } : {}),
     ...(roles ? { roles } : {}),
+    ...(scenarioTargets ? { scenarioTargets } : {}),
+    ...(scenarioRoles ? { scenarioRoles } : {}),
+    ...(council ? { council } : {}),
     ...(decision ? { decision } : {}),
     ...(knowledgeRetrieval ? { knowledgeRetrieval } : {}),
     ...(prompts ? { prompts } : {}),
@@ -1762,6 +2100,54 @@ export function mergeDomainPolicy(
     }
     if (Object.keys(nextRoles).length > 0) {
       merged['roles'] = nextRoles;
+    }
+  }
+
+  const nextScenarioTargets = mergeSection(
+    base?.scenarioTargets as Record<string, unknown> | undefined,
+    patch.scenarioTargets as Record<string, unknown> | null | undefined,
+  );
+  if (nextScenarioTargets) merged['scenarioTargets'] = nextScenarioTargets;
+
+  const nextScenarioRoles = mergeSection(
+    base?.scenarioRoles as Record<string, unknown> | undefined,
+    patch.scenarioRoles as Record<string, unknown> | null | undefined,
+  );
+  if (nextScenarioRoles) merged['scenarioRoles'] = nextScenarioRoles;
+
+  if (patch.council === null) {
+    // cleared
+  } else if (patch.council === undefined) {
+    if (base?.council && Object.keys(base.council).length > 0) {
+      merged['council'] = { ...base.council };
+    }
+  } else {
+    const nextCouncil: Record<string, unknown> = { ...(base?.council ?? {}) };
+    if (patch.council.master === null) {
+      delete nextCouncil['master'];
+    } else if (patch.council.master !== undefined) {
+      nextCouncil['master'] = patch.council.master;
+    }
+    if (patch.council.activePreset === null) {
+      delete nextCouncil['activePreset'];
+    } else if (patch.council.activePreset !== undefined) {
+      nextCouncil['activePreset'] = patch.council.activePreset;
+    }
+    if (patch.council.presets === null) {
+      delete nextCouncil['presets'];
+    } else if (patch.council.presets !== undefined) {
+      const mergedPresets = mergeSection(
+        base?.council?.presets as Record<string, unknown> | undefined,
+        patch.council.presets as Record<string, unknown>,
+      );
+      if (mergedPresets) {
+        nextCouncil['presets'] = mergedPresets;
+      } else {
+        delete nextCouncil['presets'];
+      }
+    }
+    if (Object.keys(nextCouncil).length > 0) {
+      merged['council'] = nextCouncil;
     }
   }
 
@@ -1938,6 +2324,35 @@ export function resolveEffectiveDomainPolicy(
     }
   }
 
+  const effectiveScenarioTargets: DomainScenarioTargetsPolicy = {
+    ...(globalDefaults?.scenarioTargets ?? {}),
+    ...(normalizedPolicy?.scenarioTargets ?? {}),
+  };
+
+  const effectiveScenarioRoles: DomainScenarioRolesPolicy = {
+    ...(globalDefaults?.scenarioRoles ?? {}),
+    ...(normalizedPolicy?.scenarioRoles ?? {}),
+  };
+
+  const baseCouncil = globalDefaults?.council ?? DEFAULT_ROLE_PROFILES_CONFIG.council;
+  const domainCouncil = normalizedPolicy?.council;
+  const mergedCouncilPresets: Record<string, readonly CouncilSeat[]> = {
+    [DEFAULT_COUNCIL_PRESET]: [],
+    ...baseCouncil.presets,
+    ...(domainCouncil?.presets ?? {}),
+  };
+  const effectiveCouncilActivePreset =
+    domainCouncil?.activePreset ?? baseCouncil.activePreset ?? DEFAULT_COUNCIL_PRESET;
+  if (!mergedCouncilPresets[effectiveCouncilActivePreset]) {
+    mergedCouncilPresets[effectiveCouncilActivePreset] = [];
+  }
+  const effectiveCouncilMaster = domainCouncil?.master ?? baseCouncil.master;
+  const effectiveCouncil: CouncilConfig = {
+    ...(effectiveCouncilMaster ? { master: effectiveCouncilMaster } : {}),
+    activePreset: effectiveCouncilActivePreset,
+    presets: mergedCouncilPresets,
+  };
+
   const baseDecision = normalizeDecisionConfig(globalDefaults?.decision);
   const domainDecision = normalizedPolicy?.decision;
   const effectiveDecisionBinding = domainDecision?.binding ?? baseDecision.binding;
@@ -2012,6 +2427,9 @@ export function resolveEffectiveDomainPolicy(
     },
     session: effectiveSession,
     roles: effectiveRoles,
+    scenarioTargets: effectiveScenarioTargets,
+    scenarioRoles: effectiveScenarioRoles,
+    council: effectiveCouncil,
     decision: effectiveDecision,
     knowledgeRetrieval: effectiveKnowledgeRetrieval,
     ...(guidelines ? { guidelines } : {}),
@@ -2071,6 +2489,16 @@ export function formatDomainPolicySummary(policy: DomainPolicy | undefined): str
   }
   if (normalized.roles && Object.keys(normalized.roles).length > 0) {
     parts.push(`roles=${Object.keys(normalized.roles).length}`);
+  }
+  const scenarioCount = new Set([
+    ...Object.keys(normalized.scenarioTargets ?? {}),
+    ...Object.keys(normalized.scenarioRoles ?? {}),
+  ]).size;
+  if (scenarioCount > 0) {
+    parts.push(`scenarios=${scenarioCount}`);
+  }
+  if (normalized.council) {
+    parts.push('council');
   }
   if (normalized.decision) {
     parts.push(

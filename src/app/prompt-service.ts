@@ -25,6 +25,11 @@ import {
 } from '../domain/roles.js';
 import type { Domain } from '../domain/types.js';
 import type { DomainService } from './domain-service.js';
+import {
+  resolveMutationScope,
+  type MutationScope,
+  type MutationScopeOptions,
+} from './mutation-scope.js';
 
 const ROLE_PROFILES_KEY = 'role_profiles';
 
@@ -110,6 +115,41 @@ export class PromptService {
     private readonly store: SqliteStore,
     private readonly domains: DomainService,
   ) {}
+
+  setOverride(
+    target: PromptTargetKey | ParsedPromptTarget | string,
+    override: PromptOverride | string,
+    scopeOpts?: MutationScopeOptions,
+  ): { readonly scope: MutationScope; readonly override: PromptOverride } {
+    const scope = resolveMutationScope(this.domains, scopeOpts);
+    if (scope.kind === 'global') {
+      return {
+        scope,
+        override: this.setGlobalOverride(target, override),
+      };
+    }
+    return {
+      scope,
+      override: this.setDomainOverride(scope.domain, target, override),
+    };
+  }
+
+  unsetOverride(
+    target: PromptTargetKey | ParsedPromptTarget | string,
+    scopeOpts?: MutationScopeOptions,
+  ): { readonly scope: MutationScope; readonly removed: boolean } {
+    const scope = resolveMutationScope(this.domains, scopeOpts);
+    if (scope.kind === 'global') {
+      return {
+        scope,
+        removed: this.unsetGlobalOverride(target),
+      };
+    }
+    return {
+      scope,
+      removed: this.unsetDomainOverride(scope.domain, target),
+    };
+  }
 
   getGlobalOverrides(): PromptOverrideMap {
     return this.store.getPromptOverrides();
@@ -417,7 +457,7 @@ export class PromptService {
 
   private resolveDomainStrict(domainRef?: string | Domain): Domain {
     if (typeof domainRef === 'object' && domainRef !== null) {
-      return domainRef;
+      return this.domains.getById(domainRef.id) ?? domainRef;
     }
     if (!domainRef || !domainRef.trim()) {
       return this.domains.getActive();

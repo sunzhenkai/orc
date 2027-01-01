@@ -234,9 +234,9 @@ describe('Unified /provider, models.dev cache & focused single-engine $model pic
       expect(modalText).not.toContain('PI  alpha-1');
       expect(modalText).not.toContain('acp:');
 
-      // Switch to 3rd-party provider via `/provider add deepseek`
+      // Switch to 3rd-party provider via `/provider add deepseek --global`
       ctrl.tui.hideOverlay();
-      await ctrl.handleSubmit('$provider add deepseek');
+      await ctrl.handleSubmit('$provider add deepseek --global');
       expect(app.agents.getActiveProviderId()).toBe('deepseek');
 
       // Composer dock should now show context window denominator (128.0k)
@@ -330,8 +330,8 @@ describe('Unified /provider, models.dev cache & focused single-engine $model pic
       expect(agentPickerText).toContain('opencode');
       ctrl.tui.hideOverlay();
 
-      // 2. One-click connect via `/agent opencode` auto-syncs into settings & switches active agent
-      await ctrl.handleSubmit('$agent opencode');
+      // 2. One-click connect via `/agent opencode --global` auto-syncs into settings & switches active agent
+      await ctrl.handleSubmit('$agent opencode --global');
       const settings = app.agents.getHarnixSettings();
       expect(settings.defaultKind).toBe('acp');
       expect(settings.acp.agents['opencode']?.enabled).toBe(true);
@@ -421,7 +421,7 @@ describe('Unified /provider, models.dev cache & focused single-engine $model pic
         return origShow(comp, opts);
       }) as typeof ctrl.tui.showOverlay;
 
-      await ctrl.handleSubmit('$agent antigravity');
+      await ctrl.handleSubmit('$agent antigravity --global');
       const settings = app.agents.getHarnixSettings();
       expect(settings.defaultKind).toBe('acp');
       expect(settings.acp.defaultAgentId).toBe('antigravity');

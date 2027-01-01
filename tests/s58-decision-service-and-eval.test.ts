@@ -169,7 +169,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
 
     // 2. Bind dedicated Decision LLM (`native:fast-llm@decision-mini`)
     app.decisions.setAgentBinding('native:fast-llm@decision-mini');
-    expect(app.decisions.getConfig().mode).toBe('dedicated');
+    expect(app.decisions.getEffectiveConfig().mode).toBe('dedicated');
     const dedRes = await app.decisions.decideMainRoute(
       {
         userInput: '修复支付超时 bug',
@@ -192,7 +192,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
     // alive across consecutive turns (reusing sessionId + embedding stateless rubric on Turn 2),
     // and closes cleanly on app.decisions.close()
     app.decisions.setAgentBinding('inherit');
-    expect(app.decisions.getConfig().mode).toBe('inherit');
+    expect(app.decisions.getEffectiveConfig().mode).toBe('inherit');
     const inhRes1 = await app.decisions.decideMainRoute(
       {
         userInput: '修复订单状态同步 bug',
@@ -628,7 +628,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       cwd,
     });
     expect(rAgent.ok).toBe(true);
-    expect(app.decisions.getConfig().mode).toBe('dedicated');
+    expect(app.decisions.getEffectiveConfig(domain).mode).toBe('dedicated');
 
     const rScenario = await executeDecisionSlashCommand(app.decisions, app.store, 'scenario danger_guard off', {
       domainSlug: domain.slug,
@@ -636,7 +636,7 @@ describe('S58: Unified DecisionService, Dedicated LLM vs Inherited Agent, P0/P1 
       cwd,
     });
     expect(rScenario.ok).toBe(true);
-    expect(app.decisions.getConfig().scenarios.danger_guard).toBe(false);
+    expect(app.decisions.getEffectiveConfig(domain).scenarios.danger_guard).toBe(false);
 
     const rTest = await executeDecisionSlashCommand(app.decisions, app.store, 'test main_route 解释一下 WAL 模式', {
       domainSlug: domain.slug,

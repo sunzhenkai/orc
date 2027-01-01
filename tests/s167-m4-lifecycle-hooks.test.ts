@@ -431,6 +431,7 @@ process.stdin.on('end', () => {
       'handoff.created,session.finished',
       '--url',
       `${srv.url}/alert`,
+      '--global',
       '--json',
     ]);
     expect(addRes.exitCode).toBe(0);

@@ -195,7 +195,7 @@ describe('Slice 125: Strict role model binding, 2-retry cap, auto-pause with rea
       { runId: 'r_main', sessionId: 'ses_main_125', signal: new AbortController().signal },
     );
     expect(mainRoleSet.isError).toBe(false);
-    expect(app.roles.getRoleBinding('fixer')?.model).toBe('primary-v2');
+    expect(app.roles.getRoleBinding('fixer', app.domains.getActive())?.model).toBe('primary-v2');
   });
 
   it('caps agent task retries at 2 (3 attempts), auto-pauses with detailed checkpoint, blocks bypasses, and resumes cleanly after user fix', async () => {

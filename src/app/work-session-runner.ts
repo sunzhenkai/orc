@@ -1468,7 +1468,8 @@ export class WorkSessionRunner {
     const scenarioId =
       session.policy.preset === 'quick' ? 'work_session_quick' : 'work_session';
     try {
-      const roleId = this.roles.getScenarioRole(scenarioId);
+      const domain = this.store.getDomainById(session.domainId);
+      const roleId = this.roles.getScenarioRole(scenarioId, domain);
       return roleId === 'council' ? defaultRoleId : roleId;
     } catch {
       return defaultRoleId;

@@ -861,6 +861,7 @@ describe('ADR 0023 M3 — Built-in MCP Client Proxy & ADR 0022 Policy Enforcemen
       scriptPath,
       '--allow-tool',
       'read_status',
+      '--global',
       '--json',
     ]);
     expect(addRes.exitCode).toBe(0);
@@ -873,6 +874,7 @@ describe('ADR 0023 M3 — Built-in MCP Client Proxy & ADR 0022 Policy Enforcemen
       'ops-read',
       '--server-tool',
       'demo:read_status,write_note',
+      '--global',
       '--json',
     ]);
     expect(profileSet.exitCode).toBe(0);
