@@ -566,8 +566,10 @@ describe('Slice 22: Right Sessions Sidebar, Adaptive Statusline & WorkSession Pe
     const wide = renderedByWidth.get(160)!;
     expect(wide).toContain('Ctrl+T hide sessions');
     expect(wide).toContain('Ctrl+R focus sessions');
-    expect(wide).toContain('Ctrl+K style');
-    expect(wide).toContain('Ctrl+B board');
+    expect(wide).not.toContain('Ctrl+K');
+    expect(wide).not.toContain('Ctrl+B');
+    expect(wide).not.toContain('Ctrl+G');
+    expect(wide).not.toContain('Ctrl+L');
     expect(wide).toContain('Ctrl+P plan');
     expect(wide).toMatch(/Shift\+Tab preset|S-Tab preset/);
     expect(wide).toContain('sessions 2/5');
@@ -886,16 +888,14 @@ describe('Slice 22: Right Sessions Sidebar, Adaptive Statusline & WorkSession Pe
       expect(app.agents.getActiveAgentPresetId()).toBe('p-high');
       expect(app.getUiPreferences().reasoningEffort).toBe('high');
 
-      // Ctrl+B opens Board; repeat/release keep it open; second Ctrl+B closes and release does NOT reopen
-      term.sendInput('\x1b[98;5u');
-      expect(ctrl.tui.hasOverlay()).toBe(true);
-      term.sendInput('\x1b[98;5:2u');
-      expect(ctrl.tui.hasOverlay()).toBe(true);
-      term.sendInput('\x1b[98;5:3u');
-      expect(ctrl.tui.hasOverlay()).toBe(true);
+      // Ctrl+B no longer opens or closes Board; open via $board and verify Ctrl+B does not close it
       term.sendInput('\x1b[98;5u');
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      term.sendInput('\x1b[98;5:3u');
+      await ctrl.handleSubmit('$board');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b[98;5u');
+      expect(ctrl.tui.hasOverlay()).toBe(true);
+      term.sendInput('\x1b');
       expect(ctrl.tui.hasOverlay()).toBe(false);
 
       // Ctrl+N opens Inbox; repeat/release keep it open; second Ctrl+N closes and release does NOT reopen

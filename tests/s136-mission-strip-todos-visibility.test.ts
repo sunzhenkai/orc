@@ -316,7 +316,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
       const plain = lines.map(stripAnsi).join('\n');
 
       // Header advertises expand in compact mode
-      expect(plain).toContain('· Ctrl+O expand · Ctrl+B board');
+      expect(plain).toContain('· Ctrl+O expand · $board');
       expect(plain).not.toContain('Ctrl+O collapse');
 
       // Running task at index 19, its ancestor chain (P3 -> P3A -> P3A1), and both upcoming pending tasks (T15, T16) are shown!
@@ -333,7 +333,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
       expect(plain).not.toContain('[T2]');
 
       // Focused hidden footer reflects exact hidden count (22 - 6 = 16) and mentions Ctrl+O expand
-      expect(plain).toContain('16 steps hidden (active/next shown · Ctrl+O expand · Ctrl+B board)');
+      expect(plain).toContain('16 steps hidden (active/next shown · Ctrl+O expand · $board)');
     });
   });
 
@@ -353,7 +353,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
       });
       const standaloneLines = strip.render(120);
       const standalonePlain = standaloneLines.map(stripAnsi).join('\n');
-      expect(standalonePlain).toContain('· Ctrl+O collapse · Ctrl+B board');
+      expect(standalonePlain).toContain('· Ctrl+O collapse · $board');
       expect(standalonePlain).not.toContain('more steps');
       expect(standalonePlain).not.toContain('steps hidden');
       for (const key of ['P1', 'T1', 'P1B', 'T4', 'P2', 'T11', 'P3', 'P3A', 'P3A1', 'T13', 'T14', 'T15', 'T16']) {
@@ -473,12 +473,12 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
         expect(plain).toContain('Active critical worker step');
         expect(plain).toContain('[T37]');
 
-        // Footer states viewport height + Ctrl+B board and MUST NOT suggest Ctrl+O!
+        // Footer states viewport height + $board and MUST NOT suggest Ctrl+O!
         const footerLine = renderedLines
           .map(stripAnsi)
           .find((line) => line.includes('viewport height'));
         expect(footerLine, 'expected viewport-height footer line').toBeDefined();
-        expect(footerLine).toContain('Ctrl+B board');
+        expect(footerLine).toContain('$board');
         expect(footerLine).not.toContain('Ctrl+O');
       } finally {
         ctrl?.stop();
@@ -630,7 +630,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
       expect(pendingPlain).toContain('[P1]');
       expect(pendingPlain).toContain('[P6]');
       expect(pendingPlain).not.toContain('[P7]');
-      expect(pendingPlain).toContain('+6 more steps (Ctrl+O expand · Ctrl+B board)');
+      expect(pendingPlain).toContain('+6 more steps (Ctrl+O expand · $board)');
 
       // All-done 12-task tree -> tail 6 tasks (indices 6..11) + focused hidden footer
       const doneSpecs: TreeSpec[] = Array.from({ length: 12 }, (_, i) => ({
@@ -659,7 +659,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
       expect(donePlain).toContain('[D7]');
       expect(donePlain).toContain('[D12]');
       expect(donePlain).not.toContain('[D1]');
-      expect(donePlain).toContain('6 steps hidden (active/next shown · Ctrl+O expand · Ctrl+B board)');
+      expect(donePlain).toContain('6 steps hidden (active/next shown · Ctrl+O expand · $board)');
     });
   });
 
@@ -786,7 +786,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
           .map(stripAnsi)
           .find((l) => l.includes('窗口高度受限'));
         expect(viewportFooter).toBeDefined();
-        expect(viewportFooter).toContain('Ctrl+B 看板');
+        expect(viewportFooter).toContain('$board 看板');
         expect(viewportFooter).not.toContain('Ctrl+O');
       }
     });
@@ -856,7 +856,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
       expect(eightPlain).not.toContain('[T2]');
       expect(eightPlain).toContain('[T5]');
       expect(eightPlain).toContain('[T8]');
-      expect(eightPlain).toContain('2 steps hidden (active/next shown · Ctrl+O expand · Ctrl+B board)');
+      expect(eightPlain).toContain('2 steps hidden (active/next shown · Ctrl+O expand · $board)');
 
       // (c) 7-task list with availTodoRows === 6 (maxHeight = 4 chrome + 6 = 10) folds to 5 rows + "2 steps hidden" within maxHeight
       const boundedSixLines = sevenStrip.renderWithinHeight(120, 10);
@@ -866,7 +866,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
       const boundedSixTodoRows = boundedSixStripped.filter((line) => /\[T\d+\]/u.test(line));
       expect(boundedSixTodoRows).toHaveLength(5);
       expect(boundedSixPlain).toContain('[T5]');
-      expect(boundedSixPlain).toContain('2 steps hidden (active/next shown · Ctrl+O expand · Ctrl+B board)');
+      expect(boundedSixPlain).toContain('2 steps hidden (active/next shown · Ctrl+O expand · $board)');
 
       // (d) Singular wording when hiddenCount === 1 (tiny viewport availTodoRows <= 1 with 2 tasks)
       const twoFocusedSnap = buildSnapshot([
@@ -886,7 +886,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
         .join('\n');
       expect(compactFocusedOne).toContain('[T2]');
       expect(compactFocusedOne).not.toContain('[T1]');
-      expect(compactFocusedOne).toContain('1 step hidden (active/next shown · Ctrl+O expand · Ctrl+B board)');
+      expect(compactFocusedOne).toContain('1 step hidden (active/next shown · Ctrl+O expand · $board)');
       expect(compactFocusedOne).not.toContain('1 steps hidden');
 
       const twoPendingSnap = buildSnapshot([
@@ -906,7 +906,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
         .join('\n');
       expect(compactTrailingOne).toContain('[T1]');
       expect(compactTrailingOne).not.toContain('[T2]');
-      expect(compactTrailingOne).toContain('+1 more step (Ctrl+O expand · Ctrl+B board)');
+      expect(compactTrailingOne).toContain('+1 more step (Ctrl+O expand · $board)');
       expect(compactTrailingOne).not.toContain('more steps');
 
       const expandedFocusedOne = new MissionStripComponent({
@@ -921,7 +921,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
         .map(stripAnsi)
         .join('\n');
       expect(expandedFocusedOne).toContain(
-        '1 step hidden (viewport height · active/next shown · Ctrl+B board)',
+        '1 step hidden (viewport height · active/next shown · $board)',
       );
       expect(expandedFocusedOne).not.toContain('1 steps hidden');
 
@@ -936,7 +936,7 @@ describe('Slice 136: MissionStrip Todos priority-aware windowing & viewport-safe
         .renderWithinHeight(120, 5) // availTodoRows = 1
         .map(stripAnsi)
         .join('\n');
-      expect(expandedTrailingOne).toContain('+1 more step (viewport height · Ctrl+B board)');
+      expect(expandedTrailingOne).toContain('+1 more step (viewport height · $board)');
       expect(expandedTrailingOne).not.toContain('more steps');
     });
   });

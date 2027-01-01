@@ -388,7 +388,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
     }
   });
 
-  it('chains Model Picker (Ctrl+L / $model) directly into Effort Picker for native/pi, ACP, and subtasks, keeping model on Esc', async () => {
+  it('chains Model Picker ($model) directly into Effort Picker for native/pi, ACP, and subtasks, keeping model on Esc', async () => {
     const dir = await makeTempDir('orc-model-effort-chain-');
     const bridge = new FakeBridge(async (req) => ({
       text: `OK ${req.binding.model ?? 'default'} ${req.reasoningEffort ?? 'none'}`,
@@ -397,7 +397,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
     const app = createOrcApp({ dbPath: ':memory:', homeDir: dir, bridge });
     try {
       seedProvidersAndAcp(app);
-      // Seed ACP cached models for codex so Ctrl+L opens immediately without subprocess
+      // Seed ACP cached models for codex so $model opens immediately without subprocess
       app.agents.recordLiveAcpModels('codex', {
         currentModelId: 'gpt-5-codex',
         availableModels: [
@@ -416,8 +416,10 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       const runPromise = ctrl.run();
 
-      // 1. Native/pi Ctrl+L: pick gpt-5-mini -> Effort Picker opens pre-highlighting 'medium' -> down to 'high' -> Enter
+      // 1. Native/pi $model: Ctrl+L is removed; $model picks gpt-5-mini -> Effort Picker opens pre-highlighting 'medium' -> down to 'high' -> Enter
       term.sendInput('\x0c'); // Ctrl+L
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      await ctrl.handleSubmit('$model');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       let rendered = await renderFrameWithOverlays(ctrl);
       expect(rendered).toContain('Select Model');
@@ -442,7 +444,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(bridge.calls[0]?.reasoningEffort).toBe('high');
 
       // 2. Native/pi Esc on Effort Picker: select gpt-5 -> press Esc -> model updates to gpt-5, effort stays 'high'
-      term.sendInput('\x0c');
+      await ctrl.handleSubmit('$model');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       term.sendInput('\r'); // first item: gpt-5
       expect(ctrl.tui.hasOverlay()).toBe(true); // Effort Picker opened
@@ -454,7 +456,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(bridge.calls[1]?.binding.model).toBe('gpt-5');
       expect(bridge.calls[1]?.reasoningEffort).toBe('high');
 
-      // 3. ACP Ctrl+L: switch to acp:codex, open Ctrl+L, pick o3 -> Effort Picker opens -> pick 'low'
+      // 3. ACP $model: switch to acp:codex, open $model, pick o3 -> Effort Picker opens -> pick 'low'
       await ctrl.handleSubmit('$agent acp:codex');
       await ctrl.handleSubmit('$model');
       expect(ctrl.tui.hasOverlay()).toBe(true);
@@ -486,7 +488,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
     }
   });
 
-  it('pins presets at top of Agent Picker (Ctrl+G) and Role/Council Picker ($role), propagates effort on execution, and supports autocomplete, busy mode, CLI & REPL', async () => {
+  it('pins presets at top of Agent Picker ($agent) and Role/Council Picker ($role), propagates effort on execution, and supports autocomplete, busy mode, CLI & REPL', async () => {
     const dir = await makeTempDir('orc-agent-role-presets-');
     const dbPath = path.join(dir, 'orc.db');
     const bridge = new FakeBridge(async (req) => ({
@@ -513,7 +515,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
       const runPromise = ctrl.run();
 
-      // 1. Ctrl+G Agent Picker lists PRESET group at the top -> Enter applies codex-high in one step
+      // 1. $agent Agent Picker lists PRESET group at the top -> Enter applies codex-high in one step
       await ctrl.handleSubmit('$agent');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       let rendered = await renderFrameWithOverlays(ctrl);

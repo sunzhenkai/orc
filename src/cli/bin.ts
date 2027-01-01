@@ -1338,7 +1338,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
 
   providerCmd
     .command('use <id>')
-    .description('Set the active LLM provider (focuses Ctrl+L model picker and default native/pi binding)')
+    .description('Set the active LLM provider (focuses $model picker and default native/pi binding)')
     .option('--json', 'Output JSON')
     .action(async (id: string, opts) => {
       await withApp(async (app) => {

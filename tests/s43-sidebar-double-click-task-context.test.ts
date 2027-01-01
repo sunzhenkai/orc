@@ -279,10 +279,12 @@ describe('Slice 43: Sessions Sidebar double-click to enter WorkSession context',
       sendSgrLeftClick(term, sidebarCol, rowFirst);
       expect(ctrl.getActiveWorkSession()).toBeUndefined();
 
-      // Re-show sidebar, open an overlay (Board via Ctrl+B) -> clicks do not leak to sidebar
+      // Re-show sidebar, verify Ctrl+B no longer opens Board, then open Board via $board -> clicks do not leak to sidebar
       await ctrl.handleSubmit('$sidebar show');
       flushRender(ctrl);
-      term.sendInput('\x02'); // Ctrl+B opens Board overlay
+      term.sendInput('\x02'); // Ctrl+B removed
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+      await ctrl.handleSubmit('$board');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       sendSgrLeftClick(term, sidebarCol, rowFirst);
       vi.advanceTimersByTime(50);

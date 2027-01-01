@@ -232,30 +232,6 @@ export class StatusLineComponent implements Component {
           ]
         : []),
       {
-        id: 'mode',
-        priority: 2,
-        full: keyHint('Ctrl+K', t('tui.status.mode')),
-        compact: keyHint('^K', t('tui.status.mode')),
-      },
-      {
-        id: 'board',
-        priority: 3,
-        full: keyHint('Ctrl+B', t('tui.status.board')),
-        compact: keyHint('^B', t('tui.status.board')),
-      },
-      {
-        id: 'agent',
-        priority: 4,
-        full: keyHint('Ctrl+G', t('tui.status.agent')),
-        compact: keyHint('^G', t('tui.status.agent')),
-      },
-      {
-        id: 'model',
-        priority: 5,
-        full: keyHint('Ctrl+L', t('tui.status.model')),
-        compact: keyHint('^L', t('tui.status.model')),
-      },
-      {
         id: 'expand',
         priority: 8,
         full: keyHint('Ctrl+O', t('tui.status.expand')),

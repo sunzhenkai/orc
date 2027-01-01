@@ -118,7 +118,7 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
 }
 
-describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L model picker', () => {
+describe('Unified /provider, models.dev cache & focused single-engine $model picker', () => {
   it('fetches, caches and reloads models.dev catalog with metadata and offline fallback', async () => {
     const orcHome = await makeTempDir('orc-cat-');
     const { fetchFn, getCallCount } = makeFakeCatalogFetch();
@@ -146,7 +146,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
     expect(meta?.reasoning).toBe(true);
   });
 
-  it('keeps Ctrl+L focused strictly on active provider with single LLM engine (no native+pi duplication or leaking unselected providers)', async () => {
+  it('keeps $model focused strictly on active provider with single LLM engine (no native+pi duplication or leaking unselected providers)', async () => {
     const orcHome = await makeTempDir('orc-focus-');
     const { fetchFn } = makeFakeCatalogFetch();
     const catalog = new ModelsDevCatalog({ orcHome, fetchFn });
@@ -206,7 +206,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       const ctrl = new OrcTuiController(app, { cwd: orcHome, terminal: term });
       ctrl.tui.start();
 
-      // Open Ctrl+L model picker -> inspect rendered overlay via internal active component
+      // Open $model picker -> inspect rendered overlay via internal active component
       let capturedModal: FuzzyPickerModal<string> | undefined;
       const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
       ctrl.tui.showOverlay = ((comp, opts) => {
@@ -267,7 +267,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
     }
   });
 
-  it('separates /agent (Ctrl+G one-click ACP connect) from /model (Ctrl+L ACP model probe)', async () => {
+  it('separates /agent (one-click ACP connect) from /model (ACP model probe)', async () => {
     const orcHome = await makeTempDir('orc-agent-sep-');
     const bridge = new FakeBridge();
     bridge.discoverLocalAcpAgents = async () => [
@@ -315,9 +315,11 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
         return origShow(comp, opts);
       }) as typeof ctrl.tui.showOverlay;
 
-      // 1. Ctrl+G opens dedicated Agent Picker showing native, pi & auto-discovered local ACP agent
+      // 1. Ctrl+G global shortcut is removed; $agent opens dedicated Agent Picker showing native, pi & auto-discovered local ACP agent
       term.send('\x07');
       await new Promise((r) => setTimeout(r, 20));
+      expect(capturedModal).toBeUndefined();
+      await ctrl.handleSubmit('$agent');
       expect(capturedModal).toBeDefined();
       const agentPickerText = stripAnsi(capturedModal!.render(100).join('\n'));
       expect(agentPickerText).toContain('Select Agent');
@@ -334,7 +336,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       expect(settings.defaultKind).toBe('acp');
       expect(settings.acp.agents['opencode']?.enabled).toBe(true);
 
-      // 3. Ctrl+L now opens ACP-specific Model Picker probed from opencode
+      // 3. $model now opens ACP-specific Model Picker probed from opencode
       capturedModal = undefined;
       await ctrl.handleSubmit('$model');
       expect(capturedModal).toBeDefined();
@@ -355,7 +357,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
     }
   });
 
-  it('auto-discovers and connects antigravity on cold-start `/agent antigravity` before opening Ctrl+G', async () => {
+  it('auto-discovers and connects antigravity on cold-start `/agent antigravity` before opening $agent', async () => {
     const orcHome = await makeTempDir('orc-agent-agy-cold-');
     const bridge = new FakeBridge();
     bridge.discoverLocalAcpAgents = async () => [
@@ -406,7 +408,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
     const app = createOrcApp({ orcHome, homeDir: orcHome, bridge });
     try {
       const term = makeFakeTerminal();
-      // Do NOT call refreshWorkspaceAndDiagnostics() or Ctrl+G first — simulate cold-start `/agent antigravity`
+      // Do NOT call refreshWorkspaceAndDiagnostics() or $agent first — simulate cold-start `/agent antigravity`
       const ctrl = new OrcTuiController(app, { cwd: orcHome, terminal: term });
       ctrl.tui.start();
 
@@ -528,7 +530,7 @@ describe('Unified /provider, models.dev cache & focused single-engine Ctrl+L mod
       const liveDock = stripAnsi(ctrl.composer.render(120).join('\n'));
       expect(liveDock).toContain('acp:antigravity@gemini-4-carbon');
 
-      // 4. Ctrl+L picker still recognizes no explicit override (default entry shows active badge)
+      // 4. $model picker still recognizes no explicit override (default entry shows active badge)
       let capturedModal: FuzzyPickerModal<string> | undefined;
       const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
       ctrl.tui.showOverlay = ((comp, opts) => {

@@ -206,7 +206,7 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
     await controller.handleSubmit('$main agent inherit');
     expect(app.getUiPreferences().mainBinding).toBeUndefined();
 
-    // Ctrl+K switches defaultSessionStyle (no legacy 3-mode split)
+    // setDefaultSessionStyle switches defaultSessionStyle (no legacy 3-mode split)
     controller.setDefaultSessionStyle('sage');
     expect(controller.getDefaultSessionStyle()).toBe('sage');
     expect(app.getUiPreferences().defaultSessionStyle).toBe('sage');
