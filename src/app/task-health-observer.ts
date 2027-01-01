@@ -1,9 +1,11 @@
 import type { HarnessLivenessInfo } from 'harnix';
 import type { AgentExecutionPort } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { isSingleBindingRoleId, type RoleId } from '../domain/roles.js';
 import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
+import type { PromptService } from './prompt-service.js';
 import type { RoleService } from './role-service.js';
 
 export const ORC_HEALTH_OBSERVER_MARKER = '[orc:health-observer]';
@@ -52,6 +54,7 @@ export interface TaskHealthObserverOptions {
   readonly inspectTimeoutMs?: number;
   readonly decisions?: DecisionService;
   readonly roles?: RoleService;
+  readonly prompts?: PromptService;
 }
 
 function formatDurationZh(ms: number): string {
@@ -269,6 +272,7 @@ export class TaskHealthObserver {
   private readonly inspectTimeoutMs: number;
   private readonly decisions: DecisionService | undefined;
   private readonly roles: RoleService | undefined;
+  private readonly prompts: PromptService | undefined;
 
   constructor(
     private readonly store: SqliteStore,
@@ -280,6 +284,7 @@ export class TaskHealthObserver {
     this.inspectTimeoutMs = options.inspectTimeoutMs ?? DEFAULT_INSPECT_TIMEOUT_MS;
     this.decisions = options.decisions;
     this.roles = options.roles;
+    this.prompts = options.prompts;
   }
 
   async inspect(snapshot: TaskHealthSnapshot, signal?: AbortSignal): Promise<TaskStuckAssessment> {
@@ -364,6 +369,7 @@ export class TaskHealthObserver {
     const domain = this.store.getDomainById(snapshot.domainId) ?? this.domains.resolve();
     let resolved: ReturnType<AgentService['resolveBinding']> | undefined;
     let effectiveReasoningEffort: NonNullable<ReturnType<AgentService['resolveBinding']>['binding']['reasoningEffort']> = 'low';
+    let effectiveRoleId: RoleId = 'decider';
     try {
       if (this.roles) {
         const scenarioExec = this.roles.resolveScenarioExecution('task_health', {
@@ -371,6 +377,9 @@ export class TaskHealthObserver {
           callerPermissionMode: 'readonly',
           callerReasoningEffort: 'low',
         });
+        if (scenarioExec.roleId !== 'council') {
+          effectiveRoleId = scenarioExec.roleId;
+        }
         if (!scenarioExec.inherited) {
           resolved = scenarioExec;
           effectiveReasoningEffort = scenarioExec.effectiveReasoningEffort;
@@ -396,7 +405,7 @@ export class TaskHealthObserver {
       return heuristic;
     }
 
-    const systemPrompt = [
+    const baseSystemPrompt = [
       ORC_HEALTH_OBSERVER_MARKER,
       '你是 orc 的只读任务健康观察员。根据后台任务的实时探活遥测与最近工具轨迹，判断它是否真的卡住，仅给出供人工参考的结论（系统不会自动强杀任务）。',
       '只输出一个 JSON 对象：{"verdict":"working"|"waiting_input"|"stuck","confidence":"high"|"medium"|"low","reason":"不超过60字简体中文诊断原因","suggestion":"不超过40字建议操作"}',
@@ -406,6 +415,40 @@ export class TaskHealthObserver {
       '- 若命令疑似等待交互输入（如 [y/N]、确认提示、密码、pager）或工具长时间静默无子进程 CPU/stderr，判 "waiting_input" 或 "stuck"；',
       '- 若静默且无活跃工具、无子进程、无 CPU/stderr 活动，判 "stuck"。',
     ].join('\n');
+
+    const legacyRoleOverride =
+      this.roles && isSingleBindingRoleId(effectiveRoleId)
+        ? this.roles.getConfig().roles[effectiveRoleId]?.systemPromptOverride?.trim()
+        : undefined;
+    const systemPrompt = this.prompts
+      ? (() => {
+          const afterRole = this.prompts.resolvePrompt({
+            target: `role:${effectiveRoleId}`,
+            domain,
+            basePrompt: baseSystemPrompt,
+            heading: '## Custom Role Guidance',
+            ...(legacyRoleOverride ? { legacyRoleOverride } : {}),
+          });
+          const afterScenario = this.prompts.resolvePrompt({
+            target: 'scenario:task_health',
+            domain,
+            basePrompt: afterRole.prompt,
+          });
+          const usedReplace =
+            afterRole.globalOverride?.mode === 'replace' ||
+            afterRole.domainOverride?.mode === 'replace' ||
+            afterScenario.globalOverride?.mode === 'replace' ||
+            afterScenario.domainOverride?.mode === 'replace';
+          if (!usedReplace) return afterScenario.prompt;
+          const safetyTail = [
+            ORC_HEALTH_OBSERVER_MARKER,
+            'Strict read-only & JSON contract: 只输出一个 JSON 对象：{"verdict":"working"|"waiting_input"|"stuck","confidence":"high"|"medium"|"low","reason":"不超过60字简体中文诊断原因","suggestion":"不超过40字建议操作"}',
+          ].join('\n');
+          return `${afterScenario.prompt}\n\n${safetyTail}`;
+        })()
+      : legacyRoleOverride
+        ? `${baseSystemPrompt}\n\n## Custom Role Guidance\n${legacyRoleOverride}`
+        : baseSystemPrompt;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(500, this.inspectTimeoutMs));

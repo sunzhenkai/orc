@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
+import { listPromptOverrideMapEntries } from '../domain/prompt-overrides.js';
 import { normalizeReviewPreferences } from '../domain/review.js';
 import { normalizeRoleProfilesConfig } from '../domain/roles.js';
 import {
@@ -90,8 +91,14 @@ export function formatDomainDetailLines(
       `Linked Data: ${linkedCounts.workSessions} work session(s), ${linkedCounts.sessions} session(s)`,
     );
   }
+  const promptEntries = listPromptOverrideMapEntries(domain.policy?.prompts);
   lines.push(
     `Policy Overrides: ${formatDomainPolicySummary(domain.policy)}`,
+    ...(promptEntries.length > 0
+      ? [
+          `Prompt Overrides: ${promptEntries.length} (${promptEntries.map((entry) => `${entry.target}[${entry.override.mode ?? 'append'}]`).join(', ')})`,
+        ]
+      : []),
     'Effective Policy:',
     `  delivery: mode=${effective.delivery.mode} · merge=${effective.delivery.mergeStrategy} · protectDefaultBranch=${effective.delivery.protectDefaultBranch ? 'on' : 'off'}`,
     ...(effective.delivery.releaseStages.length > 0

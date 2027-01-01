@@ -38,6 +38,15 @@ import {
 } from './knowledge-retrieval.js';
 import { parseOutputMode, requireOutputMode, type OutputMode } from './output-mode.js';
 import {
+  countPromptOverrides,
+  isEmptyPromptOverrideMap,
+  mergePromptOverrideMaps,
+  normalizePromptOverrideMap,
+  validatePromptOverrideMap,
+  type PromptOverrideMap,
+  type PromptOverrideMapPatch,
+} from './prompt-overrides.js';
+import {
   getRoleBindingIdentity,
   sanitizeRoleBinding,
   SINGLE_BINDING_ROLE_IDS,
@@ -98,6 +107,7 @@ const ALLOWED_POLICY_KEYS = new Set([
   'roles',
   'decision',
   'knowledgeRetrieval',
+  'prompts',
 ]);
 const ALLOWED_DELIVERY_KEYS = new Set([
   'mode',
@@ -239,6 +249,7 @@ export interface DomainPolicy {
   readonly roles?: DomainRolesPolicy;
   readonly decision?: DomainDecisionPolicy;
   readonly knowledgeRetrieval?: DomainKnowledgeRetrievalPolicy;
+  readonly prompts?: PromptOverrideMap;
 }
 
 export interface DomainDeliveryPolicyPatch {
@@ -323,6 +334,7 @@ export interface DomainPolicyPatch {
   readonly roles?: DomainRolesPolicyPatch | null;
   readonly decision?: DomainDecisionPolicyPatch | null;
   readonly knowledgeRetrieval?: DomainKnowledgeRetrievalPolicyPatch | null;
+  readonly prompts?: PromptOverrideMapPatch | null;
 }
 
 export interface GlobalDomainPolicyDefaults {
@@ -383,6 +395,7 @@ export interface EffectiveDomainPolicy {
   readonly decision: DecisionConfig;
   readonly knowledgeRetrieval: KnowledgeRetrievalConfig;
   readonly guidelines?: string;
+  readonly prompts?: PromptOverrideMap;
   readonly hasOverrides: boolean;
 }
 
@@ -689,6 +702,7 @@ export function isEmptyDomainPolicy(policy: DomainPolicy | undefined): boolean {
   const hasKnowledgeRetrieval =
     policy.knowledgeRetrieval !== undefined &&
     Object.keys(policy.knowledgeRetrieval).length > 0;
+  const hasPrompts = !isEmptyPromptOverrideMap(policy.prompts);
   return (
     !hasDelivery &&
     !hasSafety &&
@@ -698,7 +712,8 @@ export function isEmptyDomainPolicy(policy: DomainPolicy | undefined): boolean {
     !hasSession &&
     !hasRoles &&
     !hasDecision &&
-    !hasKnowledgeRetrieval
+    !hasKnowledgeRetrieval &&
+    !hasPrompts
   );
 }
 
@@ -787,6 +802,7 @@ export function normalizeStoredDomainPolicy(raw: unknown): DomainPolicy | undefi
   const rawGuidelines =
     typeof raw['guidelines'] === 'string' ? raw['guidelines'].trim().slice(0, MAX_GUIDELINES_CHARS) : '';
   const guidelines = rawGuidelines || undefined;
+  const prompts = normalizePromptOverrideMap(raw['prompts']);
 
   let session: DomainSessionPolicy | undefined;
   if (isPlainRecord(raw['session'])) {
@@ -992,6 +1008,7 @@ export function normalizeStoredDomainPolicy(raw: unknown): DomainPolicy | undefi
     ...(roles ? { roles } : {}),
     ...(decision ? { decision } : {}),
     ...(knowledgeRetrieval ? { knowledgeRetrieval } : {}),
+    ...(prompts ? { prompts } : {}),
   };
 
   return isEmptyDomainPolicy(normalized) ? undefined : normalized;
@@ -1633,6 +1650,11 @@ export function validateDomainPolicy(raw: unknown): DomainPolicy | undefined {
     }
   }
 
+  const prompts =
+    raw['prompts'] !== undefined && raw['prompts'] !== null
+      ? validatePromptOverrideMap(raw['prompts'], 'prompts')
+      : undefined;
+
   const validated: DomainPolicy = {
     ...(delivery ? { delivery } : {}),
     ...(safety ? { safety } : {}),
@@ -1643,6 +1665,7 @@ export function validateDomainPolicy(raw: unknown): DomainPolicy | undefined {
     ...(roles ? { roles } : {}),
     ...(decision ? { decision } : {}),
     ...(knowledgeRetrieval ? { knowledgeRetrieval } : {}),
+    ...(prompts ? { prompts } : {}),
   };
 
   return isEmptyDomainPolicy(validated) ? undefined : validated;
@@ -1787,6 +1810,11 @@ export function mergeDomainPolicy(
     patch.knowledgeRetrieval as Record<string, unknown> | null | undefined,
   );
   if (nextKnowledgeRetrieval) merged['knowledgeRetrieval'] = nextKnowledgeRetrieval;
+
+  const nextPrompts = mergePromptOverrideMaps(base?.prompts, patch.prompts, 'prompts');
+  if (nextPrompts) {
+    merged['prompts'] = nextPrompts;
+  }
 
   return validateDomainPolicy(merged);
 }
@@ -1954,6 +1982,7 @@ export function resolveEffectiveDomainPolicy(
   };
 
   const guidelines = normalizedPolicy?.guidelines;
+  const prompts = normalizedPolicy?.prompts;
 
   return {
     delivery: {
@@ -1986,6 +2015,7 @@ export function resolveEffectiveDomainPolicy(
     decision: effectiveDecision,
     knowledgeRetrieval: effectiveKnowledgeRetrieval,
     ...(guidelines ? { guidelines } : {}),
+    ...(prompts ? { prompts } : {}),
     hasOverrides: !isEmptyDomainPolicy(normalizedPolicy),
   };
 }
@@ -2053,6 +2083,8 @@ export function formatDomainPolicySummary(policy: DomainPolicy | undefined): str
     );
   }
   if (normalized.guidelines) parts.push('guidelines');
+  const promptCount = countPromptOverrides(normalized.prompts);
+  if (promptCount > 0) parts.push(`prompts=${promptCount}`);
   return parts.length > 0 ? parts.join(' · ') : '(inherit)';
 }
 

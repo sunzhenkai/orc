@@ -18,6 +18,13 @@ import {
   type OrcConfigSection,
 } from '../domain/orc-command.js';
 import { requireOutputMode } from '../domain/output-mode.js';
+import {
+  ALL_PROMPT_TARGET_KEYS,
+  DEFAULT_PROMPT_OVERRIDE_MODE,
+  parsePromptOverrideModeStrict,
+  parsePromptTarget,
+  PROMPT_OVERRIDE_MODES,
+} from '../domain/prompt-overrides.js';
 import { parseReviewEngineStrict } from '../domain/review.js';
 import {
   clampDecisionTimeoutMs,
@@ -90,6 +97,19 @@ const ORC_CONTROL_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>>
       knowledgeRetrieval: '{ enabled?, timeoutMs?, maxWrapupHits?, maxKbHits?, maxContextChars?, maxWorkerBriefChars? }',
       postCompletion: '{ showDoneQuickActions?, issueRepo?, hook?, hooks? }',
       wrap: 'Alias for postCompletion',
+      prompt: '{ action: set|unset, target, content?, mode?, domain?, domainId? }',
+    },
+  },
+  orc_prompt: {
+    description: 'List, inspect, set, or unset global and per-domain custom prompt overrides.',
+    paramDescriptions: {
+      action: 'prompt_list | prompt_get | prompt_set | prompt_unset',
+      target: 'Prompt target (scenario:<id>, role:<id>, council:seat, council:master, plan)',
+      content: 'Prompt override text for prompt_set',
+      mode: 'append | prepend | replace',
+      domain: 'Optional domain ref (id, slug, or name)',
+      domainId: 'Optional domain id/ref alias',
+      effective: 'When true, show merged global + domain effective overrides',
     },
   },
   orc_init_workspace: {
@@ -283,6 +303,19 @@ export async function buildOrcConfigSnapshot(
       policy: d.policy ?? null,
       effectivePolicy: app.domains.resolveEffectivePolicy(d),
     }));
+  }
+
+  if (include('prompts')) {
+    const activeDomain = app.domains.getActive();
+    out['prompts'] = {
+      global: app.prompts.getGlobalOverrides(),
+      activeDomainSlug: activeDomain.slug,
+      activeDomain: app.prompts.getDomainOverrides(activeDomain),
+      effectiveActiveDomain: app.prompts.listOverrides({
+        domain: activeDomain,
+        effective: true,
+      }),
+    };
   }
 
   if (include('review')) {
@@ -631,6 +664,11 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 description:
                   'Alias for postCompletion config: { showDoneQuickActions?: boolean, issueRepo?: string|null, hook?: ..., hooks?: ... }',
               },
+              prompt: {
+                type: 'object',
+                description:
+                  'Manage custom prompt overrides: { action: "set"|"unset", target: "scenario:<id>"|"role:<id>"|"council:seat"|"council:master"|"plan", content?: string, mode?: "append"|"prepend"|"replace", domain?: string, domainId?: string }',
+              },
             },
           },
           execute(args) {
@@ -643,6 +681,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
             if (ctx.mode === 'work_session') {
               const prefsCheck = asPlainObject(args['preferences']);
               const domainCheck = asPlainObject(args['domain']);
+              const promptCheck = asPlainObject(args['prompt']);
               const blockedKeys: string[] = [];
               if (args['defaultHarness'] !== undefined) blockedKeys.push('defaultHarness');
               if (args['activeProviderId'] !== undefined) blockedKeys.push('activeProviderId');
@@ -658,6 +697,14 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               }
               if (prefsCheck?.['llmHarnessKind'] !== undefined) {
                 blockedKeys.push('preferences.llmHarnessKind');
+              }
+              if (promptCheck) {
+                const rawDomainRef =
+                  (typeof promptCheck['domain'] === 'string' && promptCheck['domain'].trim()) ||
+                  (typeof promptCheck['domainId'] === 'string' && promptCheck['domainId'].trim());
+                if (!rawDomainRef) {
+                  blockedKeys.push('prompt (global)');
+                }
               }
               if (blockedKeys.length > 0) {
                 return {
@@ -1510,10 +1557,58 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 applied.push('postCompletion');
               }
 
+              const promptArg = asPlainObject(args['prompt']);
+              if (promptArg) {
+                const action = String(promptArg['action'] ?? '').trim().toLowerCase();
+                const rawTarget =
+                  typeof promptArg['target'] === 'string' ? promptArg['target'].trim() : '';
+                if (!rawTarget) {
+                  throw new Error('prompt operation requires target.');
+                }
+                const parsed = parsePromptTarget(rawTarget);
+                if (!parsed) {
+                  throw new Error(
+                    `Invalid prompt target '${rawTarget}'. Expected one of: ${ALL_PROMPT_TARGET_KEYS.join(', ')}.`,
+                  );
+                }
+                const domainRef =
+                  (typeof promptArg['domain'] === 'string' && promptArg['domain'].trim()) ||
+                  (typeof promptArg['domainId'] === 'string' && promptArg['domainId'].trim()) ||
+                  undefined;
+                const domain = domainRef ? app.prompts.resolveDomainRef(domainRef) : undefined;
+                if (action === 'set' || action === 'prompt_set') {
+                  const content =
+                    typeof promptArg['content'] === 'string' ? promptArg['content'] : '';
+                  const mode =
+                    typeof promptArg['mode'] === 'string' && promptArg['mode'].trim()
+                      ? parsePromptOverrideModeStrict(promptArg['mode'])
+                      : DEFAULT_PROMPT_OVERRIDE_MODE;
+                  if (domain) {
+                    app.prompts.setDomainOverride(domain, parsed, { mode, content });
+                    applied.push(`prompt.set(${domain.slug}:${parsed.key})`);
+                  } else {
+                    app.prompts.setGlobalOverride(parsed, { mode, content });
+                    applied.push(`prompt.set(global:${parsed.key})`);
+                  }
+                } else if (action === 'unset' || action === 'prompt_unset') {
+                  if (domain) {
+                    app.prompts.unsetDomainOverride(domain, parsed);
+                    applied.push(`prompt.unset(${domain.slug}:${parsed.key})`);
+                  } else {
+                    app.prompts.unsetGlobalOverride(parsed);
+                    applied.push(`prompt.unset(global:${parsed.key})`);
+                  }
+                } else {
+                  throw new Error(
+                    `Invalid prompt action '${action}'. Expected 'set' or 'unset'.`,
+                  );
+                }
+              }
+
               if (applied.length === 0) {
                 return {
                   content:
-                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role, decision, knowledge, knowledgeRetrieval, postCompletion.',
+                    'No configuration updates were provided. Pass at least one of: preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain, preset, role, decision, knowledge, knowledgeRetrieval, postCompletion, prompt.',
                   isError: true,
                 };
               }
@@ -1537,6 +1632,222 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
           },
         };
         tools.push(updateConfigTool);
+
+        const promptControlTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'side_effect',
+          name: 'orc_prompt',
+          description:
+            'Manage global and per-domain custom prompt overrides: prompt_list, prompt_get, prompt_set, prompt_unset. Supports optional domain / domainId (id, slug, or name) and effective merged view.',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: {
+                type: 'string',
+                enum: ['prompt_list', 'prompt_get', 'prompt_set', 'prompt_unset'],
+                description: 'Operation: prompt_list | prompt_get | prompt_set | prompt_unset',
+              },
+              target: {
+                type: 'string',
+                description:
+                  'Prompt target for prompt_get/prompt_set/prompt_unset: scenario:<id>, role:<id>, council:seat, council:master, or plan',
+              },
+              content: {
+                type: 'string',
+                description: 'Prompt override text for prompt_set',
+              },
+              mode: {
+                type: 'string',
+                enum: [...PROMPT_OVERRIDE_MODES],
+                description: 'Override mode for prompt_set (default: append)',
+              },
+              domain: {
+                type: 'string',
+                description: 'Optional domain reference (id, slug, or name)',
+              },
+              domainId: {
+                type: 'string',
+                description: 'Optional domain id/slug/name alias',
+              },
+              effective: {
+                type: 'boolean',
+                description:
+                  'For prompt_list/prompt_get, merge global + domain overrides into effective view',
+              },
+            },
+            required: ['action'],
+          },
+          execute(args) {
+            try {
+              const rawAction =
+                typeof args['action'] === 'string' ? args['action'].trim().toLowerCase() : '';
+              const normalizedAction =
+                rawAction === 'list'
+                  ? 'prompt_list'
+                  : rawAction === 'get'
+                    ? 'prompt_get'
+                    : rawAction === 'set'
+                      ? 'prompt_set'
+                      : rawAction === 'unset'
+                        ? 'prompt_unset'
+                        : rawAction;
+
+              const domainRef =
+                (typeof args['domain'] === 'string' && args['domain'].trim()) ||
+                (typeof args['domainId'] === 'string' && args['domainId'].trim()) ||
+                undefined;
+              const effective = args['effective'] === true;
+
+              if (normalizedAction === 'prompt_list') {
+                const domain = domainRef ? app.prompts.resolveDomainRef(domainRef) : undefined;
+                const scope = effective ? 'effective' : domain ? 'domain' : 'global';
+                const entries = app.prompts.listOverrides({
+                  ...(domain ? { domain } : {}),
+                  ...(effective ? { effective: true } : {}),
+                });
+                return {
+                  content: JSON.stringify(
+                    {
+                      scope,
+                      ...(domain ? { domainId: domain.id, domainSlug: domain.slug } : {}),
+                      effective,
+                      count: entries.length,
+                      entries,
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+
+              if (normalizedAction === 'prompt_get') {
+                const rawTarget =
+                  typeof args['target'] === 'string' ? args['target'].trim() : '';
+                if (!rawTarget) {
+                  return {
+                    content: "prompt_get requires 'target'.",
+                    isError: true,
+                  };
+                }
+                const parsed = parsePromptTarget(rawTarget);
+                if (!parsed) {
+                  return {
+                    content: `Invalid prompt target '${rawTarget}'. Expected one of: ${ALL_PROMPT_TARGET_KEYS.join(', ')}.`,
+                    isError: true,
+                  };
+                }
+                const domain = domainRef ? app.prompts.resolveDomainRef(domainRef) : undefined;
+                const scope = effective ? 'effective' : domain ? 'domain' : 'global';
+                const entry = app.prompts.getOverrideEntry(parsed, {
+                  ...(domain ? { domain } : {}),
+                  ...(effective ? { effective: true } : {}),
+                });
+                return {
+                  content: JSON.stringify(
+                    {
+                      scope,
+                      target: parsed.key,
+                      found: Boolean(entry),
+                      ...(domain ? { domainId: domain.id, domainSlug: domain.slug } : {}),
+                      effective,
+                      entry: entry ?? null,
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+
+              if (normalizedAction === 'prompt_set' || normalizedAction === 'prompt_unset') {
+                if (ctx.permissionMode === 'readonly') {
+                  return {
+                    content: `Blocked orc_prompt(action="${normalizedAction}") in readonly permission mode.`,
+                    isError: true,
+                  };
+                }
+                if (ctx.mode === 'work_session' && !domainRef) {
+                  return {
+                    content:
+                      'WorkSession agents cannot modify global prompt overrides. Pass domain/domainId for a domain-scoped override, or update global prompts from Main.',
+                    isError: true,
+                  };
+                }
+                const rawTarget =
+                  typeof args['target'] === 'string' ? args['target'].trim() : '';
+                if (!rawTarget) {
+                  return {
+                    content: `${normalizedAction} requires 'target'.`,
+                    isError: true,
+                  };
+                }
+                const parsed = parsePromptTarget(rawTarget);
+                if (!parsed) {
+                  return {
+                    content: `Invalid prompt target '${rawTarget}'. Expected one of: ${ALL_PROMPT_TARGET_KEYS.join(', ')}.`,
+                    isError: true,
+                  };
+                }
+                const domain = domainRef ? app.prompts.resolveDomainRef(domainRef) : undefined;
+                const scope = domain ? 'domain' : 'global';
+
+                if (normalizedAction === 'prompt_set') {
+                  const content = typeof args['content'] === 'string' ? args['content'] : '';
+                  const mode =
+                    typeof args['mode'] === 'string' && args['mode'].trim()
+                      ? parsePromptOverrideModeStrict(args['mode'])
+                      : DEFAULT_PROMPT_OVERRIDE_MODE;
+                  const saved = domain
+                    ? app.prompts.setDomainOverride(domain, parsed, { mode, content })
+                    : app.prompts.setGlobalOverride(parsed, { mode, content });
+                  ctx.processControl?.onStateChanged?.();
+                  return {
+                    content: JSON.stringify(
+                      {
+                        ok: true,
+                        scope,
+                        target: parsed.key,
+                        ...(domain ? { domainId: domain.id, domainSlug: domain.slug } : {}),
+                        override: saved,
+                      },
+                      null,
+                      2,
+                    ),
+                    isError: false,
+                  };
+                }
+
+                const removed = domain
+                  ? app.prompts.unsetDomainOverride(domain, parsed)
+                  : app.prompts.unsetGlobalOverride(parsed);
+                ctx.processControl?.onStateChanged?.();
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: true,
+                      removed,
+                      scope,
+                      target: parsed.key,
+                      ...(domain ? { domainId: domain.id, domainSlug: domain.slug } : {}),
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
+              }
+
+              return {
+                content: `Invalid action '${rawAction}'. Expected 'prompt_list', 'prompt_get', 'prompt_set', or 'prompt_unset'.`,
+                isError: true,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(promptControlTool);
 
         const initWorkspaceTool: RegisteredPluginTool = {
           pluginId: 'orc-control',

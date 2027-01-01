@@ -52,6 +52,7 @@ import {
   type ReasoningEffort,
 } from '../domain/types.js';
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
+import type { PromptService } from './prompt-service.js';
 
 const ROLE_PROFILES_KEY = 'role_profiles';
 const UI_PREFERENCES_KEY = 'ui_preferences';
@@ -158,10 +159,15 @@ function formatBindingWithoutPerm(binding: AgentBinding): string {
 }
 
 export class RoleService {
+  private readonly prompts: PromptService | undefined;
+
   constructor(
     private readonly store: SqliteStore,
     private readonly agents: AgentService,
-  ) {}
+    options?: { readonly prompts?: PromptService },
+  ) {
+    this.prompts = options?.prompts;
+  }
 
   getConfig(): RoleProfilesConfig {
     const raw = this.store.getSetting<unknown>(ROLE_PROFILES_KEY);
@@ -1087,12 +1093,74 @@ export class RoleService {
       }));
   }
 
-  buildRoleSystemPrompt(roleId: RoleId, domain?: Domain): string {
+  buildRoleSystemPrompt(
+    roleId: RoleId,
+    options?: { readonly domainId?: string; readonly domain?: Domain },
+  ): string {
     const spec = BUILT_IN_ROLE_SPECS[roleId];
-    const override = isSingleBindingRoleId(roleId)
-      ? this.resolveEffectiveRoleProfile(roleId, domain)?.systemPromptOverride
+    const effectiveDomain =
+      options?.domain ??
+      (options?.domainId
+        ? (this.store.getDomainById(options.domainId) ??
+          this.store.getDomainBySlug(options.domainId))
+        : undefined);
+    const legacyOverride = isSingleBindingRoleId(roleId)
+      ? this.resolveEffectiveRoleProfile(roleId, effectiveDomain)?.systemPromptOverride
       : undefined;
-    return override ? `${spec.systemPrompt}\n\n## Custom Role Guidance\n${override}` : spec.systemPrompt;
+
+    if (!this.prompts) {
+      return legacyOverride
+        ? `${spec.systemPrompt}\n\n## Custom Role Guidance\n${legacyOverride}`
+        : spec.systemPrompt;
+    }
+
+    const baseResolved = this.prompts.resolvePrompt({
+      target: `role:${roleId}`,
+      ...(options?.domain ? { domain: options.domain } : {}),
+      ...(options?.domainId ? { domainId: options.domainId } : {}),
+      basePrompt: spec.systemPrompt,
+      heading: '## Custom Role Guidance',
+      ...(legacyOverride ? { legacyRoleOverride: legacyOverride } : {}),
+    });
+
+    const usedReplace =
+      baseResolved.globalOverride?.mode === 'replace' ||
+      baseResolved.domainOverride?.mode === 'replace';
+    if (!usedReplace) {
+      return baseResolved.prompt;
+    }
+
+    const safetyTail = this.getRoleSafetyTail(roleId);
+    if (!safetyTail) {
+      return baseResolved.prompt;
+    }
+
+    return this.prompts.resolvePrompt({
+      target: `role:${roleId}`,
+      ...(options?.domain ? { domain: options.domain } : {}),
+      ...(options?.domainId ? { domainId: options.domainId } : {}),
+      basePrompt: spec.systemPrompt,
+      safetyTail,
+      heading: '## Custom Role Guidance',
+      ...(legacyOverride ? { legacyRoleOverride: legacyOverride } : {}),
+    }).prompt;
+  }
+
+  private getRoleSafetyTail(roleId: RoleId): string | undefined {
+    if (roleId === 'reviewer') {
+      return [
+        '## Mandatory Safety & Output Contract',
+        '- **Strict Read-Only**: Never edit workspace files or run mutating commands.',
+        '- **Structured Review Result Block (Required)**: End your response with a single fenced `orc-review-result` JSON block matching this exact schema: ```` ```orc-review-result\\n{"verdict":"PASS|FAIL|WARN","findings":[{"id":"F-1","severity":"P0|P1|P2","summary":"concise issue description","targetKeys":["TASK_KEY"]}],"verifiesFindingIds":["<findingId>"]}\\n``` ```` (`findings` may be `[]` when clean; `targetKeys` is optional; in a re-review prefer full global `findingId` entries in `verifiesFindingIds` — bare local IDs like `"F-1"` are only accepted when unambiguous inside the dependency lineage — or `[]` otherwise).',
+      ].join('\n');
+    }
+    if (isReadOnlyRole(roleId)) {
+      return [
+        '## Mandatory Safety Guardrail',
+        '- **Strict Read-Only**: Never edit workspace files or execute mutating commands.',
+      ].join('\n');
+    }
+    return undefined;
   }
 
   resolveRoleExecution(
@@ -1151,7 +1219,7 @@ export class RoleService {
       spec,
       effectivePermissionMode,
       effectiveReasoningEffort,
-      roleSystemPrompt: this.buildRoleSystemPrompt(roleId, options.domain),
+      roleSystemPrompt: this.buildRoleSystemPrompt(roleId, { domain: options.domain }),
       inherited: !options.overrideBinding && !options.preferredBinding && !roleBinding,
     };
   }

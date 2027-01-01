@@ -16,6 +16,7 @@ import {
   type SessionWrapupRecord,
   type WorkSession,
 } from '../domain/types.js';
+import { isSingleBindingRoleId, type RoleId } from '../domain/roles.js';
 import type { AgentService } from './agent-service.js';
 import type { DecisionService } from './decision-service.js';
 import {
@@ -25,6 +26,7 @@ import {
   type IssueRecord,
   type RuntimeErrorRecord,
 } from './issue-log-service.js';
+import type { PromptService } from './prompt-service.js';
 import type { RoleService } from './role-service.js';
 
 export type DiagnosticSeverity = 'info' | 'warn' | 'error';
@@ -146,6 +148,7 @@ export interface DiagnosticsServiceDeps {
   readonly bridge?: AgentExecutionPort;
   readonly orcHome?: string;
   readonly roles?: RoleService;
+  readonly prompts?: PromptService;
 }
 
 function commandExistsOnPath(command: string): boolean {
@@ -220,6 +223,7 @@ export class DiagnosticsService {
   private readonly bridge: AgentExecutionPort | undefined;
   private readonly orcHomeOverride: string | undefined;
   private readonly roles: RoleService | undefined;
+  private readonly prompts: PromptService | undefined;
 
   constructor(
     private readonly agents: AgentService,
@@ -232,6 +236,7 @@ export class DiagnosticsService {
     this.bridge = deps?.bridge;
     this.orcHomeOverride = deps?.orcHome;
     this.roles = deps?.roles;
+    this.prompts = deps?.prompts;
   }
 
   private getDoctorDirPaths(): { readonly doctorDir: string; readonly historyPath: string } {
@@ -562,6 +567,7 @@ export class DiagnosticsService {
     if (requestedMode !== 'heuristic' && this.bridge) {
       let resolved: ReturnType<AgentService['resolveBinding']> | undefined;
       let roleReasoningEffort: AgentBinding['reasoningEffort'];
+      let effectiveRoleId: RoleId = 'oracle';
       try {
         if (this.roles) {
           let scenarioWarning: string | undefined;
@@ -574,6 +580,9 @@ export class DiagnosticsService {
               scenarioWarning = msg;
             },
           });
+          if (scenarioExec.roleId !== 'council') {
+            effectiveRoleId = scenarioExec.roleId;
+          }
           if (scenarioWarning) {
             this.issueLog?.recordRuntimeError({
               level: 'warn',
@@ -606,11 +615,34 @@ export class DiagnosticsService {
         options.onProgress?.(`Running orc self-evolution exploration via ${resolved.agentRef}…`);
         try {
           const prompt = buildEvolutionExplorationPrompt(context);
+          const legacyRoleOverride =
+            this.roles && isSingleBindingRoleId(effectiveRoleId)
+              ? this.roles.getConfig().roles[effectiveRoleId]?.systemPromptOverride?.trim()
+              : undefined;
+          const evolutionSystemPrompt = this.prompts
+            ? (() => {
+                const afterRole = this.prompts.resolvePrompt({
+                  target: `role:${effectiveRoleId}`,
+                  domain: options.domain,
+                  basePrompt: DOCTOR_EVOLUTION_SYSTEM_PROMPT_BASE,
+                  heading: '## Custom Role Guidance',
+                  ...(legacyRoleOverride ? { legacyRoleOverride } : {}),
+                });
+                return this.prompts.resolvePrompt({
+                  target: 'scenario:diagnostics_analyze',
+                  domain: options.domain,
+                  basePrompt: afterRole.prompt,
+                  safetyTail: DOCTOR_EVOLUTION_SAFETY_TAIL,
+                }).prompt;
+              })()
+            : legacyRoleOverride
+              ? `${DOCTOR_EVOLUTION_SYSTEM_PROMPT_BASE}\n\n## Custom Role Guidance\n${legacyRoleOverride}\n\n${DOCTOR_EVOLUTION_SAFETY_TAIL}`
+              : DOCTOR_EVOLUTION_SYSTEM_PROMPT;
           const response = await this.bridge.execute({
             sessionId,
             cwd: context.domain.cwd,
             input: prompt,
-            systemPrompt: DOCTOR_EVOLUTION_SYSTEM_PROMPT,
+            systemPrompt: evolutionSystemPrompt,
             binding: { ...resolved.binding, permissionMode: 'readonly' },
             settings: resolved.settings,
             ...(resolved.provider ? { provider: resolved.provider } : {}),
@@ -757,10 +789,13 @@ export class DiagnosticsService {
   }
 }
 
-const DOCTOR_EVOLUTION_SYSTEM_PROMPT = [
+const DOCTOR_EVOLUTION_SYSTEM_PROMPT_BASE = [
   'You are the Self-Evolution Architect for `orc` (a CLI-first, chat-native multi-domain agent orchestration workbench).',
-  'You are running in strict READ-ONLY diagnostic mode.',
   'Analyze the provided operational context (static diagnostics, user/agent recorded issues, auto-captured runtime errors, decision fallback logs, failed/paused work sessions, and wrapup lessons) to propose concrete, high-ROI improvements to `orc` itself.',
+].join('\n');
+
+const DOCTOR_EVOLUTION_SAFETY_TAIL = [
+  'You are running in strict READ-ONLY diagnostic mode. Never edit files or execute mutating commands.',
   'Output clean Markdown with these sections:',
   '## 1. Executive Diagnosis',
   '## 2. Recurring Failure & Friction Patterns',
@@ -769,6 +804,8 @@ const DOCTOR_EVOLUTION_SYSTEM_PROMPT = [
   '## 5. Suggested Follow-up WorkSessions',
   'Ground every finding in concrete evidence (cite issue IDs, error IDs, decision scenarios, or session codes). Do NOT fabricate logs or credentials.',
 ].join('\n');
+
+const DOCTOR_EVOLUTION_SYSTEM_PROMPT = `${DOCTOR_EVOLUTION_SYSTEM_PROMPT_BASE}\n\n${DOCTOR_EVOLUTION_SAFETY_TAIL}`;
 
 function buildEvolutionExplorationPrompt(ctx: DoctorEvolutionContext): string {
   const lines: string[] = [

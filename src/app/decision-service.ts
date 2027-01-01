@@ -65,18 +65,41 @@ import {
   type TaskHealthDecision,
   type WorkSessionPreset,
 } from '../domain/types.js';
+import { isRoleId, isSingleBindingRoleId, type RoleId } from '../domain/roles.js';
 import type { AgentService, ResolvedExecutionConfig } from './agent-service.js';
 import type { DomainService } from './domain-service.js';
 import { redactSensitiveText, type IssueLogService } from './issue-log-service.js';
+import type { PromptService } from './prompt-service.js';
 import type { RoleService } from './role-service.js';
 
 const DECISION_CONFIG_KEY = 'decision_config';
+
+function getDefaultDecisionSafetyTail(scenario: DecisionScenario): string {
+  const header = `${ORC_DECISION_MARKER}\n[orc:decision:${scenario}]\nStrict read-only & JSON output contract (MANDATORY): Never edit files or run mutating commands. Output ONLY ONE valid JSON object with no extra prose:`;
+  switch (scenario) {
+    case 'main_route':
+      return `${header}\n{"action":"direct"|"dispatch_new"|"dispatch_existing","preset":"ship"|"fix"|"shape"|"epic"|"research","complexity":"simple"|"medium"|"complex","requireWorktree":true|false,"targetSessionCode":"S-n","suggestedTitle":"<=36 chars","confidence":"high"|"medium"|"low","rationale":"<=60 chars","signals":["..."]}`;
+    case 'main_offload':
+      return `${header}\n{"preset":"ship"|"fix"|"shape"|"epic"|"research"|null,"requireWorktree":true|false,"suggestedTitle":"<=36 chars","confidence":"high"|"medium"|"low","rationale":"<=60 chars","signals":["..."]}`;
+    case 'danger_guard':
+      return `${header}\n{"dangerous":true|false,"category":"remote_publish"|"git_destructive"|"fs_destructive"|"data_destructive"|"infra_change"|"privilege_escalation"|null,"reason":"<=60 chars","confidence":"high"|"medium"|"low","signals":["..."]}`;
+    case 'task_health':
+      return `${header}\n{"verdict":"working"|"waiting_input"|"stuck","confidence":"high"|"medium"|"low","reason":"<=60 chars","suggestion":"<=40 chars"}`;
+    case 'handoff_distill':
+      return `${header}\n{"headline":"<=50 chars","deliverables":[{"label":"...","url":"https://...","kind":"mr|pr|issue|preview|doc|link","detail":"..."}],"nextStep":"...","quickActions":[{"label":"<=18 chars","prompt":"...","description":"<=65 chars","recommended":true}]}`;
+    case 'session_title':
+      return `${header}\n{"title":"<=36 chars","confidence":"high"|"medium"|"low","rationale":"<=40 chars"}`;
+    case 'knowledge_query':
+      return `${header}\n{"shouldRetrieve":true|false,"queries":["..."],"confidence":"high"|"medium"|"low","rationale":"<=60 chars"}`;
+  }
+}
 
 export interface DecisionServiceOptions {
   readonly defaultTimeoutMs?: number;
   readonly circuitCooldownMs?: number;
   readonly issueLog?: IssueLogService;
   readonly roles?: RoleService;
+  readonly prompts?: PromptService;
 }
 
 export interface DecisionExecutionContext {
@@ -200,6 +223,7 @@ export interface KnowledgeQueryDecisionInput {
 interface DecisionSpec<TInput, TOutput> {
   readonly scenario: DecisionScenario;
   readonly systemPrompt: (input: TInput) => string;
+  readonly safetyTail?: (input: TInput) => string;
   readonly userPrompt: (input: TInput) => string;
   readonly schema: z.ZodType<TOutput, z.ZodTypeDef, unknown>;
   readonly reasoningEffort?: ReasoningEffort;
@@ -904,6 +928,7 @@ export class DecisionService {
   private readonly circuitCooldownMs: number;
   private issueLog: IssueLogService | undefined;
   private roles: RoleService | undefined;
+  private prompts: PromptService | undefined;
   private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot[]>();
   private readonly dangerGuardCache = new Map<string, DangerGuardCacheEntry>();
   private readonly circuitBreakers = new Map<string, DecisionCircuitEntry>();
@@ -925,6 +950,7 @@ export class DecisionService {
     );
     this.issueLog = options.issueLog;
     this.roles = options.roles;
+    this.prompts = options.prompts;
   }
 
   setIssueLog(issueLog: IssueLogService): void {
@@ -1929,7 +1955,56 @@ export class DecisionService {
 
     const candidates: ResolvedDecisionTarget[] = [target, ...(fallbackTargets ?? [])];
     const effectiveCwd = ctx.cwd ?? domain.defaultCwd ?? process.cwd();
-    const scenarioSystemPrompt = spec.systemPrompt(input);
+    const rawSystemPrompt = spec.systemPrompt(input);
+    const effectiveRoleId: RoleId = (() => {
+      if (target.roleId && isRoleId(target.roleId) && target.roleId !== 'council') {
+        return target.roleId;
+      }
+      if (this.roles) {
+        try {
+          const view = this.roles.getScenarioView(spec.scenario, domain);
+          if (view.effectiveRole !== 'council') {
+            return view.effectiveRole;
+          }
+        } catch {
+          // fall through to default decider role
+        }
+      }
+      return 'decider';
+    })();
+    const legacyRoleOverride =
+      this.roles && isSingleBindingRoleId(effectiveRoleId)
+        ? this.roles.getConfig().roles[effectiveRoleId]?.systemPromptOverride?.trim()
+        : undefined;
+    const scenarioSystemPrompt = this.prompts
+      ? (() => {
+          const afterRole = this.prompts.resolvePrompt({
+            target: `role:${effectiveRoleId}`,
+            domain,
+            basePrompt: rawSystemPrompt,
+            heading: '## Custom Role Guidance',
+            ...(legacyRoleOverride ? { legacyRoleOverride } : {}),
+          });
+          const afterScenario = this.prompts.resolvePrompt({
+            target: `scenario:${spec.scenario}`,
+            domain,
+            basePrompt: afterRole.prompt,
+          });
+          const usedReplace =
+            afterRole.globalOverride?.mode === 'replace' ||
+            afterRole.domainOverride?.mode === 'replace' ||
+            afterScenario.globalOverride?.mode === 'replace' ||
+            afterScenario.domainOverride?.mode === 'replace';
+          if (!usedReplace) {
+            return afterScenario.prompt;
+          }
+          const safetyTail =
+            spec.safetyTail?.(input) ?? getDefaultDecisionSafetyTail(spec.scenario);
+          return `${afterScenario.prompt}\n\n${safetyTail}`;
+        })()
+      : legacyRoleOverride
+        ? `${rawSystemPrompt}\n\n## Custom Role Guidance\n${legacyRoleOverride}`
+        : rawSystemPrompt;
     const scenarioUserPrompt = spec.userPrompt(input);
 
     let lastFailure:
@@ -2702,6 +2777,14 @@ export class DecisionService {
           '- 明确小范围改动/明确清单（给出具体文件、函数、参数或单点优化）：ship (simple, requireWorktree=true)；Bug/排障：fix (medium, requireWorktree=true)；仅当存在明显方案取舍、开放式流程/架构设计或显式要求先对齐时选 shape (medium, requireWorktree=true)；大型跨模块重构/多子系统改造：epic (complex, requireWorktree=true)；纯只读深调研：research (simple, requireWorktree=false)；拿不准时 preset 置 null。',
         ].join('\n');
       },
+      safetyTail() {
+        return [
+          ORC_DECISION_MARKER,
+          '[orc:decision:default_work_session_launch]',
+          'Strict read-only & JSON output contract (MANDATORY): Never edit files or run mutating commands. Output ONLY ONE valid JSON object with no extra prose:',
+          '{"preset":"ship"|"fix"|"shape"|"epic"|"research"|null,"complexity":"simple"|"medium"|"complex"|null,"requireWorktree":true|false,"confidence":"high"|"medium"|"low","rationale":"<=60 chars","signals":["..."]}',
+        ].join('\n');
+      },
       userPrompt(inp) {
         return `用户输入：\n${inp.userInput.trim().slice(0, 1200)}\n\n工作目录：${inp.cwd}`;
       },
@@ -3176,6 +3259,11 @@ export class DecisionService {
           '- 若静默且无活跃工具、无子进程、无 CPU/stderr 活动，判 "stuck"。',
         ].join('\n');
       },
+      safetyTail(inp) {
+        return [inp.systemMarker, getDefaultDecisionSafetyTail('task_health')]
+          .filter((s) => Boolean(s && s.trim()))
+          .join('\n');
+      },
       userPrompt(inp) {
         return clipDecisionPromptBody(inp.promptBody);
       },
@@ -3210,6 +3298,11 @@ export class DecisionService {
       scenario: 'handoff_distill',
       systemPrompt(inp) {
         return [ORC_DECISION_MARKER, '[orc:decision:handoff_distill]', inp.systemPrompt].join('\n');
+      },
+      safetyTail(inp) {
+        return [inp.systemMarker, getDefaultDecisionSafetyTail('handoff_distill')]
+          .filter((s) => Boolean(s && s.trim()))
+          .join('\n');
       },
       userPrompt(inp) {
         return clipDecisionPromptBody(inp.promptBody);

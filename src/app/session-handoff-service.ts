@@ -22,6 +22,7 @@ import {
   sanitizeArtifacts,
   splitTopLevelArtifactList,
 } from '../domain/handoff-content.js';
+import { isSingleBindingRoleId, type RoleId } from '../domain/roles.js';
 import {
   buildSessionTaskTree,
   flattenActionableSessionTasks,
@@ -58,6 +59,7 @@ import type { AgentService } from './agent-service.js';
 import type { DeniedPermissionRecord } from './chat-service.js';
 import type { CheckpointService } from './checkpoint-service.js';
 import type { DecisionService } from './decision-service.js';
+import type { PromptService } from './prompt-service.js';
 import type { RoleService } from './role-service.js';
 import type { DomainService } from './domain-service.js';
 import type { WorkSessionService } from './work-session-service.js';
@@ -172,6 +174,7 @@ export interface SessionHandoffServiceOptions {
   readonly immediateHandoffGraceMs?: number;
   readonly decisions?: DecisionService;
   readonly roles?: RoleService;
+  readonly prompts?: PromptService;
   readonly efficiencyFlags?: EfficiencyFlags;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly immediateHandoffEnabled?: boolean;
@@ -2387,6 +2390,7 @@ export class SessionHandoffService {
   private readonly immediateHandoffGraceMs: number;
   private readonly decisions: DecisionService | undefined;
   private readonly roles: RoleService | undefined;
+  private readonly prompts: PromptService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
   private readonly envOverride: Readonly<Record<string, string | undefined>> | undefined;
   private readonly immediateHandoffEnabledOverride: boolean | undefined;
@@ -2429,6 +2433,7 @@ export class SessionHandoffService {
         : 50;
     this.decisions = options.decisions;
     this.roles = options.roles;
+    this.prompts = options.prompts;
     this.efficiencyFlags = options.efficiencyFlags ?? DEFAULT_EFFICIENCY_FLAGS;
     this.envOverride = options.env;
     this.immediateHandoffEnabledOverride = options.immediateHandoffEnabled;
@@ -3027,6 +3032,7 @@ export class SessionHandoffService {
 
       let resolved: ReturnType<AgentService['resolveBinding']> | undefined;
       let effectiveReasoningEffort: NonNullable<ReturnType<AgentService['resolveBinding']>['binding']['reasoningEffort']> = 'low';
+      let effectiveRoleId: RoleId = 'decider';
       try {
         if (this.roles) {
           const scenarioExec = this.roles.resolveScenarioExecution('handoff_distill', {
@@ -3035,6 +3041,9 @@ export class SessionHandoffService {
             callerReasoningEffort: 'low',
             ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),
           });
+          if (scenarioExec.roleId !== 'council') {
+            effectiveRoleId = scenarioExec.roleId;
+          }
           if (!scenarioExec.inherited) {
             resolved = scenarioExec;
             effectiveReasoningEffort = scenarioExec.effectiveReasoningEffort;
@@ -3080,12 +3089,46 @@ export class SessionHandoffService {
       }, Math.max(200, this.distillTimeoutMs));
       timer.unref?.();
 
+      const legacyRoleOverride =
+        this.roles && isSingleBindingRoleId(effectiveRoleId)
+          ? this.roles.getConfig().roles[effectiveRoleId]?.systemPromptOverride?.trim()
+          : undefined;
+      const effectiveDistillSystemPrompt = this.prompts
+        ? (() => {
+            const afterRole = this.prompts.resolvePrompt({
+              target: `role:${effectiveRoleId}`,
+              domain,
+              basePrompt: systemPrompt,
+              heading: '## Custom Role Guidance',
+              ...(legacyRoleOverride ? { legacyRoleOverride } : {}),
+            });
+            const afterScenario = this.prompts.resolvePrompt({
+              target: 'scenario:handoff_distill',
+              domain,
+              basePrompt: afterRole.prompt,
+            });
+            const usedReplace =
+              afterRole.globalOverride?.mode === 'replace' ||
+              afterRole.domainOverride?.mode === 'replace' ||
+              afterScenario.globalOverride?.mode === 'replace' ||
+              afterScenario.domainOverride?.mode === 'replace';
+            if (!usedReplace) return afterScenario.prompt;
+            const safetyTail = [
+              ORC_HANDOFF_SUMMARIZER_MARKER,
+              'Strict read-only & JSON contract: Output ONLY one valid JSON object matching {"headline":"...","deliverables":[...],"nextStep":"...","quickActions":[...]}.',
+            ].join('\n');
+            return `${afterScenario.prompt}\n\n${safetyTail}`;
+          })()
+        : legacyRoleOverride
+          ? `${systemPrompt}\n\n## Custom Role Guidance\n${legacyRoleOverride}`
+          : systemPrompt;
+
       try {
         const response = await this.bridge.execute({
           sessionId: ephemeralSessionId,
           cwd: session.cwd,
           input: sourceBlocks.join('\n\n'),
-          systemPrompt,
+          systemPrompt: effectiveDistillSystemPrompt,
           history: [],
           binding: {
             ...resolved.binding,

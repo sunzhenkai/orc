@@ -46,6 +46,7 @@ import {
   type AgentBinding,
   type PermissionMode,
   type ReasoningEffort,
+  type ReviewFindingRecord,
   type RoleFailoverReason,
   type RoleFailoverTransition,
   type RoleSessionFailoverState,
@@ -73,13 +74,14 @@ import {
 import type { ChatService } from './chat-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
+import type { PromptService } from './prompt-service.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 
-const PLAN_SYSTEM_PROMPT = `You are the Lead Solution Architect inside orc (a multi-agent orchestration workbench).
-Your job is to analyze a concrete engineering or workflow problem and produce an actionable, structured Markdown plan.
+const PLAN_SYSTEM_PROMPT_BASE = `You are the Lead Solution Architect inside orc (a multi-agent orchestration workbench).
+Your job is to analyze a concrete engineering or workflow problem and produce an actionable, structured Markdown plan.`;
 
-STRICT OUTPUT REQUIREMENT:
+const PLAN_SYSTEM_PROMPT_CONTRACT_TAIL = `STRICT OUTPUT REQUIREMENT:
 Your Markdown plan MUST contain these exact 4 level-2 headings, each with substantive, concrete content:
 ## 问题分析
 (Root cause, context, constraints, and key assumptions)
@@ -94,6 +96,8 @@ Your Markdown plan MUST contain these exact 4 level-2 headings, each with substa
 (Concrete, checkable criteria and commands/outputs to verify completion)
 
 Do not skip any of the 4 sections. Keep the plan crisp, concrete, and ready for execution.`;
+
+const PLAN_SYSTEM_PROMPT = `${PLAN_SYSTEM_PROMPT_BASE}\n\n${PLAN_SYSTEM_PROMPT_CONTRACT_TAIL}`;
 
 export interface CreateWorkSessionOptions {
   readonly domainSlug?: string;
@@ -159,6 +163,19 @@ export interface CompleteWorkSessionOptions {
   readonly allowIncompleteClosure?: boolean;
 }
 
+export interface WaiveReviewFindingsOptions {
+  readonly findingIds: readonly string[];
+  readonly reason: string;
+  readonly actor?: WorkSessionTransitionActor;
+}
+
+export interface WaiveReviewFindingsResult {
+  readonly session: WorkSession;
+  readonly waived: readonly ReviewFindingRecord[];
+  readonly alreadyTerminal: readonly ReviewFindingRecord[];
+  readonly evidenceRef: string;
+}
+
 export interface GenerateSessionPlanOptions {
   readonly overrideBinding?: AgentBinding;
   readonly permissionMode?: PermissionMode;
@@ -186,6 +203,7 @@ export class WorkSessionService {
     private readonly chat: ChatService,
     _bridge?: AgentExecutionPort,
     private readonly decisions?: DecisionService,
+    private readonly prompts?: PromptService,
   ) {}
 
   attachVerificationEvidenceProvider(provider: VerificationEvidenceProvider): void {
@@ -1184,6 +1202,108 @@ export class WorkSessionService {
     }).session;
   }
 
+  waiveReviewFindings(
+    sessionRef: string,
+    options: WaiveReviewFindingsOptions,
+  ): WaiveReviewFindingsResult {
+    const requestedIds = Array.from(
+      new Set(
+        (options.findingIds ?? [])
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter((id) => id.length > 0),
+      ),
+    );
+    if (requestedIds.length === 0) {
+      throw new Error('waiveReviewFindings requires at least one non-empty findingId.');
+    }
+    const reason = typeof options.reason === 'string' ? options.reason.trim() : '';
+    if (reason.length < 3) {
+      throw new Error('waiveReviewFindings requires a non-empty reason (at least 3 characters).');
+    }
+    const actor: WorkSessionTransitionActor = options.actor ?? 'user';
+
+    return this.store.runInTransaction(() => {
+      const ws = this.getWorkSession(sessionRef);
+      const allFindings = this.store.listReviewFindings(ws.id);
+      const resolvedByFindingId = new Map<string, ReviewFindingRecord>();
+
+      for (const rawId of requestedIds) {
+        const lower = rawId.toLowerCase();
+        const exact = allFindings.find((f) => f.findingId.toLowerCase() === lower);
+        if (exact) {
+          resolvedByFindingId.set(exact.findingId, exact);
+          continue;
+        }
+        const localMatches = allFindings.filter((f) => f.localId.toLowerCase() === lower);
+        if (localMatches.length === 1) {
+          resolvedByFindingId.set(localMatches[0]!.findingId, localMatches[0]!);
+          continue;
+        }
+        if (localMatches.length > 1) {
+          throw new Error(
+            `Ambiguous review finding localId '${rawId}' in session '${ws.code}' (matches: ${localMatches.map((f) => f.findingId).join(', ')}). Specify the full findingId.`,
+          );
+        }
+        throw new Error(`Review finding '${rawId}' not found in session '${ws.code}'.`);
+      }
+
+      const waivedAt = new Date().toISOString();
+      const evidenceRef = `waived:${actor}:${waivedAt}:${reason.slice(0, 160)}`;
+      const waived: ReviewFindingRecord[] = [];
+      const alreadyTerminal: ReviewFindingRecord[] = [];
+
+      for (const finding of resolvedByFindingId.values()) {
+        if (finding.status === 'waived') {
+          alreadyTerminal.push(finding);
+          continue;
+        }
+        const updated = this.store.updateReviewFindingCas({
+          workSessionId: ws.id,
+          findingId: finding.findingId,
+          expectedRowVersion: finding.rowVersion,
+          status: 'waived',
+          evidenceRef,
+        });
+        waived.push(updated);
+      }
+
+      if (waived.length > 0) {
+        const waivedIds = waived.map((f) => f.findingId).join(', ');
+        const auditNote = `[waive_review_findings] Waived ${waivedIds} by ${actor}: ${reason}`;
+        this.store.recordWorkSessionTransition({
+          workSessionId: ws.id,
+          fromStatus: ws.status,
+          toStatus: ws.status,
+          reason: auditNote,
+          actor,
+        });
+        const latestCp = this.store.getLatestSessionCheckpoint(ws.id);
+        this.store.createSessionCheckpoint({
+          workSessionId: ws.id,
+          stage: ws.status,
+          ...(latestCp?.confirmedIntent ? { confirmedIntent: latestCp.confirmedIntent } : {}),
+          ...(latestCp?.criterion ? { criterion: latestCp.criterion } : {}),
+          decisions: [...(latestCp?.decisions ?? []), auditNote],
+          blockers: latestCp?.blockers ?? [],
+          nextAction:
+            latestCp?.nextAction ??
+            `Continue session '${ws.code}' after explicit waiver of ${waivedIds}.`,
+          contextSummary: latestCp?.contextSummary
+            ? `${latestCp.contextSummary}\n${auditNote}`
+            : auditNote,
+          ...(latestCp?.activeTaskKeys ? { activeTaskKeys: latestCp.activeTaskKeys } : {}),
+        });
+      }
+
+      return {
+        session: ws,
+        waived,
+        alreadyTerminal,
+        evidenceRef,
+      };
+    });
+  }
+
   getWorkSession(ref: string): WorkSession {
     const ws = this.store.getWorkSessionByRef(ref);
     if (!ws) throw new Error(`Work session '${ref}' not found`);
@@ -1447,6 +1567,14 @@ export class WorkSessionService {
   ): Promise<{ readonly session: WorkSession; readonly plan: SessionPlan; readonly warnings: readonly string[] }> {
     const warnings: string[] = [];
     const permissionMode: PermissionMode = options.permissionMode ?? 'readonly';
+    const planSystemPrompt = this.prompts
+      ? this.prompts.resolvePrompt({
+          target: 'plan',
+          domainId: ws.domainId,
+          basePrompt: PLAN_SYSTEM_PROMPT_BASE,
+          safetyTail: PLAN_SYSTEM_PROMPT_CONTRACT_TAIL,
+        }).prompt
+      : PLAN_SYSTEM_PROMPT;
 
     try {
       const first = await this.chat.sendMessage({
@@ -1457,7 +1585,7 @@ export class WorkSessionService {
         ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
         permissionMode,
         ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-        systemPromptOverride: PLAN_SYSTEM_PROMPT,
+        systemPromptOverride: planSystemPrompt,
         disableOutputMode: true,
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.onEvent ? { onEvent: options.onEvent } : {}),
@@ -1486,7 +1614,7 @@ export class WorkSessionService {
           ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),
           permissionMode,
           ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-          systemPromptOverride: PLAN_SYSTEM_PROMPT,
+          systemPromptOverride: planSystemPrompt,
           disableOutputMode: true,
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.onEvent ? { onEvent: options.onEvent } : {}),

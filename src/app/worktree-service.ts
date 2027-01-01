@@ -344,6 +344,34 @@ export class WorktreeService {
       };
     }
 
+    if (!options.force) {
+      const unresolvedFindings = this.store
+        .listReviewFindings(ws.id)
+        .filter(
+          (f) =>
+            (f.severity === 'P0' || f.severity === 'P1') &&
+            f.status !== 'verified' &&
+            f.status !== 'waived',
+        );
+      if (unresolvedFindings.length > 0) {
+        const liveStatus = await inspectGitWorktreeStatus(ws.worktree);
+        const summary = unresolvedFindings
+          .map((f) => `${f.findingId}(${f.status})`)
+          .join(', ');
+        return {
+          session: ws,
+          result: {
+            ok: false,
+            removedWorktree: false,
+            deletedBranch: false,
+            reason: 'unresolved_review_findings',
+            message: `UNRESOLVED_REVIEW_FINDINGS: Cannot remove worktree '${ws.worktree.worktreePath}' while unresolved P0/P1 review finding(s) remain: ${summary}. Complete re-review verification or waive them first (or pass force=true after explicit confirmation).`,
+            status: liveStatus,
+          },
+        };
+      }
+    }
+
     const res = await removeGitWorktree({
       worktree: ws.worktree,
       ...(options.deleteBranch !== undefined ? { deleteBranch: options.deleteBranch } : {}),

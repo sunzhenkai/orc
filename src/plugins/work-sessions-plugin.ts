@@ -58,17 +58,18 @@ import type { AgentPlugin, AgentPluginContext, RegisteredPluginTool } from './ty
 const READONLY_RESEARCH_EXCLUDED_SESSION_TOOLS = new Set<string>([
   'session_prepare_worktree',
   'session_cleanup_worktree',
+  'session_waive_finding',
   'orch_delegate_role',
 ]);
 
 const WORK_SESSION_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>> = {
   session_list: {
     description: 'List WorkSessions in current domain.',
-    paramDescriptions: { archived: null, query: 'Fuzzy filter (S-n/title)', compact: 'Compact JSON' },
+    paramDescriptions: { archived: null, query: 'Filter (S-n/title)', compact: null },
   },
   session_get: {
     description: 'Get WorkSession details, plan, and checkpoint.',
-    paramDescriptions: { sessionRef: 'Session code/id', compact: 'Compact JSON' },
+    paramDescriptions: { sessionRef: null, compact: null },
   },
   session_create: {
     description: 'Create a WorkSession in current domain.',
@@ -81,45 +82,55 @@ const WORK_SESSION_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>
       complexity: null,
       phaseGate: null,
       verificationMode: null,
-      compact: 'Compact JSON',
+      compact: null,
     },
   },
   session_transition: {
-    description: 'Transition WorkSession status (active/waiting/paused/blocked/done/failed/cancelled).',
-    paramDescriptions: { sessionRef: 'Session code/id', toStatus: null, reason: null, compact: 'Compact JSON' },
+    description: 'Transition WorkSession status.',
+    paramDescriptions: { sessionRef: null, toStatus: null, reason: null, compact: null },
   },
   session_update_policy: {
-    description: 'Update WorkSession style, preset, complexity, phaseGate, or verificationMode.',
+    description: 'Update WorkSession policy fields.',
     paramDescriptions: {
-      sessionRef: 'Session code/id',
+      sessionRef: null,
       style: null,
       preset: null,
       complexity: null,
       phaseGate: null,
       verificationMode: null,
       noWorktree: null,
-      compact: 'Compact JSON',
+      compact: null,
     },
   },
   session_advance_step: {
-    description: 'Advance or update a preset workflow step status with summary/evidence.',
+    description: 'Advance preset workflow step status with summary/evidence.',
     paramDescriptions: {
-      sessionRef: 'Session code/id',
-      stepId: 'Step id (default: current active)',
+      sessionRef: null,
+      stepId: 'Step id (default: active)',
       status: null,
       summary: null,
       evidence: null,
-      compact: 'Compact JSON',
+      compact: null,
     },
   },
   session_complete: {
-    description: 'Complete WorkSession after verification (enforces Git delivery & step gates).',
+    description: 'Complete WorkSession after verification.',
     paramDescriptions: {
-      sessionRef: 'Session code/id',
-      verificationSummary: 'Concrete verification evidence (required in strict mode)',
+      sessionRef: null,
+      verificationSummary: 'Verification evidence',
       reason: null,
-      force: 'Bypass gate with explicit reason',
-      compact: 'Compact JSON',
+      force: null,
+      allowIncompleteClosure: 'Incomplete close (DangerGuard)',
+      compact: null,
+    },
+  },
+  session_waive_finding: {
+    description: 'Waive review finding(s) (DangerGuard).',
+    paramDescriptions: {
+      sessionRef: null,
+      findingIds: null,
+      reason: null,
+      compact: null,
     },
   },
   session_pause: {
@@ -136,48 +147,48 @@ const WORK_SESSION_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>
   },
   session_get_result: {
     description: 'Read latest WorkSession handoff/delivery result.',
-    paramDescriptions: { sessionRef: 'Session code/id', compact: 'Compact JSON' },
+    paramDescriptions: { sessionRef: null, compact: null },
   },
   session_save_checkpoint: {
     description: 'Save durable WorkSession checkpoint for resume/compaction.',
     paramDescriptions: {
-      sessionRef: 'Session code/id',
+      sessionRef: null,
       summary: null,
       nextAction: null,
       decisions: null,
       blockers: null,
       openQuestions: null,
-      compact: 'Compact JSON',
+      compact: null,
     },
   },
   session_save_plan: {
     description: 'Save a ready-to-approve 4-section plan (wait if blocking - [1] choices remain).',
     paramDescriptions: {
-      sessionRef: 'Session code/id',
+      sessionRef: null,
       markdown: '4-section plan markdown',
       approve: null,
-      compact: 'Compact JSON',
+      compact: null,
     },
   },
   session_approve_plan: {
     description: 'Approve saved draft plan to unlock workspace edits.',
-    paramDescriptions: { sessionRef: 'Session code/id', version: null, compact: 'Compact JSON' },
+    paramDescriptions: { sessionRef: null, version: null, compact: null },
   },
   session_split_tasks: {
     description: 'Split WorkSession plan/goal into keyed tasks.',
-    paramDescriptions: { sessionRef: 'Session code/id', tasks: null, replaceExisting: null },
+    paramDescriptions: { sessionRef: null, tasks: null, replaceExisting: null },
   },
   session_record_wrapup: {
     description: 'Record structured wrap-up (delivery summary, learnings, corrections, follow-ups).',
     paramDescriptions: {
-      sessionRef: 'Session code/id',
+      sessionRef: null,
       deliverySummary: null,
       knowledgeAdded: null,
       knowledgeCorrected: null,
       lessonsLearned: null,
       followUps: null,
       externalSyncNotes: null,
-      compact: 'Compact JSON',
+      compact: null,
     },
   },
   session_list_wrapups: {
@@ -1690,10 +1701,84 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
         },
         {
           pluginId: 'work-sessions',
+          tier: 'side_effect',
+          name: 'session_waive_finding',
+          description:
+            'Waive specific unresolved review finding(s) with an auditable reason (requires explicit user confirmation via DangerGuard).',
+          parameters: {
+            type: 'object',
+            properties: {
+              sessionRef: { type: 'string' },
+              findingIds: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Review findingId(s) or unambiguous localId(s) to waive.',
+              },
+              reason: {
+                type: 'string',
+                description: 'Concrete justification for waiving the finding(s) (at least 3 chars).',
+              },
+              compact: { type: 'boolean' },
+            },
+            required: ['findingIds', 'reason'],
+          },
+          async execute(args) {
+            try {
+              const ws = resolveWorkSessionRef(app, ctx, args);
+              const rawIds = args['findingIds'];
+              if (!Array.isArray(rawIds)) {
+                return {
+                  content: 'findingIds must be a non-empty string array.',
+                  isError: true,
+                };
+              }
+              const findingIds = rawIds.filter(
+                (id): id is string => typeof id === 'string' && id.trim().length > 0,
+              );
+              const reason = typeof args['reason'] === 'string' ? args['reason'] : '';
+              const result = app.workSessions.waiveReviewFindings(ws.id, {
+                findingIds,
+                reason,
+                actor: 'user',
+              });
+              notifyState();
+              if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    sessionCode: result.session.code,
+                    waivedIds: result.waived.map((f) => f.findingId),
+                    alreadyTerminalIds: result.alreadyTerminal.map((f) => f.findingId),
+                    evidenceRef: result.evidenceRef,
+                  }),
+                  isError: false,
+                };
+              }
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    sessionCode: result.session.code,
+                    waived: result.waived,
+                    alreadyTerminal: result.alreadyTerminal,
+                    evidenceRef: result.evidenceRef,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        },
+        {
+          pluginId: 'work-sessions',
           tier: 'orchestrator_plan',
           name: 'session_complete',
           description:
-            'Mark a WorkSession as done (requires verificationSummary under strict policy; blocked when touched Git repos have uncommitted/unmerged/unpushed changes unless force=true).',
+            'Mark a WorkSession as done (requires verificationSummary under strict policy; blocked when touched Git repos have uncommitted/unmerged/unpushed changes unless force=true; verification gate is only bypassed via allowIncompleteClosure=true with non-empty reason and user DangerGuard confirmation).',
           parameters: {
             type: 'object',
             properties: {
@@ -1701,6 +1786,11 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
               verificationSummary: { type: 'string' },
               reason: { type: 'string' },
               force: { type: 'boolean' },
+              allowIncompleteClosure: {
+                type: 'boolean',
+                description:
+                  'When true (with a non-empty reason and explicit DangerGuard user approval), closes the WorkSession as [unverified_incomplete_closure] despite verification gate blockers.',
+              },
               compact: {
                 type: 'boolean',
                 description:
@@ -1712,14 +1802,23 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
             try {
               const ws = resolveWorkSessionRef(app, ctx, args);
               const force = args['force'] === true;
+              const allowIncompleteClosureArg = args['allowIncompleteClosure'] === true;
               const verificationSummary =
                 typeof args['verificationSummary'] === 'string'
                   ? args['verificationSummary']
                   : undefined;
               const reason = typeof args['reason'] === 'string' ? args['reason'] : undefined;
 
+              if (allowIncompleteClosureArg && !(reason && reason.trim().length > 0)) {
+                return {
+                  content:
+                    'allowIncompleteClosure=true requires a non-empty reason explaining why incomplete closure was authorized.',
+                  isError: true,
+                };
+              }
+
               const deliveryWarnings: string[] = [];
-              if (!force && ctx.mode !== 'main') {
+              if (!force && !allowIncompleteClosureArg && ctx.mode !== 'main') {
                 const liveTools = app.workSessionRunner.getLiveView(ws.id)?.stream.tools ?? [];
                 const toolPaths = extractTouchedPathsFromTools(liveTools, ws.cwd);
                 const sessionRuns = app.store.listRuns({ workSessionId: ws.id, limit: 200 });
@@ -1988,17 +2087,22 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
 
               // Phase 5 Q2: Unified verification gate runs for ALL complexities and NEVER lets
               // agent force=true silently bypass unfinished/failed/blocked/waiting_approval/stale tasks.
-              const actor = ctx.mode === 'main' ? 'user' : 'agent';
-              const allowIncompleteUserClosure = force && actor === 'user';
+              // Only explicit user-authorized `allowIncompleteClosure=true` (DangerGuard confirmed +
+              // non-empty reason) or Layer 1 main-mode `force=true` permits `[unverified_incomplete_closure]`.
+              const baseActor = ctx.mode === 'main' ? 'user' : 'agent';
+              const allowIncompleteUserClosure =
+                (allowIncompleteClosureArg && Boolean(reason?.trim())) ||
+                (force && baseActor === 'user');
+              const effectiveActor = allowIncompleteUserClosure ? 'user' : baseActor;
               try {
                 app.workSessions.markRemainingWorkflowStepsDone(ws.id, verificationSummary, {
-                  actor,
+                  actor: effectiveActor,
                   allowIncompleteClosure: allowIncompleteUserClosure,
                 });
                 const completed = app.workSessions.completeWorkSession(ws.id, {
                   ...(verificationSummary ? { verificationSummary } : {}),
                   ...(reason ? { reason } : {}),
-                  actor,
+                  actor: effectiveActor,
                   allowIncompleteClosure: allowIncompleteUserClosure,
                 });
                 const isUnverifiedEarlyClose = Boolean(

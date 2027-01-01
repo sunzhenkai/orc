@@ -1629,6 +1629,11 @@ export function createPermissionPolicyHandler(
     return promptDangerousAction(request, assessment, extractedScopes);
   };
 
+  const MANDATORY_VERIFICATION_GATE_REASON_KEYS = new Set([
+    'danger.reason.waiveReviewFinding',
+    'danger.reason.incompleteSessionClosure',
+  ]);
+
   const detectDangerousAction = async (
     request: PermissionRequest,
     signal: AbortSignal,
@@ -1641,21 +1646,28 @@ export function createPermissionPolicyHandler(
         matched: `external_mcp_destructive:${pluginInfo.externalServerId ?? 'external'}:${pluginInfo.toolName}`,
       };
     }
+    const deterministic = assessDangerousAction(
+      request,
+      options.cwd ? { cwd: options.cwd } : undefined,
+    );
+    // Verification-gate waivers and incomplete closures always require explicit user confirmation,
+    // even when dangerGuard=false, because execution records user-authorized overrides.
+    if (deterministic && MANDATORY_VERIFICATION_GATE_REASON_KEYS.has(deterministic.reasonKey)) {
+      return deterministic;
+    }
     if (!dangerGuardEnabled) return undefined;
     if (
       pluginInfo &&
       (pluginInfo.tier === 'readonly' ||
         pluginInfo.tier === 'tracking' ||
-        pluginInfo.tier === 'orchestrator_plan' ||
         pluginInfo.isReadOnlyOrcCmd)
     ) {
       return undefined;
     }
-    const deterministic = assessDangerousAction(
-      request,
-      options.cwd ? { cwd: options.cwd } : undefined,
-    );
     if (deterministic) return deterministic;
+    if (pluginInfo?.tier === 'orchestrator_plan') {
+      return undefined;
+    }
     if (options.assessGreyZoneDanger && !signal.aborted) {
       try {
         return await options.assessGreyZoneDanger(request, signal);
@@ -1672,6 +1684,12 @@ export function createPermissionPolicyHandler(
     pluginInfo: ResolvedPluginDecision | undefined,
   ): Promise<PermissionDecision> => {
     if (pluginInfo?.decision === 'allow') {
+      if (pluginInfo.tier === 'orchestrator_plan') {
+        const danger = await detectDangerousAction(request, signal, pluginInfo);
+        if (danger) {
+          return evaluateDangerDecision(request, danger);
+        }
+      }
       const optionId = matchOptionId(request, 'allow_once');
       return {
         outcome: 'allow',
@@ -1876,6 +1894,12 @@ export function createPermissionPolicyHandler(
       return orchestrationDecision;
     }
     if (pluginInfo?.decision === 'allow') {
+      if (pluginInfo.tier === 'orchestrator_plan') {
+        const danger = await detectDangerousAction(request, signal, pluginInfo);
+        if (danger) {
+          return evaluateDangerDecision(request, danger);
+        }
+      }
       const optionId = matchOptionId(request, 'allow_once');
       return {
         outcome: 'allow',

@@ -2,6 +2,10 @@ import { normalizeAgentPresetsConfig } from './agent-presets.js';
 import { sortedDefinedKeys } from './capability-contracts.js';
 import { normalizeStoredDomainPolicy, type DomainPolicy } from './domain-policy.js';
 import { SECRET_DETECTION_PATTERNS } from './knowledge.js';
+import {
+  normalizePromptOverrideMap,
+  PROMPT_OVERRIDES_SETTING_KEY,
+} from './prompt-overrides.js';
 import type {
   AgentBinding,
   Domain,
@@ -108,6 +112,7 @@ export const SYNCABLE_SETTING_KEYS = [
   'skill_policies',
   'credential_helpers',
   'ui_preferences',
+  PROMPT_OVERRIDES_SETTING_KEY,
 ] as const;
 
 export type SyncableSettingKey = (typeof SYNCABLE_SETTING_KEYS)[number];
@@ -779,6 +784,8 @@ export function sanitizeSettingForSync(
     sanitizedValue = filtered;
   } else if (key === 'agent_presets' && isPlainObject(value)) {
     sanitizedValue = normalizeAgentPresetsConfig(value);
+  } else if (key === PROMPT_OVERRIDES_SETTING_KEY) {
+    sanitizedValue = normalizePromptOverrideMap(value) ?? {};
   }
 
   const payload: SyncSettingPayload = {

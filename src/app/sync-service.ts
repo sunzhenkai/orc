@@ -13,6 +13,10 @@ import {
 import { isExternalSecretRef } from '../domain/credential-helper.js';
 import { normalizeStoredDomainPolicy } from '../domain/domain-policy.js';
 import {
+  normalizePromptOverrideMap,
+  PROMPT_OVERRIDES_SETTING_KEY,
+} from '../domain/prompt-overrides.js';
+import {
   canonicalJsonStringify,
   DEFAULT_SYNC_CHANGES_LIMIT,
   DEFAULT_SYNC_TOKEN_SECRET_REF,
@@ -1106,6 +1110,22 @@ export class SyncService {
 
     const remoteValue = 'value' in payload ? payload['value'] : payload;
     let nextValue: unknown = remoteValue;
+
+    if (entityId === PROMPT_OVERRIDES_SETTING_KEY) {
+      const normalized = normalizePromptOverrideMap(remoteValue);
+      if (!normalized) {
+        this.store.setPromptOverrides(null);
+        return { applied: true, syncedHash: DELETED_ENTITY_HASH };
+      }
+      const saved = this.store.setPromptOverrides(normalized);
+      const sanitized = sanitizeSettingForSync(entityId, saved);
+      return {
+        applied: true,
+        syncedHash: sanitized
+          ? hashPayload(sanitized)
+          : hashPayload({ key: entityId, value: saved }),
+      };
+    }
 
     if (entityId === 'ui_preferences' && isPlainObject(remoteValue)) {
       const existingLocal = this.store.getSetting<unknown>('ui_preferences');

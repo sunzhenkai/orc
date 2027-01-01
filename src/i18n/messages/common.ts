@@ -60,6 +60,8 @@ export const COMMON_EN = {
   'danger.reason.sudo': 'executes command with elevated privileges',
   'danger.reason.orcAutoPermission': 'elevates orc permission mode toward auto',
   'danger.reason.disableDangerGuard': 'disables orc dangerous-action confirmation guard',
+  'danger.reason.waiveReviewFinding': 'waives unresolved P0/P1 review finding(s) without re-review verification',
+  'danger.reason.incompleteSessionClosure': 'closes a WorkSession as incomplete while bypassing verification gate blockers',
   'danger.reason.decisionGreyZone': 'flagged as high-risk by Decision grey-zone safety audit',
 } as const;
 
@@ -127,5 +129,7 @@ export const COMMON_ZH: Record<CommonMessageKey, string> = {
   'danger.reason.sudo': '以提权身份执行命令',
   'danger.reason.orcAutoPermission': '将 orc 权限提升为自动放行',
   'danger.reason.disableDangerGuard': '关闭 orc 高危操作确认护栏',
+  'danger.reason.waiveReviewFinding': '豁免未解决的 P0/P1 评审缺陷（跳过复审验证）',
+  'danger.reason.incompleteSessionClosure': '以未完成验收状态强制关闭工作会话（绕过验证门禁）',
   'danger.reason.decisionGreyZone': 'Decision 灰区安全审计判定为高危操作',
 };
