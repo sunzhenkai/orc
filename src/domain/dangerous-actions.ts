@@ -69,7 +69,27 @@ function assessOrcControlEscalation(
   if (!unwrapped) return undefined;
   const lowerTool = unwrapped.toolName.toLowerCase();
   const args = unwrapped.inputArgs;
+
+  if (lowerTool.endsWith('session_waive_finding')) {
+    return {
+      category: 'privilege_escalation',
+      reasonKey: 'danger.reason.waiveReviewFinding',
+      matched: 'session_waive_finding',
+    };
+  }
+
   if (!args) return undefined;
+
+  if (lowerTool.endsWith('session_complete')) {
+    if (args['allowIncompleteClosure'] === true) {
+      return {
+        category: 'privilege_escalation',
+        reasonKey: 'danger.reason.incompleteSessionClosure',
+        matched: 'session_complete(allowIncompleteClosure=true)',
+      };
+    }
+    return undefined;
+  }
 
   if (lowerTool.endsWith('orc_github_issue')) {
     const action = typeof args['action'] === 'string' ? args['action'].trim().toLowerCase() : '';

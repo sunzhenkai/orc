@@ -113,6 +113,7 @@ import {
   sanitizeArtifacts,
   splitTopLevelArtifactList,
 } from '../domain/handoff-content.js';
+import { isPostReviewCodeMutationTask } from '../domain/verification-gate.js';
 import {
   buildSessionTaskTree,
   isPendingWorkerProposal,
@@ -14583,23 +14584,68 @@ export class SessionTaskService {
       decision.reviewVerdict === 'PASS' &&
       !(decision.blockingFindings && decision.blockingFindings.length > 0)
     ) {
-      if (workspaceSnapshot.startsWith('proof_incomplete:')) return;
-      if (
-        params.preReviewSnapToken &&
-        (params.preReviewSnapToken.startsWith('proof_incomplete:') ||
-          params.preReviewSnapToken !== workspaceSnapshot)
-      ) {
-        return; // Candidate code drifted during review execution; do NOT clear findings
-      }
-      const effectiveWorkspaceRoot =
-        session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
-      const liveSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
-      if (
-        !liveSnap.ok ||
-        liveSnap.snapshotDigest !== workspaceSnapshot ||
-        (params.preReviewSnapToken && liveSnap.snapshotDigest !== params.preReviewSnapToken)
-      ) {
-        return; // Candidate code drifted since review ran; do NOT clear findings
+      if (session.worktree?.status === 'cleaned') {
+        // When the session's dedicated worktree has already been cleanly merged & removed,
+        // do NOT compare against the shared main repo (`session.cwd`) live snapshot (which
+        // advances independently). Instead, apply the same fail-closed task-timeline guard as
+        // `evaluateSessionVerificationGate`: only allow advancing findings to `verified` when
+        // no code-mutating task in this session executed/completed after this review started.
+        const reviewStartMs = Date.parse(completedTask.startedAt ?? completedTask.createdAt);
+        const reviewFinishMs = completedTask.finishedAt
+          ? Date.parse(completedTask.finishedAt)
+          : NaN;
+        const reviewAnchorMs = Number.isFinite(reviewStartMs) ? reviewStartMs : reviewFinishMs;
+        if (!Number.isFinite(reviewAnchorMs)) {
+          return; // Fail closed when review timestamp is unavailable
+        }
+        const containerIds = new Set<string>();
+        const taskTree = buildSessionTaskTree(allTasks);
+        const collectContainers = (nodes: readonly (typeof taskTree)[number][]): void => {
+          for (const node of nodes) {
+            if (node.isContainer) containerIds.add(node.id);
+            if (node.children.length > 0) collectContainers(node.children);
+          }
+        };
+        collectContainers(taskTree);
+        const hasPostReviewMutation = allTasks.some((t) => {
+          if (t.id === completedTask.id) return false;
+          if (containerIds.has(t.id)) return false; // Exclude genuine container tasks only
+          if (!isPostReviewCodeMutationTask(t)) return false;
+          if (t.status === 'in_progress' || t.status === 'waiting_approval') {
+            return true;
+          }
+          if (t.status === 'pending' || t.status === 'skipped' || t.status === 'cancelled') {
+            return false;
+          }
+          const execTimes = [t.startedAt, t.finishedAt]
+            .map((raw) => (raw ? Date.parse(raw) : NaN))
+            .filter(Number.isFinite);
+          const taskTimeMs =
+            execTimes.length > 0 ? Math.max(...execTimes) : Date.parse(t.updatedAt);
+          return !Number.isFinite(taskTimeMs) || taskTimeMs > reviewAnchorMs;
+        });
+        if (hasPostReviewMutation) {
+          return; // Post-review code mutation detected; fail closed and do NOT clear findings
+        }
+      } else {
+        if (workspaceSnapshot.startsWith('proof_incomplete:')) return;
+        if (
+          params.preReviewSnapToken &&
+          (params.preReviewSnapToken.startsWith('proof_incomplete:') ||
+            params.preReviewSnapToken !== workspaceSnapshot)
+        ) {
+          return; // Candidate code drifted during review execution; do NOT clear findings
+        }
+        const effectiveWorkspaceRoot =
+          session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+        const liveSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
+        if (
+          !liveSnap.ok ||
+          liveSnap.snapshotDigest !== workspaceSnapshot ||
+          (params.preReviewSnapToken && liveSnap.snapshotDigest !== params.preReviewSnapToken)
+        ) {
+          return; // Candidate code drifted since review ran; do NOT clear findings
+        }
       }
 
       const freshFindings = this.store.listReviewFindings(session.id);

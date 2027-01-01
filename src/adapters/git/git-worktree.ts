@@ -651,7 +651,8 @@ export interface RemoveGitWorktreeResult {
     | 'unmerged_commits'
     | 'remove_failed'
     | 'already_cleaned'
-    | 'active_tasks_in_flight';
+    | 'active_tasks_in_flight'
+    | 'unresolved_review_findings';
   readonly message: string;
   readonly status: GitWorktreeLiveStatus;
 }
