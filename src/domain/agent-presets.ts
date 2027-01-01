@@ -106,6 +106,8 @@ export interface AgentPreset {
   readonly binding: AgentBinding;
   readonly reasoningEffort: ReasoningEffort;
   readonly description?: string;
+  /** Optional domain slug allowlist (lowercase unique slugs; undefined/empty means all domains). */
+  readonly domains?: readonly string[];
 }
 
 export interface AgentPresetsConfig {
@@ -229,6 +231,37 @@ function sanitizePresetBinding(raw: unknown): AgentBinding | undefined {
   };
 }
 
+export function normalizeAgentPresetDomains(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.trim().toLowerCase();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function isAgentPresetAllowedInDomain(
+  preset: Pick<AgentPreset, 'domains'>,
+  domainSlug?: string,
+): boolean {
+  if (!preset.domains || preset.domains.length === 0) return true;
+  const target = domainSlug?.trim().toLowerCase();
+  if (!target) return true;
+  return preset.domains.some((d) => d.trim().toLowerCase() === target);
+}
+
+export function filterAgentPresetsForDomain(
+  presets: readonly AgentPreset[],
+  domainSlug?: string,
+): readonly AgentPreset[] {
+  return presets.filter((preset) => isAgentPresetAllowedInDomain(preset, domainSlug));
+}
+
 export function normalizeAgentPresetsConfig(raw: unknown): AgentPresetsConfig {
   if (!isPlainRecord(raw)) return DEFAULT_AGENT_PRESETS_CONFIG;
   const rawList = Array.isArray(raw['presets']) ? raw['presets'] : [];
@@ -254,6 +287,7 @@ export function normalizeAgentPresetsConfig(raw: unknown): AgentPresetsConfig {
       typeof item['description'] === 'string' && item['description'].trim()
         ? item['description'].trim()
         : undefined;
+    const domains = normalizeAgentPresetDomains(item['domains']);
     seen.add(rawId);
     presets.push({
       id: rawId,
@@ -261,6 +295,7 @@ export function normalizeAgentPresetsConfig(raw: unknown): AgentPresetsConfig {
       binding,
       reasoningEffort,
       ...(description ? { description } : {}),
+      ...(domains ? { domains } : {}),
     });
   }
 

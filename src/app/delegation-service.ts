@@ -293,7 +293,10 @@ export class DelegationService {
     }
   }
 
-  private resolveDefaultOutputMode(): OutputMode {
+  private resolveDefaultOutputMode(domain?: Domain): OutputMode {
+    if (domain?.policy?.session?.outputMode !== undefined) {
+      return normalizeOutputMode(domain.policy.session.outputMode);
+    }
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return normalizeOutputMode(raw?.outputMode);
   }
@@ -520,7 +523,7 @@ export class DelegationService {
             options.injectWorkspaceContext ?? true,
             resolved.binding.acpAgentId,
           );
-          const effectiveOutputMode = options.outputMode ?? this.resolveDefaultOutputMode();
+          const effectiveOutputMode = options.outputMode ?? this.resolveDefaultOutputMode(domain);
           const outputModePrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
           const domainGuidelinesBlock = domain.policy?.guidelines?.trim()
             ? `## Domain Guidelines\n${domain.policy.guidelines.trim()}`
@@ -801,7 +804,7 @@ export class DelegationService {
               : `## Your Seat\nCouncillor [${entry.seat.name}]`;
 
             const seatOutputModePrompt = buildOutputModeSystemPrompt(
-              options.outputMode ?? this.resolveDefaultOutputMode(),
+              options.outputMode ?? this.resolveDefaultOutputMode(domain),
               { context: 'council_seat' },
             );
 
@@ -1088,7 +1091,7 @@ export class DelegationService {
 
       try {
         const masterOutputModePrompt = buildOutputModeSystemPrompt(
-          options.outputMode ?? this.resolveDefaultOutputMode(),
+          options.outputMode ?? this.resolveDefaultOutputMode(domain),
           { context: 'council_master' },
         );
         const councilMasterReadonlyTail =

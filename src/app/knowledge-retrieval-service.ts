@@ -29,7 +29,10 @@ const WRAPUP_SCAN_LIMIT = 60;
 const KB_SNIPPET_MAX_CHARS = 260;
 
 export interface KnowledgeRetrievalServiceOptions {
-  readonly getConfig?: () => Partial<KnowledgeRetrievalConfig> | undefined;
+  readonly getConfig?: (domainSlug?: string) => Partial<KnowledgeRetrievalConfig> | undefined;
+  readonly getDomainKnowledgeRetrievalPolicy?: (
+    domainSlug?: string,
+  ) => Partial<KnowledgeRetrievalConfig> | undefined;
   readonly getKnowledgeBindingSummary?: (domainSlug: string) => KnowledgeBindingSummary | undefined;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly experienceReuseEnabled?: boolean;
@@ -441,14 +444,24 @@ export class KnowledgeRetrievalService {
     });
   }
 
-  getConfig(): KnowledgeRetrievalConfig {
+  getConfig(domainSlug?: string): KnowledgeRetrievalConfig {
     const stored = this.store.getSetting<unknown>(KNOWLEDGE_RETRIEVAL_CONFIG_KEY);
-    const override = this.options.getConfig?.();
-    if (!override) {
-      return normalizeKnowledgeRetrievalConfig(stored);
-    }
     const base = normalizeKnowledgeRetrievalConfig(stored);
-    return normalizeKnowledgeRetrievalConfig({ ...base, ...override });
+    const domainOverride = this.options.getDomainKnowledgeRetrievalPolicy
+      ? this.options.getDomainKnowledgeRetrievalPolicy(domainSlug)
+      : (domainSlug?.trim()
+          ? this.store.getDomainBySlug(domainSlug.trim().toLowerCase())
+          : this.store.getActiveDomain()
+        )?.policy?.knowledgeRetrieval;
+    const override = this.options.getConfig?.(domainSlug);
+    if (!domainOverride && !override) {
+      return base;
+    }
+    return normalizeKnowledgeRetrievalConfig({
+      ...base,
+      ...(domainOverride ?? {}),
+      ...(override ?? {}),
+    });
   }
 
   updateConfig(patch: KnowledgeRetrievalConfigPatch): KnowledgeRetrievalConfig {
@@ -463,8 +476,8 @@ export class KnowledgeRetrievalService {
     return next;
   }
 
-  getSanitizedConfigSnapshot(): Record<string, unknown> {
-    const cfg = this.getConfig();
+  getSanitizedConfigSnapshot(domainSlug?: string): Record<string, unknown> {
+    const cfg = this.getConfig(domainSlug);
     return {
       enabled: cfg.enabled,
       timeoutMs: cfg.timeoutMs,
@@ -856,7 +869,7 @@ export class KnowledgeRetrievalService {
         }
       }
 
-      const config = this.getConfig();
+      const config = this.getConfig(effectiveDomainSlug);
       if (!config.enabled) {
         return undefined;
       }
@@ -884,7 +897,7 @@ export class KnowledgeRetrievalService {
 
       if (config.useDecisionQuery && this.decisions && heuristic.shouldRetrieve) {
         try {
-          const decCfg = this.decisions.getConfig();
+          const decCfg = this.decisions.getEffectiveConfig(effectiveDomainSlug);
           if (decCfg.enabled && decCfg.scenarios.knowledge_query) {
             const availableSources = this.knowledge
               .listSources(effectiveDomainSlug ? { domainSlug: effectiveDomainSlug } : undefined)

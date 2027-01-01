@@ -1,3 +1,4 @@
+import { normalizeAgentPresetsConfig } from './agent-presets.js';
 import { sortedDefinedKeys } from './capability-contracts.js';
 import { normalizeStoredDomainPolicy, type DomainPolicy } from './domain-policy.js';
 import { SECRET_DETECTION_PATTERNS } from './knowledge.js';
@@ -706,7 +707,7 @@ export function sanitizeDomainForSync(
   const envPassthrough = normalizeStringArray(domain.envPassthrough);
   const policy = domain.policy ? normalizeStoredDomainPolicy(domain.policy) : undefined;
 
-  return {
+  const sanitized: SyncDomainPayload = {
     slug,
     name,
     description,
@@ -716,6 +717,9 @@ export function sanitizeDomainForSync(
     ...(envPassthrough !== undefined ? { envPassthrough } : {}),
     ...(policy !== undefined ? { policy } : {}),
   };
+
+  assertSyncPayloadNoSecrets(sanitized);
+  return sanitized;
 }
 
 /**
@@ -778,6 +782,8 @@ export function sanitizeSettingForSync(
       filtered[field] = fieldVal;
     }
     sanitizedValue = filtered;
+  } else if (key === 'agent_presets' && isPlainObject(value)) {
+    sanitizedValue = normalizeAgentPresetsConfig(value);
   } else if (key === PROMPT_OVERRIDES_SETTING_KEY) {
     sanitizedValue = normalizePromptOverrideMap(value) ?? {};
   }

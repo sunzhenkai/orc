@@ -37,6 +37,9 @@ import {
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import {
   DEFAULT_AGENT_PRESETS_CONFIG,
+  filterAgentPresetsForDomain,
+  isAgentPresetAllowedInDomain,
+  normalizeAgentPresetDomains,
   normalizeAgentPresetId,
   normalizeAgentPresetsConfig,
   parseBindingSpec,
@@ -870,8 +873,17 @@ export class AgentService {
     return normalized;
   }
 
-  listAgentPresets(): readonly AgentPreset[] {
-    return this.getAgentPresetsConfig().presets;
+  listAgentPresets(options?: { readonly domainSlug?: string }): readonly AgentPreset[] {
+    const presets = this.getAgentPresetsConfig().presets;
+    return options?.domainSlug
+      ? filterAgentPresetsForDomain(presets, options.domainSlug)
+      : presets;
+  }
+
+  listAgentPresetsForDomain(domainSlug?: string): readonly AgentPreset[] {
+    const presets = this.getAgentPresetsConfig().presets;
+    if (!domainSlug?.trim()) return presets;
+    return filterAgentPresetsForDomain(presets, domainSlug);
   }
 
   getAgentPreset(idRaw: string): AgentPreset | undefined {
@@ -949,6 +961,11 @@ export class AgentService {
 
   validatePresetUsable(preset: AgentPreset, domain?: Domain): void {
     const targetDomain = domain ?? this.store.getActiveDomain() ?? this.store.listDomains()[0];
+    if (targetDomain && !isAgentPresetAllowedInDomain(preset, targetDomain.slug)) {
+      throw new Error(
+        `Agent preset '${preset.id}' is not allowed in domain '${targetDomain.slug}' (allowed domains: ${preset.domains?.join(', ') ?? ''}).`,
+      );
+    }
     if (preset.binding.harnessKind === 'acp' && preset.binding.acpAgentId) {
       const settings = this.getHarnixSettings();
       const entry = settings.acp.agents[preset.binding.acpAgentId];
@@ -967,6 +984,7 @@ export class AgentService {
     readonly binding: AgentBinding;
     readonly reasoningEffort: ReasoningEffort;
     readonly description?: string;
+    readonly domains?: readonly string[] | null;
     readonly domain?: Domain;
     readonly skipValidation?: boolean;
     readonly activate?: boolean;
@@ -981,19 +999,63 @@ export class AgentService {
       throw new Error(`Preset '${id}' requires a providerId for '${cleanBinding.harnessKind}' harness.`);
     }
 
+    const config = this.getAgentPresetsConfig();
+    const existing = config.presets.find((p) => p.id === id);
+    const domains =
+      input.domains === null
+        ? undefined
+        : input.domains !== undefined
+          ? normalizeAgentPresetDomains(input.domains)
+          : existing?.domains;
+
     const nextPreset: AgentPreset = {
       id,
       ...(input.label?.trim() ? { label: input.label.trim() } : {}),
       binding: cleanBinding,
       reasoningEffort,
       ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+      ...(domains ? { domains } : {}),
     };
 
     if (!input.skipValidation) {
-      this.validatePresetUsable(nextPreset, input.domain);
+      if (nextPreset.domains && nextPreset.domains.length > 0) {
+        const existingScopedDomains = nextPreset.domains
+          .map((slug) => this.store.getDomainBySlug(slug))
+          .filter((d): d is Domain => Boolean(d));
+        if (existingScopedDomains.length > 0) {
+          for (const scopedDomain of existingScopedDomains) {
+            this.validatePresetUsable(nextPreset, scopedDomain);
+          }
+        } else if (nextPreset.binding.harnessKind === 'acp' && nextPreset.binding.acpAgentId) {
+          const settings = this.getHarnixSettings();
+          const entry = settings.acp.agents[nextPreset.binding.acpAgentId];
+          if (entry && !entry.enabled) {
+            throw new Error(`ACP agent '${nextPreset.binding.acpAgentId}' is disabled.`);
+          }
+        } else if (nextPreset.binding.providerId) {
+          const prov = this.store.getProvider(nextPreset.binding.providerId);
+          if (!prov) {
+            throw new Error(`Provider '${nextPreset.binding.providerId}' not found.`);
+          }
+          if (!prov.enabled) {
+            throw new Error(`Provider '${nextPreset.binding.providerId}' is disabled.`);
+          }
+        }
+      } else {
+        this.validatePresetUsable(nextPreset, input.domain);
+      }
     }
 
-    const config = this.getAgentPresetsConfig();
+    if (input.activate && nextPreset.domains && nextPreset.domains.length > 0) {
+      const activateDomain =
+        input.domain ?? this.store.getActiveDomain() ?? this.store.listDomains()[0];
+      if (activateDomain && !isAgentPresetAllowedInDomain(nextPreset, activateDomain.slug)) {
+        throw new Error(
+          `Agent preset '${nextPreset.id}' is not allowed in domain '${activateDomain.slug}' (allowed domains: ${nextPreset.domains.join(', ')}).`,
+        );
+      }
+    }
+
     const list = [...config.presets];
     const existingIdx = list.findIndex((p) => p.id === id);
     if (existingIdx >= 0) {
@@ -1104,9 +1166,19 @@ export class AgentService {
       readonly model?: string;
       readonly permissionMode?: PermissionMode;
       readonly reasoningEffort?: ReasoningEffort;
+      readonly domain?: Domain;
+      readonly domainSlug?: string;
     },
   ): { readonly binding: AgentBinding; readonly preset?: AgentPreset } {
     const spec = specRaw.trim();
+    const targetDomainSlug = options?.domain?.slug ?? options?.domainSlug;
+    const assertPresetDomainAllowed = (preset: AgentPreset): void => {
+      if (targetDomainSlug && !isAgentPresetAllowedInDomain(preset, targetDomainSlug)) {
+        throw new Error(
+          `Agent preset '${preset.id}' is not allowed in domain '${targetDomainSlug}' (allowed domains: ${preset.domains?.join(', ') ?? ''}).`,
+        );
+      }
+    };
     const explicitPresetId = parsePresetReference(spec);
     if (explicitPresetId !== undefined) {
       const preset = this.getAgentPreset(explicitPresetId);
@@ -1116,6 +1188,7 @@ export class AgentService {
           `Unknown agent preset '${explicitPresetId}'.${known ? ` Available presets: ${known}.` : ' Add one via $preset add or $preset save.'}`,
         );
       }
+      assertPresetDomainAllowed(preset);
       const baseBinding = toAgentPresetBinding(
         preset,
         options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
@@ -1133,6 +1206,7 @@ export class AgentService {
     if (!spec.includes(':')) {
       const preset = this.getAgentPreset(spec);
       if (preset) {
+        assertPresetDomainAllowed(preset);
         const baseBinding = toAgentPresetBinding(
           preset,
           options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
@@ -1180,7 +1254,11 @@ export class AgentService {
       options.sessionBinding ??
       options.domain.defaultBinding;
 
-    const fallbackPreset = base ? undefined : this.getEffectiveActivePreset(settings);
+    const rawFallbackPreset = base ? undefined : this.getEffectiveActivePreset(settings);
+    const fallbackPreset =
+      rawFallbackPreset && isAgentPresetAllowedInDomain(rawFallbackPreset, options.domain.slug)
+        ? rawFallbackPreset
+        : undefined;
 
     const harnessKind: HarnessKind = base?.harnessKind ?? settings.defaultKind;
     const permissionMode: PermissionMode =

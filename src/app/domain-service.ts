@@ -2,10 +2,13 @@ import path from 'node:path';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { listPromptOverrideMapEntries } from '../domain/prompt-overrides.js';
 import { normalizeReviewPreferences } from '../domain/review.js';
+import { normalizeRoleProfilesConfig } from '../domain/roles.js';
 import {
   formatBinding,
   formatDomainPolicySummary,
   mergeDomainPolicy,
+  normalizeDecisionConfig,
+  normalizeKnowledgeRetrievalConfig,
   normalizePostCompletionConfig,
   resolveEffectiveDomainPolicy,
   validateDomainPolicy,
@@ -105,8 +108,55 @@ export function formatDomainDetailLines(
       ? [`  approvalRequiredStages: ${effective.delivery.approvalRequiredStages.join(', ')}`]
       : []),
     `  safety: permissionMode=${effective.safety.permissionMode} · dangerGuard=${effective.safety.dangerGuardMode} · useWorktree=${effective.safety.useWorktree ? 'on' : 'off'}`,
+    ...(domain.policy?.safety?.safeReadonlyScripts !== undefined ||
+    (effective.safety.safeReadonlyScripts && effective.safety.safeReadonlyScripts.length > 0)
+      ? [
+          `  safeReadonlyScripts: ${effective.safety.safeReadonlyScripts && effective.safety.safeReadonlyScripts.length > 0 ? effective.safety.safeReadonlyScripts.join(', ') : '(none)'}`,
+        ]
+      : []),
     `  review: requiredBeforeDelivery=${effective.review.requiredBeforeDelivery ? 'yes' : 'no'} · engine=${effective.review.engine ?? 'builtin (default)'} · saveByDefault=${effective.review.saveByDefault ? 'on' : 'off'}`,
     `  postCompletion: enabled=${effective.postCompletion.enabled ? 'on' : 'off'} · requireTrackerUpdate=${effective.postCompletion.requireTrackerUpdate ? 'yes' : 'no'}`,
+    ...(domain.policy?.session
+      ? [
+          `  session: ${[
+            effective.session.mainBinding
+              ? `mainBinding=${formatBinding(effective.session.mainBinding)}`
+              : undefined,
+            `mainEffort=${effective.session.mainReasoningEffort}`,
+            `effort=${effective.session.reasoningEffort}`,
+            `style=${effective.session.defaultSessionStyle}`,
+            `output=${effective.session.outputMode}`,
+            `lang=${effective.session.language}`,
+            `wsCtx=${effective.session.injectWorkspaceContext ? 'on' : 'off'}`,
+            `offload=${effective.session.mainOffloadMaxReadonlySteps}steps/${effective.session.mainOffloadMaxElapsedMs}ms`,
+          ]
+            .filter(Boolean)
+            .join(' · ')}`,
+        ]
+      : []),
+    ...(domain.policy?.roles && Object.keys(domain.policy.roles).length > 0
+      ? [
+          `  roles: ${Object.entries(domain.policy.roles)
+            .map(([roleId, ov]) => {
+              const parts: string[] = [];
+              if (ov?.binding) parts.push(formatBinding(ov.binding));
+              if (ov?.fallbacks !== undefined) parts.push(`fallbacks=${ov.fallbacks.length}`);
+              if (ov?.systemPromptOverride) parts.push('prompt');
+              return `${roleId}=${parts.join(',') || '(custom)'}`;
+            })
+            .join(' · ')}`,
+        ]
+      : []),
+    ...(domain.policy?.decision
+      ? [
+          `  decision: enabled=${effective.decision.enabled ? 'on' : 'off'} · mode=${effective.decision.mode}${effective.decision.binding ? ` · binding=${formatBinding(effective.decision.binding)}` : ''} · effort=${effective.decision.reasoningEffort} · timeout=${effective.decision.timeoutMs}ms · minConfidence=${effective.decision.minConfidence} · audit=${effective.decision.auditEnabled ? 'on' : 'off'}`,
+        ]
+      : []),
+    ...(domain.policy?.knowledgeRetrieval
+      ? [
+          `  knowledgeRetrieval: enabled=${effective.knowledgeRetrieval.enabled ? 'on' : 'off'} · timeout=${effective.knowledgeRetrieval.timeoutMs}ms · wrapupHits=${effective.knowledgeRetrieval.maxWrapupHits} · kbHits=${effective.knowledgeRetrieval.maxKbHits} · maxContext=${effective.knowledgeRetrieval.maxContextChars} · maxWorkerBrief=${effective.knowledgeRetrieval.maxWorkerBriefChars} · decisionQuery=${effective.knowledgeRetrieval.useDecisionQuery ? 'on' : 'off'} · quickExternalKb=${effective.knowledgeRetrieval.includeQuickExternalKb ? 'on' : 'off'}`,
+        ]
+      : []),
     ...(effective.guidelines ? [`  guidelines: ${effective.guidelines}`] : []),
   );
   return lines;
@@ -114,9 +164,31 @@ export function formatDomainDetailLines(
 
 const REVIEW_PREFERENCES_KEY = 'review_preferences';
 const POST_COMPLETION_CONFIG_KEY = 'post_completion_config';
+const DECISION_CONFIG_KEY = 'decision_config';
+const KNOWLEDGE_RETRIEVAL_CONFIG_KEY = 'knowledge_retrieval_config';
+const ROLE_PROFILES_KEY = 'role_profiles';
 
 export class DomainService {
+  private readonly listeners = new Set<() => void>();
+
   constructor(private readonly store: SqliteStore) {}
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notifyChanged(): void {
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
 
   list(): Domain[] {
     return this.store.listDomains();
@@ -148,7 +220,9 @@ export class DomainService {
   }
 
   use(slug: string): Domain {
-    return this.store.setActiveDomain(slug.trim().toLowerCase());
+    const updated = this.store.setActiveDomain(slug.trim().toLowerCase());
+    this.notifyChanged();
+    return updated;
   }
 
   create(input: CreateDomainInput): Domain {
@@ -159,16 +233,22 @@ export class DomainService {
   }
 
   update(slug: string, patch: UpdateDomainInput): Domain {
-    return this.store.updateDomain(slug.trim().toLowerCase(), {
+    const updated = this.store.updateDomain(slug.trim().toLowerCase(), {
       ...patch,
       ...(typeof patch.defaultCwd === 'string'
         ? { defaultCwd: path.resolve(patch.defaultCwd) }
         : {}),
     });
+    if (patch.policy !== undefined) {
+      this.notifyChanged();
+    }
+    return updated;
   }
 
   delete(slug: string, options?: DeleteDomainOptions): DeleteDomainResult {
-    return this.store.deleteDomain(slug.trim().toLowerCase(), options);
+    const result = this.store.deleteDomain(slug.trim().toLowerCase(), options);
+    this.notifyChanged();
+    return result;
   }
 
   getLinkedCounts(slug: string): { readonly workSessions: number; readonly sessions: number } {
@@ -182,13 +262,17 @@ export class DomainService {
 
   setPolicy(slug: string, policy: DomainPolicy | null): Domain {
     const validated = policy === null ? null : (validateDomainPolicy(policy) ?? null);
-    return this.store.updateDomain(slug.trim().toLowerCase(), { policy: validated });
+    const updated = this.store.updateDomain(slug.trim().toLowerCase(), { policy: validated });
+    this.notifyChanged();
+    return updated;
   }
 
   updatePolicy(slug: string, patch: DomainPolicyPatch | null): Domain {
     const existing = this.resolve(slug);
     const merged = mergeDomainPolicy(existing.policy, patch);
-    return this.store.updateDomain(existing.slug, { policy: merged ?? null });
+    const updated = this.store.updateDomain(existing.slug, { policy: merged ?? null });
+    this.notifyChanged();
+    return updated;
   }
 
   resolveEffectivePolicy(
@@ -206,15 +290,41 @@ export class DomainService {
     const postCompletionCfg = normalizePostCompletionConfig(
       this.store.getSetting<unknown>(POST_COMPLETION_CONFIG_KEY),
     );
+    const decisionCfg = normalizeDecisionConfig(
+      this.store.getSetting<unknown>(DECISION_CONFIG_KEY),
+    );
+    const krCfg = normalizeKnowledgeRetrievalConfig(
+      this.store.getSetting<unknown>(KNOWLEDGE_RETRIEVAL_CONFIG_KEY),
+    );
+    const roleProfiles = normalizeRoleProfilesConfig(
+      this.store.getSetting<unknown>(ROLE_PROFILES_KEY),
+    );
 
     const globalDefaults: GlobalDomainPolicyDefaults = {
       deliveryMode: uiPrefs.deliveryMode,
       permissionMode: uiPrefs.permissionMode,
       dangerGuard: uiPrefs.dangerGuard,
       useWorktree: uiPrefs.useWorktree,
+      ...(uiPrefs.safeReadonlyScripts !== undefined
+        ? { safeReadonlyScripts: uiPrefs.safeReadonlyScripts }
+        : {}),
       ...(reviewPrefs.defaultEngine ? { reviewEngine: reviewPrefs.defaultEngine } : {}),
       reviewSaveByDefault: reviewPrefs.saveByDefault ?? false,
       postCompletionEnabled: postCompletionCfg.showDoneQuickActions,
+      session: {
+        ...(uiPrefs.mainBinding ? { mainBinding: uiPrefs.mainBinding } : {}),
+        mainReasoningEffort: uiPrefs.mainReasoningEffort,
+        reasoningEffort: uiPrefs.reasoningEffort,
+        defaultSessionStyle: uiPrefs.defaultSessionStyle,
+        outputMode: uiPrefs.outputMode,
+        language: uiPrefs.language,
+        injectWorkspaceContext: uiPrefs.injectWorkspaceContext,
+        mainOffloadMaxReadonlySteps: uiPrefs.mainOffloadMaxReadonlySteps,
+        mainOffloadMaxElapsedMs: uiPrefs.mainOffloadMaxElapsedMs,
+      },
+      roles: roleProfiles.roles,
+      decision: decisionCfg,
+      knowledgeRetrieval: krCfg,
       ...globalDefaultsOverride,
     };
 

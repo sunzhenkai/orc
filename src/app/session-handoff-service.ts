@@ -2995,6 +2995,7 @@ export class SessionHandoffService {
     let failureReason: 'timeout' | 'failed' = 'failed';
 
     if (this.decisions) {
+      const domainSlug = this.store.getDomainById(session.domainId)?.slug;
       const transcript = this.store.getSession(session.transcriptSessionId);
       const decisionOutcome = await this.decisions.decideHandoffDistill(
         {
@@ -3008,6 +3009,7 @@ export class SessionHandoffService {
         },
         {
           domainId: session.domainId,
+          ...(domainSlug ? { domainSlug } : {}),
           workSessionId: session.id,
           sessionId: session.transcriptSessionId,
           ...(transcript?.binding ? { sessionBinding: transcript.binding } : {}),

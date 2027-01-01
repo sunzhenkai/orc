@@ -19,6 +19,7 @@ import {
   formatDomainDetailLines,
   parseDomainDeleteSlashArgs,
 } from '../app/domain-service.js';
+import { executeDomainConfigSlashCommand } from './domain-config-command.js';
 import {
   formatEvolutionHistory,
   parseDoctorCommandArgs,
@@ -125,6 +126,7 @@ import {
   getNextAgentPreset,
   getWorkSessionLaunchPreset,
   hasExplicitPresetLaunchTitle,
+  isAgentPresetAllowedInDomain,
   isAutoWrapRequestedFromReply,
   isWorkSessionLaunchPresetCommand,
   isWorkSessionWorkspaceWriteGated,
@@ -142,6 +144,7 @@ import {
   POST_COMPLETION_ACTION_SPECS,
   REASONING_EFFORT_OPTIONS,
   type AgentBinding,
+  type Domain,
   type MainReasoningEffort,
   type OutputMode,
   type PermissionMode,
@@ -399,18 +402,31 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
       : undefined;
 
   let bindingOverride = options.binding;
+  let bindingOverrideFromPreset = false;
+  let activePresetOverrideId: string | undefined;
   const sessionReasoningEffortOverrides = new Map<string, ReasoningEffort>();
-  const prefs = app.getUiPreferences();
-  const initialActivePreset = !options.binding ? app.agents.getEffectiveActivePreset() : undefined;
-  let permissionMode: PermissionMode = options.permissionMode ?? prefs.permissionMode;
+  const initialEffectivePolicy = app.domains.resolveEffectivePolicy(domain);
+  const rawInitialActivePreset = !options.binding ? app.agents.getEffectiveActivePreset() : undefined;
+  const initialActivePreset =
+    rawInitialActivePreset && isAgentPresetAllowedInDomain(rawInitialActivePreset, domain.slug)
+      ? rawInitialActivePreset
+      : undefined;
+  if (rawInitialActivePreset && !initialActivePreset) {
+    app.agents.setActiveAgentPresetId(null);
+  }
+  if (initialActivePreset) {
+    activePresetOverrideId = initialActivePreset.id;
+  }
+  let permissionMode: PermissionMode =
+    options.permissionMode ?? initialEffectivePolicy.safety.permissionMode;
   let reasoningEffort: ReasoningEffort =
     options.binding?.reasoningEffort ??
     initialActivePreset?.reasoningEffort ??
-    prefs.reasoningEffort;
-  let mainReasoningEffort: MainReasoningEffort = prefs.mainReasoningEffort;
-  let defaultSessionStyle: SessionStyle = prefs.defaultSessionStyle;
-  let outputMode: OutputMode = options.outputMode ?? prefs.outputMode;
-  let injectWorkspaceContext = prefs.injectWorkspaceContext;
+    initialEffectivePolicy.session.reasoningEffort;
+  let mainReasoningEffort: MainReasoningEffort = initialEffectivePolicy.session.mainReasoningEffort;
+  let defaultSessionStyle: SessionStyle = initialEffectivePolicy.session.defaultSessionStyle;
+  let outputMode: OutputMode = options.outputMode ?? initialEffectivePolicy.session.outputMode;
+  let injectWorkspaceContext = initialEffectivePolicy.session.injectWorkspaceContext;
 
   const out = options.output ?? process.stdout;
   const rl = readline.createInterface({
@@ -422,7 +438,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
   let replIpcServer: OrcIpcServer | undefined;
   let replIpcServerStartPromise: Promise<OrcIpcServer> | undefined;
   let replClosed = false;
-  app.syncActiveLocale(options.language);
+  app.syncActiveLocale(options.language, domain);
 
   const currentAgentMode = (): AgentMode => {
     if (attachedTask) return 'task_worker';
@@ -449,22 +465,52 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
           label: 'Main',
         };
 
-  const syncReplPrefsFromApp = () => {
-    const latest = app.getUiPreferences();
-    if (latest.permissionMode !== permissionMode) {
+  const applyEffectiveDomainPolicyToRepl = (targetDomain: Domain = domain) => {
+    const effectivePolicy = app.domains.resolveEffectivePolicy(targetDomain);
+    if (effectivePolicy.safety.permissionMode !== permissionMode) {
       app.permissionApprovals.clear();
     }
-    permissionMode = latest.permissionMode;
-    reasoningEffort = latest.reasoningEffort;
-    mainReasoningEffort = latest.mainReasoningEffort;
-    defaultSessionStyle = latest.defaultSessionStyle;
-    outputMode = latest.outputMode;
-    injectWorkspaceContext = latest.injectWorkspaceContext;
+    permissionMode = effectivePolicy.safety.permissionMode;
+    reasoningEffort = effectivePolicy.session.reasoningEffort;
+    mainReasoningEffort = effectivePolicy.session.mainReasoningEffort;
+    defaultSessionStyle = effectivePolicy.session.defaultSessionStyle;
+    outputMode = effectivePolicy.session.outputMode;
+    injectWorkspaceContext = effectivePolicy.session.injectWorkspaceContext;
+    if (bindingOverride) {
+      bindingOverride = { ...bindingOverride, permissionMode };
+    }
+    app.syncActiveLocale(options.language, targetDomain);
+  };
+
+  const clearIncompatiblePresetForReplDomain = (targetDomain: Domain = domain) => {
+    const currentPreset = activePresetOverrideId
+      ? app.agents.getAgentPreset(activePresetOverrideId)
+      : undefined;
+    if (
+      bindingOverrideFromPreset &&
+      (!currentPreset || !isAgentPresetAllowedInDomain(currentPreset, targetDomain.slug))
+    ) {
+      bindingOverride = undefined;
+      bindingOverrideFromPreset = false;
+      activePresetOverrideId = undefined;
+    }
+    const storedActiveId = app.agents.getActiveAgentPresetId();
+    if (storedActiveId) {
+      const storedPreset = app.agents.getAgentPreset(storedActiveId);
+      if (!storedPreset || !isAgentPresetAllowedInDomain(storedPreset, targetDomain.slug)) {
+        app.agents.setActiveAgentPresetId(null);
+      }
+    }
+  };
+
+  const syncReplPrefsFromApp = () => {
     const latestDomain = app.domains.getActive();
     if (latestDomain.id !== domain.id) {
       domain = latestDomain;
       mainSession = app.chat.getOrCreateMainSession(domain, options.cwd);
+      clearIncompatiblePresetForReplDomain(domain);
     }
+    applyEffectiveDomainPolicyToRepl(domain);
   };
 
   const resolveReplMainBindingInfo = (): {
@@ -497,9 +543,10 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
     }
     const roleBinding =
       mainScenario.effectiveRole !== 'council'
-        ? app.roles.getRoleBinding(mainScenario.effectiveRole)
+        ? app.roles.getRoleBinding(mainScenario.effectiveRole, domain)
         : undefined;
-    const effective = roleBinding ?? curPrefs.mainBinding;
+    const effective =
+      roleBinding ?? app.domains.resolveEffectivePolicy(domain).session.mainBinding ?? curPrefs.mainBinding;
     return {
       ...(effective ? { binding: effective } : {}),
       label:
@@ -1648,6 +1695,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 activeWorkSession = undefined;
                 attachedTask = undefined;
                 mainSession = app.chat.getOrCreateMainSession(domain, options.cwd);
+                clearIncompatiblePresetForReplDomain(domain);
+                applyEffectiveDomainPolicyToRepl(domain);
                 process.stdout.write(
                   `${fmt.green(`Switched to domain '${domain.slug}'`)} (Main ${mainSession.id})\n\n`,
                 );
@@ -1658,6 +1707,16 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                 process.stdout.write(
                   `${fmt.green(`Created domain '${created.slug}'`)} (${created.name})\n\n`,
                 );
+              } else if (sub === 'config' || sub === 'policy') {
+                const subArgs = rest.slice(parts[0]!.length).trim();
+                const res = executeDomainConfigSlashCommand(app, subArgs, domain.slug);
+                if (res.kind === 'updated' && res.domain && res.domain.slug === domain.slug) {
+                  domain = res.domain;
+                  applyEffectiveDomainPolicyToRepl(domain);
+                }
+                const header =
+                  res.kind === 'updated' ? fmt.green(res.title) : fmt.cyan(res.title);
+                process.stdout.write(`${header}\n${res.body}\n\n`);
               } else if (sub === 'delete' || sub === 'rm' || sub === 'remove') {
                 const parsed = parseDomainDeleteSlashArgs(parts.slice(1));
                 if (!parsed.slug) {
@@ -2623,7 +2682,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     );
                   } else {
                     const binding = parsed.agentSpec
-                      ? app.agents.resolveBindingOrPresetSpec(parsed.agentSpec).binding
+                      ? app.agents.resolveBindingOrPresetSpec(parsed.agentSpec, { domain }).binding
                       : undefined;
                     const created = app.sessionTasks.addExecutableTask(activeWorkSession.id, {
                       title: parsed.title,
@@ -2772,7 +2831,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                       const nextBinding =
                         spec.toLowerCase() === 'inherit'
                           ? null
-                          : app.agents.resolveBindingOrPresetSpec(spec).binding;
+                          : app.agents.resolveBindingOrPresetSpec(spec, { domain }).binding;
                       const updated = app.sessionTasks.assignTaskWorker(
                         activeWorkSession.id,
                         key,
@@ -3013,6 +3072,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   model: nextModel,
                   permissionMode,
                 };
+                bindingOverrideFromPreset = false;
+                activePresetOverrideId = undefined;
                 if (resolved.binding.harnessKind === 'native' && resolved.provider) {
                   app.agents.updateHarnixSettings({
                     native: { providerInstanceId: resolved.provider.id, model: nextModel },
@@ -3811,7 +3872,7 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const nextBinding =
                 spec.toLowerCase() === 'inherit'
                   ? null
-                  : app.agents.resolveBindingOrPresetSpec(spec).binding;
+                  : app.agents.resolveBindingOrPresetSpec(spec, { domain }).binding;
               const updated = app.sessionTasks.assignTaskWorker(
                 activeWorkSession.id,
                 key,
@@ -4008,39 +4069,49 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
               const sub = (tokens[0] ?? 'list').toLowerCase();
               if (sub === 'help' || sub === '--help' || sub === '-h') {
                 process.stdout.write(
-                  `${fmt.cyan('Usage: $preset [list | use <name> | save <name> | add <name> <spec> [--effort <level>] | remove <name> | move <name> <pos> | next]')}\n\n`,
+                  `${fmt.cyan('Usage: $preset [list [--all] | use <name> | save <name> [--domains <csv>] | add <name> <spec> [--effort <level>] [--domains <csv>] | remove <name> | move <name> <pos> | next]')}\n\n`,
                 );
               } else if (sub === 'list' || sub === 'ls') {
-                const presets = app.agents.listAgentPresets();
+                const showAll = tokens.includes('--all') || tokens.includes('-a');
+                const presets = showAll
+                  ? app.agents.listAgentPresets()
+                  : app.agents.listAgentPresets({ domainSlug: domain.slug });
                 const activeId = app.agents.getActiveAgentPresetId();
                 if (presets.length === 0) {
                   process.stdout.write(
-                    `${fmt.dim('(No presets saved — use $preset save <name> or $preset add <name> <spec> --effort <level>)')}\n\n`,
+                    `${fmt.dim(
+                      showAll
+                        ? '(No presets saved — use $preset save <name> or $preset add <name> <spec> --effort <level>)'
+                        : `(No presets available for domain '${domain.slug}' — pass --all to view all domains or add one with $preset add)`,
+                    )}\n\n`,
                   );
                 } else {
                   process.stdout.write(
                     `${renderTable(
-                      ['#', 'Preset', 'Agent + Model + Effort', 'Label'],
+                      ['#', 'Preset', 'Agent + Model + Effort', 'Domains', 'Label'],
                       presets.map((p, idx) => [
                         String(idx + 1),
                         `${p.id === activeId ? '* ' : '  '}${p.id}`,
                         formatAgentPresetSpec(p),
+                        p.domains && p.domains.length > 0 ? `[domains: ${p.domains.join(', ')}]` : '* (all)',
                         p.label ?? '-',
                       ]),
                     )}\n\n`,
                   );
                 }
               } else if (sub === 'next' || sub === 'cycle') {
-                const presets = app.agents.listAgentPresets();
+                const presets = app.agents.listAgentPresets({ domainSlug: domain.slug });
                 const next = getNextAgentPreset(presets, app.agents.getActiveAgentPresetId());
                 if (!next) {
-                  process.stdout.write(`${fmt.yellow('No presets saved yet.')}\n\n`);
+                  process.stdout.write(`${fmt.yellow(`No presets available for domain '${domain.slug}'.`)}\n\n`);
                 } else {
                   const activated = app.agents.activateAgentPreset(next.id, {
                     domain,
                     permissionMode,
                   });
                   bindingOverride = activated.binding;
+                  bindingOverrideFromPreset = true;
+                  activePresetOverrideId = next.id;
                   reasoningEffort = next.reasoningEffort;
                   app.updateUiPreferences({
                     reasoningEffort,
@@ -4058,6 +4129,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   permissionMode,
                 });
                 bindingOverride = activated.binding;
+                bindingOverrideFromPreset = true;
+                activePresetOverrideId = activated.preset.id;
                 reasoningEffort = activated.preset.reasoningEffort;
                 app.updateUiPreferences({
                   reasoningEffort,
@@ -4069,21 +4142,51 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   `${fmt.green(`Active preset -> ${activated.preset.id}`)} (${formatAgentPresetSpec(activated.preset)})\n\n`,
                 );
               } else if (sub === 'save' && tokens[1]) {
+                const domainsIdx = tokens.indexOf('--domains');
+                const domainsOpt =
+                  domainsIdx >= 0 && tokens[domainsIdx + 1] !== undefined
+                    ? (() => {
+                        const raw = tokens[domainsIdx + 1]!.trim();
+                        if (!raw || raw.toLowerCase() === 'all' || raw.toLowerCase() === 'clear') {
+                          return null;
+                        }
+                        return raw.split(',').map((d) => d.trim()).filter(Boolean);
+                      })()
+                    : undefined;
+                const sessionBaseBinding = mainSession.binding ?? resolveReplMainBindingInfo().binding;
                 const resolved = app.agents.resolveBinding({
                   domain,
-                  ...(mainSession.binding ? { sessionBinding: mainSession.binding } : {}),
+                  ...(sessionBaseBinding ? { sessionBinding: sessionBaseBinding } : {}),
                   ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                   permissionModeOverride: permissionMode,
                 });
+                const effectiveDomains =
+                  domainsOpt === null
+                    ? undefined
+                    : domainsOpt !== undefined
+                      ? domainsOpt
+                      : app.agents.getAgentPreset(tokens[1])?.domains;
+                const allowedInCurrentDomain =
+                  !effectiveDomains ||
+                  effectiveDomains.length === 0 ||
+                  effectiveDomains.some((d) => d.toLowerCase() === domain.slug.toLowerCase());
                 const saved = app.agents.saveAgentPreset({
                   id: tokens[1],
                   binding: resolved.binding,
                   reasoningEffort,
-                  domain,
-                  activate: true,
+                  ...(domainsOpt !== undefined ? { domains: domainsOpt } : {}),
+                  ...(allowedInCurrentDomain ? { domain, activate: true } : {}),
                 });
+                if (allowedInCurrentDomain) {
+                  bindingOverrideFromPreset = true;
+                  activePresetOverrideId = saved.id;
+                }
+                const scopeTag =
+                  saved.domains && saved.domains.length > 0
+                    ? ` [domains: ${saved.domains.join(', ')}]`
+                    : '';
                 process.stdout.write(
-                  `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}\n\n`,
+                  `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}${scopeTag}\n\n`,
                 );
               } else if ((sub === 'add' || sub === 'set') && tokens[1] && tokens[2]) {
                 const effortIdx = tokens.indexOf('--effort');
@@ -4091,15 +4194,41 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   effortIdx >= 0 && tokens[effortIdx + 1]
                     ? parseReasoningEffortStrict(tokens[effortIdx + 1]!)
                     : reasoningEffort;
+                const domainsIdx = tokens.indexOf('--domains');
+                const domainsOpt =
+                  domainsIdx >= 0 && tokens[domainsIdx + 1] !== undefined
+                    ? (() => {
+                        const raw = tokens[domainsIdx + 1]!.trim();
+                        if (!raw || raw.toLowerCase() === 'all' || raw.toLowerCase() === 'clear') {
+                          return null;
+                        }
+                        return raw.split(',').map((d) => d.trim()).filter(Boolean);
+                      })()
+                    : undefined;
                 const parsed = parseBindingSpec(tokens[2]);
+                const effectiveDomains =
+                  domainsOpt === null
+                    ? undefined
+                    : domainsOpt !== undefined
+                      ? domainsOpt
+                      : app.agents.getAgentPreset(tokens[1])?.domains;
+                const allowedInCurrentDomain =
+                  !effectiveDomains ||
+                  effectiveDomains.length === 0 ||
+                  effectiveDomains.some((d) => d.toLowerCase() === domain.slug.toLowerCase());
                 const saved = app.agents.saveAgentPreset({
                   id: tokens[1],
                   binding: parsed,
                   reasoningEffort: effort,
-                  domain,
+                  ...(domainsOpt !== undefined ? { domains: domainsOpt } : {}),
+                  ...(allowedInCurrentDomain ? { domain } : {}),
                 });
+                const scopeTag =
+                  saved.domains && saved.domains.length > 0
+                    ? ` [domains: ${saved.domains.join(', ')}]`
+                    : '';
                 process.stdout.write(
-                  `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}\n\n`,
+                  `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}${scopeTag}\n\n`,
                 );
               } else if ((sub === 'remove' || sub === 'rm' || sub === 'del') && tokens[1]) {
                 const res = app.agents.removeAgentPreset(tokens[1]);
@@ -4122,6 +4251,8 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     permissionMode,
                   });
                   bindingOverride = activated.binding;
+                  bindingOverrideFromPreset = true;
+                  activePresetOverrideId = direct.id;
                   reasoningEffort = direct.reasoningEffort;
                   app.updateUiPreferences({
                     reasoningEffort,
@@ -4191,10 +4322,15 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                   `${res.ok ? fmt.green('OK') : fmt.red('FAIL')} [${res.kind}] ${res.message}\n\n`,
                 );
               } else {
-                const resolved = app.agents.resolveBindingOrPresetSpec(rest, { permissionMode });
-                bindingOverride = resolved.binding;
+                const resolved = app.agents.resolveBindingOrPresetSpec(rest, {
+                  permissionMode,
+                  domain,
+                });
                 if (resolved.preset) {
                   app.agents.activateAgentPreset(resolved.preset.id, { domain, permissionMode });
+                  bindingOverride = resolved.binding;
+                  bindingOverrideFromPreset = true;
+                  activePresetOverrideId = resolved.preset.id;
                   reasoningEffort = resolved.preset.reasoningEffort;
                   app.updateUiPreferences({
                     reasoningEffort,
@@ -4206,6 +4342,9 @@ export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Pro
                     `${fmt.green(`Active preset -> ${resolved.preset.id}`)} (${formatAgentPresetSpec(resolved.preset)})\n\n`,
                   );
                 } else {
+                  bindingOverride = resolved.binding;
+                  bindingOverrideFromPreset = false;
+                  activePresetOverrideId = undefined;
                   process.stdout.write(
                     `${fmt.green(`Agent override set to ${formatBinding(bindingOverride)}`)}\n\n`,
                   );

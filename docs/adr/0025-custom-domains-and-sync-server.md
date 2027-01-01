@@ -28,9 +28,9 @@
   - Deleting the last remaining domain or the currently active domain is always blocked (switch active domain first).
   - Deleting a domain with linked `work_sessions` or `sessions` is blocked by default unless the caller explicitly passes `--reassign-to <targetSlug>` (atomically migrating all domain-scoped records to the target domain) or `--force` (explicit cascade delete).
 
-### 2. Sparse Per-Domain Policy Overrides (`DomainPolicy`)
+### 2. Sparse Per-Domain Policy Overrides (`DomainPolicy`) & Preset Domain Scoping
 
-Add `domains.policy_json TEXT` in SQLite migration v20. Unset fields inherit global defaults (`ui_preferences`, `review_preferences`, `post_completion_config`); configured fields override behavior strictly within that domain:
+Add `domains.policy_json TEXT` in SQLite migration v20. Unset fields inherit global defaults (`ui_preferences`, `role_profiles`, `review_preferences`, `post_completion_config`, `decision_config`, `knowledge_retrieval_config`); configured fields override behavior strictly within that domain (with full backward compatibility for existing v20 `policy_json` rows):
 
 ```ts
 export type DomainDeliveryMode =
@@ -43,6 +43,12 @@ export type DomainMergeStrategy = 'direct_merge' | 'mr_only' | 'squash_mr';
 
 export type DomainDangerGuardMode = 'strict' | 'standard' | 'off';
 
+export interface DomainRoleOverride {
+  readonly binding?: AgentBinding;
+  readonly fallbacks?: readonly AgentBinding[];
+  readonly systemPromptOverride?: string;
+}
+
 export interface DomainPolicy {
   /** Delivery, merge, branch protection, and declarative release stages */
   readonly delivery?: {
@@ -52,11 +58,12 @@ export interface DomainPolicy {
     readonly releaseStages?: readonly string[];
     readonly approvalRequiredStages?: readonly string[];
   };
-  /** Permission and safety guardrails */
+  /** Permission, safety guardrails, and domain-specific readonly script allowlist */
   readonly safety?: {
     readonly permissionMode?: PermissionMode; // 'readonly' | 'ask' | 'auto'
     readonly dangerGuard?: DomainDangerGuardMode;
     readonly useWorktree?: boolean;
+    readonly safeReadonlyScripts?: readonly string[];
   };
   /** Code review preferences and pre-delivery gate */
   readonly review?: {
@@ -69,17 +76,56 @@ export interface DomainPolicy {
     readonly enabled?: boolean;
     readonly requireTrackerUpdate?: boolean;
   };
+  /** Per-domain session & interaction preferences (Main binding/effort, output mode, language, offload thresholds) */
+  readonly session?: {
+    readonly mainBinding?: AgentBinding;
+    readonly mainReasoningEffort?: MainReasoningEffort;
+    readonly reasoningEffort?: ReasoningEffort;
+    readonly defaultSessionStyle?: SessionStyle;
+    readonly outputMode?: OutputMode;
+    readonly language?: LanguagePreference;
+    readonly injectWorkspaceContext?: boolean;
+    readonly mainOffloadMaxReadonlySteps?: number;
+    readonly mainOffloadMaxElapsedMs?: number;
+  };
+  /** Per-domain single-binding role overrides (null-per-roleId clearing in patches; never weakens isReadOnlyRole) */
+  readonly roles?: Readonly<Partial<Record<SingleBindingRoleId, DomainRoleOverride>>>;
+  /** Per-domain sparse overrides of DecisionConfig (deep-merges scenarios & scenarioTimeouts) */
+  readonly decision?: {
+    readonly enabled?: boolean;
+    readonly mode?: DecisionMode;
+    readonly binding?: AgentBinding;
+    readonly reasoningEffort?: ReasoningEffort;
+    readonly timeoutMs?: number;
+    readonly minConfidence?: DecisionConfidence;
+    readonly auditEnabled?: boolean;
+    readonly scenarios?: Readonly<Partial<Record<DecisionScenario, boolean>>>;
+    readonly safeHttpGetHosts?: readonly string[];
+    readonly scenarioTimeouts?: Readonly<Partial<Record<DecisionScenario, number>>>;
+  };
+  /** Per-domain sparse overrides of KnowledgeRetrievalConfig */
+  readonly knowledgeRetrieval?: {
+    readonly enabled?: boolean;
+    readonly timeoutMs?: number;
+    readonly maxWrapupHits?: number;
+    readonly maxKbHits?: number;
+    readonly maxContextChars?: number;
+    readonly maxWorkerBriefChars?: number;
+    readonly useDecisionQuery?: boolean;
+    readonly includeQuickExternalKb?: boolean;
+  };
   /** Additional domain-scoped behavioral guidelines injected into prompts */
   readonly guidelines?: string;
 }
 ```
 
+- **AgentPreset Domain Scoping (`agent_presets.domains`)**: Each saved `AgentPreset` accepts an optional `domains?: readonly string[]` allowlist (normalized lowercase unique domain slugs; omitted/empty means available across all domains). `AgentService` enforces domain allowlist checks during preset activation/listing (`isAgentPresetAllowedInDomain` / `filterAgentPresetsForDomain`), and cross-device sync preserves `AgentPreset.domains` alongside all expanded `DomainPolicy` sections while excluding machine-local fields and secrets.
 - **Pure domain resolver (`src/domain/domain-policy.ts`)**: Provides strict write validation (`validateDomainPolicy`), resilient read normalization (`normalizeStoredDomainPolicy`), sparse patching (`mergeDomainPolicy`), and effective resolution (`resolveEffectiveDomainPolicy(globalDefaults, domainPolicy)`).
 - **Safe defaults for `mr_required`**: When the effective delivery mode resolves to `mr_required` and `mergeStrategy` / `protectDefaultBranch` are not explicitly overridden, `resolveEffectiveDomainPolicy` defaults to `mergeStrategy: 'mr_only'` and `protectDefaultBranch: true`.
 - **Runtime enforcement surfaces**:
   1. WorkSession creation and `session_complete` delivery wrap-up gates (blocking automatic local merges into protected default branches under `mr_required` and guiding branch push, MR creation, and `releaseStages` / `approvalRequiredStages` confirmation).
-  2. Layer 1/2/3 system prompts and Sage Context snapshots (including `guidelines` and release workflow directives).
-  3. Permission engine defaults (`permissionMode`, `dangerGuard`, `useWorktree`), review preferences, and post-completion quick actions.
+  2. Layer 1/2/3 system prompts, MainSessionRunner/ChatService session preferences (`session.*`), and Sage Context snapshots (including `guidelines` and release workflow directives).
+  3. Permission engine defaults (`permissionMode`, `dangerGuard`, `useWorktree`, `safeReadonlyScripts`), `RoleService` role/scenario bindings (`roles.*` + `session.mainBinding`), `DecisionService` (`decision.*` without weakening deterministic `danger_guard` rules), `KnowledgeRetrievalService` (`knowledgeRetrieval.*`), review preferences, and post-completion quick actions.
 
 ### 3. Decoupling Shared vs. Machine-Local Domain Fields
 

@@ -476,7 +476,14 @@ export class WorkSessionService {
     return normalizePermissionMode(raw?.permissionMode) ?? DEFAULT_UI_PREFERENCES.permissionMode;
   }
 
-  private resolveDefaultSessionStyle(): SessionStyle {
+  private resolveDefaultSessionStyle(domainId?: string): SessionStyle {
+    const domain = domainId ? this.domains.getById(domainId) : undefined;
+    if (domain?.policy?.session?.defaultSessionStyle) {
+      return (
+        normalizeSessionStyle(domain.policy.session.defaultSessionStyle) ??
+        DEFAULT_UI_PREFERENCES.defaultSessionStyle
+      );
+    }
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return normalizeSessionStyle(raw?.defaultSessionStyle) ?? DEFAULT_UI_PREFERENCES.defaultSessionStyle;
   }
@@ -635,7 +642,7 @@ export class WorkSessionService {
     const domain = this.domains.resolve(options.domainSlug);
     const effectiveDomainPolicy = this.domains.resolveEffectivePolicy(domain);
     const cwd = this.domains.resolveCwd(domain, options.cwd);
-    const defaultStyle = options.style ?? this.resolveDefaultSessionStyle();
+    const defaultStyle = options.style ?? this.resolveDefaultSessionStyle(domain.id);
 
     const mergedPolicyPatch: WorkSessionPolicyPatch | undefined =
       options.complexity !== undefined || options.policy
