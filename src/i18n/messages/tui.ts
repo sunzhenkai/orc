@@ -205,6 +205,7 @@ export const TUI_EN = {
   'tui.approval.expiredNotice': 'Approval timed out and was denied — command was NOT executed ({target}).',
   'tui.approval.cancelledNotice': 'Approval invalidated/cancelled — command was NOT executed ({target}).',
   'tui.approval.lateApproveBlocked': 'This approval has already expired — command was NOT executed.',
+  'tui.approval.queuedBehindOverlay': '▲ Approval queued ({count} pending) · close overlay (Esc) to review: {target}',
 
   // MessageFeed
   'tui.feed.historyLatest': 'Showing latest {shown} of {total} messages{label}',
@@ -872,6 +873,7 @@ export const TUI_ZH: Record<TuiMessageKey, string> = {
   'tui.approval.expiredNotice': '审批已超时拒批，命令未执行（{target}）。',
   'tui.approval.cancelledNotice': '审批已失效取消，命令未执行（{target}）。',
   'tui.approval.lateApproveBlocked': '该审批已过期失效，命令未执行。',
+  'tui.approval.queuedBehindOverlay': '▲ 新审批已排队（{count} 待批）· 关闭浮层（Esc）查看：{target}',
 
   // MessageFeed
   'tui.feed.historyLatest': '显示最近 {shown}/{total} 条历史消息{label}',

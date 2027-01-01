@@ -579,6 +579,7 @@ interface PendingApprovalEntry {
   settled: boolean;
   expireTimer?: ReturnType<typeof setTimeout> | undefined;
   cleanupAbort?: (() => void) | undefined;
+  releaseBlocked?: (() => void) | undefined;
 }
 
 export interface ApprovalSourceMeta {
@@ -733,7 +734,6 @@ export class OrcTuiController {
   private cachedBoardWorkers: ReturnType<OrcApp['sessionTasks']['listWorkers']> = [];
   private readonly approvalQueue: PendingApprovalEntry[] = [];
   private activeApprovalEntry: PendingApprovalEntry | undefined;
-  private activeApprovalReleaseBlocked: (() => void) | undefined;
   private readonly recentlyExpiredApprovals = new Map<
     string,
     { readonly reason: string; readonly target: string; readonly expiredAt: number }
@@ -5369,6 +5369,12 @@ export class OrcTuiController {
     }
   }
 
+  private releaseApprovalBlocked(entry: PendingApprovalEntry): void {
+    const release = entry.releaseBlocked;
+    entry.releaseBlocked = undefined;
+    release?.();
+  }
+
   private syncWaitingApprovalFlagsAfterRemoval(entry: PendingApprovalEntry): void {
     if (
       entry.workSessionId &&
@@ -5412,15 +5418,13 @@ export class OrcTuiController {
     const wasActive = this.activeApprovalEntry === entry;
     if (wasActive) {
       this.activeApprovalEntry = undefined;
-      const release = this.activeApprovalReleaseBlocked;
-      this.activeApprovalReleaseBlocked = undefined;
-      release?.();
     } else {
       const idx = this.approvalQueue.indexOf(entry);
       if (idx >= 0) {
         this.approvalQueue.splice(idx, 1);
       }
     }
+    this.releaseApprovalBlocked(entry);
 
     this.syncWaitingApprovalFlagsAfterRemoval(entry);
     entry.resolve('deny');
@@ -5468,7 +5472,10 @@ export class OrcTuiController {
     let entry: PendingApprovalEntry | undefined;
     while (this.approvalQueue.length > 0) {
       const candidate = this.approvalQueue.shift()!;
-      if (candidate.settled || candidate.expired) continue;
+      if (candidate.settled || candidate.expired) {
+        this.releaseApprovalBlocked(candidate);
+        continue;
+      }
       if (candidate.expiresAtMs !== undefined && Date.now() >= candidate.expiresAtMs) {
         this.expireOrInvalidateApproval(candidate, 'approval_wait_timeout');
         continue;
@@ -5478,15 +5485,6 @@ export class OrcTuiController {
     }
     if (!entry) return;
     this.activeApprovalEntry = entry;
-    const prefix = entry.sessionCode
-      ? `[${entry.sessionCode}] `
-      : entry.sessionKind === 'main'
-        ? '[MAIN] '
-        : '';
-    const releaseBlocked = this.herdr.enterBlocked(
-      `${prefix}${this.formatApprovalBlockedMessage(entry.request, entry.inferredKind)}`,
-    );
-    this.activeApprovalReleaseBlocked = releaseBlocked;
 
     const sourceLabel = entry.sessionCode
       ? entry.sessionTitle
@@ -5529,9 +5527,7 @@ export class OrcTuiController {
         this.cleanupApprovalEntryTimers(entry);
         entry.settled = true;
         this.activeApprovalEntry = undefined;
-        const release = this.activeApprovalReleaseBlocked;
-        this.activeApprovalReleaseBlocked = undefined;
-        release?.();
+        this.releaseApprovalBlocked(entry);
         this.syncWaitingApprovalFlagsAfterRemoval(entry);
         entry.resolve(outcome);
         this.closeOverlay();
@@ -5578,10 +5574,8 @@ export class OrcTuiController {
     }
     const entry = this.activeApprovalEntry;
     this.activeApprovalEntry = undefined;
-    const release = this.activeApprovalReleaseBlocked;
-    this.activeApprovalReleaseBlocked = undefined;
-    release?.();
     if (entry.settled || entry.expired) {
+      this.releaseApprovalBlocked(entry);
       this.pumpApprovalQueue();
       return;
     }
@@ -5597,10 +5591,13 @@ export class OrcTuiController {
     for (let i = this.approvalQueue.length - 1; i >= 0; i -= 1) {
       if (this.approvalQueue[i]!.workSessionId === workSessionId) {
         const [removed] = this.approvalQueue.splice(i, 1);
-        if (removed && !removed.settled) {
+        if (removed) {
           this.cleanupApprovalEntryTimers(removed);
-          removed.settled = true;
-          removed.resolve('deny');
+          this.releaseApprovalBlocked(removed);
+          if (!removed.settled) {
+            removed.settled = true;
+            removed.resolve('deny');
+          }
         }
       }
     }
@@ -5608,9 +5605,7 @@ export class OrcTuiController {
     if (this.activeApprovalEntry?.workSessionId === workSessionId) {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
-      const release = this.activeApprovalReleaseBlocked;
-      this.activeApprovalReleaseBlocked = undefined;
-      release?.();
+      this.releaseApprovalBlocked(entry);
       this.cleanupApprovalEntryTimers(entry);
       if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
         this.closeOverlay();
@@ -5637,10 +5632,13 @@ export class OrcTuiController {
       if (this.approvalQueue[i]!.sessionId === sessionId) {
         const [removed] = this.approvalQueue.splice(i, 1);
         if (removed?.workSessionId) affectedWorkSessionIds.add(removed.workSessionId);
-        if (removed && !removed.settled) {
+        if (removed) {
           this.cleanupApprovalEntryTimers(removed);
-          removed.settled = true;
-          removed.resolve('deny');
+          this.releaseApprovalBlocked(removed);
+          if (!removed.settled) {
+            removed.settled = true;
+            removed.resolve('deny');
+          }
         }
       }
     }
@@ -5651,9 +5649,7 @@ export class OrcTuiController {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
       if (entry.workSessionId) affectedWorkSessionIds.add(entry.workSessionId);
-      const release = this.activeApprovalReleaseBlocked;
-      this.activeApprovalReleaseBlocked = undefined;
-      release?.();
+      this.releaseApprovalBlocked(entry);
       this.cleanupApprovalEntryTimers(entry);
       if (this.activeOverlay && this.activeOverlay === this.activeApprovalOverlay) {
         this.closeOverlay();
@@ -5676,6 +5672,7 @@ export class OrcTuiController {
     const queued = this.approvalQueue.splice(0);
     for (const entry of queued) {
       this.cleanupApprovalEntryTimers(entry);
+      this.releaseApprovalBlocked(entry);
       if (!entry.settled) {
         entry.settled = true;
         entry.resolve('deny');
@@ -5684,9 +5681,7 @@ export class OrcTuiController {
     if (this.activeApprovalEntry) {
       const entry = this.activeApprovalEntry;
       this.activeApprovalEntry = undefined;
-      const release = this.activeApprovalReleaseBlocked;
-      this.activeApprovalReleaseBlocked = undefined;
-      release?.();
+      this.releaseApprovalBlocked(entry);
       this.cleanupApprovalEntryTimers(entry);
       if (!entry.settled) {
         entry.settled = true;
@@ -5755,6 +5750,14 @@ export class OrcTuiController {
           this.app.mainRunner.setWaitingApproval(this.domain.id, true);
         }
         this.approvalSeq += 1;
+        const prefix = source?.sessionCode
+          ? `[${source.sessionCode}] `
+          : source?.sessionKind === 'main'
+            ? '[MAIN] '
+            : '';
+        const releaseBlocked = this.herdr.enterBlocked(
+          `${prefix}${this.formatApprovalBlockedMessage(request, inferredKind)}`,
+        );
         const entry: PendingApprovalEntry = {
           id: `apr_${this.approvalSeq}`,
           ...(source?.workSessionId ? { workSessionId: source.workSessionId } : {}),
@@ -5768,6 +5771,7 @@ export class OrcTuiController {
           ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
           expired: false,
           settled: false,
+          releaseBlocked,
         };
         if (meta?.signal) {
           const onAbort = () => {
@@ -5800,6 +5804,25 @@ export class OrcTuiController {
         }
         this.approvalQueue.push(entry);
         this.pumpApprovalQueue();
+        const deferredBehindOverlay =
+          !this.closed &&
+          !entry.settled &&
+          !entry.expired &&
+          this.tui.hasOverlay() &&
+          !(this.activeApprovalOverlay && this.activeOverlay === this.activeApprovalOverlay);
+        if (deferredBehindOverlay) {
+          const pendingCount = this.approvalQueue.length + (this.activeApprovalEntry ? 1 : 0);
+          if (pendingCount > 0) {
+            const target = this.formatApprovalRedactedTarget(entry.request);
+            const notice = t('tui.approval.queuedBehindOverlay', {
+              target: `${prefix}${target}`,
+              count: pendingCount,
+            });
+            if (notice && this.copyNoticeText !== notice) {
+              this.showTransientStatusNotice(notice, 6000);
+            }
+          }
+        }
         this.refreshUi({
           dirtySessions: Boolean(source?.workSessionId),
           dirtyInbox: false,
