@@ -861,6 +861,7 @@ describe('ADR 0023 M3 — Built-in MCP Client Proxy & ADR 0022 Policy Enforcemen
       scriptPath,
       '--allow-tool',
       'read_status',
+      '-y',
       '--json',
     ]);
     expect(addRes.exitCode).toBe(0);
@@ -873,6 +874,7 @@ describe('ADR 0023 M3 — Built-in MCP Client Proxy & ADR 0022 Policy Enforcemen
       'ops-read',
       '--server-tool',
       'demo:read_status,write_note',
+      '-y',
       '--json',
     ]);
     expect(profileSet.exitCode).toBe(0);
@@ -896,11 +898,11 @@ describe('ADR 0023 M3 — Built-in MCP Client Proxy & ADR 0022 Policy Enforcemen
     expect(listRes.exitCode).toBe(0);
     expect((JSON.parse(listRes.stdout) as { servers: unknown[]; profiles: unknown[] }).servers).toHaveLength(1);
 
-    const rmProfile = await runCli(['mcp', 'profile', 'remove', 'ops-read', '--json']);
+    const rmProfile = await runCli(['mcp', 'profile', 'remove', 'ops-read', '-y', '--json']);
     expect(rmProfile.exitCode).toBe(0);
     expect(JSON.parse(rmProfile.stdout)).toEqual({ id: 'ops-read', removed: true });
 
-    const rmServer = await runCli(['mcp', 'remove', 'demo', '--json']);
+    const rmServer = await runCli(['mcp', 'remove', 'demo', '-y', '--json']);
     expect(rmServer.exitCode).toBe(0);
     expect(JSON.parse(rmServer.stdout)).toEqual({ id: 'demo', removed: true });
   });

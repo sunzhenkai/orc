@@ -168,6 +168,7 @@ describe('Slice 31: Observe-First ACP Health Observer, Non-Destructive Alerts & 
         '45000',
         '--idle-action',
         'abort',
+        '-y',
         '--json',
       ]);
     } finally {

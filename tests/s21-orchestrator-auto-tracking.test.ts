@@ -474,6 +474,7 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
       'quick',
       '--reason',
       'Smaller than expected',
+      '-y',
       '--json',
     ])) as {
       session: {

@@ -765,6 +765,7 @@ describe('S-206 (DemoApp #373): Specialist role ordered primary + fallback candi
       'native:prov-beta@beta-1',
       '--fallback',
       'native:prov-gamma@gamma-1',
+      '-y',
       '--json',
     ]);
     expect(setRes.error).toBeUndefined();
@@ -805,6 +806,7 @@ describe('S-206 (DemoApp #373): Specialist role ordered primary + fallback candi
       'remove',
       'fixer',
       'native:prov-beta@beta-1',
+      '-y',
       '--json',
     ]);
     expect(JSON.parse(rmRes.stdout).removed).toBe(true);
@@ -817,6 +819,7 @@ describe('S-206 (DemoApp #373): Specialist role ordered primary + fallback candi
       'native:prov-beta@beta-1',
       '--effort',
       'high',
+      '-y',
       '--json',
     ]);
     expect(JSON.parse(addRes.stdout).configuredFallbacks).toHaveLength(2);
@@ -828,6 +831,7 @@ describe('S-206 (DemoApp #373): Specialist role ordered primary + fallback candi
       'fixer',
       'native:prov-beta@beta-1',
       'native:prov-gamma@gamma-1',
+      '-y',
       '--json',
     ]);
     expect(
@@ -836,7 +840,7 @@ describe('S-206 (DemoApp #373): Specialist role ordered primary + fallback candi
       ),
     ).toEqual(['prov-beta', 'prov-gamma']);
 
-    const clearRes = await captureCliOutput(dir, ['role', 'fallback', 'clear', 'fixer', '--json']);
+    const clearRes = await captureCliOutput(dir, ['role', 'fallback', 'clear', 'fixer', '-y', '--json']);
     expect(JSON.parse(clearRes.stdout).configuredFallbacks).toEqual([]);
 
     // 2. TUI $role slash commands & Settings Hub role candidate manager + overlay summary

@@ -801,6 +801,7 @@ describe('Slice 37: WorkSession Launch Presets ($ship / $shape / $fix / $epic / 
         created.code,
         '--phase-gate',
         'none',
+        '-y',
         '--json',
       ]);
       const updated = JSON.parse(cliOut) as {

@@ -65,7 +65,7 @@ async function runCliCapture(orcHome: string, argv: string[]): Promise<string> {
   try {
     const cli = buildCli(() => createOrcApp({ orcHome, bridge: new FakeBridge(), env: {} }));
     cli.exitOverride();
-    await cli.parseAsync(['node', 'orc', ...argv]);
+    await cli.parseAsync(['node', 'orc', '-y', ...argv]);
     return chunks.join('');
   } finally {
     process.stdout.write = origWrite;

@@ -651,7 +651,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       }) as typeof process.stdout.write;
       try {
         const cli = buildCli(() => createOrcApp({ dbPath, homeDir: dir, bridge }));
-        await cli.parseAsync(['node', 'orc', ...args]);
+        await cli.parseAsync(['node', 'orc', '-y', ...args]);
       } finally {
         process.stdout.write = origWrite;
       }
