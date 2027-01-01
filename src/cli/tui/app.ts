@@ -4908,9 +4908,11 @@ export class OrcTuiController {
         return {
           id: s.code,
           group: s.status.toUpperCase(),
-          label: `${s.code} ${s.title}`,
-          description: `${s.policy.style} · ${s.permissionMode ?? this.permissionMode}${s.activePlanVersion ? ` · Plan v${s.activePlanVersion}` : ''}`,
+          label: s.code,
+          subtitle: s.title,
           ...(badge ? { badge } : {}),
+          meta: `${s.policy.style} · ${s.permissionMode ?? this.permissionMode}${s.activePlanVersion ? ` · Plan v${s.activePlanVersion}` : ''}`,
+          detail: `${s.code} ${s.title}${s.goal ? ` · ${s.goal}` : ''}`,
           searchText: `${s.code.replace(/-/gu, '')} ${s.goal}`,
           value: s.code,
         };
@@ -7677,15 +7679,31 @@ export class OrcTuiController {
           initialSelectedIds = checkedActionIds.map((id) => `${h.id}:${id}`);
         }
       }
-      for (const action of actions) {
+      let sawReplyAction = false;
+      let addedSystemSeparator = false;
+      for (let aIdx = 0; aIdx < actions.length; aIdx += 1) {
+        const action = actions[aIdx]!;
+        const isReplyLike =
+          action.kind === 'reply' || isPostCompletionQuickAction(action);
+        let separatorBefore = false;
+        if (aIdx === 0 && hIdx > 0) {
+          separatorBefore = true;
+        } else if (isReplyLike) {
+          sawReplyAction = true;
+        } else if (sawReplyAction && !addedSystemSeparator) {
+          separatorBefore = true;
+          addedSystemSeparator = true;
+        }
         items.push({
           id: `${h.id}:${action.id}`,
           group: h.sessionCode,
           label: `${action.id}  ${action.label}`,
-          description: action.description
-            ? `${action.description} · ${h.sessionTitle}`
-            : h.sessionTitle,
           ...(action.recommended ? { badge: '推荐' } : {}),
+          meta: h.sessionTitle,
+          detail: action.description
+            ? `${h.sessionCode} (${h.sessionTitle}) · ${action.description}`
+            : `${h.sessionCode} · ${h.sessionTitle}`,
+          ...(separatorBefore ? { separatorBefore: true } : {}),
           value: { handoff: h, action },
         });
       }
@@ -10183,9 +10201,11 @@ export class OrcTuiController {
       items.push({
         id: `preset:${preset.id}`,
         group: 'PRESET',
-        label: preset.label ? `${preset.id} (${preset.label})` : preset.id,
-        description: [formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
+        label: preset.id,
+        ...(preset.label && preset.label !== preset.id ? { subtitle: preset.label } : {}),
         ...(isMatched ? { badge: 'active' } : {}),
+        meta: formatAgentPresetSpec(preset),
+        detail: [preset.id, formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
         value: `preset:${preset.id}`,
       });
     }
@@ -10195,7 +10215,9 @@ export class OrcTuiController {
         id: 'inherit',
         group: 'RESET',
         label: 'inherit',
-        description: 'Reset subtask binding to inherit domain default',
+        detail: 'Reset subtask binding to inherit domain default',
+        ...(items.length > 0 ? { separatorBefore: true } : {}),
+        kind: 'action',
         value: 'inherit',
       });
     }
@@ -10204,20 +10226,29 @@ export class OrcTuiController {
     const providerHint = activeProvider
       ? `provider: ${activeProvider.id} (${activeProvider.defaultModel})`
       : 'no provider configured yet ($provider)';
+    const builtinMeta = activeProvider
+      ? `${activeProvider.id}@${activeProvider.defaultModel}`
+      : 'no provider';
+    const hasPrecedingSection = items.length > 0;
     items.push({
       id: 'builtin:native',
       group: 'BUILTIN',
       label: 'native',
-      description: `Built-in tool loop · ${providerHint}`,
+      subtitle: 'Built-in tool loop',
       ...(activeInfo.harnessKind === 'native' ? { badge: 'active' } : {}),
+      meta: builtinMeta,
+      detail: `Built-in tool loop · ${providerHint}`,
+      ...(hasPrecedingSection ? { separatorBefore: true } : {}),
       value: 'builtin:native',
     });
     items.push({
       id: 'builtin:pi',
       group: 'BUILTIN',
       label: 'pi',
-      description: `Pi AI harness · ${providerHint}`,
+      subtitle: 'Pi AI harness',
       ...(activeInfo.harnessKind === 'pi' ? { badge: 'active' } : {}),
+      meta: builtinMeta,
+      detail: `Pi AI harness · ${providerHint}`,
       value: 'builtin:pi',
     });
 
@@ -10239,11 +10270,13 @@ export class OrcTuiController {
         id: `acp:${entry.id}`,
         group: 'ACP',
         label: entry.id,
-        description: [entry.name, modelHint, statusTag, entry.command].filter(Boolean).join(' · '),
-        searchText: [disc?.acpCommand, disc?.resolvedCommand, entry.command].filter(Boolean).join(' '),
+        ...(entry.name && entry.name !== entry.id ? { subtitle: entry.name } : {}),
         ...(activeInfo.harnessKind === 'acp' && activeInfo.acpAgentId === entry.id
           ? { badge: 'active' }
           : {}),
+        meta: [modelHint, statusTag].filter(Boolean).join(' · '),
+        detail: [entry.name, modelHint, statusTag, entry.command].filter(Boolean).join(' · '),
+        searchText: [disc?.acpCommand, disc?.resolvedCommand, entry.command].filter(Boolean).join(' '),
         value: `acp:${entry.id}`,
       });
     }
@@ -10256,7 +10289,9 @@ export class OrcTuiController {
         id: `connect:${disc.id}`,
         group: disc.status === 'ready' ? 'CONNECT' : 'BRIDGE',
         label: disc.id,
-        description: `${disc.name} · ${disc.status} (auto-sync & pick model+effort)`,
+        ...(disc.name && disc.name !== disc.id ? { subtitle: disc.name } : {}),
+        meta: `${disc.status} · auto-sync`,
+        detail: `${disc.name} · ${disc.status} (auto-sync & pick model+effort)`,
         searchText: [disc.acpCommand, disc.resolvedCommand].filter(Boolean).join(' '),
         value: `connect:${disc.id}`,
       });
@@ -10268,26 +10303,30 @@ export class OrcTuiController {
         id: '__save_preset__',
         group: 'PRESET',
         label: '+ Save current agent+model+effort as preset…',
-        description: 'Pre-fill `$preset save <name>` to store current combo for Shift+Tab & quick switching',
+        detail: 'Pre-fill `$preset save <name>` to store current combo for Shift+Tab & quick switching',
+        separatorBefore: true,
+        kind: 'action',
         value: '__save_preset__',
       });
       items.push({
         id: '__cycle_perm_mode__',
         group: 'PERMISSION',
         label: `Permission mode: ${this.permissionMode.toUpperCase()}`,
-        description:
+        detail:
           this.permissionMode === 'readonly'
             ? 'READONLY (all edits/exec blocked) — press Enter to switch to ASK'
             : this.permissionMode === 'ask'
               ? 'ASK (prompts for edits/exec across native, pi & ACP) — press Enter to switch to AUTO'
               : 'AUTO (edits/exec auto-approved) — press Enter to lock to READONLY',
+        kind: 'action',
         value: '__cycle_perm_mode__',
       });
       items.push({
         id: '__rescan_acp__',
         group: 'SYNC',
         label: '↻ Rescan & sync all local ACP agents',
-        description: 'Detect all installed coding agents (opencode, claude-code, codex, kimi, cursor-agent, antigravity...)',
+        detail: 'Detect all installed coding agents (opencode, claude-code, codex, kimi, cursor-agent, antigravity...)',
+        kind: 'action',
         value: '__rescan_acp__',
       });
     }
@@ -10727,22 +10766,27 @@ export class OrcTuiController {
       ...presets.map((p, idx) => ({
         id: `preset:${p.id}`,
         group: `#${idx + 1}`,
-        label: p.label ? `${p.id} (${p.label})` : p.id,
-        description: [
+        label: p.id,
+        ...(p.label && p.label !== p.id ? { subtitle: p.label } : {}),
+        ...(activePreset?.id === p.id ? { badge: 'active' } : {}),
+        meta: formatAgentPresetSpec(p),
+        detail: [
+          p.id,
           formatAgentPresetSpec(p),
           p.domains && p.domains.length > 0 ? `[domains: ${p.domains.join(', ')}]` : undefined,
           p.description,
         ]
           .filter(Boolean)
           .join(' · '),
-        ...(activePreset?.id === p.id ? { badge: 'active' } : {}),
         value: `preset:${p.id}`,
       })),
       {
         id: '__save_preset__',
         group: 'ADD',
         label: '+ Save current agent+model+effort as preset…',
-        description: 'Pre-fill `$preset save <name>` to store current combo for Shift+Tab',
+        detail: 'Pre-fill `$preset save <name>` to store current combo for Shift+Tab',
+        ...(presets.length > 0 ? { separatorBefore: true } : {}),
+        kind: 'action' as const,
         value: '__save_preset__',
       },
     ];
@@ -11181,27 +11225,32 @@ export class OrcTuiController {
         id: '__acp_default__',
         group: 'DEFAULT',
         label: state.currentModelId ? `default (${state.currentModelId})` : 'default',
-        description: `Let acp:${acpId} use its own default model`,
         ...(!options.currentModel ? { badge: 'active' } : {}),
+        meta: `acp:${acpId}`,
+        detail: `Let acp:${acpId} use its own default model${state.currentModelId ? ` (${state.currentModelId})` : ''}`,
         value: '__acp_default__',
       },
       ...state.availableModels.map((m) => ({
         id: m.id,
         group: 'MODEL',
         label: m.id,
-        description:
-          [m.name !== m.id ? m.name : '', m.description].filter(Boolean).join(' · ') ||
-          `acp:${acpId}`,
+        ...(m.name && m.name !== m.id ? { subtitle: m.name } : {}),
         ...(options.currentModel === m.id || (!options.currentModel && state.currentModelId === m.id)
           ? { badge: 'active' }
           : {}),
+        meta: `acp:${acpId}`,
+        detail: [m.id, m.name && m.name !== m.id ? m.name : '', m.description, `acp:${acpId}`]
+          .filter(Boolean)
+          .join(' · '),
         value: m.id,
       })),
       {
         id: '__refresh_acp_models__',
         group: 'SYNC',
         label: `↻ Probe live ACP process (${acpId})`,
-        description: 'Spawn live ACP probe & merge with local config (slower)',
+        detail: 'Spawn live ACP probe & merge with local config (slower)',
+        separatorBefore: true,
+        kind: 'action' as const,
         value: '__refresh_acp_models__',
       },
     ];
@@ -11289,13 +11338,14 @@ export class OrcTuiController {
         if (meta?.contextWindow) metaTags.push(`${formatTokenCount(meta.contextWindow)} ctx`);
         if (meta?.reasoning) metaTags.push('reasoning');
         const label = options.allProviders ? `${p.id} / ${m}` : m;
-        const descParts = [p.id, ...metaTags, ...(m === p.defaultModel ? ['default'] : [])];
+        const metaParts = [p.id, ...metaTags, ...(m === p.defaultModel ? ['default'] : [])];
         items.push({
           id: `${engine}:${p.id}@${m}`,
           group: 'MODEL',
           label,
-          description: descParts.join(' · '),
           ...(activeInfo.providerId === p.id && activeInfo.model === m ? { badge: 'active' } : {}),
+          meta: metaParts.join(' · '),
+          detail: `${engine}:${p.id}@${m}${metaTags.length > 0 ? ` · ${metaTags.join(' · ')}` : ''}${m === p.defaultModel ? ' · default' : ''}`,
           value: `${engine}:${p.id}@${m}`,
         });
       }
@@ -11306,7 +11356,9 @@ export class OrcTuiController {
         id: '__show_all_providers__',
         group: 'MORE',
         label: `Show models from all ${enabledProviders.length} enabled providers…`,
-        description: 'Expand beyond active provider',
+        detail: 'Expand beyond active provider',
+        separatorBefore: items.length > 0,
+        kind: 'action',
         value: '__show_all_providers__',
       });
     }
@@ -11540,33 +11592,42 @@ export class OrcTuiController {
         id: `use:${p.id}`,
         group: p.id === activeId ? 'ACTIVE' : p.enabled ? 'PROV' : 'OFF',
         label: p.id,
-        description: `${p.defaultModel} (${p.models.length} models) · ${p.baseUrl}`,
         ...(p.id === activeId ? { badge: 'active' } : {}),
+        meta: `${p.defaultModel} · ${p.models.length} models`,
+        detail: `${p.id} · ${p.defaultModel} (${p.models.length} models) · ${p.baseUrl}`,
         value: `use:${p.id}`,
       })),
       {
         id: '__catalog__',
         group: 'ADD',
         label: '+ Add 3rd-party provider from models.dev catalog…',
-        description: catStatus.cached
+        meta: catStatus.cached
+          ? `${catStatus.providerCount} providers · ${catStatus.modelCount} models`
+          : 'models.dev',
+        detail: catStatus.cached
           ? `${catStatus.providerCount} providers / ${catStatus.modelCount} models cached`
           : 'Fetch latest provider & model catalog from models.dev',
+        ...(providers.length > 0 ? { separatorBefore: true } : {}),
+        kind: 'action' as const,
         value: '__catalog__',
       },
       {
         id: '__senv__',
         group: 'SENV',
         label: '+ Import provider from senv…',
-        description: 'Pick one or all providers from local `senv ai provider` (zero plaintext keys)',
+        detail: 'Pick one or all providers from local `senv ai provider` (zero plaintext keys)',
+        kind: 'action' as const,
         value: '__senv__',
       },
       {
         id: '__refresh_catalog__',
         group: 'SYNC',
         label: '↻ Refresh models.dev catalog cache',
-        description: catStatus.fetchedAt
+        ...(catStatus.fetchedAt ? { meta: formatRelativeTime(catStatus.fetchedAt) } : {}),
+        detail: catStatus.fetchedAt
           ? `Last synced ${formatRelativeTime(catStatus.fetchedAt)}`
           : 'Download https://models.dev/api.json',
+        kind: 'action' as const,
         value: '__refresh_catalog__',
       },
     ];
@@ -11697,9 +11758,11 @@ export class OrcTuiController {
       return {
         id: cp.id,
         group: cp.kind === 'anthropic' ? 'ANTH' : 'OAI',
-        label: `${cp.id} (${cp.name})`,
-        description: `${cp.models.length} models · ${envTag} · ${cp.defaultBaseUrl}`,
-        ...(readyEnv ? { badge: 'ready' } : {}),
+        label: cp.id,
+        ...(cp.name && cp.name !== cp.id ? { subtitle: cp.name } : {}),
+        badge: envTag,
+        meta: `${cp.models.length} models`,
+        detail: `${cp.id} (${cp.name}) · ${cp.models.length} models · ${envTag} · ${cp.defaultBaseUrl}`,
         value: cp.id,
       };
     });
@@ -11762,14 +11825,17 @@ export class OrcTuiController {
         id: p.alias,
         group: 'SENV',
         label: p.alias,
-        description: `${p.defaultModel} (${p.models.length} models) · ${p.baseUrl}`,
+        meta: `${p.defaultModel} · ${p.models.length} models`,
+        detail: `${p.alias} · ${p.defaultModel} (${p.models.length} models) · ${p.baseUrl}`,
         value: p.alias,
       })),
       {
         id: '__all__',
         group: 'ALL',
         label: `Import all ${profiles.length} senv providers`,
-        description: 'Sync all profiles (active provider stays focused in $model)',
+        detail: 'Sync all profiles (active provider stays focused in $model)',
+        separatorBefore: true,
+        kind: 'action' as const,
         value: '__all__',
       },
     ];
@@ -11833,9 +11899,11 @@ export class OrcTuiController {
       items.push({
         id: `preset:${preset.id}`,
         group: 'PRESET',
-        label: preset.label ? `${preset.id} (${preset.label})` : preset.id,
-        description: [formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
+        label: preset.id,
+        ...(preset.label && preset.label !== preset.id ? { subtitle: preset.label } : {}),
         ...(isCurrent ? { badge: 'active' } : {}),
+        meta: formatAgentPresetSpec(preset),
+        detail: [preset.id, formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
         value: { kind: 'preset', binding },
       });
     }
@@ -11844,13 +11912,17 @@ export class OrcTuiController {
       items.push({
         id: 'inherit',
         group: 'DEFAULT',
-        label: 'inherit (domain/global default)',
-        description: 'Reset binding to inherit active domain or global default',
+        label: 'inherit',
+        subtitle: 'domain/global default',
+        detail: 'Reset binding to inherit active domain or global default',
+        ...(items.length > 0 ? { separatorBefore: true } : {}),
+        kind: 'action',
         value: { kind: 'inherit' },
       });
     }
 
     const providers = this.app.agents.listProviders().filter((p) => p.enabled);
+    let addedProviderSep = false;
     for (const p of providers) {
       const models = p.models.length > 0 ? p.models : [p.defaultModel];
       for (const model of models) {
@@ -11866,12 +11938,16 @@ export class OrcTuiController {
             : model === p.defaultModel && kind === 'native'
               ? 'default'
               : undefined;
+          const needsSep = !addedProviderSep && items.length > 0;
+          if (needsSep) addedProviderSep = true;
           items.push({
             id: `${kind}:${p.id}@${model}`,
             group: kind.toUpperCase(),
             label: `${kind}:${p.id}@${model}`,
-            description: `${p.name} (${p.kind}) · pick effort`,
             ...(badge ? { badge } : {}),
+            meta: `${p.name} (${p.kind})`,
+            detail: `${kind}:${p.id}@${model} · ${p.name} (${p.kind}) · pick effort`,
+            ...(needsSep ? { separatorBefore: true } : {}),
             value: { kind: 'binding', binding },
           });
         }
@@ -11881,6 +11957,7 @@ export class OrcTuiController {
     const settings = this.app.agents.getHarnixSettings();
     const discoveredById = new Map(this.discoveredAcpAgents.map((d) => [d.id, d]));
     const seenAcpIds = new Set<string>();
+    let addedAcpSep = false;
     for (const acp of Object.values(settings.acp.agents).filter((a) => a.enabled)) {
       seenAcpIds.add(acp.id);
       const disc = discoveredById.get(acp.id);
@@ -11895,15 +11972,20 @@ export class OrcTuiController {
         options.currentBinding?.harnessKind === 'acp' &&
           options.currentBinding.acpAgentId === acp.id,
       );
+      const needsSep = !addedAcpSep && items.length > 0;
+      if (needsSep) addedAcpSep = true;
       items.push({
         id: `acp:${acp.id}`,
         group: 'ACP',
         label: `acp:${acp.id}`,
-        description: [acp.name, modelHint, `(${acp.command})`, 'pick model+effort']
+        ...(acp.name && acp.name !== acp.id ? { subtitle: acp.name } : {}),
+        ...(isCurrent ? { badge: 'active' } : {}),
+        meta: [modelHint, 'pick model+effort'].filter(Boolean).join(' · '),
+        detail: [acp.name, modelHint, acp.command, 'pick model+effort']
           .filter(Boolean)
           .join(' · '),
         searchText: [disc?.acpCommand, disc?.resolvedCommand, acp.command].filter(Boolean).join(' '),
-        ...(isCurrent ? { badge: 'active' } : {}),
+        ...(needsSep ? { separatorBefore: true } : {}),
         value: { kind: 'acp', acpAgentId: acp.id },
       });
     }
@@ -11911,12 +11993,17 @@ export class OrcTuiController {
     for (const disc of this.discoveredAcpAgents) {
       if (disc.status === 'not_found' || seenAcpIds.has(disc.id)) continue;
       seenAcpIds.add(disc.id);
+      const needsSep = !addedAcpSep && items.length > 0;
+      if (needsSep) addedAcpSep = true;
       items.push({
         id: `connect:${disc.id}`,
         group: disc.status === 'ready' ? 'CONNECT' : 'BRIDGE',
         label: `acp:${disc.id}`,
-        description: `${disc.name} · ${disc.status} · auto-sync & pick model+effort`,
+        ...(disc.name && disc.name !== disc.id ? { subtitle: disc.name } : {}),
+        meta: `${disc.status} · auto-sync`,
+        detail: `${disc.name} · ${disc.status} · auto-sync & pick model+effort`,
         searchText: [disc.acpCommand, disc.resolvedCommand].filter(Boolean).join(' '),
+        ...(needsSep ? { separatorBefore: true } : {}),
         value: { kind: 'acp', acpAgentId: disc.id, connectDiscovered: disc },
       });
     }
@@ -12041,28 +12128,37 @@ export class OrcTuiController {
     const overrideCount = scenarios.filter((s) => s.overridden).length;
     const missingCount = scenarios.filter((s) => s.presetMissing).length;
     const items: PickerItem<RoleId | '__scenarios__'>[] = [
-      ...roles.map((r): PickerItem<RoleId | '__scenarios__'> => ({
-        id: r.id,
-        group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
-        label: `@${r.id} (${r.spec.name} · ${r.spec.titleZh})`,
-        description: `${this.formatRoleCandidateChain(r)} — ${r.spec.summary}`,
-        badge:
-          r.configuredFallbacks.length > 0
-            ? `${r.inherited ? 'inherit' : 'custom'}+${r.configuredFallbacks.length}`
-            : r.inherited
-              ? 'inherit'
-              : 'custom',
-        value: r.id,
-      })),
+      ...roles.map((r): PickerItem<RoleId | '__scenarios__'> => {
+        const chain = this.formatRoleCandidateChain(r);
+        return {
+          id: r.id,
+          group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
+          label: `@${r.id}`,
+          subtitle: r.spec.titleZh,
+          badge:
+            r.configuredFallbacks.length > 0
+              ? `${r.inherited ? 'inherit' : 'custom'}+${r.configuredFallbacks.length}`
+              : r.inherited
+                ? 'inherit'
+                : 'custom',
+          meta: chain.replace(/ -> /gu, ' → '),
+          detail: `@${r.id} (${r.spec.titleZh}) · ${r.spec.summary} · ${chain}`,
+          searchText: `${r.spec.name} ${r.spec.titleZh} ${r.spec.summary}`,
+          value: r.id,
+        };
+      }),
       {
         id: '__scenarios__',
         group: 'MAP',
-        label: 'Scenario Target Mappings (场景目标映射表)',
-        description: 'Bind each LLM scenario to a Role, saved Preset, or direct Agent+Provider+Model (+ effort)',
+        label: 'Scenario Target Mappings',
+        subtitle: '场景目标映射表',
         badge:
           missingCount > 0
             ? `${scenarios.length} / ${overrideCount} ovr / ${missingCount}!`
             : `${scenarios.length} / ${overrideCount} ovr`,
+        detail: 'Bind each LLM scenario to a Role, saved Preset, or direct Agent+Provider+Model (+ effort)',
+        separatorBefore: true,
+        kind: 'action',
         value: '__scenarios__',
       },
     ];
@@ -12194,9 +12290,12 @@ export class OrcTuiController {
       return {
         id: s.id,
         group: s.readonlyRequired ? 'RO' : 'RW',
-        label: `${s.id} → ${targetText}`,
-        description: `${s.spec.titleZh} · ${s.bindingLabel}${s.overridden ? ` (default @${s.defaultRole})` : ''}${s.warning ? ` [!] ${s.warning}` : ''}`,
+        label: s.id,
+        subtitle: s.spec.titleZh,
         badge,
+        meta: `→ ${targetText}${s.warning ? ' [!]' : ''}`,
+        detail: `${s.id} (${s.spec.titleZh}) · ${s.bindingLabel}${s.overridden ? ` (default @${s.defaultRole})` : ''}${s.warning ? ` · [!] ${s.warning}` : ''}`,
+        searchText: `${s.spec.titleZh} ${targetText} ${s.bindingLabel}`,
         value: s.id,
       };
     });
@@ -12252,34 +12351,37 @@ export class OrcTuiController {
         id: 'role',
         group: 'TARGET',
         label: 'Bind to Role',
-        description: scenarioView.readonlyRequired
+        badge: scenarioView.targetKind === 'role' ? `@${scenarioView.effectiveRole}` : 'role',
+        meta: scenarioView.readonlyRequired ? 'readonly roles' : 'single-binding roles',
+        detail: scenarioView.readonlyRequired
           ? `Choose a readonly single-binding role (e.g. decider, oracle, reviewer)`
           : 'Choose any single-binding role',
-        badge: scenarioView.targetKind === 'role' ? `@${scenarioView.effectiveRole}` : 'role',
         value: 'role',
       },
       {
         id: 'preset',
         group: 'TARGET',
         label: `Bind to Preset (${presets.length} available)`,
-        description:
-          presets.length > 0
-            ? 'Dynamically follow a saved Agent+Model+Effort preset'
-            : 'No saved presets yet — add one via $preset add or Settings → Presets',
         badge:
           scenarioView.targetKind === 'preset'
             ? scenarioView.presetMissing
               ? 'missing'
               : `${scenarioView.presetId}`
             : `${presets.length}`,
+        meta: presets.length > 0 ? 'dynamic preset' : 'none saved',
+        detail:
+          presets.length > 0
+            ? 'Dynamically follow a saved Agent+Model+Effort preset'
+            : 'No saved presets yet — add one via $preset add or Settings → Presets',
         value: 'preset',
       },
       {
         id: 'binding',
         group: 'TARGET',
         label: 'Bind to Direct Agent + Provider + Model',
-        description: 'Pick harness, provider/ACP agent, model, and reasoning effort directly',
         badge: scenarioView.targetKind === 'binding' ? 'active' : 'direct',
+        meta: 'harness + model + effort',
+        detail: 'Pick harness, provider/ACP agent, model, and reasoning effort directly',
         value: 'binding',
       },
       ...(scenarioView.overridden || scenarioView.warning
@@ -12288,8 +12390,10 @@ export class OrcTuiController {
               id: 'reset',
               group: 'RESET',
               label: `Reset to Default (@${scenarioView.defaultRole})`,
-              description: `Clear custom override for '${scenarioView.id}'`,
               badge: 'default',
+              detail: `Clear custom override for '${scenarioView.id}'`,
+              separatorBefore: true,
+              kind: 'action' as const,
               value: 'reset' as const,
             },
           ]
@@ -12343,21 +12447,27 @@ export class OrcTuiController {
           r.id !== 'council' &&
           (!scenarioView.readonlyRequired || r.permissionPolicy === 'readonly'),
       );
-    const choiceItems: PickerItem<SingleBindingRoleId>[] = roleChoices.map((r) => ({
-      id: r.id,
-      group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
-      label: `@${r.id} (${r.spec.name} · ${r.spec.titleZh})`,
-      description: `${this.formatRoleCandidateChain(r)}${r.id === scenarioView.defaultRole ? ' [default]' : ''}`,
-      badge:
-        scenarioView.targetKind !== 'preset' &&
-        scenarioView.targetKind !== 'binding' &&
-        r.id === scenarioView.effectiveRole
-          ? 'active'
-          : r.id === scenarioView.defaultRole
-            ? 'default'
-            : 'select',
-      value: r.id as SingleBindingRoleId,
-    }));
+    const choiceItems: PickerItem<SingleBindingRoleId>[] = roleChoices.map((r) => {
+      const chain = this.formatRoleCandidateChain(r);
+      return {
+        id: r.id,
+        group: r.permissionPolicy === 'readonly' ? 'RO' : 'RW',
+        label: `@${r.id}`,
+        subtitle: r.spec.titleZh,
+        badge:
+          scenarioView.targetKind !== 'preset' &&
+          scenarioView.targetKind !== 'binding' &&
+          r.id === scenarioView.effectiveRole
+            ? 'active'
+            : r.id === scenarioView.defaultRole
+              ? 'default'
+              : 'select',
+        meta: chain.replace(/ -> /gu, ' → '),
+        detail: `@${r.id} (${r.spec.titleZh}) · ${r.spec.summary} · ${chain}${r.id === scenarioView.defaultRole ? ' [default]' : ''}`,
+        searchText: `${r.spec.name} ${r.spec.titleZh} ${r.spec.summary}`,
+        value: r.id as SingleBindingRoleId,
+      };
+    });
     const roleModal = new FuzzyPickerModal(
       `Map '${scenarioView.id}' to Role (${scenarioView.readonlyRequired ? 'readonly roles only' : 'single-binding roles'})`,
       choiceItems,
@@ -12407,12 +12517,14 @@ export class OrcTuiController {
     const items: PickerItem<string>[] = presets.map((preset) => ({
       id: preset.id,
       group: 'PRESET',
-      label: preset.label ? `${preset.id} (${preset.label})` : preset.id,
-      description: [formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
+      label: preset.id,
+      ...(preset.label && preset.label !== preset.id ? { subtitle: preset.label } : {}),
       badge:
         scenarioView.targetKind === 'preset' && scenarioView.presetId === preset.id
           ? 'active'
           : 'select',
+      meta: formatAgentPresetSpec(preset),
+      detail: [preset.id, formatAgentPresetSpec(preset), preset.description].filter(Boolean).join(' · '),
       value: preset.id,
     }));
     const modal = new FuzzyPickerModal(
@@ -12524,8 +12636,10 @@ export class OrcTuiController {
       {
         id: 'set_primary',
         group: 'PRIMARY',
-        label: `Set Primary Binding (current: ${view.effectiveLabel})`,
-        description: 'Choose primary harness+model or saved preset (keeps existing fallbacks)',
+        label: 'Set Primary Binding',
+        meta: view.effectiveLabel,
+        detail: `Current primary: ${view.effectiveLabel} · Choose primary harness+model or saved preset (keeps existing fallbacks)`,
+        kind: 'action',
         value: { action: 'set_primary' },
       },
       ...(!view.inherited || fallbacks.length > 0
@@ -12534,7 +12648,8 @@ export class OrcTuiController {
               id: 'reset_inherit',
               group: 'PRIMARY',
               label: `Reset @${roleId} to inherit default`,
-              description: 'Clears primary binding and all configured fallbacks',
+              detail: 'Clears primary binding and all configured fallbacks',
+              kind: 'action' as const,
               value: { action: 'reset_inherit' as const },
             },
           ]
@@ -12543,7 +12658,9 @@ export class OrcTuiController {
         id: 'add_fallback',
         group: 'FALLBACKS',
         label: `Add Ordered Fallback Candidate (${fallbacks.length} configured)`,
-        description: 'Append a backup harness+model used automatically on quota/error failover',
+        detail: 'Append a backup harness+model used automatically on quota/error failover',
+        separatorBefore: true,
+        kind: 'action',
         value: { action: 'add_fallback' },
       },
       ...fallbacks.flatMap((fb, idx): PickerItem<RoleManagerChoice>[] => {
@@ -12554,7 +12671,9 @@ export class OrcTuiController {
             id: `up:${idx}`,
             group: `FALLBACK #${idx + 1}`,
             label: `↑ Move up: ${fbLabel}`,
-            description: `Promote fallback #${idx + 1} to #${idx}`,
+            detail: `Promote fallback #${idx + 1} (${fbLabel}) to #${idx}`,
+            separatorBefore: rowItems.length === 0,
+            kind: 'action',
             value: { action: 'move_up', index: idx },
           });
         }
@@ -12563,7 +12682,9 @@ export class OrcTuiController {
             id: `down:${idx}`,
             group: `FALLBACK #${idx + 1}`,
             label: `↓ Move down: ${fbLabel}`,
-            description: `Demote fallback #${idx + 1} to #${idx + 2}`,
+            detail: `Demote fallback #${idx + 1} (${fbLabel}) to #${idx + 2}`,
+            separatorBefore: rowItems.length === 0,
+            kind: 'action',
             value: { action: 'move_down', index: idx },
           });
         }
@@ -12571,7 +12692,9 @@ export class OrcTuiController {
           id: `rm:${idx}`,
           group: `FALLBACK #${idx + 1}`,
           label: `× Remove fallback #${idx + 1}: ${fbLabel}`,
-          description: 'Remove this backup candidate from the role failover chain',
+          detail: `Remove backup candidate ${fbLabel} from @${roleId} failover chain`,
+          separatorBefore: rowItems.length === 0,
+          kind: 'action',
           value: { action: 'remove_fallback', index: idx },
         });
         return rowItems;
@@ -12582,7 +12705,9 @@ export class OrcTuiController {
               id: 'clear_fallbacks',
               group: 'FALLBACKS',
               label: `Clear all ${fallbacks.length} fallback(s)`,
-              description: 'Keep primary binding and remove all backup candidates',
+              detail: 'Keep primary binding and remove all backup candidates',
+              separatorBefore: true,
+              kind: 'action' as const,
               value: { action: 'clear_fallbacks' as const },
             },
           ]
@@ -12591,7 +12716,10 @@ export class OrcTuiController {
         id: 'show',
         group: 'INFO',
         label: `Show @${roleId} candidate chain summary`,
-        description: this.formatRoleCandidateChain(view),
+        meta: this.formatRoleCandidateChain(view).replace(/ -> /gu, ' → '),
+        detail: `@${roleId} (${spec.titleZh}) · ${this.formatRoleCandidateChain(view)}`,
+        separatorBefore: true,
+        kind: 'action',
         value: { action: 'show' },
       },
     ];
@@ -12808,29 +12936,40 @@ export class OrcTuiController {
       {
         id: 'set_master',
         group: 'MASTER',
-        label: `Set Council Master (current: ${council.effectiveMasterLabel})`,
-        description: 'Choose synthesis chair harness+model',
+        label: 'Set Council Master',
+        meta: council.effectiveMasterLabel,
+        detail: `Current synthesis chair: ${council.effectiveMasterLabel} · Choose synthesis chair harness+model`,
+        kind: 'action',
         value: { action: 'set_master' },
       },
       {
         id: 'add_seat',
         group: 'SEATS',
         label: `Add Councillor Seat to preset '${council.activePreset}'`,
-        description: 'Pick a harness+model seat to query in parallel on @council',
+        detail: 'Pick a harness+model seat to query in parallel on @council',
+        separatorBefore: true,
+        kind: 'action',
         value: { action: 'add_seat' },
       },
-      ...council.seats.map((seat) => ({
+      ...council.seats.map((seat, idx) => ({
         id: `rm:${seat.name}`,
         group: 'REMOVE',
-        label: `Remove seat [${seat.name}] · ${formatBinding(seat.binding)}`,
-        description: seat.focus ? `Focus: ${seat.focus}` : 'Click to remove seat from preset',
+        label: `Remove seat [${seat.name}]`,
+        meta: formatBinding(seat.binding),
+        detail: seat.focus
+          ? `Seat [${seat.name}] · ${formatBinding(seat.binding)} · Focus: ${seat.focus}`
+          : `Seat [${seat.name}] · ${formatBinding(seat.binding)} · Click to remove seat from preset '${council.activePreset}'`,
+        ...(idx === 0 ? { separatorBefore: true } : {}),
         value: { action: 'remove_seat' as const, name: seat.name },
       })),
       {
         id: 'show',
         group: 'INFO',
         label: 'Show full Council configuration summary',
-        description: `Active preset: ${council.activePreset} (${council.enabledSeatCount} enabled seats)`,
+        meta: `${council.activePreset} · ${council.enabledSeatCount} enabled seats`,
+        detail: `Active preset: ${council.activePreset} (${council.enabledSeatCount} enabled seats) · Master: ${council.effectiveMasterLabel}`,
+        separatorBefore: true,
+        kind: 'action',
         value: { action: 'show' },
       },
     ];
@@ -13575,12 +13714,15 @@ export class OrcTuiController {
     }
     const items: PickerItem<string>[] = tasks.map((task) => {
       const key = task.key ?? task.id;
+      const bindingLabel = formatBinding(task.binding);
       return {
         id: key,
         group: task.status.toUpperCase(),
-        label: `${key} ${task.title}`,
-        description: formatBinding(task.binding),
+        label: key,
+        subtitle: task.title,
         ...(task.dependsOn.length > 0 ? { badge: `←${task.dependsOn.join(',')}` } : {}),
+        meta: bindingLabel,
+        detail: `${key} ${task.title} · ${bindingLabel}${task.dependsOn.length > 0 ? ` · depends on ${task.dependsOn.join(', ')}` : ''}`,
         value: key,
       };
     });
@@ -14880,10 +15022,11 @@ export class OrcTuiController {
       {
         id: 'engine:builtin',
         group: 'BUILTIN',
-        label: `Built-in way2cr review (${parsed.agentSpec ?? activeInfo.label})`,
-        description:
-          'Isolated readonly session · 7-dimension checklist · cross-file falsification · P0-P3 JSON report',
+        label: 'Built-in way2cr review',
         ...(prefs.defaultEngine !== 'acp' ? { badge: 'recommended' } : {}),
+        meta: parsed.agentSpec ?? activeInfo.label,
+        detail:
+          'Isolated readonly session · 7-dimension checklist · cross-file falsification · P0-P3 JSON report',
         value: { kind: 'run', engine: 'builtin', ...(parsed.agentSpec ? { agentSpec: parsed.agentSpec } : {}) },
       },
     ];
@@ -14903,9 +15046,11 @@ export class OrcTuiController {
       items.push({
         id: `engine:acp:${cap.acpAgentId}`,
         group: 'ACP NATIVE',
-        label: `ACP native review · acp:${cap.acpAgentId} (${cap.supportedCommands.join(', ')})`,
-        description: `${cap.note ?? 'Native ACP review slash command'} · source: ${cap.discoverySource}`,
+        label: `acp:${cap.acpAgentId}`,
+        subtitle: 'ACP native review',
         ...(isCurrentAcp ? { badge: 'active' } : prefs.defaultEngine === 'acp' ? { badge: 'default' } : {}),
+        meta: cap.supportedCommands.join(', '),
+        detail: `${cap.note ?? 'Native ACP review slash command'} · commands: ${cap.supportedCommands.join(', ')} · source: ${cap.discoverySource}`,
         value: {
           kind: 'run',
           engine: 'acp',
@@ -14919,7 +15064,9 @@ export class OrcTuiController {
         id: 'engine:probe_acp',
         group: 'PROBE',
         label: 'Live-probe configured ACP agents for native /review commands…',
-        description: 'Run $review probe to discover available_commands_update from installed ACP adapters',
+        detail: 'Run $review probe to discover available_commands_update from installed ACP adapters',
+        separatorBefore: true,
+        kind: 'action',
         value: { kind: 'probe' },
       });
     }
@@ -14976,9 +15123,10 @@ export class OrcTuiController {
       items.push({
         id: 'scope:uncommitted',
         group: 'SCOPE',
-        label: `Uncommitted working tree changes (${inspection.dirtyPaths.length} item${inspection.dirtyPaths.length === 1 ? '' : 's'})`,
-        description: 'Staged, unstaged & untracked files (read-only)',
+        label: 'Uncommitted working tree changes',
         ...(inspection.recommendation === 'uncommitted' ? { badge: 'recommended' } : {}),
+        meta: `${inspection.dirtyPaths.length} item${inspection.dirtyPaths.length === 1 ? '' : 's'}`,
+        detail: 'Staged, unstaged & untracked files (read-only)',
         value: { kind: 'scope', mode: 'uncommitted' },
       });
     }
@@ -14986,39 +15134,47 @@ export class OrcTuiController {
       items.push({
         id: 'scope:default-branch',
         group: 'SCOPE',
-        label: `Branch commits (${inspection.comparisonRef}..HEAD, ${inspection.aheadOfDefault} commit${inspection.aheadOfDefault === 1 ? '' : 's'})`,
-        description: `Compare '${inspection.branch}' against '${inspection.comparisonRef}' (read-only)`,
+        label: 'Branch commits',
         ...(inspection.recommendation === 'default-branch' ? { badge: 'recommended' } : {}),
+        meta: `${inspection.comparisonRef}..HEAD · ${inspection.aheadOfDefault} commit${inspection.aheadOfDefault === 1 ? '' : 's'}`,
+        detail: `Compare '${inspection.branch}' against '${inspection.comparisonRef}' (read-only)`,
         value: { kind: 'scope', mode: 'default-branch' },
       });
     }
+    const hasScopeItems = items.length > 0;
     items.push(
       {
         id: 'scope:commit',
         group: 'CUSTOM',
         label: 'Review a specific commit ($review commit <sha>)',
-        description: 'Pre-fill composer to review a single commit hash',
+        detail: 'Pre-fill composer to review a single commit hash',
+        ...(hasScopeItems ? { separatorBefore: true } : {}),
+        kind: 'action',
         value: { kind: 'prefill', text: '$review commit ' },
       },
       {
         id: 'scope:range',
         group: 'CUSTOM',
         label: 'Review a custom ref range ($review range <from>..<to>)',
-        description: 'Pre-fill composer to review an explicit git range',
+        detail: 'Pre-fill composer to review an explicit git range',
+        kind: 'action',
         value: { kind: 'prefill', text: '$review range ' },
       },
       {
         id: 'scope:inspect',
         group: 'TOOLS',
         label: 'Inspect git scope & guidelines only',
-        description: 'Run $review inspect without invoking a reviewer model',
+        detail: 'Run $review inspect without invoking a reviewer model',
+        separatorBefore: true,
+        kind: 'action',
         value: { kind: 'inspect' },
       },
       {
         id: 'scope:probe',
         group: 'TOOLS',
         label: 'Probe ACP native review commands',
-        description: 'Check configured ACP agents for /review / /code-review support',
+        detail: 'Check configured ACP agents for /review / /code-review support',
+        kind: 'action',
         value: { kind: 'probe' },
       },
     );
@@ -18318,13 +18474,19 @@ export class OrcTuiController {
             const domains = this.app.domains.list();
             const modal = new FuzzyPickerModal(
               'Switch Domain',
-              domains.map((d) => ({
-                id: d.slug,
-                group: d.isActive ? 'ACTIVE' : 'DOMAIN',
-                label: d.slug,
-                description: `${d.name} · ${formatBinding(d.defaultBinding)} · ${formatDomainPolicySummary(d.policy)}`,
-                value: d.slug,
-              })),
+              domains.map((d) => {
+                const bindingLabel = formatBinding(d.defaultBinding);
+                const policySummary = formatDomainPolicySummary(d.policy);
+                return {
+                  id: d.slug,
+                  group: d.isActive ? 'ACTIVE' : 'DOMAIN',
+                  label: d.slug,
+                  ...(d.name && d.name !== d.slug ? { subtitle: d.name } : {}),
+                  meta: bindingLabel,
+                  detail: `${d.slug} (${d.name}) · ${bindingLabel} · ${policySummary}`,
+                  value: d.slug,
+                };
+              }),
               (picked) => {
                 this.closeOverlay();
                 this.selectEntity({ kind: 'domain', id: picked.value });
