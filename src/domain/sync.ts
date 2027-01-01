@@ -309,6 +309,10 @@ export interface SyncWorkSessionPayload {
   readonly verificationSummary?: string;
   readonly activePlanVersion: number | null;
   readonly archivedAt?: string;
+  readonly orcVersion?: string;
+  readonly orcCommit?: string;
+  readonly lastOrcVersion?: string;
+  readonly lastOrcCommit?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly tasks: readonly SyncWorkSessionTaskPayload[];
@@ -1339,6 +1343,10 @@ export function sanitizeWorkSessionForSync(
     ...(ws.verificationSummary !== undefined ? { verificationSummary: ws.verificationSummary } : {}),
     activePlanVersion: ws.activePlanVersion,
     ...(ws.archivedAt !== undefined ? { archivedAt: ws.archivedAt } : {}),
+    ...(ws.orcVersion !== undefined ? { orcVersion: ws.orcVersion } : {}),
+    ...(ws.orcCommit !== undefined ? { orcCommit: ws.orcCommit } : {}),
+    ...(ws.lastOrcVersion !== undefined ? { lastOrcVersion: ws.lastOrcVersion } : {}),
+    ...(ws.lastOrcCommit !== undefined ? { lastOrcCommit: ws.lastOrcCommit } : {}),
     createdAt: ws.createdAt,
     updatedAt: ws.updatedAt,
     tasks,

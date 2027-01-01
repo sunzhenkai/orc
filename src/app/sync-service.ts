@@ -1055,6 +1055,18 @@ export class SyncService {
         ...(typeof payload['archivedAt'] === 'string' && payload['archivedAt'].trim()
           ? { archivedAt: payload['archivedAt'].trim() }
           : {}),
+        ...(typeof payload['orcVersion'] === 'string' && payload['orcVersion'].trim()
+          ? { orcVersion: payload['orcVersion'].trim() }
+          : {}),
+        ...(typeof payload['orcCommit'] === 'string' && payload['orcCommit'].trim()
+          ? { orcCommit: payload['orcCommit'].trim() }
+          : {}),
+        ...(typeof payload['lastOrcVersion'] === 'string' && payload['lastOrcVersion'].trim()
+          ? { lastOrcVersion: payload['lastOrcVersion'].trim() }
+          : {}),
+        ...(typeof payload['lastOrcCommit'] === 'string' && payload['lastOrcCommit'].trim()
+          ? { lastOrcCommit: payload['lastOrcCommit'].trim() }
+          : {}),
         createdAt:
           typeof payload['createdAt'] === 'string' && payload['createdAt'].trim()
             ? payload['createdAt'].trim()

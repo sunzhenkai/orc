@@ -131,6 +131,10 @@ export interface IssueContextSnapshot {
     readonly style: string;
     readonly preset?: string;
     readonly branch?: string;
+    readonly orcVersion?: string;
+    readonly orcCommit?: string;
+    readonly lastOrcVersion?: string;
+    readonly lastOrcCommit?: string;
     readonly taskCounts: {
       readonly total: number;
       readonly done: number;
@@ -1054,6 +1058,10 @@ export class IssueLogService implements RuntimeErrorLogger {
         style: workSession.policy.style,
         ...(workSession.policy.preset ? { preset: workSession.policy.preset } : {}),
         ...(workSession.worktree?.branch ? { branch: workSession.worktree.branch } : {}),
+        ...(workSession.orcVersion !== undefined ? { orcVersion: workSession.orcVersion } : {}),
+        ...(workSession.orcCommit !== undefined ? { orcCommit: workSession.orcCommit } : {}),
+        ...(workSession.lastOrcVersion !== undefined ? { lastOrcVersion: workSession.lastOrcVersion } : {}),
+        ...(workSession.lastOrcCommit !== undefined ? { lastOrcCommit: workSession.lastOrcCommit } : {}),
         taskCounts: {
           total: taskSummary.total,
           done: taskSummary.done,

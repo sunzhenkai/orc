@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -258,7 +259,52 @@ async function isDirectory(targetPath: string): Promise<boolean> {
   }
 }
 
-async function readPackageVersion(dir: string): Promise<string | undefined> {
+export function readPackageVersionSync(dir: string): string | undefined {
+  try {
+    const raw = fsSync.readFileSync(path.join(dir, 'package.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === 'string' && parsed.version.trim()
+      ? parsed.version.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveOrcAppDirSync(
+  overrideDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  fromModuleUrl: string = import.meta.url,
+): string {
+  if (overrideDir?.trim()) {
+    return path.resolve(overrideDir.trim());
+  }
+  const envDir = env['ORC_APP_DIR']?.trim();
+  if (envDir) {
+    return path.resolve(envDir);
+  }
+
+  let current = path.dirname(fileURLToPath(fromModuleUrl));
+  for (let i = 0; i < 6; i += 1) {
+    const pkgPath = path.join(current, 'package.json');
+    try {
+      if (fsSync.statSync(pkgPath).isFile()) {
+        const parsed = JSON.parse(fsSync.readFileSync(pkgPath, 'utf8')) as { name?: unknown };
+        if (parsed.name === 'orc') {
+          return current;
+        }
+      }
+    } catch {
+      // continue walking up
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return path.resolve(path.dirname(fileURLToPath(fromModuleUrl)), '../..');
+}
+
+export async function readPackageVersion(dir: string): Promise<string | undefined> {
   try {
     const raw = await fs.readFile(path.join(dir, 'package.json'), 'utf8');
     const parsed = JSON.parse(raw) as { version?: unknown };

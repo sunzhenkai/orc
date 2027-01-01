@@ -2924,6 +2924,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     .option('--json', 'Output JSON')
     .action(async (sessionRef: string, opts) => {
       const { formatSessionWorktreeLine } = await loadWorktreeService();
+      const { formatSessionOrcVersionSummary } = await import('../app/orc-version.js');
       const { formatBinding, formatTokenUsageCompact, formatTokenUsageDetailed, formatWorkSessionPolicyCompact, formatWorkSessionUsageBreakdown } = await loadDomainTypes();
       const { renderTable } = await loadRender();
       await withApp(async (app) => {
@@ -2939,6 +2940,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           return;
         }
         const wtShowLine = formatSessionWorktreeLine(overview.session.worktree);
+        const orcVersionLine = formatSessionOrcVersionSummary(overview.session);
         const showTokens = overview.tokenUsage;
         const showBreakdown =
           showTokens.tasks.totalTokens > 0 || showTokens.delegations.totalTokens > 0
@@ -2948,6 +2950,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           `${fmt.bold(`${overview.session.code}: ${overview.session.title}`)}  style=${fmt.cyan(overview.session.policy.style)}  status=${fmt.yellow(overview.session.status)}${overview.session.archivedAt ? `  archived=${overview.session.archivedAt}` : ''}  permission=${overview.session.permissionMode ?? app.getUiPreferences().permissionMode}  policy=${formatWorkSessionPolicyCompact(overview.session.policy)}${overview.session.autoCreated ? '  [auto]' : ''}\n` +
             `allowed-next: ${allowedNextStatuses.join(', ') || '(none)'}\n` +
             `cwd: ${overview.session.cwd}\n` +
+            (orcVersionLine ? `Orc Version: ${orcVersionLine}\n` : '') +
             (wtShowLine ? `worktree: ${fmt.cyan(wtShowLine)}\n` : '') +
             (showTokens.total.totalTokens > 0
               ? `Tokens: ${formatTokenUsageDetailed(showTokens.total)}\n`
