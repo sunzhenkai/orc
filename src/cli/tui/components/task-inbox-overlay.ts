@@ -246,13 +246,13 @@ function formatFeedbackLine(feedback: TaskInboxFeedback): string {
   const clean = sanitizeInlineText(feedback.message);
   switch (feedback.level) {
     case 'ok':
-      return `${palette.ok('✓')} ${palette.ok(clean)}`;
+      return `${palette.ok('▌ ✓')} ${palette.ok(clean)}`;
     case 'warn':
-      return `${palette.warn('▲')} ${palette.warn(clean)}`;
+      return `${palette.warn('▌ ▲')} ${palette.warn(clean)}`;
     case 'err':
-      return `${palette.err('✗')} ${palette.err(clean)}`;
+      return `${palette.err('▌ ✗')} ${palette.err(clean)}`;
     default:
-      return `${palette.info('ℹ')} ${palette.info(clean)}`;
+      return `${palette.info('▌ ℹ')} ${palette.info(clean)}`;
   }
 }
 
@@ -3587,6 +3587,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         ),
       );
     }
+    if (lines.length > 0) {
+      lines.push(palette.border('─'.repeat(innerWidth)));
+    }
 
     const selected = this.getSelectedHandoff()!;
     const detail = this.resolveDetailMarkdown(selected);
@@ -3691,37 +3694,39 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     let multiTaskVisibleCount = 0;
     if (count > 1) {
       const minRequiredWithoutList = lines.length + headerReserve + minDetailRows + actionBarRows + 3;
-      const availForList = Math.max(0, innerBudget - minRequiredWithoutList - 1);
+      const availForList = innerBudget - minRequiredWithoutList - 1;
       const maxListCap = acOpen ? 2 : 4;
-      const maxListRows = Math.min(
-        count,
-        Math.max(1, Math.min(maxListCap, Math.floor(innerBudget * 0.22), Math.max(1, availForList))),
-      );
-      const listStart = Math.max(
-        0,
-        Math.min(this.selectedIdx - Math.floor(maxListRows / 2), count - maxListRows),
-      );
-      const visibleList = this.data.handoffs.slice(listStart, listStart + maxListRows);
-      multiTaskListStart = listStart;
-      multiTaskVisibleCount = visibleList.length;
-      multiTaskBlockLines.push(palette.border('─'.repeat(innerWidth)));
-      for (let i = 0; i < visibleList.length; i += 1) {
-        const h = visibleList[i]!;
-        const absIdx = listStart + i;
-        const isSel = absIdx === this.selectedIdx;
-        const pointer = isSel ? palette.bold(palette.task('▸')) : ' ';
-        const num = absIdx < 9 ? palette.muted(`${absIdx + 1}`) : ' ';
-        const icon = outcomeIcon(h);
-        const code = palette.bold(
-          isSel ? palette.task(h.sessionCode) : palette.brightInk(h.sessionCode),
+      const maxListRows =
+        availForList > 0
+          ? Math.min(count, maxListCap, Math.max(1, Math.floor(innerBudget * 0.22)), availForList)
+          : 0;
+      if (maxListRows > 0) {
+        const listStart = Math.max(
+          0,
+          Math.min(this.selectedIdx - Math.floor(maxListRows / 2), count - maxListRows),
         );
-        const tag = outcomeTag(h);
-        const sumTag = h.digestedSessionId ? ` ${palette.ok(t('tui.inbox.summarizedTag'))}` : '';
-        const age = (isSel ? palette.muted : palette.subtle)(formatRelativeTime(h.createdAt));
-        const title = sanitizeInlineText(h.sessionTitle);
-        const row = `${pointer}${num} ${icon} ${code} [${tag}]${sumTag} ${isSel ? palette.brightInk(title) : palette.ink(title)} ${palette.subtle('·')} ${age}`;
-        const fitted = fitWidth(row, innerWidth);
-        multiTaskBlockLines.push(isSel ? palette.selectedRow(fitted) : fitted);
+        const visibleList = this.data.handoffs.slice(listStart, listStart + maxListRows);
+        multiTaskListStart = listStart;
+        multiTaskVisibleCount = visibleList.length;
+        multiTaskBlockLines.push(palette.border('─'.repeat(innerWidth)));
+        for (let i = 0; i < visibleList.length; i += 1) {
+          const h = visibleList[i]!;
+          const absIdx = listStart + i;
+          const isSel = absIdx === this.selectedIdx;
+          const pointer = isSel ? palette.bold(palette.task('▸')) : ' ';
+          const num = absIdx < 9 ? palette.muted(`${absIdx + 1}`) : ' ';
+          const icon = outcomeIcon(h);
+          const code = palette.bold(
+            isSel ? palette.task(h.sessionCode) : palette.brightInk(h.sessionCode),
+          );
+          const tag = outcomeTag(h);
+          const sumTag = h.digestedSessionId ? ` ${palette.ok(t('tui.inbox.summarizedTag'))}` : '';
+          const age = (isSel ? palette.muted : palette.subtle)(formatRelativeTime(h.createdAt));
+          const title = sanitizeInlineText(h.sessionTitle);
+          const row = `${pointer}${num} ${icon} ${code} [${tag}]${sumTag} ${isSel ? palette.brightInk(title) : palette.ink(title)} ${palette.subtle('·')} ${age}`;
+          const fitted = fitWidth(row, innerWidth);
+          multiTaskBlockLines.push(isSel ? palette.selectedRow(fitted) : fitted);
+        }
       }
     }
 

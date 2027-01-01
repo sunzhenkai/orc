@@ -373,4 +373,103 @@ describe('S238: TaskInboxOverlayComponent layout order and fixed dimensions', ()
     expect(listRow1).toBeGreaterThan(lastDetailRow);
     expect(composerTopRow).toBeGreaterThan(listRow1);
   });
+
+  it('separates top status banners (feedback, pendingSubmitAction, pendingArchiveConfirm) from detail header with a divider while keeping fixed height and hit zones accurate', () => {
+    const handoffs = [makeHandoff(1), makeHandoff(2), makeHandoff(3)];
+    const { overlay, emitted } = createOverlay({ handoffs, maxHeight: 32 });
+
+    // 1. Feedback banner + count > 1
+    overlay.setFeedback({ level: 'ok', message: 'S-238-0 已完成处置' });
+    const feedbackRender = overlay.render(100).map(stripAnsi);
+    expect(feedbackRender.length).toBe(32);
+    const feedbackRow = feedbackRender.findIndex((line) => line.includes('▌ ✓ S-238-0 已完成处置'));
+    const detailHeaderRow = feedbackRender.findIndex(
+      (line) => line.includes('S-238-1') && line.includes('Task Title 1') && !line.includes('▸1'),
+    );
+    expect(feedbackRow).toBe(1);
+    expect(detailHeaderRow).toBe(feedbackRow + 2);
+    expect(feedbackRender[feedbackRow + 1]).toContain('────');
+
+    // Hit zones remain accurate with the top banner + divider shifting rows down
+    const headerLine = feedbackRender[detailHeaderRow]!;
+    const lastBracketClose = headerLine.lastIndexOf(']');
+    const secondTabCol = visibleWidth(headerLine.slice(0, lastBracketClose + 1)) + 2;
+    expect(overlay.handleOverlayClick(secondTabCol, detailHeaderRow)).toBe(true);
+    const contextRender = overlay.render(100).map(stripAnsi);
+    expect(contextRender.some((l) => l.includes('Context for S-238-1'))).toBe(true);
+
+    // Switch back to full view and keep feedback banner active to verify link & list hit zones
+    const contextHeaderRow = contextRender.findIndex(
+      (line) => line.includes('S-238-1') && line.includes('Task Title 1') && !line.includes('▸1'),
+    );
+    const contextHeaderLine = contextRender[contextHeaderRow]!;
+    const contextBracketOpen = contextHeaderLine.lastIndexOf('[');
+    const firstTabCol = visibleWidth(contextHeaderLine.slice(0, contextBracketOpen)) - 2;
+    expect(overlay.handleOverlayClick(firstTabCol, contextHeaderRow)).toBe(true);
+    overlay.setFeedback({ level: 'ok', message: 'S-238-0 已完成处置' });
+
+    const afterBackRender = overlay.render(100).map(stripAnsi);
+    expect(afterBackRender[2]).toContain('────');
+    const linkRow = afterBackRender.findIndex((line) => line.includes('https://example.com/pr/S-238-1'));
+    expect(linkRow).toBeGreaterThan(detailHeaderRow);
+    expect(overlay.handleOverlayClick(10, linkRow)).toBe(true);
+    expect(emitted).toContainEqual(
+      expect.objectContaining({ type: 'open_url', url: 'https://example.com/pr/S-238-1' }),
+    );
+
+    const listRow2 = afterBackRender.findIndex(
+      (line) => line.includes('2') && line.includes('S-238-2') && line.includes('Task Title 2'),
+    );
+    expect(listRow2).toBeGreaterThan(linkRow);
+    expect(overlay.handleOverlayClick(10, listRow2)).toBe(true);
+    expect(overlay.render(100).map(stripAnsi).some((l) => l.includes('Detail body for S-238-2'))).toBe(true);
+
+    // 2. pendingSubmitAction banner + count > 1
+    overlay.setFeedback(undefined);
+    overlay.handleInput('\x1b[Z'); // focus actions
+    overlay.handleInput('\r'); // arm confirm for pre-selected [1]
+    expect(overlay.getPendingSubmitConfirm()).toBeDefined();
+    const submitConfirmRender = overlay.render(100).map(stripAnsi);
+    expect(submitConfirmRender.length).toBe(32);
+    const submitHeaderRow = submitConfirmRender.findIndex(
+      (line) => line.includes('S-238-2') && line.includes('Task Title 2') && !line.includes('▸2'),
+    );
+    expect(submitHeaderRow).toBeGreaterThan(2);
+    expect(submitConfirmRender[submitHeaderRow - 1]).toContain('────');
+    overlay.handleInput('\x1b'); // cancel pendingSubmitAction
+
+    // 3. pendingArchiveConfirm banner + count > 1
+    overlay.setPendingArchiveConfirm({
+      sessionCode: 'S-238-2',
+      sessionTitle: 'Task Title 2',
+      isRunning: false,
+    });
+    const archiveConfirmRender = overlay.render(100).map(stripAnsi);
+    expect(archiveConfirmRender.length).toBe(32);
+    const archiveHeaderRow = archiveConfirmRender.findIndex(
+      (line) => line.includes('◎') && line.includes('S-238-2') && line.includes('Task Title 2') && !line.includes('▸2'),
+    );
+    expect(archiveHeaderRow).toBeGreaterThan(2);
+    expect(archiveConfirmRender[archiveHeaderRow - 1]).toContain('────');
+  });
+
+  it('does not squeeze detail viewport to 0 rows on short terminals when count > 1', () => {
+    const handoffs = Array.from({ length: 5 }, (_, i) => makeHandoff(i + 1));
+    const { overlay } = createOverlay({
+      handoffs,
+      maxHeight: 16,
+      repliesByWorkSessionId: new Map([[handoffs[0]!.workSessionId, 'Short terminal detail line']]),
+    });
+    overlay.setPendingArchiveConfirm({
+      sessionCode: 'S-238-1',
+      sessionTitle: 'Long running task with an extended title that wraps across lines',
+      isRunning: true,
+      runningDetail: 'multiple subtasks still executing',
+    });
+    const rendered = overlay.render(72).map(stripAnsi);
+    expect(rendered.length).toBe(16);
+    expect(rendered.some((line) => line.includes('Short terminal detail line'))).toBe(true);
+    // Multi-task selector list is omitted when availForList <= 0 so detail viewport stays visible
+    expect(rendered.some((line) => line.includes('▸1') && line.includes('S-238-1'))).toBe(false);
+  });
 });
