@@ -76,6 +76,8 @@ export const palette = {
   sagePill: (s: string) => bg(76, 29, 149, fg(237, 233, 254, s)),
   emeraldPill: (s: string) => bg(6, 78, 59, fg(209, 250, 229, s)),
   dangerPill: (s: string) => bg(127, 29, 29, fg(254, 226, 226, s)),
+  confirmBgCode: '\x1b[48;2;194;65;12m', // #c2410c vivid burnt-orange confirm surface
+  confirmPill: (s: string) => style('1', '22', bg(194, 65, 12, fg(255, 255, 255, s))), // bold #ffffff on #c2410c
   selectedRow: (s: string) => bg(43, 59, 87, fg(248, 250, 252, s)), // #2b3b57 crisp selection on modal surface
 
   // Decorations
