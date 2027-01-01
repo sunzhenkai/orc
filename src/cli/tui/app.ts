@@ -7688,7 +7688,8 @@ export class OrcTuiController {
         let separatorBefore = false;
         if (aIdx === 0 && hIdx > 0) {
           separatorBefore = true;
-        } else if (isReplyLike) {
+        }
+        if (isReplyLike) {
           sawReplyAction = true;
         } else if (sawReplyAction && !addedSystemSeparator) {
           separatorBefore = true;
@@ -8900,7 +8901,7 @@ export class OrcTuiController {
     const items: PickerItem<SessionStyle>[] = [
       {
         id: 'style:sage',
-        group: 'DEFAULT SESSION STYLE',
+        group: 'STYLE',
         label: t('tui.switch.sageLabel'),
         description: t('tui.switch.sageDesc'),
         ...(this.defaultSessionStyle === 'sage' ? { badge: 'active' } : {}),
@@ -8908,7 +8909,7 @@ export class OrcTuiController {
       },
       {
         id: 'style:orchestrator',
-        group: 'DEFAULT SESSION STYLE',
+        group: 'STYLE',
         label: 'Orchestrator',
         description: t('tui.switch.orchestratorDesc'),
         ...(this.defaultSessionStyle === 'orchestrator' ? { badge: 'active' } : {}),
@@ -11760,8 +11761,8 @@ export class OrcTuiController {
         group: cp.kind === 'anthropic' ? 'ANTH' : 'OAI',
         label: cp.id,
         ...(cp.name && cp.name !== cp.id ? { subtitle: cp.name } : {}),
-        badge: envTag,
-        meta: `${cp.models.length} models`,
+        ...(readyEnv ? { badge: 'ready' } : {}),
+        meta: `${cp.models.length} models · ${envTag}`,
         detail: `${cp.id} (${cp.name}) · ${cp.models.length} models · ${envTag} · ${cp.defaultBaseUrl}`,
         value: cp.id,
       };
@@ -15372,14 +15373,16 @@ export class OrcTuiController {
         group: 'DEFAULT',
         label: `Yes — add ${entriesLabel} to .gitignore`,
         badge: 'default',
-        description: `Append ${entriesLabel} to ${inspection.gitignorePath}`,
+        detail: `Append ${entriesLabel} to ${inspection.gitignorePath}`,
+        kind: 'action',
         value: 'add',
       },
       {
         id: 'gitignore:skip',
         group: 'SKIP',
         label: 'No — create .tmp/ & .worktrees/ only',
-        description: 'Leave .gitignore unchanged',
+        detail: 'Leave .gitignore unchanged',
+        kind: 'action',
         value: 'skip',
       },
     ];
@@ -15414,21 +15417,24 @@ export class OrcTuiController {
           id: 'orc:init',
           group: 'WORKSPACE',
           label: 'init  Initialize workspace (.tmp/ & .worktrees/)',
-          description: 'Create temporary & worktree dirs; prompt for .gitignore in git repo',
+          detail: 'Create temporary & worktree dirs; prompt for .gitignore in git repo',
+          kind: 'action',
           value: 'init',
         },
         {
           id: 'orc:config',
           group: 'CONFIG',
           label: 'config  Inspect current orc configuration',
-          description: 'Show preferences, harness, providers, presets, roles, domains & workspace',
+          detail: 'Show preferences, harness, providers, presets, roles, domains & workspace',
+          kind: 'action',
           value: 'config',
         },
         {
           id: 'orc:prompt',
           group: 'MAIN',
           label: '$orc <prompt>  Chat directly in Main session (general chat & orc control)',
-          description: 'Prefill "$orc " to talk directly in Main without auto-offloading (Ctrl+J to offload)',
+          detail: 'Prefill "$orc " to talk directly in Main without auto-offloading (Ctrl+J to offload)',
+          kind: 'action',
           value: 'prompt',
         },
       ];

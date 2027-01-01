@@ -402,4 +402,194 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('[F-1] openCatalogProviderPicker puts ready badge only on configured env providers and envTag in meta', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orc-s253-catalog-'));
+    const prevDeepseek = process.env['DEEPSEEK_API_KEY'];
+    const prevOpenai = process.env['OPENAI_API_KEY'];
+    process.env['DEEPSEEK_API_KEY'] = 'test-deepseek-key';
+    delete process.env['OPENAI_API_KEY'];
+
+    const app = createOrcApp({ orcHome: dir, bridge: new FakeBridge() });
+    const term: Terminal = {
+      columns: 128,
+      rows: 34,
+      kittyProtocolActive: false,
+      start: () => {},
+      stop: () => {},
+      drainInput: async () => {},
+      write: () => {},
+      moveBy: () => {},
+      hideCursor: () => {},
+      showCursor: () => {},
+      clearLine: () => {},
+      clearFromCursor: () => {},
+      clearScreen: () => {},
+      setTitle: () => {},
+      setProgress: () => {},
+    };
+    const ctrl = new OrcTuiController(app, { cwd: dir, terminal: term });
+    ctrl.tui.start();
+
+    try {
+      let capturedModal: FuzzyPickerModal<unknown> | undefined;
+      const origShow = ctrl.tui.showOverlay.bind(ctrl.tui);
+      ctrl.tui.showOverlay = ((comp, opts) => {
+        if (comp instanceof FuzzyPickerModal) {
+          capturedModal = comp as FuzzyPickerModal<unknown>;
+        }
+        return origShow(comp, opts);
+      }) as typeof ctrl.tui.showOverlay;
+
+      await ctrl.handleSubmit('$provider catalog');
+      expect(capturedModal).toBeInstanceOf(FuzzyPickerModal);
+
+      // Filter to deepseek -> should show badge 'ready' and env:DEEPSEEK_API_KEY ready in meta
+      for (const ch of 'deepseek') capturedModal!.handleInput(ch);
+      const dsPlain = capturedModal!.render(120).map(stripAnsi);
+      const dsRow = dsPlain.find((l) => l.includes('deepseek') && !l.includes('ℹ') && !l.includes('›'))!;
+      expect(dsRow).toBeDefined();
+      expect(dsRow).toContain('ready');
+      expect(dsRow).toContain('models · env:DEEPSEEK_API_KEY ready');
+
+      // Clear filter and filter to openai -> unconfigured, should NOT have 'ready' badge, envTag in meta
+      capturedModal!.handleInput('\x03'); // Ctrl+C clears query
+      for (const ch of 'openai') capturedModal!.handleInput(ch);
+      const oaiPlain = capturedModal!.render(120).map(stripAnsi);
+      const oaiRow = oaiPlain.find((l) => l.includes('openai') && !l.includes('ℹ') && !l.includes('›'))!;
+      expect(oaiRow).toBeDefined();
+      expect(oaiRow).not.toContain('ready');
+      expect(oaiRow).toContain('models · needs OPENAI_API_KEY');
+    } finally {
+      ctrl.stop();
+      await app.close();
+      await fs.rm(dir, { recursive: true, force: true });
+      if (prevDeepseek === undefined) delete process.env['DEEPSEEK_API_KEY'];
+      else process.env['DEEPSEEK_API_KEY'] = prevDeepseek;
+      if (prevOpenai === undefined) delete process.env['OPENAI_API_KEY'];
+      else process.env['OPENAI_API_KEY'] = prevOpenai;
+    }
+  });
+
+  it('[F-2] reclaims trailing slack for long subtitles on 120-col terminals and preserves badges on 100-col terminals', () => {
+    // 1. $session-like items: short label + long subtitle + short meta -> subtitle expands beyond 16 cols
+    const sessionItems: PickerItem<string>[] = [
+      {
+        id: 'S-253',
+        group: 'ACTIVE',
+        label: 'S-253',
+        subtitle: 'Refactor FuzzyPickerModal readability',
+        badge: 'active',
+        meta: 'sage · auto · Plan v1',
+        value: 'S-253',
+      },
+      {
+        id: 'S-254',
+        group: 'IDLE',
+        label: 'S-254',
+        subtitle: 'Add OAuth2 PKCE login flow',
+        meta: 'orch · ask',
+        value: 'S-254',
+      },
+    ];
+    const sessionModal = new FuzzyPickerModal('Sessions', sessionItems, () => {}, () => {}, () => {});
+    sessionModal.setMaxHeightProvider(() => 12);
+    const sessionPlain = sessionModal.render(120).map(stripAnsi).join('\n');
+    expect(sessionPlain).toContain('Refactor FuzzyPickerModal readability');
+    expect(sessionPlain).toContain('Add OAuth2 PKCE login flow');
+
+    // 2. Dense 100-col picker with over-wide label + badge + long meta -> compresses label before dropping badge
+    const denseItems: PickerItem<string>[] = [
+      {
+        id: 'd1',
+        group: 'S-253',
+        label: '1  Approve and apply all pending changes immediately',
+        badge: '推荐',
+        meta: 'Very long work session title that needs tail space',
+        value: 'd1',
+      },
+      {
+        id: 'd2',
+        group: 'S-253',
+        label: '2  Defer and keep pending for later review',
+        badge: 'active',
+        meta: 'Another session title',
+        value: 'd2',
+      },
+    ];
+    const denseModal = new FuzzyPickerModal('Quick Dispose', denseItems, () => {}, () => {}, () => {});
+    denseModal.setMaxHeightProvider(() => 12);
+    const densePlain = denseModal.render(100).map(stripAnsi);
+    const d1Row = densePlain.find((l) => l.includes('1 Approve'))!;
+    const d2Row = densePlain.find((l) => l.includes('2 Defer'))!;
+    expect(d1Row).toBeDefined();
+    expect(d2Row).toBeDefined();
+    expect(d1Row).toContain('推荐');
+    expect(d2Row).toContain('active');
+  });
+
+  it('[F-3] supports boundary acronym matching on subtitle field', () => {
+    const items: PickerItem<string>[] = [
+      {
+        id: 'm1',
+        group: 'MODEL',
+        label: 'model-1',
+        subtitle: 'Gemini Neon',
+        value: 'm1',
+      },
+      {
+        id: 'm2',
+        group: 'TASK',
+        label: 'T-02',
+        subtitle: 'Add OAuth2 PKCE flow',
+        value: 'm2',
+      },
+    ];
+    const byGn = new FuzzyPickerModal('Models', items, () => {}, () => {}, () => {}, undefined, 'gn');
+    const gnText = byGn.render(100).map(stripAnsi).join('\n');
+    expect(gnText).toContain('Gemini Neon');
+    expect(gnText).not.toContain('T-02');
+
+    const byOa2 = new FuzzyPickerModal('Tasks', items, () => {}, () => {}, () => {}, undefined, 'oa2');
+    const oa2Text = byOa2.render(100).map(stripAnsi).join('\n');
+    expect(oa2Text).toContain('Add OAuth2 PKCE flow');
+    expect(oa2Text).not.toContain('model-1');
+  });
+
+  it('[F-5] preserves selected-row background across ANSI reset emitted by truncateToWidth on truncated rows', () => {
+    const prevNoColor = process.env['NO_COLOR'];
+    const prevTerm = process.env['TERM'];
+    delete process.env['NO_COLOR'];
+    process.env['TERM'] = 'xterm-256color';
+    try {
+      const items: PickerItem<string>[] = [
+        {
+          id: 'long-row',
+          group: 'RO',
+          label: '@explorer',
+          subtitle: '代码库侦察',
+          meta: 'pi:senv-api@very-long-model-name-that-will-definitely-be-truncated-at-60-cols',
+          value: 'long-row',
+        },
+      ];
+      const modal = new FuzzyPickerModal('Roles', items, () => {}, () => {}, () => {});
+      modal.setMaxHeightProvider(() => 10);
+      const rendered = modal.render(60);
+      const selectedLine = rendered.find((l) => stripAnsi(l).includes('▸'))!;
+      expect(selectedLine).toBeDefined();
+      expect(stripAnsi(selectedLine)).toContain('…');
+      // After any \x1b[0m reset inside the selected row (from truncateToWidth), SELECTED_ROW_BG_CODE must be re-applied before '…'
+      const ellipsisIdx = selectedLine.indexOf('…');
+      const beforeEllipsis = selectedLine.slice(0, ellipsisIdx);
+      const lastReset = Math.max(beforeEllipsis.lastIndexOf('\x1b[0m'), beforeEllipsis.lastIndexOf('\x1b[m'));
+      if (lastReset >= 0) {
+        expect(beforeEllipsis.slice(lastReset)).toContain('\x1b[48;2;43;59;87m');
+      }
+    } finally {
+      if (prevNoColor === undefined) delete process.env['NO_COLOR'];
+      else process.env['NO_COLOR'] = prevNoColor;
+      if (prevTerm === undefined) delete process.env['TERM'];
+      else process.env['TERM'] = prevTerm;
+    }
+  });
 });
