@@ -627,6 +627,18 @@ export type SessionTaskServiceEvent =
       readonly task: SessionTask;
       readonly requestId: string;
       readonly reason: string;
+    }
+  | {
+      readonly kind: 'review_findings_surfaced';
+      readonly workSessionId: string;
+      readonly sessionCode: string;
+      readonly task: SessionTask;
+      readonly effectiveRoleId?: SpecialistRoleId;
+      readonly reviewVerdict?: ReviewVerdict;
+      readonly findingIds: readonly string[];
+      readonly summaries: readonly string[];
+      readonly sessionStatus: WorkSession['status'];
+      readonly reason: string;
     };
 
 export interface SplitDynamicSubTaskInput {
@@ -9645,6 +9657,13 @@ export class SessionTaskService {
             ? { errorCategory: outcomeDecision.errorCategory }
             : {}),
         });
+        this.surfaceAsyncReviewFailureIfUnattended({
+          session,
+          task: blockedTask,
+          decision: outcomeDecision,
+          insertedFindings: blockedPayload.reviewFindings,
+          ...(effectiveRoleId ? { effectiveRoleId } : {}),
+        });
         this.emitTasksChanged('work_session', session.id);
         options.callbacks?.onTaskBlocked?.(blockedTask, blockReason);
         return {
@@ -9734,6 +9753,13 @@ export class SessionTaskService {
         workSessionId: session.id,
         sessionCode: session.code,
         task: completed,
+        ...(effectiveRoleId ? { effectiveRoleId } : {}),
+      });
+      this.surfaceAsyncReviewFailureIfUnattended({
+        session,
+        task: completed,
+        decision: outcomeDecision,
+        insertedFindings: donePayload.reviewFindings,
         ...(effectiveRoleId ? { effectiveRoleId } : {}),
       });
       this.emitTasksChanged('work_session', session.id);
@@ -13716,6 +13742,13 @@ export class SessionTaskService {
       });
       this.reconcileSessionAfterRetrySuccess(session.id, committed);
     }
+    this.surfaceAsyncReviewFailureIfUnattended({
+      session,
+      task: committed,
+      decision,
+      insertedFindings: payload.reviewFindings,
+      ...(committed.roleId ? { effectiveRoleId: committed.roleId } : {}),
+    });
     return {
       task: committed,
       warnings: [],
@@ -14538,6 +14571,79 @@ export class SessionTaskService {
         );
       }
     }
+  }
+
+  private surfaceAsyncReviewFailureIfUnattended(params: {
+    readonly session: WorkSession;
+    readonly task: SessionTask;
+    readonly decision: WorkerOutcomeDecision;
+    readonly insertedFindings: readonly {
+      readonly findingId: string;
+      readonly localId: string;
+      readonly severity: 'P0' | 'P1' | 'P2';
+      readonly summary: string;
+    }[];
+    readonly effectiveRoleId?: SpecialistRoleId;
+  }): void {
+    const { session, task, decision, insertedFindings, effectiveRoleId } = params;
+    const openBlockingFindings = insertedFindings.filter(
+      (f) => f.severity === 'P0' || f.severity === 'P1',
+    );
+    const hasReviewFailure =
+      decision.reviewVerdict === 'FAIL' || openBlockingFindings.length > 0;
+    if (!hasReviewFailure) return;
+
+    const liveSession = this.store.getWorkSessionById(session.id) ?? session;
+    if (liveSession.status === 'done' || liveSession.status === 'cancelled') return;
+
+    const hasActiveYieldWait = Boolean(this.getPendingYieldWait(liveSession.id));
+    const hasActiveRunnerTurn = this.getActiveRunnerTurn(liveSession.id) !== undefined;
+    const isUnattended =
+      liveSession.status === 'waiting' || (!hasActiveYieldWait && !hasActiveRunnerTurn);
+    if (!isUnattended) return;
+
+    const findingIds = openBlockingFindings.map((f) => f.findingId);
+    const summaries =
+      openBlockingFindings.length > 0
+        ? openBlockingFindings.map((f) => `[${f.severity}] ${f.localId}: ${f.summary}`)
+        : (decision.blockingFindings ?? []).slice(0, 6);
+    const taskLabel = task.key ?? task.id;
+    const findingsSummary =
+      openBlockingFindings.length > 0
+        ? `${openBlockingFindings.length} open P0/P1 finding(s) [${findingIds.join(', ')}]`
+        : `verdict=${decision.reviewVerdict ?? 'FAIL'}`;
+    const reason = `Async review task '${taskLabel}' completed with ${findingsSummary} while session '${liveSession.code}' was ${liveSession.status}. Remediate and re-verify before delivery or completion.`;
+
+    if (
+      liveSession.transcriptSessionId &&
+      this.store.getSession(liveSession.transcriptSessionId)
+    ) {
+      const detailLines =
+        summaries.length > 0
+          ? summaries
+              .slice(0, 6)
+              .map((s) => `- ${s}`)
+              .join('\n')
+          : '- Review returned FAIL verdict with no structured finding details.';
+      this.store.appendMessage({
+        sessionId: liveSession.transcriptSessionId,
+        role: 'system',
+        content: `[Review FAIL Surfaced] ${reason}\n${detailLines}`,
+      });
+    }
+
+    this.emit({
+      kind: 'review_findings_surfaced',
+      workSessionId: liveSession.id,
+      sessionCode: liveSession.code,
+      task,
+      ...(effectiveRoleId ? { effectiveRoleId } : {}),
+      ...(decision.reviewVerdict ? { reviewVerdict: decision.reviewVerdict } : {}),
+      findingIds,
+      summaries,
+      sessionStatus: liveSession.status,
+      reason,
+    });
   }
 
   private syncReviewFindingsAfterTaskDone(params: {

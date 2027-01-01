@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeliveryTask } from './review-governance.js';
 import { buildSessionTaskTree, isPendingWorkerProposal } from './session-task-tree.js';
 import { isReviewerRoleOrStep, type ReviewVerdict } from './task-outcome-evaluator.js';
 import type {
@@ -175,13 +176,6 @@ function isVerificationOrReviewTask(task: SessionTask): boolean {
   if (key.includes('verify') || key.includes('review')) return true;
   if (task.summary?.trim().startsWith('[standard-check:')) return true;
   return false;
-}
-
-function isDeliveryTask(task: SessionTask): boolean {
-  if (task.taskKind === 'remediation' || task.taskKind === 'proposal') return false;
-  const specKind = task.acceptanceSpec?.kind;
-  if (specKind === 'implementation' || specKind === 'remediation') return false;
-  return task.taskKind === 'delivery';
 }
 
 function isHelperDeliveryCandidate(task: SessionTask): boolean {

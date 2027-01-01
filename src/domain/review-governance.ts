@@ -1,8 +1,20 @@
 import { isReadOnlyRole } from './roles.js';
+import { isReviewerRoleOrStep } from './task-outcome-evaluator.js';
 import type { ReviewFindingRecord, SessionTask } from './types.js';
 
 const DESIGN_REVIEW_KEY_RE = /(?:^|[-_])DESIGN[-_]?REVIEW(?:[-_]|$)/iu;
 const DESIGN_REVIEW_TITLE_RE = /(?:design\s+review|设计评审|架构评审)/iu;
+const DELIVERY_STEP_RE = /^(?:deliver|ship|release)$/iu;
+
+export function isDeliveryTask(
+  task: Pick<SessionTask, 'taskKind' | 'stepId' | 'acceptanceSpec'>,
+): boolean {
+  if (task.taskKind === 'remediation' || task.taskKind === 'proposal') return false;
+  const specKind = task.acceptanceSpec?.kind;
+  if (specKind === 'implementation' || specKind === 'remediation') return false;
+  if (task.taskKind === 'delivery') return true;
+  return Boolean(task.stepId && DELIVERY_STEP_RE.test(task.stepId.trim()));
+}
 
 export function isDesignReviewTask(
   task: Pick<SessionTask, 'key' | 'title' | 'roleId' | 'acceptanceSpec'> & {
@@ -108,6 +120,7 @@ export interface TaskDispatchGovernanceDecision {
     | 'design_review_pending'
     | 'design_review_blocking_findings'
     | 'unresolved_review_findings'
+    | 'verification_pending'
     | 'finding_remediation_stalled';
   readonly reason?: string;
   readonly blockingFindingIds?: readonly string[];
@@ -115,11 +128,14 @@ export interface TaskDispatchGovernanceDecision {
 }
 
 /**
- * Evaluates whether a DAG-ready task may actually be dispatched / claimed under D1 & D2 rules:
+ * Evaluates whether a DAG-ready task may actually be dispatched / claimed under D1, D2 & D3 rules:
  * - D1: Protected implementation tasks cannot launch before an active/pending design review completes
  *   and its P0/P1 blocking findings are resolved (read-only baseline tasks remain runnable in parallel).
  * - D2: When unresolved P0/P1 review findings exist, remediation & re-review tasks targeting those
- *   findings ARE allowed to run, while ordinary downstream successors are blocked.
+ *   findings ARE allowed to run, while ordinary downstream successors and delivery tasks are blocked.
+ * - D3: Delivery tasks cannot start while any non-proposal verification or reviewer task (excluding
+ *   design reviews handled by D1) in the same session is still `pending`, `in_progress`, or
+ *   `waiting_approval` — even if `dependsOn` was omitted.
  */
 export function evaluateTaskDispatchGovernance(params: {
   readonly task: SessionTask;
@@ -193,6 +209,8 @@ export function evaluateTaskDispatchGovernance(params: {
     }
   }
 
+  const deliveryTask = isDeliveryTask(task);
+
   // 2) D2 Unresolved Review Findings Gate
   const unresolvedBlockingFindings = findings.filter(
     (f) =>
@@ -200,14 +218,18 @@ export function evaluateTaskDispatchGovernance(params: {
       f.status !== 'verified' &&
       f.status !== 'waived',
   );
-  if (unresolvedBlockingFindings.length > 0 && !isReadOnly) {
+  if (unresolvedBlockingFindings.length > 0 && (!isReadOnly || deliveryTask)) {
     // Allow remediation / evidence / re-review tasks explicitly targeting the unresolved findings
-    if (isRemediationOrReviewTaskForFindings(task, unresolvedBlockingFindings, allTasks)) {
+    if (
+      !deliveryTask &&
+      isRemediationOrReviewTaskForFindings(task, unresolvedBlockingFindings, allTasks)
+    ) {
       return { runnable: true };
     }
-    // Block ordinary downstream successors of a failing review (or tasks whose key is targeted by an open finding, or verify/delivery steps)
+    // Block ordinary downstream successors of a failing review (or tasks whose key is targeted by an open finding, or verify/delivery steps, or any delivery task)
     const transitive = collectTransitiveDependencies(task, byUpperKey);
     const matchingFindings = unresolvedBlockingFindings.filter((f) => {
+      if (deliveryTask) return true;
       const src = byId.get(f.sourceTaskId);
       const srcKey = src?.key?.trim().toUpperCase();
       if (srcKey && transitive.has(srcKey)) return true;
@@ -222,6 +244,29 @@ export function evaluateTaskDispatchGovernance(params: {
         blockCode: 'unresolved_review_findings',
         reason: `Ordinary successor task '${task.key ?? task.id}' is blocked by ${matchingFindings.length} unresolved P0/P1 review finding(s) [${matchingFindings.map((f) => f.findingId).join(', ')}]; only remediation/re-review tasks targeting these findings may run.`,
         blockingFindingIds: matchingFindings.map((f) => f.findingId),
+      };
+    }
+  }
+
+  // 3) D3 Pre-Delivery Verification Pending Gate
+  if (deliveryTask) {
+    const pendingVerificationTasks = allTasks.filter(
+      (t) =>
+        t.id !== task.id &&
+        t.taskKind !== 'proposal' &&
+        !isDesignReviewTask(t) &&
+        (t.taskKind === 'verification' || isReviewerRoleOrStep(t)) &&
+        (t.status === 'pending' ||
+          t.status === 'in_progress' ||
+          t.status === 'waiting_approval'),
+    );
+    if (pendingVerificationTasks.length > 0) {
+      const blockingTaskKeys = pendingVerificationTasks.map((t) => t.key ?? t.id);
+      return {
+        runnable: false,
+        blockCode: 'verification_pending',
+        reason: `Delivery task '${task.key ?? task.id}' cannot start while verification/review task(s) [${blockingTaskKeys.join(', ')}] are still active or pending.`,
+        blockingTaskKeys,
       };
     }
   }
