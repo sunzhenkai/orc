@@ -36,6 +36,7 @@ import {
 } from '../../../domain/types.js';
 import {
   COMMAND_INVOKE_PREFIX,
+  QUICK_PROMPT_PREFIX,
   parseSessionContextResumeArgs,
   stripOptionalLeadingSeparator,
 } from '../commands.js';
@@ -66,6 +67,7 @@ import {
   handleOrcEditorInput,
   highlightSkillTokensInEditorLine,
   resolveProviderCommandNames,
+  resolveProviderQuickPromptNames,
   splitEditorRenderLines,
 } from './composer-dock.js';
 
@@ -120,6 +122,7 @@ export interface TaskInboxOverlayOptions {
   readonly tui?: TUI;
   readonly autocompleteProvider?: AutocompleteProvider;
   readonly skillNames?: Iterable<string>;
+  readonly quickPromptNames?: Iterable<string>;
   readonly initialHistory?: readonly string[];
   readonly initialHandoffId?: string;
   readonly initialSessionCode?: string;
@@ -158,6 +161,7 @@ export type TaskInboxAction =
       readonly handoffId: string;
       readonly sessionCode: string;
       readonly prompt: string;
+      readonly extraNote?: string;
       readonly actionId?: string;
       readonly actionLabel?: string;
       readonly actionPrompt?: string;
@@ -559,6 +563,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private _focused = false;
   private skillNames = new Set<string>();
   private commandNames?: Set<string>;
+  private quickPromptNames?: Set<string>;
   private autocompleteProvider: AutocompleteProvider | undefined;
   private feedback: TaskInboxFeedback | undefined;
   private pendingArchiveConfirm: InboxPendingArchiveConfirm | undefined;
@@ -579,6 +584,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.onSelectionChanged = options?.onSelectionChanged;
     if (options?.skillNames) {
       this.skillNames = new Set(options.skillNames);
+    }
+    if (options?.quickPromptNames) {
+      this.quickPromptNames = new Set(
+        Array.from(options.quickPromptNames, (name) => name.toLowerCase()),
+      );
     }
 
     const editorTui: TUI =
@@ -675,6 +685,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
   setCommandNames(names: Iterable<string>): void {
     this.commandNames = new Set(Array.from(names, (name) => name.toLowerCase()));
+  }
+
+  setQuickPromptNames(names: Iterable<string>): void {
+    this.quickPromptNames = new Set(Array.from(names, (name) => name.toLowerCase()));
   }
 
   setFeedback(feedback: TaskInboxFeedback | undefined): void {
@@ -1524,6 +1538,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           handoffId: selected.id,
           sessionCode: selected.sessionCode,
           prompt: composed.prompt,
+          ...(note ? { extraNote: note } : {}),
           actionId: composed.actionId,
           actionLabel: composed.actionLabel,
           actionPrompt: composed.prompt,
@@ -2136,6 +2151,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               handoffId: selected.id,
               sessionCode: selected.sessionCode,
               prompt: composed.prompt,
+              ...(extraNote ? { extraNote } : {}),
               actionId: composed.actionId,
               actionLabel: composed.actionLabel,
               actionPrompt: composed.prompt,
@@ -2875,7 +2891,13 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         this.setFocusArea('composer');
         return;
       }
-      if (data === '/' || data === '$' || data === '@' || data === '!') {
+      if (
+        data === '/' ||
+        data === '$' ||
+        data === '@' ||
+        data === '!' ||
+        data === QUICK_PROMPT_PREFIX
+      ) {
         this.setFocusArea('composer');
         this.forwardComposerEditorInput(data);
         return;
@@ -3417,6 +3439,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.autocompleteProvider,
       this.commandNames,
     );
+    const activeQuickPromptNames = resolveProviderQuickPromptNames(
+      this.autocompleteProvider,
+      this.quickPromptNames,
+    );
     for (let i = 0; i < visibleBody.length; i += 1) {
       const absIdx = startIdx + i;
       if (composerArmed) {
@@ -3445,6 +3471,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       } else {
         content = highlightSkillTokensInEditorLine(content, this.skillNames, {
           commandNames: activeCommandNames,
+          quickPromptNames: activeQuickPromptNames,
           allowCommandAtLineStart: absIdx === 0,
         });
         content = fitWidth(content, contentAvail);

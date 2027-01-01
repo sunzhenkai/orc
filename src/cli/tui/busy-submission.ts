@@ -3,6 +3,7 @@ import {
   normalizeAutoRoutedSlashCommand,
   parseOrcCommandArgs,
 } from '../../domain/orc-command.js';
+import { parseQuickPromptInput } from '../../domain/quick-prompts.js';
 import { parseRoleInvocation } from '../../domain/role-mentions.js';
 import { resolveSettingCommand } from '../../domain/setting-command.js';
 import { COMMAND_INVOKE_PREFIX, isSessionContextShorthandCommand } from './commands.js';
@@ -82,6 +83,9 @@ export function classifyBusySubmission(
   }
 
   if (!routed.startsWith(COMMAND_INVOKE_PREFIX)) {
+    if (parseQuickPromptInput(routed)) {
+      return { kind: 'queue' };
+    }
     const roleInvocation = parseRoleInvocation(routed);
     if (roleInvocation && !roleInvocation.prompt) {
       return {
@@ -407,6 +411,8 @@ export function classifyBusySubmission(
     case 'hook':
     case 'skill':
     case 'wrap':
+    case 'qp':
+    case 'quick-prompt':
       return { kind: 'immediate', affectsNextTurn: false };
 
     case 'prompt':

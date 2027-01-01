@@ -51,6 +51,10 @@ import {
   ORC_CONFIG_SECTIONS,
 } from '../../domain/orc-command.js';
 import {
+  QUICK_PROMPT_PREFIX,
+  type QuickPromptItem,
+} from '../../domain/quick-prompts.js';
+import {
   SETTING_CONVERGED_COMMANDS,
   SETTING_SUBCOMMANDS,
 } from '../../domain/setting-command.js';
@@ -75,6 +79,7 @@ export function localizeSessionShorthandDescription(cmd: SessionContextShorthand
 }
 
 export const COMMAND_INVOKE_PREFIX = '$';
+export { QUICK_PROMPT_PREFIX };
 
 export interface OrcCommandMeta {
   readonly name: string;
@@ -86,9 +91,10 @@ export interface OrcCommandMeta {
 }
 
 export interface OrcAutocompleteItem extends AutocompleteItem {
-  readonly kind?: 'command' | 'prompt' | 'acp' | 'skill' | 'role';
+  readonly kind?: 'command' | 'prompt' | 'acp' | 'skill' | 'role' | 'quick-prompt';
   readonly skillName?: string;
   readonly roleId?: RoleId;
+  readonly searchText?: string;
   /** When true, pressing Enter on this completion applies and immediately submits the line. */
   readonly autoSubmitOnConfirm?: boolean;
 }
@@ -105,6 +111,16 @@ export function isCommandAutocompleteItem(
   if (!item || !('kind' in item)) return false;
   const kind = (item as OrcAutocompleteItem).kind;
   return kind === 'command' || kind === 'prompt' || kind === 'acp';
+}
+
+export function isQuickPromptAutocompleteItem(
+  item: AutocompleteItem | null | undefined,
+): item is OrcAutocompleteItem & { readonly kind: 'quick-prompt' } {
+  return Boolean(
+    item &&
+      'kind' in item &&
+      (item as OrcAutocompleteItem).kind === 'quick-prompt',
+  );
 }
 
 export function isSkillAutocompleteItem(
@@ -498,6 +514,36 @@ export function extractCommandTriggerContext(
   };
 }
 
+export interface QuickPromptTriggerContext {
+  readonly prefix: string; // includes leading '%', e.g. '%why' or '%'
+  readonly query: string; // text after '%', e.g. 'why' or ''
+  readonly atLineStart: boolean;
+}
+
+/**
+ * Extracts a `%` quick prompt completion trigger right before cursor.
+ * Matches at start-of-line (aligned with `$`), excluding `%%` and `%<digit>` (e.g. `%100`).
+ */
+export function extractQuickPromptTriggerContext(
+  cursorLine: number,
+  textBeforeCursor: string,
+): QuickPromptTriggerContext | null {
+  const match = /(?:^|[\s(（])(%[^\s%/()（）]*)$/u.exec(textBeforeCursor);
+  if (!match?.[1]) return null;
+  const prefix = match[1];
+  const query = prefix.slice(QUICK_PROMPT_PREFIX.length);
+  if (query.length > 0 && /^\d/u.test(query)) return null;
+  const tokenStart = textBeforeCursor.length - prefix.length;
+  const beforeToken = textBeforeCursor.slice(0, tokenStart);
+  if (beforeToken.endsWith(QUICK_PROMPT_PREFIX)) return null;
+  const atLineStart = cursorLine === 0 && beforeToken.trim() === '';
+  return {
+    prefix,
+    query,
+    atLineStart,
+  };
+}
+
 export interface CommandArgumentContext {
   readonly commandName: string;
   readonly argumentText: string;
@@ -584,6 +630,7 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'setting', group: 'System', argumentHint: '[show|about|main|role|preset|provider|decision|kb|mcp|hook|skill|permission|delivery|output|lang|context|worktree|review|wrap]', description: 'Open Settings Hub or configure Main, roles, presets, providers, decision, KB, MCP, hooks, skills, permissions, delivery, output, language & context' },
   { name: 'orc', group: 'System', argumentHint: '<prompt> | init [--no-gitignore] | config', description: 'Chat directly in Main session, init workspace (.tmp/.worktrees), or inspect/manage orc config' },
   { name: 'prompt', group: 'System', argumentHint: '[template] [args]', description: 'Expand a custom prompt template from .orc/prompts/' },
+  { name: 'qp', group: 'System', argumentHint: '[list|show <name>|add|set <name> [--desc "..."] <content>|rm|reset <name>]', description: 'Manage custom quick prompts triggered via %<name>' },
   { name: 'doctor', group: 'System', argumentHint: '[evolve [--offline] [--out <file>] [focus] | history | show [1|id]]', description: 'Run static health diagnostics or context-based self-evolution exploration saved to file' },
   { name: 'audit', group: 'System', argumentHint: '[list|show <id> [--raw]|diff <id>|rollback <id> [--batch] [--dry-run] [--force]|prune]', description: 'Inspect configuration audit history, diffs, and rollback changes' },
   { name: 'issue', group: 'System', argumentHint: '<description> | list | show [1|id] | errors | path', description: 'Record a problem or unexpected behavior snapshot to ~/.orc/logs/ or inspect issue & runtime error logs' },
@@ -609,6 +656,7 @@ export const BUILT_IN_COMMAND_ALIASES: readonly string[] = [
   'engine',
   'agents',
   'probe',
+  'quick-prompt',
 ];
 
 export const BUILT_IN_COMMAND_NAME_SET: ReadonlySet<string> = new Set([
@@ -766,6 +814,7 @@ export interface DynamicCompletionSources {
   readonly activeMode?: AgentMode;
   readonly activeWorkSession?: ActiveWorkSessionCompletionContext;
   readonly promptTemplates: readonly PromptTemplate[];
+  readonly quickPrompts?: readonly QuickPromptItem[];
   readonly acpCommands: readonly HarnessSlashCommand[];
   readonly skills?: readonly DiscoveredSkill[];
   readonly roleCompletions?: readonly {
@@ -801,6 +850,7 @@ const INBOX_ALLOWED_GLOBAL_COMMANDS = new Set([
   'agent',
   'usage',
   'prompt',
+  'qp',
   'help',
 ]);
 
@@ -855,6 +905,8 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
   private fdPath: string | null = null;
   private commandItems: OrcAutocompleteItem[] = [];
   private commandNameSet = new Set<string>();
+  private quickPromptItems: OrcAutocompleteItem[] = [];
+  private quickPromptNameSet = new Set<string>();
   private skillItems: OrcAutocompleteItem[] = [];
   private roleItems: OrcAutocompleteItem[] = [];
 
@@ -866,6 +918,44 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
   update(sources: DynamicCompletionSources): void {
     this.sources = sources;
     this.inner = this.buildProvider(sources);
+  }
+
+  setQuickPrompts(items: readonly QuickPromptItem[]): void {
+    this.sources = {
+      ...this.sources,
+      quickPrompts: items,
+    };
+    this.applyQuickPrompts(items);
+  }
+
+  private applyQuickPrompts(items: readonly QuickPromptItem[]): void {
+    const built: OrcAutocompleteItem[] = [];
+    const names = new Set<string>();
+    for (const item of items) {
+      const normalized = item.name.trim().toLowerCase();
+      if (!normalized || names.has(normalized)) continue;
+      names.add(normalized);
+      const tag = item.overridesBuiltin
+        ? '[Custom*]'
+        : item.source === 'custom'
+          ? '[Custom]'
+          : '[Builtin]';
+      const compactContent = item.content.replace(/\s+/gu, ' ').trim();
+      const preview =
+        compactContent.length > 48 ? `${compactContent.slice(0, 47)}…` : compactContent;
+      const descPart = item.description?.trim();
+      const description = descPart ? `${tag} ${descPart} — ${preview}` : `${tag} ${preview}`;
+      built.push({
+        value: normalized,
+        label: `${QUICK_PROMPT_PREFIX}${normalized}`,
+        description,
+        searchText: compactContent,
+        kind: 'quick-prompt',
+        autoSubmitOnConfirm: true,
+      });
+    }
+    this.quickPromptItems = built;
+    this.quickPromptNameSet = names;
   }
 
   private buildProvider(sources: DynamicCompletionSources): CombinedAutocompleteProvider {
@@ -1073,6 +1163,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       }
     }
     this.commandNameSet = nextCommandNames;
+    this.applyQuickPrompts(sources.quickPrompts ?? []);
     // Pass empty command list to CombinedAutocompleteProvider so pi-tui does not hijack `/`
     // for built-in commands; inner provider is reserved exclusively for `@file` and explicit Tab path lookup.
     this.fdPath = sources.fdPath !== undefined ? sources.fdPath : resolveDefaultFdPath();
@@ -1100,7 +1191,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     const scored: Array<{ item: OrcAutocompleteItem; score: number; order: number }> = [];
     entries.forEach((item, idx) => {
       const boost = item.kind === 'skill' && item.description?.startsWith('[Skill:project]') ? 50 : 0;
-      const score = scoreSlashEntry(item.value, item.description ?? '', query, boost);
+      const combinedDesc = item.searchText
+        ? `${item.description ?? ''} ${item.searchText}`
+        : (item.description ?? '');
+      const score = scoreSlashEntry(item.value, combinedDesc, query, boost);
       if (score >= 0) {
         scored.push({ item, score, order: idx });
       }
@@ -1147,6 +1241,101 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       ]);
       return matched.length > 0 ? matched : null;
     };
+
+    if (cmdName === 'qp' || cmdName === 'quick-prompt') {
+      const qpItems = sources.quickPrompts ?? [];
+      const subMatch = /^([a-z-]+)\s+(.*)$/iu.exec(argPrefix);
+      if (subMatch?.[1]) {
+        const typedSub = subMatch[1].toLowerCase();
+        const tail = subMatch[2] ?? '';
+        if (typedSub === 'show' || typedSub === 'get') {
+          return filterItems(
+            qpItems.map(
+              (item) =>
+                ({
+                  value: `${typedSub} ${item.name}`,
+                  label: `${typedSub} ${item.name}`,
+                  description: item.description ?? item.content.slice(0, 48),
+                  autoSubmitOnConfirm: true,
+                }) as OrcAutocompleteItem,
+            ),
+            { query: tail, searchDescription: true, singleToken: true },
+          );
+        }
+        if (typedSub === 'add' || typedSub === 'set') {
+          if (tail.includes(' ')) return null;
+          return filterItems(
+            qpItems.map((item) => ({
+              value: `${typedSub} ${item.name} `,
+              label: `${typedSub} ${item.name}`,
+              description: item.description ?? item.content.slice(0, 48),
+            })),
+            { query: tail, searchDescription: true },
+          );
+        }
+        if (
+          typedSub === 'rm' ||
+          typedSub === 'del' ||
+          typedSub === 'delete' ||
+          typedSub === 'unset' ||
+          typedSub === 'reset'
+        ) {
+          const removable = qpItems.filter((item) => item.source === 'custom');
+          return filterItems(
+            removable.map(
+              (item) =>
+                ({
+                  value: `${typedSub} ${item.name}`,
+                  label: `${typedSub} ${item.name}`,
+                  description: item.overridesBuiltin
+                    ? 'Restore built-in default'
+                    : (item.description ?? 'Remove custom quick prompt'),
+                  autoSubmitOnConfirm: true,
+                }) as OrcAutocompleteItem,
+            ),
+            { query: tail, searchDescription: true, singleToken: true },
+          );
+        }
+        return null;
+      }
+
+      return filterItems(
+        [
+          {
+            value: 'list',
+            label: 'list',
+            description: 'List all built-in and custom quick prompts',
+            autoSubmitOnConfirm: true,
+          },
+          {
+            value: 'show ',
+            label: 'show <name>',
+            description: 'Inspect full content of a quick prompt',
+          },
+          {
+            value: 'add ',
+            label: 'add <name> [--desc "..."] <content>',
+            description: 'Add a new custom quick prompt',
+          },
+          {
+            value: 'set ',
+            label: 'set <name> [--desc "..."] <content>',
+            description: 'Add or update a custom quick prompt (can override built-in)',
+          },
+          {
+            value: 'rm ',
+            label: 'rm <name>',
+            description: 'Remove a custom quick prompt',
+          },
+          {
+            value: 'reset ',
+            label: 'reset <name>',
+            description: 'Restore a customized built-in quick prompt to default',
+          },
+        ] as OrcAutocompleteItem[],
+        { searchDescription: true },
+      );
+    }
 
     if (cmdName === 'setting' || cmdName === 'settings') {
       const subMatch = /^([a-z-]+)\s+(.*)$/iu.exec(argPrefix);
@@ -2450,6 +2639,16 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       return null;
     }
 
+    const qpCtx = extractQuickPromptTriggerContext(cursorLine, textBeforeCursor);
+    if (qpCtx) {
+      if (qpCtx.atLineStart) {
+        const filtered = this.filterSlashEntries(this.quickPromptItems, qpCtx.query);
+        if (filtered.length === 0) return null;
+        return { items: filtered, prefix: qpCtx.prefix };
+      }
+      return null;
+    }
+
     const cmdArgCtx = extractCommandArgumentContext(cursorLine, textBeforeCursor);
     if (cmdArgCtx) {
       const argItems = this.getArgumentCompletions(
@@ -2537,6 +2736,24 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
       };
     }
 
+    if (isQuickPromptAutocompleteItem(item)) {
+      const currentLine = lines[cursorLine] ?? '';
+      const startCol = Math.max(0, cursorCol - prefix.length);
+      const beforePrefix = currentLine.slice(0, startCol);
+      const afterCursor = currentLine.slice(cursorCol);
+      const token = `${QUICK_PROMPT_PREFIX}${item.value}`;
+      const hasFollowingSpace = afterCursor.startsWith(' ');
+      const inserted = hasFollowingSpace ? token : `${token} `;
+      const newLine = `${beforePrefix}${inserted}${afterCursor}`;
+      const newLines = [...lines];
+      newLines[cursorLine] = newLine;
+      return {
+        lines: newLines,
+        cursorLine,
+        cursorCol: beforePrefix.length + token.length + 1,
+      };
+    }
+
     if (isSkillAutocompleteItem(item)) {
       const currentLine = lines[cursorLine] ?? '';
       const startCol = Math.max(0, cursorCol - prefix.length);
@@ -2600,6 +2817,13 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
     if (cmdCtx) {
       return cmdCtx.atLineStart && this.filterSlashEntries(this.commandItems, cmdCtx.query).length > 0;
     }
+    const qpCtx = extractQuickPromptTriggerContext(cursorLine, textBeforeCursor);
+    if (qpCtx) {
+      return (
+        qpCtx.atLineStart &&
+        this.filterSlashEntries(this.quickPromptItems, qpCtx.query).length > 0
+      );
+    }
     const cmdArgCtx = extractCommandArgumentContext(cursorLine, textBeforeCursor);
     if (cmdArgCtx) {
       const argItems = this.getArgumentCompletions(
@@ -2632,6 +2856,10 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
 
   getCommandNames(): ReadonlySet<string> {
     return this.commandNameSet;
+  }
+
+  getQuickPromptNames(): ReadonlySet<string> {
+    return this.quickPromptNameSet;
   }
 
   getSkillCount(): number {

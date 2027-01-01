@@ -22,11 +22,14 @@ import {
 import {
   BUILT_IN_COMMAND_NAME_SET,
   COMMAND_INVOKE_PREFIX,
+  QUICK_PROMPT_PREFIX,
   extractAtFileTriggerContext,
   extractCommandArgumentContext,
   extractCommandTriggerContext,
+  extractQuickPromptTriggerContext,
   extractSkillTriggerContext,
   isCommandAutocompleteItem,
+  isQuickPromptAutocompleteItem,
   isRoleAutocompleteItem,
   isSkillAutocompleteItem,
   shouldAutoSubmitAutocompleteItem,
@@ -50,16 +53,19 @@ const BORDER_SENTINEL = EDITOR_BORDER_SENTINEL;
 // eslint-disable-next-line no-control-regex
 const ESCAPE_OR_CURSOR_REGEX = /\x1b_[^\x07]*\x07|\x1b\[7m([\s\S]*?)\x1b\[0m|\x1b\[[0-9;?]*[A-Za-z]/gu;
 const COMMAND_TOKEN_MATCH_REGEX = /^(\s*)(\$[^\s$/()（）]+)(?=$|\s)/u;
+const QUICK_PROMPT_TOKEN_MATCH_REGEX = /^(\s*)(%[A-Za-z][A-Za-z0-9_-]{0,47})(?=$|\s)/u;
 const SLASH_COMMAND_TOKEN_MATCH_REGEX = /^(\s*)(\/[^\s/()（）]+)(?=$|\s)/u;
 const SKILL_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?!\/)/gu;
 const ROLE_TOKEN_MATCH_REGEX = /(?:^|[\s(（])(@[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)/gu;
 
 interface CommandNameAwareProvider {
   getCommandNames?: () => ReadonlySet<string>;
+  getQuickPromptNames?: () => ReadonlySet<string>;
 }
 
 export interface TokenHighlightOptions {
   readonly commandNames?: ReadonlySet<string>;
+  readonly quickPromptNames?: ReadonlySet<string>;
   readonly allowCommandAtLineStart?: boolean;
 }
 
@@ -70,6 +76,14 @@ export function resolveProviderCommandNames(
   if (explicitCommandNames) return explicitCommandNames;
   const fromProvider = (provider as CommandNameAwareProvider | undefined)?.getCommandNames?.();
   return fromProvider ?? BUILT_IN_COMMAND_NAME_SET;
+}
+
+export function resolveProviderQuickPromptNames(
+  provider?: AutocompleteProvider,
+  explicitQuickPromptNames?: ReadonlySet<string>,
+): ReadonlySet<string> {
+  if (explicitQuickPromptNames) return explicitQuickPromptNames;
+  return (provider as CommandNameAwareProvider | undefined)?.getQuickPromptNames?.() ?? new Set<string>();
 }
 
 interface PiEditorInternalAccess {
@@ -93,7 +107,7 @@ interface ParsedRenderSegment {
 interface HighlightRange {
   readonly start: number;
   readonly end: number;
-  readonly kind: 'command' | 'skill' | 'role';
+  readonly kind: 'command' | 'quick-prompt' | 'skill' | 'role';
 }
 
 function findTokenHighlightRanges(
@@ -104,8 +118,10 @@ function findTokenHighlightRanges(
   const ranges: HighlightRange[] = [];
 
   let autoRoutedCommandRange: HighlightRange | undefined;
+  let matchedLineStartCommand = false;
   const allowCommand = options?.allowCommandAtLineStart ?? true;
   const knownCommandNames = options?.commandNames ?? BUILT_IN_COMMAND_NAME_SET;
+  const knownQuickPromptNames = options?.quickPromptNames;
   if (allowCommand && knownCommandNames.size > 0 && plain.includes(COMMAND_INVOKE_PREFIX)) {
     const match = COMMAND_TOKEN_MATCH_REGEX.exec(plain);
     const leading = match?.[1] ?? '';
@@ -118,9 +134,34 @@ function findTokenHighlightRanges(
           end: leading.length + rawToken.length,
           kind: 'command',
         });
+        matchedLineStartCommand = true;
       }
     }
-  } else if (
+  }
+  if (
+    !matchedLineStartCommand &&
+    allowCommand &&
+    knownQuickPromptNames &&
+    knownQuickPromptNames.size > 0 &&
+    plain.includes(QUICK_PROMPT_PREFIX)
+  ) {
+    const match = QUICK_PROMPT_TOKEN_MATCH_REGEX.exec(plain);
+    const leading = match?.[1] ?? '';
+    const rawToken = match?.[2];
+    if (rawToken) {
+      const qpName = rawToken.slice(QUICK_PROMPT_PREFIX.length).toLowerCase();
+      if (qpName && knownQuickPromptNames.has(qpName)) {
+        ranges.push({
+          start: leading.length,
+          end: leading.length + rawToken.length,
+          kind: 'quick-prompt',
+        });
+        matchedLineStartCommand = true;
+      }
+    }
+  }
+  if (
+    !matchedLineStartCommand &&
     allowCommand &&
     knownCommandNames.has('exit') &&
     plain.includes(SKILL_INVOKE_PREFIX)
@@ -187,8 +228,9 @@ function findTokenHighlightRanges(
   return ranges;
 }
 
-function styleTokenKind(kind: 'command' | 'skill' | 'role', text: string): string {
+function styleTokenKind(kind: 'command' | 'quick-prompt' | 'skill' | 'role', text: string): string {
   if (kind === 'command') return palette.commandToken(text);
+  if (kind === 'quick-prompt') return palette.quickPromptToken(text);
   if (kind === 'skill') return palette.skillToken(text);
   return palette.roleToken(text);
 }
@@ -233,14 +275,19 @@ export function highlightSkillTokensInEditorLine(
 ): string {
   const allowCommand = options?.allowCommandAtLineStart ?? true;
   const knownCommandNames = options?.commandNames ?? BUILT_IN_COMMAND_NAME_SET;
+  const knownQuickPromptNames = options?.quickPromptNames;
   const hasCommand =
     allowCommand &&
     knownCommandNames.size > 0 &&
     (renderedLine.includes(COMMAND_INVOKE_PREFIX) ||
       (knownCommandNames.has('exit') && renderedLine.includes(SKILL_INVOKE_PREFIX)));
+  const hasQuickPrompt =
+    allowCommand &&
+    Boolean(knownQuickPromptNames && knownQuickPromptNames.size > 0) &&
+    renderedLine.includes(QUICK_PROMPT_PREFIX);
   const hasSkill = knownSkillNames.size > 0 && renderedLine.includes(SKILL_INVOKE_PREFIX);
   const hasRole = renderedLine.includes('@');
-  if (!hasCommand && !hasSkill && !hasRole) {
+  if (!hasCommand && !hasQuickPrompt && !hasSkill && !hasRole) {
     return renderedLine;
   }
 
@@ -392,7 +439,11 @@ export function handleOrcEditorInput(
       editor.handleInput('\t');
       return;
     }
-    if (isCommandAutocompleteItem(selected) || shouldAutoSubmitAutocompleteItem(selected)) {
+    if (
+      isCommandAutocompleteItem(selected) ||
+      isQuickPromptAutocompleteItem(selected) ||
+      shouldAutoSubmitAutocompleteItem(selected)
+    ) {
       editor.handleInput('\t');
       editor.handleInput(data);
       return;
@@ -445,6 +496,7 @@ export function handleOrcEditorInput(
     const lines = editor.getLines();
     const textBeforeCursor = (lines[cursor.line] ?? '').slice(0, cursor.col);
     const cmdCtx = extractCommandTriggerContext(cursor.line, textBeforeCursor);
+    const qpCtx = extractQuickPromptTriggerContext(cursor.line, textBeforeCursor);
     const cmdArgCtx = extractCommandArgumentContext(cursor.line, textBeforeCursor);
     const skillCtx = extractSkillTriggerContext(textBeforeCursor);
     const isAutoRoutedSlashAtLineStart = Boolean(
@@ -456,6 +508,7 @@ export function handleOrcEditorInput(
     const atFilePrefix = extractAtFileTriggerContext(textBeforeCursor);
     if (
       (cmdCtx && cmdCtx.atLineStart) ||
+      (qpCtx && qpCtx.atLineStart) ||
       cmdArgCtx !== null ||
       (skillCtx && (options.skillNames.size > 0 || isAutoRoutedSlashAtLineStart)) ||
       atFilePrefix !== null
@@ -597,6 +650,7 @@ export class ComposerDockComponent implements Component, Focusable {
   private spinnerTick = 0;
   private skillNames = new Set<string>();
   private commandNames?: Set<string>;
+  private quickPromptNames?: Set<string>;
 
   constructor(tui: TUI, initialStatus: ComposerStatus) {
     this.status = initialStatus;
@@ -626,6 +680,10 @@ export class ComposerDockComponent implements Component, Focusable {
 
   setCommandNames(names: Iterable<string>): void {
     this.commandNames = new Set(Array.from(names, (name) => name.toLowerCase()));
+  }
+
+  setQuickPromptNames(names: Iterable<string>): void {
+    this.quickPromptNames = new Set(Array.from(names, (name) => name.toLowerCase()));
   }
 
   setStatus(next: ComposerStatus): void {
@@ -822,6 +880,10 @@ export class ComposerDockComponent implements Component, Focusable {
       this.autocompleteProvider,
       this.commandNames,
     );
+    const activeQuickPromptNames = resolveProviderQuickPromptNames(
+      this.autocompleteProvider,
+      this.quickPromptNames,
+    );
     const queued = this.status.queuedMessages ?? [];
     if (queued.length > 0) {
       const maxShown = 3;
@@ -840,6 +902,7 @@ export class ComposerDockComponent implements Component, Focusable {
         const preview = shown[i]!.replace(/\s+/gu, ' ').trim();
         const styledPreview = highlightSkillTokensInPlainText(preview, this.skillNames, palette.ink, {
           commandNames: activeCommandNames,
+          quickPromptNames: activeQuickPromptNames,
           allowCommandAtLineStart: true,
         });
         const row = `${palette.subtle(`${i + 1}.`)} ${styledPreview}`;
@@ -900,6 +963,7 @@ export class ComposerDockComponent implements Component, Focusable {
         } else {
           content = highlightSkillTokensInEditorLine(content, this.skillNames, {
             commandNames: activeCommandNames,
+            quickPromptNames: activeQuickPromptNames,
             allowCommandAtLineStart: i === 0,
           });
           content = fitWidth(content, contentAvail);

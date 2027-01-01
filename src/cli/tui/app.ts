@@ -86,6 +86,7 @@ import {
   type WorkSessionRunningSnapshot,
 } from '../../app/archive-guard.js';
 import type { OrcApp } from '../../app/orc-app.js';
+import type { QuickPromptService } from '../../app/quick-prompt-service.js';
 import {
   ReviewDisambiguationError,
   ReviewEmptyScopeError,
@@ -98,6 +99,11 @@ import type {
 } from '../../app/work-session-runner.js';
 import type { WorkSessionServiceEvent } from '../../app/work-session-service.js';
 import { VerificationGateError } from '../../domain/verification-gate.js';
+import {
+  QUICK_PROMPT_PREFIX,
+  parseQuickPromptCommandArgs,
+  parseQuickPromptInput,
+} from '../../domain/quick-prompts.js';
 import {
   formatDomainDetailLines,
   parseDomainDeleteSlashArgs,
@@ -601,6 +607,80 @@ export function formatSessionScopedError(sessionCode: string | undefined, err: u
   return `[${code}] ${raw}`;
 }
 
+export type ResolveInboxReplyQuickPromptResult =
+  | { readonly ok: true; readonly prompt: string; readonly actionPrompt?: string }
+  | { readonly ok: false; readonly error: string };
+
+export function resolveInboxReplyQuickPrompt(
+  quickPrompts: Pick<QuickPromptService, 'get' | 'expand'>,
+  input: {
+    readonly prompt: string;
+    readonly actionId?: string;
+    readonly extraNote?: string;
+    readonly actionPrompt?: string;
+  },
+): ResolveInboxReplyQuickPromptResult {
+  if (!input.actionId) {
+    const parsedQp = parseQuickPromptInput(input.prompt);
+    if (!parsedQp) {
+      return {
+        ok: true,
+        prompt: input.prompt,
+        ...(input.actionPrompt ? { actionPrompt: input.actionPrompt } : {}),
+      };
+    }
+    if (!quickPrompts.get(parsedQp.name)) {
+      return {
+        ok: false,
+        error: `未知快捷提示词 '${QUICK_PROMPT_PREFIX}${parsedQp.name}'，输入 $qp list 查看可用项`,
+      };
+    }
+    const expanded = quickPrompts.expand(parsedQp.name, parsedQp.rest).prompt;
+    return {
+      ok: true,
+      prompt: expanded,
+      ...(input.actionPrompt ? { actionPrompt: expanded } : {}),
+    };
+  }
+
+  const trimmedNote = input.extraNote?.trim();
+  if (!trimmedNote) {
+    return {
+      ok: true,
+      prompt: input.prompt,
+      ...(input.actionPrompt ? { actionPrompt: input.actionPrompt } : {}),
+    };
+  }
+  const parsedQp = parseQuickPromptInput(trimmedNote);
+  if (!parsedQp) {
+    return {
+      ok: true,
+      prompt: input.prompt,
+      ...(input.actionPrompt ? { actionPrompt: input.actionPrompt } : {}),
+    };
+  }
+  if (!quickPrompts.get(parsedQp.name)) {
+    return {
+      ok: false,
+      error: `未知快捷提示词 '${QUICK_PROMPT_PREFIX}${parsedQp.name}'，输入 $qp list 查看可用项`,
+    };
+  }
+  const expanded = quickPrompts.expand(parsedQp.name, parsedQp.rest).prompt;
+  const replaceTrailingNote = (text: string): string =>
+    text.endsWith(trimmedNote)
+      ? `${text.slice(0, text.length - trimmedNote.length)}${expanded}`
+      : `${text}\n\n${expanded}`;
+  const updatedPrompt = replaceTrailingNote(input.prompt);
+  const updatedActionPrompt = input.actionPrompt
+    ? replaceTrailingNote(input.actionPrompt)
+    : undefined;
+  return {
+    ok: true,
+    prompt: updatedPrompt,
+    ...(updatedActionPrompt ? { actionPrompt: updatedActionPrompt } : {}),
+  };
+}
+
 export class OrcTuiController {
   readonly tui: TUI;
   readonly launchDeck: LaunchDeckComponent;
@@ -881,6 +961,7 @@ export class OrcTuiController {
     this.autocomplete = new OrcAutocompleteProvider(this.buildCompletionSources(undefined, initialSessionRows));
     this.completionsDirty = false;
     this.composer.setAutocompleteProvider(this.autocomplete);
+    this.composer.setQuickPromptNames(this.autocomplete.getQuickPromptNames());
     this.inboxAutocomplete = new OrcAutocompleteProvider(this.buildInboxCompletionSources());
 
     this.tui.addChild(this.workspaceLayout);
@@ -2679,6 +2760,7 @@ export class OrcTuiController {
       activeMode: this.currentAgentMode(),
       ...(activeSessionContext ? { activeWorkSession: activeSessionContext } : {}),
       promptTemplates: this.workspaceSnapshot?.promptTemplates ?? [],
+      quickPrompts: this.app.quickPrompts.list(),
       acpCommands: this.getNonSkillAcpCommands(),
       skills: this.workspaceSnapshot?.skills ?? [],
       roleCompletions: this.app.roles.listRoles(this.domain).map((r) => ({
@@ -3535,12 +3617,14 @@ export class OrcTuiController {
       this.buildComposerStatus(liveBySessionId, { cachedDurationOnly: true }),
     );
     this.composer.setSkillNames(skillNames);
+    this.composer.setQuickPromptNames(this.autocomplete.getQuickPromptNames());
     this.taskSidebar.update(
       this.buildTaskSidebarState(sessionRows, liveBySessionId, pendingHandoffs),
     );
     this.statusLine.update(this.buildStatusLineState(sessionRows, pendingHandoffs));
     if (this.completionsDirty) {
       this.autocomplete.update(this.buildCompletionSources(undefined, sessionRows));
+      this.composer.setQuickPromptNames(this.autocomplete.getQuickPromptNames());
       this.completionsDirty = false;
     }
     if (this.activeBoardOverlay) {
@@ -3552,6 +3636,7 @@ export class OrcTuiController {
       this.inboxAutocomplete.update(
         this.buildInboxCompletionSources(this.activeInboxOverlay.getSelectedHandoff()),
       );
+      this.activeInboxOverlay.setQuickPromptNames(this.inboxAutocomplete.getQuickPromptNames());
     }
     if (this.activeHistoryOverlay) {
       const target = this.app.store.getWorkSessionById(this.activeHistoryOverlay.workSessionId);
@@ -6438,6 +6523,7 @@ export class OrcTuiController {
   }): void {
     const initialData = this.buildInboxData();
     const skillNames = (this.workspaceSnapshot?.skills ?? []).map((s) => s.name);
+    const quickPromptNames = this.app.quickPrompts.list().map((q) => q.name);
     const overlay = new TaskInboxOverlayComponent(
       initialData,
       (action) => this.handleInboxAction(action),
@@ -6446,6 +6532,7 @@ export class OrcTuiController {
         tui: this.tui,
         autocompleteProvider: this.inboxAutocomplete,
         skillNames,
+        quickPromptNames,
         initialHistory: this.inboxReplyHistory,
         ...(options?.initialHandoffId ? { initialHandoffId: options.initialHandoffId } : {}),
         ...(options?.initialSessionCode ? { initialSessionCode: options.initialSessionCode } : {}),
@@ -6675,6 +6762,30 @@ export class OrcTuiController {
           return;
         }
         await runInboxSlashWithFeedback();
+        return;
+      }
+
+      if (cmdName === 'qp' || cmdName === 'quick-prompt') {
+        await runInboxSlashWithFeedback();
+        const parsedQp = parseQuickPromptCommandArgs(rest);
+        if (this.activeInboxOverlay === overlay) {
+          if (parsedQp.kind === 'list') {
+            const names = this.app.quickPrompts.list().map((i) => `${QUICK_PROMPT_PREFIX}${i.name}`);
+            overlay?.setFeedback({
+              level: 'info',
+              message: `快捷提示词 (${names.length}): ${names.join('  ')}`,
+            });
+          } else if (parsedQp.kind === 'show') {
+            const item = this.app.quickPrompts.get(parsedQp.name);
+            if (item) {
+              const compact = item.content.replace(/\s+/gu, ' ').trim();
+              overlay?.setFeedback({
+                level: 'info',
+                message: `${QUICK_PROMPT_PREFIX}${item.name}: ${compact}`,
+              });
+            }
+          }
+        }
         return;
       }
 
@@ -7412,11 +7523,24 @@ export class OrcTuiController {
       case 'reply_session': {
         const overlay = this.activeInboxOverlay;
         const targetPrefix = this.formatInboxTargetPrefix(action.sessionCode);
-        this.recordInboxHistory(action.prompt);
-        void this.replyToWorkSessionInBackground(action.sessionCode, action.prompt, {
+        const resolvedReply = resolveInboxReplyQuickPrompt(this.app.quickPrompts, {
+          prompt: action.prompt,
+          ...(action.actionId ? { actionId: action.actionId } : {}),
+          ...(action.extraNote ? { extraNote: action.extraNote } : {}),
+          ...(action.actionPrompt ? { actionPrompt: action.actionPrompt } : {}),
+        });
+        if (!resolvedReply.ok) {
+          overlay?.setFeedback({
+            level: 'err',
+            message: resolvedReply.error,
+          });
+          return;
+        }
+        this.recordInboxHistory(action.extraNote ?? action.prompt);
+        void this.replyToWorkSessionInBackground(action.sessionCode, resolvedReply.prompt, {
           ...(action.actionId ? { actionId: action.actionId } : {}),
           ...(action.actionLabel ? { actionLabel: action.actionLabel } : {}),
-          ...(action.actionPrompt ? { actionPrompt: action.actionPrompt } : {}),
+          ...(resolvedReply.actionPrompt ? { actionPrompt: resolvedReply.actionPrompt } : {}),
           ...(action.turnGrants !== undefined ? { turnGrants: action.turnGrants } : {}),
           ...(action.autoWrap !== undefined ? { autoWrap: action.autoWrap } : {}),
           source: 'inbox',
@@ -13888,6 +14012,44 @@ export class OrcTuiController {
       return;
     }
 
+    // Quick prompts (`%<name> [args]`)
+    const parsedQuickPrompt = parseQuickPromptInput(trimmed);
+    if (parsedQuickPrompt) {
+      const existing = this.app.quickPrompts.get(parsedQuickPrompt.name);
+      if (!existing) {
+        this.feed.addNotice(
+          'warn',
+          `未知快捷提示词 '${QUICK_PROMPT_PREFIX}${parsedQuickPrompt.name}'`,
+          '输入 $qp list 查看可用项',
+        );
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        return;
+      }
+      const { prompt: expanded } = this.app.quickPrompts.expand(
+        parsedQuickPrompt.name,
+        parsedQuickPrompt.rest,
+      );
+      if (this.attachedTask && this.activeWorkSession) {
+        if (this.rejectIfAttachedTaskRunning('message')) {
+          return;
+        }
+        await this.sendMainTurn(expanded);
+        return;
+      }
+      if (this.activeWorkSession) {
+        await this.dispatchWorkSessionInBackground(expanded, {
+          sessionRef: this.activeWorkSession.id,
+          autoCreated: false,
+        });
+        return;
+      }
+      await this.sendMainTurn(expanded, {
+        displayInput: expanded,
+        disableAutoOffload: true,
+      });
+      return;
+    }
+
     // Direct specialist / Council invocations
     const roleInvocation = parseRoleInvocation(trimmed);
     if (roleInvocation) {
@@ -15364,6 +15526,119 @@ export class OrcTuiController {
       displayInput: `$orc ${parsed.prompt}`,
       disableAutoOffload: true,
     });
+  }
+
+  private refreshQuickPromptCompletions(): void {
+    const items = this.app.quickPrompts.list();
+    const names = items.map((item) => item.name);
+    this.autocomplete.setQuickPrompts(items);
+    this.inboxAutocomplete.setQuickPrompts(items);
+    this.composer.setQuickPromptNames(names);
+    this.activeInboxOverlay?.setQuickPromptNames(names);
+  }
+
+  private handleQuickPromptSlashCommand(rest: string): void {
+    const parsed = parseQuickPromptCommandArgs(rest);
+    if (parsed.kind === 'help') {
+      this.feed.addNotice(
+        'info',
+        'Usage: $qp (Quick Prompts)',
+        '  $qp list                                           List built-in & custom quick prompts\n' +
+          '  $qp show <name>                                    Show full content of a quick prompt\n' +
+          '  $qp add|set <name> [--desc "..."] <content>        Add or update a quick prompt (can override built-in)\n' +
+          '  $qp rm|del|delete|reset <name>                     Remove custom quick prompt or restore built-in default\n' +
+          '  %<name> [args]                                     Trigger & expand quick prompt (e.g. %why)',
+      );
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+
+    if (parsed.kind === 'error') {
+      this.feed.addNotice('warn', parsed.message);
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+
+    if (parsed.kind === 'list') {
+      const items = this.app.quickPrompts.list();
+      const lines = items.map((item) => {
+        const tag = item.overridesBuiltin
+          ? '[custom*]'
+          : item.source === 'custom'
+            ? '[custom]'
+            : '[builtin]';
+        const desc = item.description ? ` — ${item.description}` : '';
+        const preview = item.content.replace(/\s+/gu, ' ').trim();
+        const shortPreview = preview.length > 72 ? `${preview.slice(0, 71)}…` : preview;
+        return `  ${QUICK_PROMPT_PREFIX}${item.name} ${tag}${desc}\n    ${shortPreview}`;
+      });
+      this.feed.addNotice(
+        'info',
+        `Quick Prompts (${items.length}) — type %<name> [args] to trigger`,
+        lines.join('\n'),
+      );
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+
+    if (parsed.kind === 'show') {
+      const item = this.app.quickPrompts.get(parsed.name);
+      if (!item) {
+        this.feed.addNotice(
+          'warn',
+          `未知快捷提示词 '${QUICK_PROMPT_PREFIX}${parsed.name}'`,
+          '输入 $qp list 查看可用项',
+        );
+        this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+        return;
+      }
+      const sourceLabel = item.overridesBuiltin ? 'custom (overrides builtin)' : item.source;
+      const body = [
+        `Source: ${sourceLabel}`,
+        ...(item.description ? [`Description: ${item.description}`] : []),
+        '',
+        item.content,
+      ].join('\n');
+      this.feed.addNotice('info', `${QUICK_PROMPT_PREFIX}${item.name}`, body);
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+
+    if (parsed.kind === 'set') {
+      try {
+        const saved = this.app.quickPrompts.upsert({
+          name: parsed.name,
+          content: parsed.content,
+          ...(parsed.description ? { description: parsed.description } : {}),
+        });
+        this.refreshQuickPromptCompletions();
+        const title = saved.overridesBuiltin
+          ? `已覆盖内置快捷提示词 '${QUICK_PROMPT_PREFIX}${saved.name}'`
+          : `已保存快捷提示词 '${QUICK_PROMPT_PREFIX}${saved.name}'`;
+        this.feed.addNotice('ok', title, saved.content);
+      } catch (err) {
+        this.feed.addNotice('warn', err instanceof Error ? err.message : String(err));
+      }
+      this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
+      return;
+    }
+
+    try {
+      const res = this.app.quickPrompts.remove(parsed.name);
+      this.refreshQuickPromptCompletions();
+      if (res.restoredBuiltin) {
+        this.feed.addNotice(
+          'ok',
+          `已恢复内置快捷提示词 '${QUICK_PROMPT_PREFIX}${res.name}' 默认内容`,
+          res.restoredBuiltin.content,
+        );
+      } else {
+        this.feed.addNotice('ok', `已删除自定义快捷提示词 '${QUICK_PROMPT_PREFIX}${res.name}'`);
+      }
+    } catch (err) {
+      this.feed.addNotice('warn', err instanceof Error ? err.message : String(err));
+    }
+    this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }
 
   private async handleSettingSlashCommand(rest: string): Promise<void> {
@@ -17504,6 +17779,12 @@ export class OrcTuiController {
             this.feed.addNotice('info', 'Loaded Workspace Context & Assets', lines.join('\n'));
           }
           this.refreshUi();
+          return;
+        }
+
+        case 'qp':
+        case 'quick-prompt': {
+          this.handleQuickPromptSlashCommand(rest);
           return;
         }
 
