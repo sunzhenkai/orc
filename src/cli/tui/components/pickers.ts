@@ -69,8 +69,13 @@ function applySelectedRowHighlight(fitted: string): string {
   if (!probe.includes(SELECTED_ROW_BG_CODE)) {
     return palette.selectedRow(fitted);
   }
-  // Restore selectedRow background after nested pills (e.g. surfacePill) that emit \x1b[49m
-  return palette.selectedRow(fitted.replace(/\x1b\[49m/gu, SELECTED_ROW_BG_CODE));
+  // Restore selectedRow background after nested pills (\x1b[49m) and full resets (\x1b[0m / \x1b[m)
+  // emitted by truncateToWidth so trailing ellipsis and padding spaces keep the highlight fill.
+  return palette.selectedRow(
+    fitted.replace(/\x1b\[(?:49|0?)m/gu, (match) =>
+      match === '\x1b[49m' ? SELECTED_ROW_BG_CODE : `${match}${SELECTED_ROW_BG_CODE}`,
+    ),
+  );
 }
 
 function formatMetaSegment(segment: string, isPrimary: boolean, active: boolean): string {
@@ -189,7 +194,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     } else {
       this.filtered = filterByWeightedFields(this.items, q, (item) => [
         { text: item.label, weight: 1.0, allowBoundaryAcronym: true },
-        { text: item.subtitle ?? '', weight: 0.85, allowBoundaryAcronym: false },
+        { text: item.subtitle ?? '', weight: 0.85, allowBoundaryAcronym: true },
         { text: item.group, weight: 0.72, allowBoundaryAcronym: false },
         { text: item.meta ?? '', weight: 0.68, allowBoundaryAcronym: false },
         { text: item.badge ?? '', weight: 0.65, allowBoundaryAcronym: false },
@@ -279,29 +284,39 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     }
     const gapW = colGap.length;
 
-    // Reclaim unused right-edge slack for truncated labels when tail content fits comfortably
+    // Reclaim unused right-edge slack for truncated labels, then subtitles, when tail content fits comfortably
     if (labelWidth < rawLabelMax) {
       const slack = contentWidth - (calcFixedTotal(gapW) + rawTailMax);
       if (slack > 0) {
         labelWidth = Math.min(rawLabelMax, labelWidth + slack);
       }
     }
+    if (subtitleWidth > 0 && subtitleWidth < rawSubtitleMax) {
+      const slack = contentWidth - (calcFixedTotal(gapW) + rawTailMax);
+      if (slack > 0) {
+        subtitleWidth = Math.min(rawSubtitleMax, subtitleWidth + slack);
+      }
+    }
 
     const baseTailReserve = hasMetaOrDesc
-      ? contentWidth >= 72
-        ? 32
-        : contentWidth >= 50
-          ? 22
-          : contentWidth >= 36
-            ? 12
-            : 0
+      ? Math.min(
+          rawTailMax,
+          contentWidth >= 72 ? 32 : contentWidth >= 50 ? 22 : contentWidth >= 36 ? 12 : 0,
+        )
       : 0;
     const metaTailReserve =
       rawMetaMax > 0 ? Math.min(rawMetaMax, Math.floor(contentWidth * 0.54)) : 0;
-    const minTailReserve = Math.max(baseTailReserve, metaTailReserve);
+    const minTailReserve = Math.min(rawTailMax, Math.max(baseTailReserve, metaTailReserve));
     const availForFixedCols = Math.max(4, contentWidth - minTailReserve);
 
     const fixedTotal = () => calcFixedTotal(gapW);
+
+    // Compress over-wide labels down to a readable floor before shrinking subtitles or badges
+    const labelFloor = Math.min(labelWidth, 16);
+    if (fixedTotal() > availForFixedCols && labelWidth > labelFloor) {
+      const overflow = fixedTotal() - availForFixedCols;
+      labelWidth = Math.max(labelFloor, labelWidth - overflow);
+    }
 
     if (fixedTotal() > availForFixedCols && subtitleWidth > 0) {
       const overflow = fixedTotal() - availForFixedCols;
