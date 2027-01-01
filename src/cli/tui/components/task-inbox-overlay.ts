@@ -88,6 +88,10 @@ export interface InboxPendingSubmitConfirm {
   readonly label: string;
   readonly actionType: TaskInboxAction['type'];
   readonly detail?: string;
+  readonly armedActionIds?: readonly string[];
+  readonly armedCustomInput?: boolean;
+  readonly armedComposerInput?: boolean;
+  readonly inputText?: string;
 }
 
 interface PendingSubmitAction {
@@ -344,6 +348,7 @@ function formatActionChip(
   selected: boolean,
   barFocused: boolean,
   checked = false,
+  armed = false,
 ): string {
   const key = actionKeyHint(action);
   const icon = checked ? '☑' : actionIcon(action);
@@ -353,6 +358,9 @@ function formatActionChip(
       ? fitWidth(rawLabel, 18).trimEnd()
       : rawLabel;
   const text = `${icon} ${key}:${compactLabel}`;
+  if (armed) {
+    return palette.confirmPill(` ${text} `);
+  }
   if (barFocused && selected) {
     return palette.amberPill(` ${text} `);
   }
@@ -384,9 +392,13 @@ function formatCustomInputChip(
   selected: boolean,
   barFocused: boolean,
   checked: boolean,
+  armed = false,
 ): string {
   const icon = checked ? '☑' : '✎';
   const text = `${icon} c:${t('tui.inbox.customInputLabel')}`;
+  if (armed) {
+    return palette.confirmPill(` ${text} `);
+  }
   if (barFocused && selected) {
     return palette.amberPill(` ${text} `);
   }
@@ -727,20 +739,35 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private buildSubmitConfirm(
     selected: SessionHandoffView,
     action: TaskInboxAction,
-    labelOverride?: string,
+    options?: {
+      readonly label?: string;
+      readonly armedActionIds?: readonly string[];
+      readonly armedCustomInput?: boolean;
+      readonly armedComposerInput?: boolean;
+      readonly inputText?: string;
+    },
   ): InboxPendingSubmitConfirm {
+    const labelOverride = options?.label;
+    const cleanInputText = options?.inputText ? sanitizeInlineText(options.inputText).trim() : '';
     let label = labelOverride ? this.truncateSubmitPreview(labelOverride) : '';
     let detail: string | undefined;
 
     switch (action.type) {
       case 'reply_session': {
         if (label) {
-          const cleanPrompt = sanitizeInlineText(action.prompt);
-          if (cleanPrompt && cleanPrompt !== sanitizeInlineText(labelOverride ?? '')) {
-            detail = this.truncateSubmitPreview(cleanPrompt, 40);
+          if (cleanInputText) {
+            detail = this.truncateSubmitPreview(cleanInputText, 48);
+          } else {
+            const cleanPrompt = sanitizeInlineText(action.prompt);
+            if (cleanPrompt && cleanPrompt !== sanitizeInlineText(labelOverride ?? '')) {
+              detail = this.truncateSubmitPreview(cleanPrompt, 40);
+            }
           }
         } else if (action.actionLabel) {
           label = this.truncateSubmitPreview(action.actionLabel);
+          if (cleanInputText) {
+            detail = this.truncateSubmitPreview(cleanInputText, 48);
+          }
         } else {
           label = this.truncateSubmitPreview(action.prompt);
         }
@@ -753,28 +780,30 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           label = list.join(' + ');
         }
         if (action.userNote) {
-          detail = this.truncateSubmitPreview(action.userNote, 40);
+          detail = this.truncateSubmitPreview(action.userNote, 48);
+        } else if (cleanInputText && cleanInputText !== sanitizeInlineText(label)) {
+          detail = this.truncateSubmitPreview(cleanInputText, 48);
         }
         break;
       }
       case 'approve_plan':
         if (!label) label = t('tui.inbox.submitLabelApprovePlan');
-        if (action.note) detail = this.truncateSubmitPreview(action.note, 40);
+        if (action.note) detail = this.truncateSubmitPreview(action.note, 48);
         break;
       case 'complete_session':
         if (!label) label = t('tui.inbox.submitLabelComplete');
-        if (action.summary) detail = this.truncateSubmitPreview(action.summary, 40);
+        if (action.summary) detail = this.truncateSubmitPreview(action.summary, 48);
         break;
       case 'resume_session':
         if (!label) label = t('tui.inbox.submitLabelResume');
-        if (action.prompt) detail = this.truncateSubmitPreview(action.prompt, 40);
+        if (action.prompt) detail = this.truncateSubmitPreview(action.prompt, 48);
         break;
       case 'dismiss_one':
         if (!label) label = t('tui.inbox.submitLabelDismiss');
         break;
       case 'cancel_session':
         if (!label) label = t('tui.inbox.submitLabelCancel');
-        if (action.reason) detail = this.truncateSubmitPreview(action.reason, 40);
+        if (action.reason) detail = this.truncateSubmitPreview(action.reason, 48);
         break;
       case 'digest_one':
         if (!label) label = t('tui.inbox.submitLabelDigestOne');
@@ -790,12 +819,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         break;
     }
 
+    const armedActionIds =
+      options?.armedActionIds && options.armedActionIds.length > 0
+        ? [...options.armedActionIds]
+        : undefined;
+
     return {
       handoffId: selected.id,
       sessionCode: selected.sessionCode,
       label,
       actionType: action.type,
       ...(detail ? { detail } : {}),
+      ...(armedActionIds ? { armedActionIds } : {}),
+      ...(options?.armedCustomInput ? { armedCustomInput: true } : {}),
+      ...(options?.armedComposerInput ? { armedComposerInput: true } : {}),
+      ...(cleanInputText ? { inputText: cleanInputText } : {}),
     };
   }
 
@@ -804,6 +842,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     action: TaskInboxAction,
     options?: {
       readonly label?: string;
+      readonly armedActionIds?: readonly string[];
+      readonly armedCustomInput?: boolean;
+      readonly armedComposerInput?: boolean;
+      readonly inputText?: string;
       readonly onCommit?: () => void;
       readonly onCancelRestore?: () => void;
     },
@@ -815,7 +857,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       return;
     }
     options?.onCancelRestore?.();
-    const confirm = this.buildSubmitConfirm(selected, action, options?.label);
+    const confirm = this.buildSubmitConfirm(selected, action, options);
     this.feedback = undefined;
     this.pendingSubmitAction = {
       confirm,
@@ -1473,12 +1515,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (pickedReplies.length > 0) {
       const composed = composeQuickReplySubmission(pickedReplies, extraNote);
       if (!composed) return false;
-      const label =
-        pickedReplies.length === 1
-          ? extraNote?.trim()
-            ? `${pickedReplies[0]!.label} + ${this.truncateSubmitPreview(extraNote, 24)}`
-            : pickedReplies[0]!.label
-          : `${pickedReplies.map((a) => a.label).join(' + ')}${extraNote?.trim() ? ` + ${this.truncateSubmitPreview(extraNote, 20)}` : ''}`;
+      const note = extraNote?.trim();
+      const label = pickedReplies.map((a) => a.label).join(' + ');
       this.emitOrConfirmAction(
         selected,
         {
@@ -1494,6 +1532,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         },
         {
           label,
+          armedActionIds: pickedReplies.map((a) => a.id),
+          ...(this.customInputSelected ? { armedCustomInput: true } : {}),
+          ...(note ? { armedComposerInput: true, inputText: note } : {}),
           onCommit: () => {
             if (options?.onCommitExtra) {
               options.onCommitExtra();
@@ -1531,6 +1572,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         },
         {
           label,
+          armedActionIds: pickedPost.map((a) => a.id),
+          ...(this.customInputSelected ? { armedCustomInput: true } : {}),
+          ...(note ? { armedComposerInput: true, inputText: note } : {}),
           onCommit: () => {
             if (options?.onCommitExtra) {
               options.onCommitExtra();
@@ -1800,6 +1844,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           parsed.sessionQuery.toLowerCase() !== selected.sessionCode.toLowerCase()
             ? parsed.sessionQuery
             : undefined);
+        const availableActions = resolveEffectiveQuickActions(selected, {
+          includeDonePostCompletionActions: this.data.showDonePostCompletionActions !== false,
+        });
+        const armedWrapIds = availableActions
+          .filter((a) => a.kind === 'wrap' || (isPostCompletionQuickAction(a) && actions.includes(a.kind)))
+          .map((a) => a.id);
         this.emitOrConfirmAction(
           selected,
           {
@@ -1811,6 +1861,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             ...(note ? { userNote: note } : {}),
           },
           {
+            ...(armedWrapIds.length > 0 ? { armedActionIds: armedWrapIds } : {}),
+            armedComposerInput: true,
+            inputText: note || rawInput,
             onCommit: () => {
               commitOptions?.onCommitDraft?.();
               this.clearAllSelections();
@@ -1832,6 +1885,8 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         rawInput,
       },
       {
+        armedComposerInput: true,
+        inputText: rawInput,
         ...(commitOptions?.onCommitDraft ? { onCommit: commitOptions.onCommitDraft } : {}),
         ...(commitOptions?.onCancelRestore
           ? { onCancelRestore: commitOptions.onCancelRestore }
@@ -1856,13 +1911,18 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const restoreOpt = commitOptions?.onCancelRestore
       ? { onCancelRestore: commitOptions.onCancelRestore }
       : {};
+    const trimmedNote = extraNote?.trim() || undefined;
+    const baseArmed = {
+      armedActionIds: [action.id],
+      ...(trimmedNote && this.customInputSelected ? { armedCustomInput: true } : {}),
+      ...(trimmedNote || commitOptions?.onCommitDraft ? { armedComposerInput: true } : {}),
+      ...(trimmedNote ? { inputText: trimmedNote } : {}),
+    };
     switch (action.kind) {
       case 'reply': {
         const composed = composeQuickReplySubmission([action], extraNote);
         if (!composed) return;
-        const label = extraNote?.trim()
-          ? `${action.label} + ${this.truncateSubmitPreview(extraNote, 24)}`
-          : action.label;
+        const label = action.label;
         this.emitOrConfirmAction(
           selected,
           {
@@ -1878,6 +1938,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           },
           {
             label,
+            ...baseArmed,
             onCommit: () => {
               if (commitOptions?.onCommitDraft) {
                 commitOptions.onCommitDraft();
@@ -1899,9 +1960,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             type: 'approve_plan',
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
-            ...(extraNote?.trim() ? { note: extraNote.trim() } : {}),
+            ...(trimmedNote ? { note: trimmedNote } : {}),
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
       case 'complete':
@@ -1912,7 +1973,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
       case 'archive':
@@ -1923,7 +1984,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
       case 'resume':
@@ -1934,7 +1995,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
       case 'inspect':
@@ -1945,7 +2006,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
       case 'dismiss':
@@ -1956,7 +2017,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
       case 'cancel':
@@ -1967,7 +2028,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
       case 'wrap':
@@ -1978,9 +2039,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
             action: 'unified',
-            ...(extraNote?.trim() ? { userNote: extraNote.trim() } : {}),
+            ...(trimmedNote ? { userNote: trimmedNote } : {}),
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
       case 'memory':
@@ -1992,9 +2053,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
             action: action.kind,
-            ...(extraNote?.trim() ? { userNote: extraNote.trim() } : {}),
+            ...(trimmedNote ? { userNote: trimmedNote } : {}),
           },
-          { label: action.label, onCommit: commitWithClear, ...restoreOpt },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
         );
         return;
     }
@@ -2021,6 +2082,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       ? { onCancelRestore: commitOptions.onCancelRestore }
       : {};
 
+    const composerArmedOpt = {
+      ...(this.customInputSelected ? { armedCustomInput: true } : {}),
+      armedComposerInput: true,
+      inputText: trimmed,
+    };
+
     if (trimmed.startsWith('!')) {
       this.emitOrConfirmAction(
         selected,
@@ -2030,7 +2097,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           sessionCode: selected.sessionCode,
           rawInput: trimmed,
         },
-        { ...commitOnly, ...restoreOpt },
+        { ...composerArmedOpt, ...commitOnly, ...restoreOpt },
       );
       return;
     }
@@ -2060,6 +2127,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       if (parsedQuick.kind === 'multi_reply') {
         const composed = composeQuickReplySubmission(parsedQuick.actions, parsedQuick.extraNote);
         if (composed) {
+          const extraNote = parsedQuick.extraNote.trim();
           const label = parsedQuick.actions.map((a) => a.label).join(' + ');
           this.emitOrConfirmAction(
             selected,
@@ -2076,6 +2144,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             },
             {
               label,
+              armedActionIds: parsedQuick.actions.map((a) => a.id),
+              armedComposerInput: true,
+              ...(extraNote ? { inputText: extraNote } : {}),
               onCommit: () => {
                 if (commitOptions?.onCommitDraft) {
                   commitOptions.onCommitDraft();
@@ -2093,6 +2164,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
       if (parsedQuick.kind === 'multi_post_completion') {
         const note = parsedQuick.extraNote.trim();
+        const matchedPostActions = actions.filter(
+          (a) => isPostCompletionQuickAction(a) && parsedQuick.actions.includes(a.kind),
+        );
         this.emitOrConfirmAction(
           selected,
           {
@@ -2104,6 +2178,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             ...(note ? { userNote: note } : {}),
           },
           {
+            ...(matchedPostActions.length > 0
+              ? {
+                  label: matchedPostActions.map((a) => a.label).join(' + '),
+                  armedActionIds: matchedPostActions.map((a) => a.id),
+                }
+              : {}),
+            armedComposerInput: true,
+            ...(note ? { inputText: note } : {}),
             onCommit: () => {
               if (commitOptions?.onCommitDraft) {
                 commitOptions.onCommitDraft();
@@ -2131,7 +2213,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               sessionCode: selected.sessionCode,
               ...(summary ? { summary } : {}),
             },
-            { label: matchedQuick.label, ...commitWithClear, ...restoreOpt },
+            {
+              label: matchedQuick.label,
+              armedActionIds: [matchedQuick.id],
+              armedComposerInput: true,
+              ...(summary ? { inputText: summary } : {}),
+              ...commitWithClear,
+              ...restoreOpt,
+            },
           );
           return;
         }
@@ -2144,7 +2233,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               sessionCode: selected.sessionCode,
               reason: quickRest,
             },
-            { label: matchedQuick.label, ...commitWithClear, ...restoreOpt },
+            {
+              label: matchedQuick.label,
+              armedActionIds: [matchedQuick.id],
+              armedComposerInput: true,
+              inputText: quickRest,
+              ...commitWithClear,
+              ...restoreOpt,
+            },
           );
           return;
         }
@@ -2157,7 +2253,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               sessionCode: selected.sessionCode,
               reason: quickRest,
             },
-            { label: matchedQuick.label, ...commitWithClear, ...restoreOpt },
+            {
+              label: matchedQuick.label,
+              armedActionIds: [matchedQuick.id],
+              armedComposerInput: true,
+              inputText: quickRest,
+              ...commitWithClear,
+              ...restoreOpt,
+            },
           );
           return;
         }
@@ -2172,7 +2275,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
               ...(parsed.resetFailed ? { resetFailed: true } : {}),
             },
-            { label: matchedQuick.label, ...commitWithClear, ...restoreOpt },
+            {
+              label: matchedQuick.label,
+              armedActionIds: [matchedQuick.id],
+              armedComposerInput: true,
+              ...(parsed.prompt ? { inputText: parsed.prompt } : {}),
+              ...commitWithClear,
+              ...restoreOpt,
+            },
           );
           return;
         }
@@ -2194,7 +2304,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             sessionCode: selected.sessionCode,
             ...(note ? { note } : {}),
           },
-          { ...commitWithClear, ...restoreOpt },
+          { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
         );
         return;
       }
@@ -2208,7 +2318,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             sessionCode: selected.sessionCode,
             ...(summary ? { summary } : {}),
           },
-          { ...commitWithClear, ...restoreOpt },
+          { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
         );
         return;
       }
@@ -2285,7 +2395,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
             ...(parsed.resetFailed ? { resetFailed: true } : {}),
           },
-          { ...commitWithClear, ...restoreOpt },
+          { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
         );
         return;
       }
@@ -2297,7 +2407,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             handoffId: selected.id,
             sessionCode: selected.sessionCode,
           },
-          { ...commitWithClear, ...restoreOpt },
+          { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
         );
         return;
       }
@@ -2310,7 +2420,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             sessionCode: selected.sessionCode,
             ...(rest ? { reason: rest } : {}),
           },
-          { ...commitWithClear, ...restoreOpt },
+          { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
         );
         return;
       }
@@ -2355,7 +2465,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               ...(mappedActions.length > 1 ? { actions: mappedActions } : {}),
               ...(note ? { userNote: note } : {}),
             },
-            { ...commitWithClear, ...restoreOpt },
+            { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
           );
           return;
         }
@@ -2365,7 +2475,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           this.emitOrConfirmAction(
             selected,
             { type: 'digest_all' },
-            { ...commitWithClear, ...restoreOpt },
+            { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
           );
         } else {
           this.emitOrConfirmAction(
@@ -2375,7 +2485,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
               handoffId: selected.id,
               sessionCode: selected.sessionCode,
             },
-            { ...commitWithClear, ...restoreOpt },
+            { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
           );
         }
         return;
@@ -2389,7 +2499,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           sessionCode: selected.sessionCode,
           rawInput: trimmed,
         },
-        { ...commitOnly, ...restoreOpt },
+        { ...composerArmedOpt, ...commitOnly, ...restoreOpt },
       );
       return;
     }
@@ -2414,7 +2524,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         sessionCode: selected.sessionCode,
         prompt: trimmed,
       },
-      { ...commitWithClear, ...restoreOpt },
+      { ...composerArmedOpt, ...commitWithClear, ...restoreOpt },
     );
   }
 
@@ -3072,6 +3182,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const parts = this.partitionQuickActions(actions);
     const barFocused = this.focusArea === 'actions';
     const focusedSlot = barFocused ? this.resolveSlotAt(actions, this.selectedActionIdx) : undefined;
+    const armedConfirm = this.pendingSubmitAction?.confirm;
+    const armedActionIds = new Set(armedConfirm?.armedActionIds ?? []);
+    const armedCustomInput = Boolean(armedConfirm?.armedCustomInput);
     const rows: string[] = [];
 
     // Row 1 (conditional): Inferred disposition / post-completion choices + Custom input
@@ -3117,6 +3230,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           idx === this.selectedActionIdx,
           sugRowFocused,
           this.selectedReplyIds.has(action.id),
+          armedActionIds.has(action.id),
         ),
       );
       if (parts.hasCustomInput) {
@@ -3125,15 +3239,21 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             this.selectedActionIdx === parts.customInputIdx,
             sugRowFocused,
             this.customInputSelected,
+            armedCustomInput,
           ),
         );
       }
 
+      const firstArmedSugIdx = parts.suggestions.findIndex((a) => armedActionIds.has(a.id));
       const focusChipIdx = sugRowFocused
         ? this.selectedActionIdx
-        : this.customInputSelected && parts.hasCustomInput
-          ? parts.customInputIdx
-          : -1;
+        : firstArmedSugIdx >= 0
+          ? firstArmedSugIdx
+          : armedCustomInput && parts.hasCustomInput
+            ? parts.customInputIdx
+            : this.customInputSelected && parts.hasCustomInput
+              ? parts.customInputIdx
+              : -1;
       rows.push(this.renderChipRow(prefix, sugChips, hintSuffix, innerWidth, focusChipIdx));
     }
 
@@ -3154,9 +3274,13 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           parts.systemOffset + idx === this.selectedActionIdx,
           sysRowFocused,
           false,
+          armedActionIds.has(action.id),
         ),
       );
-      const focusChipIdx = sysRowFocused ? this.selectedActionIdx - parts.systemOffset : -1;
+      const firstArmedSysIdx = parts.systemActions.findIndex((a) => armedActionIds.has(a.id));
+      const focusChipIdx = sysRowFocused
+        ? this.selectedActionIdx - parts.systemOffset
+        : firstArmedSysIdx;
       rows.push(this.renderChipRow(prefix, sysChips, hintSuffix, innerWidth, focusChipIdx));
     }
 
@@ -3259,11 +3383,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const hasAutocomplete = rawAcLines.length > 0;
     const isEmpty = this.editor.getText().length === 0;
     const isFocused = this.focusArea === 'composer';
-    const borderFn = isFocused ? palette.taskBorder : palette.border;
+    const composerArmed = Boolean(this.pendingSubmitAction?.confirm.armedComposerInput && !isEmpty);
+    const borderFn = composerArmed ? palette.stuck : isFocused ? palette.taskBorder : palette.border;
     const shellTag = this.data.hasPendingShellContext
       ? ` ${palette.info('· 📎shell')}`
       : '';
-    const leftTop = `${palette.bold(isFocused ? palette.task(t('tui.inbox.chatTitle', { code: selected.sessionCode })) : palette.muted(t('tui.inbox.chatTitleIdle', { code: selected.sessionCode })))}${shellTag}`;
+    const leftTop = composerArmed
+      ? `${palette.confirmPill(` ${t('tui.inbox.chatTitle', { code: selected.sessionCode })} `)}${shellTag}`
+      : `${palette.bold(isFocused ? palette.task(t('tui.inbox.chatTitle', { code: selected.sessionCode })) : palette.muted(t('tui.inbox.chatTitleIdle', { code: selected.sessionCode })))}${shellTag}`;
     const rightTop = palette.subtle(t('tui.inbox.composerRightTop'));
 
     out.push(
@@ -3292,6 +3419,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     );
     for (let i = 0; i < visibleBody.length; i += 1) {
       const absIdx = startIdx + i;
+      if (composerArmed) {
+        const plainPrefix = absIdx === 0 ? '› ' : '· ';
+        // eslint-disable-next-line no-control-regex
+        const plainContent = visibleBody[i]!.replace(/\x1b\[[0-9;]*m/gu, '');
+        const armedLine = palette.confirmPill(fitWidth(`${plainPrefix}${plainContent}`, frameInner));
+        out.push(fitWidth(`${borderFn('│')} ${armedLine} ${borderFn('│')}`, safeInner));
+        continue;
+      }
       const prefix = absIdx === 0 ? (isFocused ? palette.task('› ') : palette.subtle('› ')) : palette.faint('· ');
       let content = visibleBody[i]!;
       if (isEmpty && absIdx === 0) {
@@ -3438,8 +3573,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         label: cleanLabel,
         detail: detailSuffix,
       });
-      for (const line of wrapTextWithAnsi(palette.bold(palette.warn(confirmText)), innerWidth)) {
-        lines.push(fitWidth(line, innerWidth));
+      const wrapWidth = Math.max(1, innerWidth - 2);
+      for (const wrapped of wrapTextWithAnsi(confirmText, wrapWidth)) {
+        lines.push(palette.confirmPill(fitWidth(` ${wrapped}`, innerWidth)));
       }
     } else if (this.feedback) {
       lines.push(fitWidth(formatFeedbackLine(this.feedback), innerWidth));
@@ -3889,9 +4025,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const totalMultiSelectedCount =
       this.selectedReplyIds.size + (this.customInputSelected ? 1 : 0);
     const leftFooter = this.pendingSubmitAction
-      ? palette.bold(
-          palette.warn(t('tui.inbox.footerSubmitConfirm', { code: selected.sessionCode })),
-        )
+      ? palette.confirmPill(` ${t('tui.inbox.footerSubmitConfirm', { code: selected.sessionCode })} `)
       : this.focusArea === 'actions'
         ? totalMultiSelectedCount > 0
           ? palette.ok(

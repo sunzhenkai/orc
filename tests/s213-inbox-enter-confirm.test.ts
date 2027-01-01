@@ -3,8 +3,28 @@ import {
   TaskInboxOverlayComponent,
   type TaskInboxAction,
 } from '../src/cli/tui/components/task-inbox-overlay.js';
+import { palette } from '../src/cli/tui/theme.js';
 import type { SessionHandoffView } from '../src/domain/types.js';
 import { tFor } from '../src/i18n/index.js';
+
+const CONFIRM_ANSI_PREFIX = `\x1b[1m${palette.confirmBgCode}\x1b[38;2;255;255;255m`;
+
+function withColorEnabled(fn: () => void): void {
+  const prevNoColor = process.env['NO_COLOR'];
+  const prevTerm = process.env['TERM'];
+  delete process.env['NO_COLOR'];
+  if (process.env['TERM'] === 'dumb') {
+    process.env['TERM'] = 'xterm-256color';
+  }
+  try {
+    fn();
+  } finally {
+    if (prevNoColor === undefined) delete process.env['NO_COLOR'];
+    else process.env['NO_COLOR'] = prevNoColor;
+    if (prevTerm === undefined) delete process.env['TERM'];
+    else process.env['TERM'] = prevTerm;
+  }
+}
 
 function stripAnsi(text: string): string {
   // eslint-disable-next-line no-control-regex
@@ -541,5 +561,139 @@ describe('S-213: Inbox highlighted-item Enter & two-stage submit confirmation', 
     overlay.handleInput('\r');
     expect(acApplyCalls).toBe(1);
     expect(emitted).toHaveLength(0);
+  });
+
+  it('highlights confirm banner, selected quick action, and footer with orange/red-bg white-bold ANSI when armed, and clears on Esc', () => {
+    withColorEnabled(() => {
+      const handoff = makeHandoff();
+      const { overlay } = makeOverlay([handoff]);
+
+      // Before arming: no confirm highlight anywhere
+      const beforeLines = overlay.render(120);
+      expect(beforeLines.join('\n')).not.toContain(CONFIRM_ANSI_PREFIX);
+
+      // Move to actions focus -> highlight '方案一' and press Enter to arm
+      overlay.handleInput('\x1b[Z');
+      overlay.handleInput('\r');
+      expect(overlay.getPendingSubmitConfirm()).toMatchObject({
+        label: '方案一',
+        detail: '执行方案一',
+        armedActionIds: ['1'],
+      });
+
+      const armedLines = overlay.render(120);
+      const bannerLine = armedLines.find((l) => stripAnsi(l).includes('Confirm submit: 方案一'));
+      const actionBarLine = armedLines.find((l) => stripAnsi(l).includes('1:方案一'));
+      const footerLine = armedLines[armedLines.length - 1] ?? '';
+
+      expect(bannerLine).toBeDefined();
+      expect(bannerLine).toContain(CONFIRM_ANSI_PREFIX);
+      expect(actionBarLine).toBeDefined();
+      expect(actionBarLine).toContain(`${CONFIRM_ANSI_PREFIX} ▸ 1:方案一 `);
+      // Unselected sibling chip is NOT armed-highlighted
+      expect(actionBarLine).not.toContain(`${CONFIRM_ANSI_PREFIX} ▸ 2:方案二 `);
+      expect(footerLine).toContain(CONFIRM_ANSI_PREFIX);
+
+      // Esc cancels and clears all confirm highlights
+      overlay.handleInput('\x1b');
+      expect(overlay.getPendingSubmitConfirm()).toBeUndefined();
+      const clearedLines = overlay.render(120);
+      expect(clearedLines.join('\n')).not.toContain(CONFIRM_ANSI_PREFIX);
+    });
+  });
+
+  it('highlights multi-selected replies, custom input chip, and composer input text together when armed', () => {
+    withColorEnabled(() => {
+      const handoff = makeHandoff();
+      const { overlay } = makeOverlay([handoff]);
+
+      // Select reply 1 + reply 2 + custom input ('c') and type custom note
+      overlay.handleInput('\x1b[Z');
+      overlay.handleInput('1');
+      overlay.handleInput('2');
+      overlay.handleInput('c');
+      expect(overlay.isCustomInputSelected()).toBe(true);
+      expect(overlay.getFocusArea()).toBe('composer');
+
+      overlay.handleInput('请顺便补齐边界单测');
+      overlay.handleInput('\r');
+
+      expect(overlay.getPendingSubmitConfirm()).toMatchObject({
+        label: '方案一 + 方案二',
+        detail: '请顺便补齐边界单测',
+        armedActionIds: ['1', '2'],
+        armedCustomInput: true,
+        armedComposerInput: true,
+        inputText: '请顺便补齐边界单测',
+      });
+
+      const armedLines = overlay.render(120);
+      const bannerLine = armedLines.find(
+        (l) => stripAnsi(l).includes('方案一 + 方案二') && stripAnsi(l).includes('请顺便补齐边界单测'),
+      );
+      const actionBarLine = armedLines.find((l) => stripAnsi(l).includes('1:方案一'));
+      const composerInputLine = armedLines.find((l) => stripAnsi(l).includes('› 请顺便补齐边界单测'));
+
+      expect(bannerLine).toBeDefined();
+      expect(bannerLine).toContain(CONFIRM_ANSI_PREFIX);
+      expect(actionBarLine).toBeDefined();
+      expect(actionBarLine).toContain(`${CONFIRM_ANSI_PREFIX} ☑ 1:方案一 `);
+      expect(actionBarLine).toContain(`${CONFIRM_ANSI_PREFIX} ☑ 2:方案二 `);
+      expect(actionBarLine).toContain(`${CONFIRM_ANSI_PREFIX} ☑ c:`);
+      expect(composerInputLine).toBeDefined();
+      expect(composerInputLine).toContain(CONFIRM_ANSI_PREFIX);
+
+      // Esc cancels cleanly, clears highlight, and preserves both selections and composer draft
+      overlay.handleInput('\x1b');
+      expect(overlay.getPendingSubmitConfirm()).toBeUndefined();
+      expect(overlay.getSelectedReplyIds()).toEqual(['1', '2']);
+      expect(overlay.isCustomInputSelected()).toBe(true);
+      expect(overlay.getComposerEditor().getText()).toBe('请顺便补齐边界单测');
+      expect(overlay.render(120).join('\n')).not.toContain(CONFIRM_ANSI_PREFIX);
+    });
+  });
+
+  it('highlights composer-only input and system action chips independently when armed', () => {
+    withColorEnabled(() => {
+      const handoff = makeHandoff();
+      const { overlay } = makeOverlay([handoff]);
+
+      // 1. Composer-only input
+      overlay.handleInput('仅自定义输入内容');
+      overlay.handleInput('\r');
+      expect(overlay.getPendingSubmitConfirm()).toMatchObject({
+        label: '仅自定义输入内容',
+        armedComposerInput: true,
+        inputText: '仅自定义输入内容',
+      });
+
+      const composerArmedLines = overlay.render(120);
+      const bannerLine = composerArmedLines.find((l) => stripAnsi(l).includes('Confirm submit: 仅自定义输入内容'));
+      const composerInputLine = composerArmedLines.find((l) => stripAnsi(l).includes('› 仅自定义输入内容'));
+      expect(bannerLine).toBeDefined();
+      expect(bannerLine).toContain(CONFIRM_ANSI_PREFIX);
+      expect(composerInputLine).toBeDefined();
+      expect(composerInputLine).toContain(CONFIRM_ANSI_PREFIX);
+
+      // Cancel composer-only arm
+      overlay.handleInput('\x1b');
+      expect(overlay.render(120).join('\n')).not.toContain(CONFIRM_ANSI_PREFIX);
+
+      // 2. System action ('d': 验收完成)
+      overlay.handleInput('\x1b[Z');
+      overlay.handleInput('d');
+      overlay.handleInput('\r');
+      expect(overlay.getPendingSubmitConfirm()).toMatchObject({
+        actionType: 'complete_session',
+        label: '验收完成',
+        armedActionIds: ['done'],
+      });
+      expect(overlay.getPendingSubmitConfirm()?.armedComposerInput).toBeUndefined();
+
+      const sysArmedLines = overlay.render(120);
+      const sysBarLine = sysArmedLines.find((l) => stripAnsi(l).includes('d:验收完成'));
+      expect(sysBarLine).toBeDefined();
+      expect(sysBarLine).toContain(`${CONFIRM_ANSI_PREFIX} ✓ d:验收完成 `);
+    });
   });
 });
