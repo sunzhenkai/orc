@@ -128,6 +128,8 @@ export interface StandardCheckExecutionResult {
   readonly durationMs: number;
   readonly resourceBounds: StandardCheckResourceBounds;
   readonly redactedLog: string;
+  /** Full tail-retained redacted log before display truncation, for failure parsing and persistence. */
+  readonly fullRedactedLog?: string;
   readonly reason?: string;
   readonly fingerprint?: VerificationInputFingerprint;
   readonly cacheHit: boolean;
@@ -1182,27 +1184,147 @@ export function computeVerificationFingerprint(options: {
   };
 }
 
-function redactCheckLog(stdout: string, stderr: string, maxChars = 4000): string {
-  const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n');
-  if (!combined) return '';
-  const redactedLines = combined
-    .split(/\r?\n/u)
-    .map((line) => redactCapabilityText(redactPermissionSummary(line, maxChars)));
-  const joined = redactedLines.join('\n');
-  if (joined.length <= maxChars) return joined;
-  return `${joined.slice(0, maxChars - 16)}\n...(truncated)`;
+interface TailBuffer {
+  append(chunk: Buffer): void;
+  toString(): string;
+  readonly byteLength: number;
+  readonly truncated: boolean;
 }
 
-function defaultProcessRunner(
+function createTailBuffer(maxBytes: number): TailBuffer {
+  const limit = Math.max(0, Math.trunc(maxBytes));
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  return {
+    append(chunk: Buffer): void {
+      if (chunk.length === 0) return;
+      if (limit <= 0) {
+        truncated = true;
+        return;
+      }
+      if (chunk.length >= limit) {
+        chunks.length = 0;
+        chunks.push(Buffer.from(chunk.subarray(chunk.length - limit)));
+        totalBytes = limit;
+        truncated = true;
+        return;
+      }
+      chunks.push(chunk);
+      totalBytes += chunk.length;
+      while (totalBytes > limit && chunks.length > 0) {
+        truncated = true;
+        const overflow = totalBytes - limit;
+        const head = chunks[0]!;
+        if (head.length <= overflow) {
+          chunks.shift();
+          totalBytes -= head.length;
+        } else {
+          chunks[0] = Buffer.from(head.subarray(overflow));
+          totalBytes -= overflow;
+        }
+      }
+    },
+    toString(): string {
+      if (chunks.length === 0) return '';
+      const buf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes);
+      let start = 0;
+      if (truncated) {
+        // Skip leading UTF-8 continuation bytes (10xxxxxx) if slicing landed mid-character.
+        while (start < buf.length && start < 3 && (buf[start]! & 0xc0) === 0x80) {
+          start += 1;
+        }
+      }
+      return buf.toString('utf8', start);
+    },
+    get byteLength(): number {
+      return totalBytes;
+    },
+    get truncated(): boolean {
+      return truncated;
+    },
+  };
+}
+
+function redactStreamLines(text: string, maxLineChars?: number): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  return trimmed
+    .split(/\r?\n/u)
+    .map((line) =>
+      redactCapabilityText(
+        redactPermissionSummary(
+          line,
+          maxLineChars !== undefined ? maxLineChars : Math.max(4000, line.length),
+        ),
+      ),
+    )
+    .join('\n');
+}
+
+function takeTailText(text: string, budget: number): string {
+  if (budget <= 0) return '';
+  if (text.length <= budget) return text;
+  const start = text.length - budget;
+  const nl = text.indexOf('\n', start);
+  if (nl >= 0 && nl < text.length - 1) {
+    return text.slice(nl + 1);
+  }
+  return text.slice(-budget);
+}
+
+export function redactFullCheckLog(stdout: string, stderr: string): string {
+  const redactedStdout = redactStreamLines(stdout);
+  const redactedStderr = redactStreamLines(stderr);
+  return [redactedStdout, redactedStderr].filter(Boolean).join('\n');
+}
+
+export function redactCheckLog(stdout: string, stderr: string, maxChars = 4000): string {
+  const limit = Math.max(32, Math.trunc(maxChars));
+  const redactedStdout = redactStreamLines(stdout, limit);
+  const redactedStderr = redactStreamLines(stderr, limit);
+  const combined = [redactedStdout, redactedStderr].filter(Boolean).join('\n');
+  if (!combined) return '';
+  if (combined.length <= limit) return combined;
+
+  const marker = '...(truncated)\n';
+  const avail = Math.max(1, limit - marker.length);
+
+  if (redactedStderr) {
+    if (redactedStderr.length >= avail) {
+      return `${marker}${takeTailText(redactedStderr, avail)}`;
+    }
+    if (redactedStdout) {
+      const stdoutBudget = avail - redactedStderr.length - 1;
+      if (stdoutBudget > 0) {
+        const stdoutTail = takeTailText(redactedStdout, stdoutBudget);
+        if (stdoutTail) {
+          return `${marker}${stdoutTail}\n${redactedStderr}`;
+        }
+      }
+    }
+    return `${marker}${redactedStderr}`;
+  }
+
+  return `${marker}${takeTailText(redactedStdout, avail)}`;
+}
+
+export function defaultProcessRunner(
   input: StandardCheckProcessInput,
 ): Promise<StandardCheckProcessOutput> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     let timedOut = false;
     let settled = false;
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let totalBytes = 0;
+    const totalBudget = Math.max(0, Math.trunc(input.maxOutputBytes));
+    // Independent tail-preserving budgets for stdout (60%) and stderr (40%) so noisy stdout
+    // cannot starve stderr and failure summaries at the tail are retained within maxOutputBytes.
+    const stderrMaxBytes =
+      totalBudget >= 2 ? Math.max(1, Math.floor(totalBudget * 0.4)) : totalBudget;
+    const stdoutMaxBytes = Math.max(0, totalBudget - stderrMaxBytes);
+    const stdoutBuf = createTailBuffer(stdoutMaxBytes);
+    const stderrBuf = createTailBuffer(stderrMaxBytes);
 
     const child = spawn(input.command, [...input.args], {
       cwd: input.cwd,
@@ -1211,20 +1333,8 @@ function defaultProcessRunner(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const appendChunk = (target: Buffer[], chunk: Buffer): void => {
-      if (totalBytes >= input.maxOutputBytes) return;
-      const remaining = input.maxOutputBytes - totalBytes;
-      if (chunk.length <= remaining) {
-        target.push(chunk);
-        totalBytes += chunk.length;
-      } else {
-        target.push(chunk.subarray(0, remaining));
-        totalBytes += remaining;
-      }
-    };
-
-    child.stdout?.on('data', (c: Buffer) => appendChunk(stdoutChunks, c));
-    child.stderr?.on('data', (c: Buffer) => appendChunk(stderrChunks, c));
+    child.stdout?.on('data', (c: Buffer) => stdoutBuf.append(c));
+    child.stderr?.on('data', (c: Buffer) => stderrBuf.append(c));
 
     const killChild = (): void => {
       try {
@@ -1266,8 +1376,8 @@ function defaultProcessRunner(
       if (input.signal) {
         input.signal.removeEventListener('abort', onAbort);
       }
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderrBase = Buffer.concat(stderrChunks).toString('utf8');
+      const stdout = stdoutBuf.toString();
+      const stderrBase = stderrBuf.toString();
       const stderr = errText ? `${stderrBase}\n${errText}`.trim() : stderrBase;
       resolve({
         exitCode,
@@ -1814,7 +1924,7 @@ export class StandardCheckExecutor {
       if (res.status !== 'passed') {
         const freshEvidence =
           res.failureEvidence ??
-          extractStructuredFailureEvidence(res.redactedLog, {
+          extractStructuredFailureEvidence(res.fullRedactedLog ?? res.redactedLog, {
             ...(res.command ? { command: res.command } : {}),
             workspaceRoot: ctx.workspaceRoot,
             ...(options.diffFiles ? { diffFiles: options.diffFiles } : {}),
@@ -2085,6 +2195,7 @@ export class StandardCheckExecutor {
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
 
+      const fullRedactedLog = redactFullCheckLog(proc.stdout, proc.stderr);
       const redactedLog = redactCheckLog(proc.stdout, proc.stderr);
       const passed = proc.exitCode === 0 && !proc.timedOut;
 
@@ -2105,7 +2216,7 @@ export class StandardCheckExecutor {
       }
 
       const failureEvidence = !passed
-        ? extractStructuredFailureEvidence(redactedLog, {
+        ? extractStructuredFailureEvidence(fullRedactedLog, {
             command: plan.displayCommand,
             workspaceRoot: ctx.workspaceRoot,
             logRefId: `${ctx.workSessionId}:${spec.templateId}:${preFingerprint.fingerprint.slice(0, 8)}`,
@@ -2150,6 +2261,7 @@ export class StandardCheckExecutor {
         durationMs: proc.durationMs,
         resourceBounds,
         redactedLog,
+        fullRedactedLog,
         ...(!passed
           ? {
               reason: proc.timedOut
