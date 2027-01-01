@@ -128,6 +128,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
   private readonly selectedIds = new Set<string>();
   private multiSelectNotice: string | undefined;
   private readonly hasDetailBar: boolean;
+  private readonly totalItemRows: number;
 
   constructor(
     private readonly title: string,
@@ -148,6 +149,14 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     this.hasDetailBar =
       this.options?.showDetailBar === true ||
       this.items.some((item) => Boolean(item.detail && item.detail.trim().length > 0));
+    let unfilteredRows = 0;
+    for (let i = 0; i < this.items.length; i += 1) {
+      if (i > 0 && this.items[i]!.separatorBefore) {
+        unfilteredRows += 1;
+      }
+      unfilteredRows += 1;
+    }
+    this.totalItemRows = Math.max(1, unfilteredRows);
     this.filtered = [...items];
     if (initialQuery && initialQuery.trim()) {
       this.query = initialQuery.trim();
@@ -613,8 +622,12 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 17;
     const noticeRows = this.multiSelectNotice ? 1 : 0;
     // Overhead: top/bottom border (2) + search prompt (1) + divider (1) + optional notice (0|1) + optional detail bar (0|2)
-    const detailRows = this.hasDetailBar && maxTotalHeight - 4 - noticeRows >= 3 ? 2 : 0;
-    const listBudget = Math.max(1, maxTotalHeight - 4 - noticeRows - detailRows);
+    const detailReserveNotice = this.multiSelect ? 1 : 0;
+    const detailRows = this.hasDetailBar && maxTotalHeight - 4 - detailReserveNotice >= 3 ? 2 : 0;
+    const maxBodyRows = Math.max(1, maxTotalHeight - 4 - detailRows);
+    const minBodyRows = this.multiSelect && maxBodyRows >= 2 ? 2 : 1;
+    const stableBodyRows = Math.min(maxBodyRows, Math.max(minBodyRows, this.totalItemRows));
+    const listBudget = Math.max(1, stableBodyRows - noticeRows);
     const checkWidth = this.multiSelect ? 4 : 0;
     const layout = this.computeColumnLayout(innerWidth, checkWidth);
     const lines: string[] = [];
@@ -649,7 +662,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       }
     }
 
-    const targetListEnd = 2 + noticeRows + listBudget;
+    const targetListEnd = 2 + stableBodyRows;
     while (lines.length < targetListEnd) {
       lines.push('');
     }

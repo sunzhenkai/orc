@@ -5650,7 +5650,7 @@ export class OrcTuiController {
         },
       },
     );
-    this.openOverlay(card, '84%', { maxHeightPct: 84, minWidth: 58 });
+    this.openOverlay(card, '76%', { maxHeightPct: 84, minWidth: 54 });
     this.activeApprovalOverlay = this.activeOverlay;
     this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }

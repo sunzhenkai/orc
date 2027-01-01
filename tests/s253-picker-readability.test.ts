@@ -82,7 +82,7 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
 
     const width = 128;
     const rendered = modal.render(width);
-    expect(rendered.length).toBe(18);
+    expect(rendered.length).toBe(12); // compact: borders(2) + search(2) + 5 items + 1 separator + detail(2)
     for (const line of rendered) {
       expect(visibleWidth(line)).toBe(width);
     }
@@ -156,7 +156,8 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
     modal.setMaxHeightProvider(() => maxHeight);
 
     const initial = modal.render(100);
-    expect(initial.length).toBe(maxHeight);
+    const compactHeight = 12; // 5 items + 1 separator + 6 overhead (< maxHeight 14)
+    expect(initial.length).toBe(compactHeight);
     const plain = initial.map(stripAnsi);
 
     const revIdx = plain.findIndex((l) => l.includes('@reviewer'));
@@ -166,10 +167,10 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
     // Line directly between @reviewer and action row is a hairline divider
     expect(plain[revIdx + 1]).toMatch(/^│\s*─+\s*│$/u);
 
-    // Filter down so the separatorBefore item becomes the FIRST visible row -> no leading divider
+    // Filter down so the separatorBefore item becomes the FIRST visible row -> no leading divider, zero height jitter
     for (const ch of 'Scenario') modal.handleInput(ch);
     const filtered = modal.render(100);
-    expect(filtered.length).toBe(maxHeight);
+    expect(filtered.length).toBe(compactHeight);
     const filteredPlain = filtered.map(stripAnsi);
     const onlyActionIdx = filteredPlain.findIndex((l) => l.includes('Scenario Target Mappings'));
     // Row 0 = top border, Row 1 = search prompt, Row 2 = search divider, Row 3 = first list row
@@ -193,25 +194,26 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
     const maxHeight = 14;
     modal.setMaxHeightProvider(() => maxHeight);
 
-    // Active index 0: @main detail shown in bottom strip (line maxHeight - 2)
+    // Active index 0: @main detail shown in bottom strip (compact height 12 < maxHeight 14)
+    const compactHeight = 12;
     const frame0 = modal.render(120);
-    expect(frame0.length).toBe(maxHeight);
-    expect(stripAnsi(frame0[maxHeight - 3]!)).toMatch(/^│\s*─+\s*│$/u);
-    expect(stripAnsi(frame0[maxHeight - 2]!)).toContain('Layer 1 前台主对话');
+    expect(frame0.length).toBe(compactHeight);
+    expect(stripAnsi(frame0[compactHeight - 3]!)).toMatch(/^│\s*─+\s*│$/u);
+    expect(stripAnsi(frame0[compactHeight - 2]!)).toContain('Layer 1 前台主对话');
 
     // Move down to @orchestrator
     modal.handleInput('\x1b[B');
     const frame1 = modal.render(120);
-    expect(frame1.length).toBe(maxHeight);
-    expect(stripAnsi(frame1[maxHeight - 2]!)).toContain('拆解任务、派发后台专家');
+    expect(frame1.length).toBe(compactHeight);
+    expect(stripAnsi(frame1[compactHeight - 2]!)).toContain('拆解任务、派发后台专家');
 
     // Move down to @explorer, then @reviewer (no detail -> fallback summary)
     modal.handleInput('\x1b[B');
     modal.handleInput('\x1b[B');
     const frame3 = modal.render(120);
-    expect(frame3.length).toBe(maxHeight);
-    expect(stripAnsi(frame3[maxHeight - 2]!)).toContain('@reviewer');
-    expect(stripAnsi(frame3[maxHeight - 2]!)).toContain('pi:senv-api@k3.1-pro');
+    expect(frame3.length).toBe(compactHeight);
+    expect(stripAnsi(frame3[compactHeight - 2]!)).toContain('@reviewer');
+    expect(stripAnsi(frame3[compactHeight - 2]!)).toContain('pi:senv-api@k3.1-pro');
 
     // Plain picker without detail or showDetailBar does NOT reserve detail bar lines
     const plainItems: PickerItem<string>[] = Array.from({ length: 12 }, (_, i) => ({
@@ -258,7 +260,7 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
       const modal = new FuzzyPickerModal('Roles', buildRoleLikeItems(), () => {}, () => {}, () => {});
       modal.setMaxHeightProvider(() => 14);
       const lines = modal.render(100);
-      expect(lines.length).toBe(14);
+      expect(lines.length).toBe(12);
       for (const line of lines) {
         expect(line).toContain(palette.modalBgCode);
       }
@@ -299,7 +301,7 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
 
     for (const width of [48, 32, 20]) {
       const lines = modal.render(width);
-      expect(lines.length).toBe(14);
+      expect(lines.length).toBe(12);
       for (const line of lines) {
         expect(visibleWidth(line)).toBe(width);
       }
@@ -364,7 +366,8 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
 
       capturedModal!.setMaxHeightProvider(() => 22);
       const rendered = capturedModal!.render(120);
-      expect(rendered.length).toBe(22);
+      expect(rendered.length).toBeLessThan(22);
+      expect(rendered.length).toBeGreaterThanOrEqual(12);
       const plain = rendered.map(stripAnsi);
       const fullText = plain.join('\n');
 
@@ -388,9 +391,9 @@ describe('S253 — FuzzyPickerModal readability redesign', () => {
       expect(plain[scenariosIdx - 1]).toMatch(/^│\s*─+\s*│$/u);
 
       // Bottom detail bar renders active item's detail
-      expect(plain[22 - 3]).toMatch(/^│\s*─+\s*│$/u);
-      expect(plain[22 - 2]).toContain('ℹ');
-      expect(plain[22 - 2]).toContain('@main');
+      expect(plain[plain.length - 3]).toMatch(/^│\s*─+\s*│$/u);
+      expect(plain[plain.length - 2]).toContain('ℹ');
+      expect(plain[plain.length - 2]).toContain('@main');
 
       // English role name remains searchable via searchText
       for (const ch of 'Orchestrator') capturedModal!.handleInput(ch);

@@ -248,6 +248,34 @@ describe('s238: Fixed large overlay dimensions & scroll invariance across siblin
 
     viewer.handleInput('3');
     expect(viewer.render(width).length).toBe(maxHeight);
+
+    // Short plan: compact height (< maxHeight) and strictly zero jitter across all 5 tabs
+    const shortPlan: SessionPlan = {
+      id: 'plan_short',
+      workSessionId: ws.id,
+      version: 2,
+      status: 'approved',
+      markdown: '# Short Plan\n\n- Step 1\n- Step 2',
+      sections: {
+        analysis: 'Brief analysis.',
+        steps: '- Step 1\n- Step 2',
+        risks: 'None.',
+        acceptance: 'Green.',
+      },
+      createdAt: '2026-06-01T12:00:00.000Z',
+      updatedAt: '2026-06-01T12:00:00.000Z',
+    };
+    const shortViewer = new PlanViewerComponent(ws, shortPlan, () => {}, () => {});
+    shortViewer.setMaxHeightProvider(() => maxHeight);
+
+    const compactHeight = shortViewer.render(width).length;
+    expect(compactHeight).toBeLessThan(maxHeight);
+    expect(compactHeight).toBeGreaterThanOrEqual(7);
+    for (const tabKey of ['0', '1', '2', '3', '4']) {
+      shortViewer.handleInput(tabKey);
+      const tabLines = shortViewer.render(width);
+      expect(tabLines.length).toBe(compactHeight);
+    }
   });
 
   it('FuzzyPickerModal uses full maxHeight without 13-row cap, keeps fixed height across filtering and multiSelectNotice, and scrolls', () => {
@@ -312,6 +340,69 @@ describe('s238: Fixed large overlay dimensions & scroll invariance across siblin
     for (const ch of 'zzzzz') picker.handleInput(ch);
     const emptyFilter = picker.render(width);
     expect(emptyFilter.length).toBe(maxHeight);
+
+    // 5. Small static list (4 items including 1 separatorBefore = 5 item rows): compact (< maxHeight) & zero jitter
+    const smallItems: PickerItem<string>[] = [
+      { id: 'sys_action', group: 'sys', label: 'System Action', value: 'sys' },
+      { id: 's_1', group: 'opt', label: 'Small One', value: '1' },
+      { id: 's_2', group: 'opt', label: 'Small Two', value: '2' },
+      { id: 's_3', group: 'opt', label: 'Small Three', separatorBefore: true, value: '3' },
+    ];
+    const smallPicker = new FuzzyPickerModal(
+      'Small Picker',
+      smallItems,
+      () => {},
+      () => {},
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        canToggle: (item) => item.id !== 'sys_action',
+        onSubmitMultiple: () => {},
+      },
+    );
+    smallPicker.setMaxHeightProvider(() => maxHeight);
+
+    const smallInitial = smallPicker.render(width);
+    const expectedCompactHeight = 4 + 5; // borders(2) + search(1) + divider(1) + 4 items + 1 separator
+    expect(smallInitial.length).toBe(expectedCompactHeight);
+    expect(smallInitial.length).toBeLessThan(maxHeight);
+
+    // Trigger multiSelectNotice on non-toggleable item -> zero height jitter
+    smallPicker.handleInput('\t');
+    const smallWithNotice = smallPicker.render(width);
+    expect(smallWithNotice.length).toBe(expectedCompactHeight);
+    expect(stripAnsi(smallWithNotice.join('\n'))).toContain('▲');
+
+    // Filter down to 1 match and 0 matches -> zero height jitter
+    for (const ch of 'Small Two') smallPicker.handleInput(ch);
+    expect(smallPicker.render(width).length).toBe(expectedCompactHeight);
+    for (const ch of 'zzzz') smallPicker.handleInput(ch);
+    expect(smallPicker.render(width).length).toBe(expectedCompactHeight);
+
+    // Edge case: 1-item multiSelect list stays jitter-free when notice toggles
+    const singleMulti = new FuzzyPickerModal(
+      'Single Multi',
+      [{ id: 'only_sys', group: 'sys', label: 'Only Action', value: 'sys' }],
+      () => {},
+      () => {},
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        canToggle: () => false,
+        onSubmitMultiple: () => {},
+      },
+    );
+    singleMulti.setMaxHeightProvider(() => maxHeight);
+    const singleBefore = singleMulti.render(width).length;
+    expect(singleBefore).toBeLessThan(maxHeight);
+    singleMulti.handleInput('\t');
+    expect(singleMulti.render(width).length).toBe(singleBefore);
   });
 
   it('HandoffHistoryOverlayComponent renders identical fixed height for empty, single, and multi states with detail scrolling', () => {
@@ -364,20 +455,22 @@ describe('s238: Fixed large overlay dimensions & scroll invariance across siblin
     expect(overlay.render(width).length).toBe(maxHeight);
   });
 
-  it('ApprovalCardComponent renders at exact maxHeight for empty, short, long scrollable, and dangerous previews', () => {
+  it('ApprovalCardComponent renders compactly for empty/short/dangerous previews and scrolls within maxHeight for long previews', () => {
     const maxHeight = 26;
     const width = 84;
 
-    // 1. Undefined input
+    // 1. Undefined input -> compact (borders 2 + header 1 + blank 1 + 3 options = 7)
     const emptyCard = new ApprovalCardComponent(
       { toolCallId: 'tc_0', toolName: 'read_file' },
       'read',
       () => {},
       { maxHeight },
     );
-    expect(emptyCard.render(width).length).toBe(maxHeight);
+    const emptyLines = emptyCard.render(width);
+    expect(emptyLines.length).toBe(7);
+    expect(emptyLines.length).toBeLessThan(maxHeight);
 
-    // 2. Short 1-line input
+    // 2. Short 1-line input -> compact (borders 2 + header 1 + blank 1 + 3 JSON lines + blank 1 + 3 options = 11)
     const shortCard = new ApprovalCardComponent(
       { toolCallId: 'tc_1', toolName: 'run_command', input: { CommandLine: 'ls -la' } },
       'execute',
@@ -385,10 +478,11 @@ describe('s238: Fixed large overlay dimensions & scroll invariance across siblin
       { maxHeight },
     );
     const shortLines = shortCard.render(width);
-    expect(shortLines.length).toBe(maxHeight);
+    expect(shortLines.length).toBe(11);
+    expect(shortLines.length).toBeLessThan(maxHeight);
     expect(stripAnsi(shortLines.join('\n'))).toContain('ls -la');
 
-    // 3. Long scrollable input
+    // 3. Long scrollable input -> capped at maxHeight with scroll range hint and working PageDown
     const longInput = Array.from({ length: 40 }, (_, i) => `payload_line_${i + 1}`).join('\n');
     const longCard = new ApprovalCardComponent(
       { toolCallId: 'tc_2', toolName: 'run_command', input: longInput },
@@ -407,13 +501,15 @@ describe('s238: Fixed large overlay dimensions & scroll invariance across siblin
     expect(page2.length).toBe(maxHeight);
     expect(stripAnsi(page2.join('\n'))).not.toEqual(stripAnsi(page1.join('\n')));
 
-    // 4. Dangerous card with short input
+    // 4. Dangerous card with short input -> compact (borders 2 + header 1 + danger banner 1 + blank 1 + 3 JSON lines + blank 1 + 2 options = 11)
     const dangerCard = new ApprovalCardComponent(
       { toolCallId: 'tc_3', toolName: 'run_command', input: { CommandLine: 'rm -rf /tmp/demo' } },
       'danger:destructive_delete',
       () => {},
       { maxHeight },
     );
-    expect(dangerCard.render(width).length).toBe(maxHeight);
+    const dangerLines = dangerCard.render(width);
+    expect(dangerLines.length).toBe(11);
+    expect(dangerLines.length).toBeLessThan(maxHeight);
   });
 });

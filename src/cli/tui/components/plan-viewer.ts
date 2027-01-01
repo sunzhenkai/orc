@@ -25,6 +25,8 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
   private scrollOffset = 0;
   private lastBodyHeight = 16;
   private maxHeightProvider: (() => number) | undefined;
+  private cachedMaxTabWidth = -1;
+  private cachedMaxTabLines = 0;
 
   constructor(
     private readonly session: WorkSession,
@@ -38,11 +40,12 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
   }
 
   invalidate(): void {
-    // Re-rendered dynamically
+    this.cachedMaxTabWidth = -1;
+    this.cachedMaxTabLines = 0;
   }
 
-  private currentMarkdown(): string {
-    switch (this.activeTab) {
+  private markdownForTab(tabIndex: number): string {
+    switch (tabIndex) {
       case 1:
         return `${t('tui.plan.headingAnalysis')}\n\n${this.plan.sections.analysis}`;
       case 2:
@@ -120,26 +123,54 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
       return idx === this.activeTab ? palette.amberPill(` ${label} `) : palette.subtle(` ${label} `);
     }).join(' ');
 
-    const md = new Markdown(normalizeMarkdownForTerminal(this.currentMarkdown()), 0, 0, mdTheme, {
-      color: palette.ink,
-    });
-    const contentLines = md.render(innerWidth);
+    let contentLines: string[] = [];
+    if (this.cachedMaxTabWidth !== innerWidth) {
+      let maxTabLines = 0;
+      for (let idx = 0; idx < TABS.length; idx += 1) {
+        const rendered = new Markdown(
+          normalizeMarkdownForTerminal(this.markdownForTab(idx)),
+          0,
+          0,
+          mdTheme,
+          { color: palette.ink },
+        ).render(innerWidth);
+        if (rendered.length > maxTabLines) {
+          maxTabLines = rendered.length;
+        }
+        if (idx === this.activeTab) {
+          contentLines = rendered;
+        }
+      }
+      this.cachedMaxTabWidth = innerWidth;
+      this.cachedMaxTabLines = maxTabLines;
+    } else {
+      const md = new Markdown(
+        normalizeMarkdownForTerminal(this.markdownForTab(this.activeTab)),
+        0,
+        0,
+        mdTheme,
+        { color: palette.ink },
+      );
+      contentLines = md.render(innerWidth);
+    }
+
     // Overhead: top/bottom border (2) + tabBar (1) + divider (1) = 4
     const maxViewport = Math.max(3, maxTotalHeight - 4);
-    this.lastBodyHeight = maxViewport;
-    const maxOffset = Math.max(0, contentLines.length - maxViewport);
+    const stableViewport = Math.min(maxViewport, Math.max(3, this.cachedMaxTabLines));
+    this.lastBodyHeight = stableViewport;
+    const maxOffset = Math.max(0, contentLines.length - stableViewport);
     if (this.scrollOffset > maxOffset) this.scrollOffset = maxOffset;
 
-    const slice = contentLines.slice(this.scrollOffset, this.scrollOffset + maxViewport);
-    while (slice.length < maxViewport) {
+    const slice = contentLines.slice(this.scrollOffset, this.scrollOffset + stableViewport);
+    while (slice.length < stableViewport) {
       slice.push('');
     }
     const scrollTag =
-      contentLines.length > maxViewport
+      contentLines.length > stableViewport
         ? palette.subtle(
             t('tui.plan.linesRange', {
               start: this.scrollOffset + 1,
-              end: Math.min(contentLines.length, this.scrollOffset + maxViewport),
+              end: Math.min(contentLines.length, this.scrollOffset + stableViewport),
               total: contentLines.length,
             }),
           )

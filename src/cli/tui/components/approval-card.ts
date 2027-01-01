@@ -241,9 +241,6 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
           this.scrollOffset = 0;
           this.lastPreviewViewport = previewArea;
           body.push(...wrappedPreview);
-          for (let pad = wrappedPreview.length; pad < previewArea; pad += 1) {
-            body.push('');
-          }
         } else {
           const viewport = Math.max(1, previewArea - 1);
           this.lastPreviewViewport = viewport;
@@ -251,9 +248,6 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
           if (this.scrollOffset > maxScroll) this.scrollOffset = maxScroll;
           const slice = wrappedPreview.slice(this.scrollOffset, this.scrollOffset + viewport);
           body.push(...slice);
-          for (let pad = slice.length; pad < viewport; pad += 1) {
-            body.push('');
-          }
           isScrollable = maxScroll > 0;
           const totalTag = `${wrappedPreview.length}${rawTruncated ? '+' : ''}`;
           const rangeStart = this.scrollOffset + 1;
@@ -271,9 +265,6 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
           this.scrollOffset = 0;
           this.lastPreviewViewport = 2;
           body.push(...wrappedPreview);
-          for (let pad = wrappedPreview.length; pad < 2; pad += 1) {
-            body.push('');
-          }
         } else {
           this.lastPreviewViewport = 1;
           const maxScroll = Math.max(0, wrappedPreview.length - 1);
@@ -302,9 +293,7 @@ export class ApprovalCardComponent implements Component, HeightAwareOverlay {
       }
     } else if (remaining >= 1) {
       this.scrollOffset = 0;
-      for (let pad = 0; pad < remaining; pad += 1) {
-        body.push('');
-      }
+      body.push('');
     }
 
     for (let i = 0; i < this.activeOptions.length; i += 1) {
