@@ -433,7 +433,7 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
     // 3. A10: provider remove --json returns structured JSON & exitCode=1 when missing
     const rmMissing = await captureOutput(async () => {
       const cli = buildCli(makeApp);
-      await cli.parseAsync(['node', 'orc', 'provider', 'remove', 'does-not-exist', '--json']);
+      await cli.parseAsync(['node', 'orc', 'provider', 'remove', 'does-not-exist', '-y', '--json']);
     });
     expect(rmMissing.exitCode).toBe(1);
     expect(JSON.parse(rmMissing.stdout)).toMatchObject({ ok: false, removed: false });

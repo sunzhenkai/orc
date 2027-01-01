@@ -13,6 +13,7 @@ import {
   type ParsedPromptTarget,
 } from '../domain/prompt-overrides.js';
 import { fmt, printJson } from './cli-format.js';
+import type { ConfigChangePreview } from './config-confirm.js';
 import { renderTable } from './render.js';
 
 type WithAppFn = <T>(fn: (app: OrcApp) => Promise<T>) => Promise<T>;
@@ -77,12 +78,14 @@ export interface PromptSetCommandOptions {
   readonly domain?: string;
   readonly global?: boolean;
   readonly json?: boolean;
+  readonly confirm?: (preview: ConfigChangePreview) => Promise<boolean>;
 }
 
 export interface PromptUnsetCommandOptions {
   readonly domain?: string;
   readonly global?: boolean;
   readonly json?: boolean;
+  readonly confirm?: (preview: ConfigChangePreview) => Promise<boolean>;
 }
 
 export async function runPromptListCommand(
@@ -191,17 +194,38 @@ export async function runPromptSetCommand(
   await withApp(async (app) => {
     const resolvedDomain =
       opts.domain && !opts.global ? app.prompts.resolveDomainRef(opts.domain) : undefined;
+    const scopeOpts = {
+      ...(opts.global ? { global: true } : {}),
+      ...(opts.domain ? { domain: resolvedDomain ?? opts.domain } : {}),
+    };
+    const resolvedScope = app.resolveMutationScope(scopeOpts);
+    const domain = resolvedScope.kind === 'domain' ? resolvedScope.domain : undefined;
+    const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
+    if (opts.confirm) {
+      const existing = app.prompts.getOverrideEntry(parsed, {
+        ...(domain ? { domain } : {}),
+      });
+      const ok = await opts.confirm({
+        action: 'prompt set',
+        target: `${parsed.key} (${scopeLabel})`,
+        changes: [
+          { field: 'mode', before: existing?.mode ?? '(none)', after: mode },
+          {
+            field: 'content',
+            before: existing ? summarizeContent(existing.content) : '(none)',
+            after: summarizeContent(content),
+          },
+        ],
+      });
+      if (!ok) return;
+    }
     const { scope, override: saved } = app.prompts.setOverride(
       parsed,
       { mode, content },
-      {
-        ...(opts.global ? { global: true } : {}),
-        ...(opts.domain ? { domain: resolvedDomain ?? opts.domain } : {}),
-      },
+      scopeOpts,
     );
     const scopeStr = formatMutationScope(scope);
     const scopeTag = formatMutationScopeTag(scope);
-    const domain = scope.kind === 'domain' ? scope.domain : undefined;
     if (opts.json) {
       printJson({
         ok: true,
@@ -212,7 +236,6 @@ export async function runPromptSetCommand(
       });
       return;
     }
-    const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
     process.stdout.write(
       `${fmt.green(`Updated ${scopeLabel} prompt override '${parsed.key}'`)} (mode=${saved.mode ?? mode}) ${scopeTag}\n`,
     );
@@ -228,13 +251,34 @@ export async function runPromptUnsetCommand(
   await withApp(async (app) => {
     const resolvedDomain =
       opts.domain && !opts.global ? app.prompts.resolveDomainRef(opts.domain) : undefined;
-    const { scope, removed } = app.prompts.unsetOverride(parsed, {
+    const scopeOpts = {
       ...(opts.global ? { global: true } : {}),
       ...(opts.domain ? { domain: resolvedDomain ?? opts.domain } : {}),
-    });
+    };
+    const resolvedScope = app.resolveMutationScope(scopeOpts);
+    const domain = resolvedScope.kind === 'domain' ? resolvedScope.domain : undefined;
+    const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
+    if (opts.confirm) {
+      const existing = app.prompts.getOverrideEntry(parsed, {
+        ...(domain ? { domain } : {}),
+      });
+      const ok = await opts.confirm({
+        action: 'prompt unset',
+        target: `${parsed.key} (${scopeLabel})`,
+        danger: true,
+        changes: [
+          {
+            field: 'override',
+            before: existing ? `${existing.mode}: ${summarizeContent(existing.content)}` : '(not set)',
+            after: '(removed)',
+          },
+        ],
+      });
+      if (!ok) return;
+    }
+    const { scope, removed } = app.prompts.unsetOverride(parsed, scopeOpts);
     const scopeStr = formatMutationScope(scope);
     const scopeTag = formatMutationScopeTag(scope);
-    const domain = scope.kind === 'domain' ? scope.domain : undefined;
     if (opts.json) {
       printJson({
         ok: true,
@@ -245,7 +289,6 @@ export async function runPromptUnsetCommand(
       });
       return;
     }
-    const scopeLabel = domain ? `domain '${domain.slug}'` : 'global';
     if (removed) {
       process.stdout.write(
         `${fmt.green(`Removed ${scopeLabel} prompt override '${parsed.key}'`)} ${scopeTag}\n`,

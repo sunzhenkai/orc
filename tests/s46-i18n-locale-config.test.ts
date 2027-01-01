@@ -194,7 +194,7 @@ describe('Slice 46: Bilingual i18n engine, locale precedence, hot-switch & width
     try {
       try {
         const cli1 = buildCli(() => createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() }));
-        await cli1.parseAsync(['lang', 'zh', '--global', '--json'], { from: 'user' });
+        await cli1.parseAsync(['lang', 'zh', '--global', '-y', '--json'], { from: 'user' });
         const parsed = JSON.parse(chunks.join('')) as {
           locale: string;
           preference: string;

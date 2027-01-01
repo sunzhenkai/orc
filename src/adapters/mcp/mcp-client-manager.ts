@@ -395,6 +395,13 @@ export class McpClientManager {
     }
   }
 
+  async invalidateAll(): Promise<void> {
+    this.snapshots.clear();
+    const active = Array.from(this.clients.values());
+    this.clients.clear();
+    await Promise.all(active.map((entry) => entry.transport.close().catch(() => {})));
+  }
+
   /**
    * Adapts this `McpClientManager` into the `McpKbToolCaller` interface consumed by
    * `McpKbKnowledgeAdapter` (ADR 0023 M2).

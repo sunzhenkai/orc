@@ -848,6 +848,16 @@ export interface DeleteDomainResult {
   readonly reassignedSessions: number;
 }
 
+export interface RenameDomainOptions {
+  readonly name?: string;
+}
+
+export interface RenameDomainResult {
+  readonly oldSlug: string;
+  readonly newSlug: string;
+  readonly domain: Domain;
+}
+
 export interface ProviderConfig {
   readonly id: string;
   readonly name: string;

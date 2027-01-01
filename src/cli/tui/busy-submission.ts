@@ -170,6 +170,19 @@ export function classifyBusySubmission(
       return { kind: 'immediate', affectsNextTurn: !isReadOnly };
     }
 
+    case 'audit': {
+      const tokens = rest.trim().split(/\s+/u).filter(Boolean).map((t) => t.toLowerCase());
+      const sub = tokens[0] ?? 'list';
+      const isReadOnly =
+        sub === 'list' ||
+        sub === 'ls' ||
+        sub === 'show' ||
+        sub === 'diff' ||
+        sub === 'help' ||
+        (sub === 'rollback' && tokens.includes('--dry-run'));
+      return { kind: 'immediate', affectsNextTurn: !isReadOnly };
+    }
+
     case 'digest':
       return { kind: 'queue' };
 
@@ -415,7 +428,7 @@ export function classifyBusySubmission(
         : {
             kind: 'blocked',
             command: '$domain',
-            reason: 'Switching, creating, or deleting domains is unavailable while a turn is running.',
+            reason: 'Switching, creating, renaming, or deleting domains is unavailable while a turn is running.',
           };
     }
 

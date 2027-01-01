@@ -94,6 +94,7 @@ import { AgentService } from './agent-service.js';
 import { CapabilityService } from './capability-service.js';
 import { ChatService } from './chat-service.js';
 import { CheckpointService } from './checkpoint-service.js';
+import { ConfigAuditService } from './config-audit-service.js';
 import { DecisionService } from './decision-service.js';
 import { DelegationService } from './delegation-service.js';
 import { DiagnosticsService } from './diagnostics-service.js';
@@ -170,6 +171,7 @@ export class OrcApp {
   readonly githubIssueClient: GithubIssueClient;
   readonly turnHooks: ActiveTurnHookRegistry;
   readonly domains: DomainService;
+  readonly configAudit: ConfigAuditService;
   readonly prompts: PromptService;
   readonly agents: AgentService;
   readonly roles: RoleService;
@@ -233,6 +235,17 @@ export class OrcApp {
     this.githubIssueClient = options.githubIssueClient ?? new GithubIssueClient();
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
+    this.configAudit = new ConfigAuditService(this.store, {
+      onMutated: () => {
+        this.secrets.clearSecretCache?.();
+        void this.mcpClients.invalidateAll().catch(() => {});
+        try {
+          this.syncActiveLocale(this.cliLanguageOverride);
+        } catch {
+          // Non-fatal locale sync
+        }
+      },
+    });
     this.prompts = new PromptService(this.store, this.domains);
     this.mcpClients = new McpClientManager({
       getConfig: () => this.getExternalMcpConfig(),

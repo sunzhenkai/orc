@@ -12,6 +12,7 @@ export const CLI_EN = {
   'cli.opt.thinking': 'Expand thinking/tool details by default',
   'cli.opt.plain': 'Use plain readline REPL instead of interactive TUI',
   'cli.opt.json': 'Output JSON',
+  'cli.opt.yes': 'Skip interactive confirmation prompts (required for config writes in non-TTY or --json mode)',
 
   'cli.cmd.chat': 'Start interactive chat or send a one-shot message',
   'cli.cmd.main': 'Inspect or configure single-active Main session',
@@ -99,10 +100,20 @@ export const CLI_EN = {
   'cli.archive.runningRequiresYes':
     "Session '{code}' is currently running{detail}. Pass '--yes' to confirm interrupting and archiving it.",
   'cli.domain.usage':
-    'Usage: $domain [list | show [slug] | use <slug> | new <slug> [name] | config <slug> [options|key=value] | delete <slug> [--reassign-to <slug>] [--force]]',
+    'Usage: $domain [list | show [slug] | use <slug> | new <slug> [name] | rename <oldSlug> <newSlug> [--name <name>] | config <slug> [options|key=value] | delete <slug> [--reassign-to <slug>] [--force]]',
+  'cli.domain.renameDesc': 'Rename a domain slug (and optional display name)',
+  'cli.domain.renamed': "Renamed domain '{oldSlug}' -> '{newSlug}' ({name})",
   'cli.domain.deleted': "Deleted domain '{slug}'",
   'cli.domain.deletedReassigned':
     "Deleted domain '{slug}' (reassigned {workSessions} work session(s), {sessions} session(s) -> '{target}')",
+  'cli.configConfirm.header': '[Config Change] {action}',
+  'cli.configConfirm.dangerHeader': '[⚠ Destructive Config Change] {action}',
+  'cli.configConfirm.targetLabel': 'Target',
+  'cli.configConfirm.prompt': 'Apply this configuration change? [y/N]: ',
+  'cli.configConfirm.dangerPrompt': 'Apply this destructive configuration change? [y/N]: ',
+  'cli.configConfirm.cancelled': 'Configuration change cancelled.',
+  'cli.configConfirm.requiresYes':
+    "Configuration change requires confirmation in non-interactive or JSON mode. Re-run with '-y' or '--yes' to apply:",
 } as const;
 
 export type CliMessageKey = keyof typeof CLI_EN;
@@ -120,6 +131,7 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.opt.thinking': '默认展开思考过程与工具详情',
   'cli.opt.plain': '使用纯文本 readline REPL 替代交互式 TUI',
   'cli.opt.json': '输出结构化 JSON',
+  'cli.opt.yes': '跳过交互式确认提示（非 TTY 或 --json 模式下修改配置时必需）',
 
   'cli.cmd.chat': '启动交互式对话或发送单次消息',
   'cli.cmd.main': '查看或配置单活主会话（Main）',
@@ -197,8 +209,18 @@ export const CLI_ZH: Record<CliMessageKey, string> = {
   'cli.archive.runningRequiresYes':
     "工作会话 '{code}' 正在运行中{detail}；非交互或 JSON 模式下请传 '--yes' 确认中断并归档。",
   'cli.domain.usage':
-    '用法：$domain [list | show [slug] | use <slug> | new <slug> [name] | config <slug> [options|key=value] | delete <slug> [--reassign-to <slug>] [--force]]',
+    '用法：$domain [list | show [slug] | use <slug> | new <slug> [name] | rename <oldSlug> <newSlug> [--name <name>] | config <slug> [options|key=value] | delete <slug> [--reassign-to <slug>] [--force]]',
+  'cli.domain.renameDesc': '重命名工作域标识（及可选显示名称）',
+  'cli.domain.renamed': "已将工作域 '{oldSlug}' 重命名为 '{newSlug}'（{name}）",
   'cli.domain.deleted': "已删除工作域 '{slug}'",
   'cli.domain.deletedReassigned':
     "已删除工作域 '{slug}'（已迁移 {workSessions} 个工作会话、{sessions} 个会话 -> '{target}'）",
+  'cli.configConfirm.header': '[配置变更] {action}',
+  'cli.configConfirm.dangerHeader': '[⚠ 高危配置变更] {action}',
+  'cli.configConfirm.targetLabel': '目标',
+  'cli.configConfirm.prompt': '确认执行此配置修改？[y/N]: ',
+  'cli.configConfirm.dangerPrompt': '确认执行此高危配置修改？[y/N]: ',
+  'cli.configConfirm.cancelled': '已取消配置修改。',
+  'cli.configConfirm.requiresYes':
+    "非交互或 JSON 模式下修改配置需要显式确认，请附加 '-y' 或 '--yes' 重试：",
 };

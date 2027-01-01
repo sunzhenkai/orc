@@ -359,6 +359,7 @@ describe('ADR 0023 M5 — Progressive Skill Activation Policies & MCP Profile Li
       'work_session',
       '--mcp-profile',
       'ops-catalog',
+      '-y',
       '--json',
     ]);
     expect(setRes.exitCode).toBe(0);
@@ -375,7 +376,7 @@ describe('ADR 0023 M5 — Progressive Skill Activation Policies & MCP Profile Li
     expect(listRes.exitCode).toBe(0);
     expect((JSON.parse(listRes.stdout) as { policies: unknown[] }).policies).toHaveLength(1);
 
-    const rmRes = await runCli(['skill', 'policy', 'remove', 'release-check', '--json']);
+    const rmRes = await runCli(['skill', 'policy', 'remove', 'release-check', '-y', '--json']);
     expect(rmRes.exitCode).toBe(0);
     expect(JSON.parse(rmRes.stdout)).toEqual({ skillName: 'release-check', removed: true });
   });

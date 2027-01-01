@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import type { HarnessKind } from 'harnix';
 import {
@@ -11,6 +12,19 @@ import {
   parseIssueCategoryStrict,
   parseIssueSeverityStrict,
 } from '../app/issue-log-service.js';
+import {
+  computeConfigAuditDiff,
+  CONFIG_AUDIT_ACTIONS,
+  CONFIG_AUDIT_ENTITY_TYPES,
+  CONFIG_AUDIT_SOURCES,
+  parseConfigAuditJson,
+  runWithConfigAuditContext,
+  type ConfigAuditAction,
+  type ConfigAuditEntityType,
+  type ConfigAuditFilter,
+  type ConfigAuditSource,
+} from '../domain/config-audit.js';
+import { assessDangerousAction } from '../domain/dangerous-actions.js';
 import {
   formatWorkspaceInitReport,
   isOrcConfigSection,
@@ -116,6 +130,33 @@ const ORC_CONTROL_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>>
       domain: 'Optional domain ref (id, slug, or name)',
       domainId: 'Optional domain id/ref alias',
       effective: 'When true, show merged global + domain effective overrides',
+    },
+  },
+  orc_audit_list: {
+    description: 'List recent configuration audit logs (domains, providers, settings).',
+    paramDescriptions: {
+      entityType: 'Filter by entity type (domain|local_domain_override|provider|setting)',
+      entityKey: 'Filter by entity key',
+      action: 'Filter by action (create|update|delete|rollback)',
+      source: 'Filter by source (cli|repl|tui|mcp|sync|rollback|system)',
+      batchId: 'Filter by batch ID',
+      limit: 'Max entries to return (default: 20)',
+    },
+  },
+  orc_audit_show: {
+    description: 'Show a masked configuration audit entry and its field-level diff.',
+    paramDescriptions: {
+      id: 'Config audit entry ID',
+    },
+  },
+  orc_audit_rollback: {
+    description: 'Rollback a configuration audit entry or batch (supports dryRun/force).',
+    paramDescriptions: {
+      auditId: 'Single config audit entry ID to rollback',
+      batchId: 'Batch ID to rollback in reverse seq order',
+      dryRun: 'Preview rollback without mutating state',
+      force: 'Override drift conflict checks',
+      reason: 'Reason recorded on the rollback audit entry',
     },
   },
   orc_init_workspace: {
@@ -590,7 +631,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
           tier: 'side_effect',
           name: 'orc_update_config',
           description:
-            'Update orc configuration cleanly and notify the live orc process. Supports preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain (use/create/update), preset (use/save/remove), and role (set/reset/council).',
+            'Update orc configuration cleanly and notify the live orc process. Supports preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain (use/create/update/rename/delete), preset (use/save/remove), and role (set/reset/council).',
           parameters: {
             type: 'object',
             properties: {
@@ -639,7 +680,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               domain: {
                 type: ['string', 'object'],
                 description:
-                  'Target domain slug (string) when scoping domain-overridable updates, OR manage domains: { action: "use"|"create"|"update"|"delete", slug, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders?, envPassthrough?, policy?: DomainPolicy|null, reassignTo?, force? }',
+                  'Target domain slug (string) when scoping domain-overridable updates, OR manage domains: { action: "use"|"create"|"update"|"rename"|"delete", slug, newSlug?, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders?, envPassthrough?, policy?: DomainPolicy|null, reassignTo?, force? }',
               },
               preset: {
                 type: 'object',
@@ -725,6 +766,14 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 };
               }
             }
+            const mcpBatchId = `mcp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+            return runWithConfigAuditContext(
+              {
+                source: 'mcp',
+                actor: ctx.mode === 'main' ? 'main' : ctx.mode,
+                batchId: mcpBatchId,
+              },
+              () => {
             try {
               const applied: string[] = [];
 
@@ -1108,6 +1157,16 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     ...(validatedPolicy !== undefined ? { policy: validatedPolicy } : {}),
                   });
                   applied.push(`domain.update(${updated.slug})`);
+                } else if (action === 'rename') {
+                  const newSlug =
+                    typeof domainArg['newSlug'] === 'string' ? domainArg['newSlug'].trim() : '';
+                  if (!newSlug) throw new Error('domain rename requires newSlug.');
+                  const renamed = app.domains.rename(slug, newSlug, {
+                    ...(typeof domainArg['name'] === 'string' && domainArg['name'].trim()
+                      ? { name: domainArg['name'].trim() }
+                      : {}),
+                  });
+                  applied.push(`domain.rename(${renamed.oldSlug}->${renamed.newSlug})`);
                 } else if (action === 'delete') {
                   const deleted = app.domains.delete(slug, {
                     ...(typeof domainArg['reassignTo'] === 'string' &&
@@ -1119,7 +1178,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   applied.push(`domain.delete(${deleted.deletedSlug})`);
                 } else {
                   throw new Error(
-                    `Invalid domain action '${action}'. Expected 'use', 'create', 'update', or 'delete'.`,
+                    `Invalid domain action '${action}'. Expected 'use', 'create', 'update', 'rename', or 'delete'.`,
                   );
                 }
               }
@@ -1795,9 +1854,340 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
             } catch (err) {
               return { content: err instanceof Error ? err.message : String(err), isError: true };
             }
+              },
+            );
           },
         };
         tools.push(updateConfigTool);
+
+        const auditListTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'readonly',
+          name: 'orc_audit_list',
+          description:
+            'List recorded configuration audit logs across domains, local_domain_overrides, providers, and settings.',
+          parameters: {
+            type: 'object',
+            properties: {
+              entityType: {
+                type: 'string',
+                enum: [...CONFIG_AUDIT_ENTITY_TYPES],
+                description: 'Filter by entity type',
+              },
+              entityKey: {
+                type: 'string',
+                description: 'Filter by entity key (domain slug, provider id, or setting key)',
+              },
+              action: {
+                type: 'string',
+                enum: [...CONFIG_AUDIT_ACTIONS],
+                description: 'Filter by audit action',
+              },
+              source: {
+                type: 'string',
+                enum: [...CONFIG_AUDIT_SOURCES],
+                description: 'Filter by origin source',
+              },
+              batchId: {
+                type: 'string',
+                description: 'Filter by batch ID',
+              },
+              limit: {
+                type: 'number',
+                description: 'Maximum number of entries to return (default 20, max 200)',
+              },
+            },
+          },
+          execute(args) {
+            try {
+              const rawLimit = typeof args['limit'] === 'number' ? Math.floor(args['limit']) : 20;
+              const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 20));
+              const filter: ConfigAuditFilter = {
+                ...(typeof args['entityType'] === 'string' && args['entityType'].trim()
+                  ? { entityType: args['entityType'].trim() as ConfigAuditEntityType }
+                  : {}),
+                ...(typeof args['entityKey'] === 'string' && args['entityKey'].trim()
+                  ? { entityKey: args['entityKey'].trim() }
+                  : {}),
+                ...(typeof args['action'] === 'string' && args['action'].trim()
+                  ? { action: args['action'].trim() as ConfigAuditAction }
+                  : {}),
+                ...(typeof args['source'] === 'string' && args['source'].trim()
+                  ? { source: args['source'].trim() as ConfigAuditSource }
+                  : {}),
+                ...(typeof args['batchId'] === 'string' && args['batchId'].trim()
+                  ? { batchId: args['batchId'].trim() }
+                  : {}),
+                limit,
+              };
+              const entries = app.configAudit.list(filter).map((e) => ({
+                id: e.id,
+                seq: e.seq,
+                createdAt: e.createdAt,
+                entityType: e.entityType,
+                entityKey: e.entityKey,
+                action: e.action,
+                source: e.source,
+                ...(e.actor !== undefined ? { actor: e.actor } : {}),
+                ...(e.batchId !== undefined ? { batchId: e.batchId } : {}),
+                ...(e.rollbackOfId !== undefined ? { rollbackOfId: e.rollbackOfId } : {}),
+                ...(e.reason !== undefined ? { reason: e.reason } : {}),
+                ...(e.summary !== undefined ? { summary: e.summary } : {}),
+              }));
+              return {
+                content: JSON.stringify({ ok: true, count: entries.length, entries }, null, 2),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(auditListTool);
+
+        const auditShowTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'readonly',
+          name: 'orc_audit_show',
+          description:
+            'Show details and masked field-level diff for a single configuration audit entry (never exposes raw secrets).',
+          parameters: {
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                description: 'Configuration audit entry ID',
+              },
+            },
+            required: ['id'],
+          },
+          execute(args) {
+            try {
+              const id = typeof args['id'] === 'string' ? args['id'].trim() : '';
+              if (!id) {
+                return { content: 'Missing required argument: id', isError: true };
+              }
+              const entry = app.configAudit.get(id);
+              if (!entry) {
+                return { content: `Config audit entry '${id}' not found`, isError: true };
+              }
+              const diff = computeConfigAuditDiff(entry);
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    entry: {
+                      id: entry.id,
+                      seq: entry.seq,
+                      createdAt: entry.createdAt,
+                      entityType: entry.entityType,
+                      entityKey: entry.entityKey,
+                      action: entry.action,
+                      source: entry.source,
+                      ...(entry.actor !== undefined ? { actor: entry.actor } : {}),
+                      ...(entry.batchId !== undefined ? { batchId: entry.batchId } : {}),
+                      ...(entry.rollbackOfId !== undefined ? { rollbackOfId: entry.rollbackOfId } : {}),
+                      ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
+                      ...(entry.summary !== undefined ? { summary: entry.summary } : {}),
+                    },
+                    before: diff.before,
+                    after: diff.after,
+                    changes: diff.changes,
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(auditShowTool);
+
+        const auditRollbackTool: RegisteredPluginTool = {
+          pluginId: 'orc-control',
+          tier: 'side_effect',
+          name: 'orc_audit_rollback',
+          description:
+            'Rollback a single configuration audit entry (auditId) or an entire batch (batchId) in reverse seq order. Supports dryRun and force.',
+          parameters: {
+            type: 'object',
+            properties: {
+              auditId: {
+                type: 'string',
+                description: 'Single configuration audit entry ID to rollback',
+              },
+              batchId: {
+                type: 'string',
+                description: 'Batch ID to rollback in reverse seq order',
+              },
+              dryRun: {
+                type: 'boolean',
+                description: 'Preview rollback operations and drift checks without modifying state',
+              },
+              force: {
+                type: 'boolean',
+                description: 'Override drift conflict checks and force rollback',
+              },
+              reason: {
+                type: 'string',
+                description: 'Reason recorded on the rollback audit entry',
+              },
+            },
+          },
+          execute(args) {
+            if (ctx.permissionMode === 'readonly') {
+              return {
+                content: 'Blocked orc_audit_rollback in readonly permission mode.',
+                isError: true,
+              };
+            }
+            if (ctx.mode !== 'main') {
+              return {
+                content:
+                  'Blocked orc_audit_rollback: only Main mode is permitted to roll back global orc configuration.',
+                isError: true,
+              };
+            }
+            try {
+              const auditId = typeof args['auditId'] === 'string' ? args['auditId'].trim() : '';
+              const batchId = typeof args['batchId'] === 'string' ? args['batchId'].trim() : '';
+              if (!auditId && !batchId) {
+                return {
+                  content: 'Provide either auditId or batchId to rollback.',
+                  isError: true,
+                };
+              }
+              if (auditId && batchId) {
+                return {
+                  content: 'Provide only one of auditId or batchId, not both.',
+                  isError: true,
+                };
+              }
+              const dryRun = args['dryRun'] === true;
+              if (!dryRun) {
+                const candidateEntries = batchId
+                  ? app.store.listConfigAuditLogsByBatch(batchId)
+                  : (() => {
+                      const single = app.configAudit.get(auditId);
+                      return single ? [single] : [];
+                    })();
+                const currentPrefs = app.getUiPreferences();
+                for (const targetEntry of candidateEntries) {
+                  if (
+                    targetEntry.entityType === 'setting' &&
+                    targetEntry.entityKey === 'ui_preferences' &&
+                    targetEntry.beforeJson !== null
+                  ) {
+                    const targetPrefs = asPlainObject(parseConfigAuditJson(targetEntry.beforeJson));
+                    if (targetPrefs) {
+                      const escalatedPrefs: Record<string, unknown> = {};
+                      if (
+                        targetPrefs['permissionMode'] === 'auto' &&
+                        currentPrefs.permissionMode !== 'auto'
+                      ) {
+                        escalatedPrefs['permissionMode'] = 'auto';
+                      }
+                      if (
+                        targetPrefs['dangerGuard'] === false &&
+                        currentPrefs.dangerGuard !== false
+                      ) {
+                        escalatedPrefs['dangerGuard'] = false;
+                      }
+                      if (Object.keys(escalatedPrefs).length > 0) {
+                        const danger = assessDangerousAction({
+                          toolName: 'orc_update_config',
+                          toolKind: 'execute',
+                          title: `orc_audit_rollback(${targetEntry.id})`,
+                          input: { preferences: escalatedPrefs },
+                        });
+                        if (danger) {
+                          return {
+                            content: `Blocked orc_audit_rollback: target snapshot restores dangerous preference (${danger.matched}). Roll back privilege-escalation settings directly via CLI/REPL/TUI.`,
+                            isError: true,
+                          };
+                        }
+                      }
+                    }
+                  } else if (
+                    targetEntry.entityType === 'domain' &&
+                    targetEntry.beforeJson !== null
+                  ) {
+                    const targetDom = asPlainObject(parseConfigAuditJson(targetEntry.beforeJson));
+                    const targetPolicy = asPlainObject(targetDom?.['policy']);
+                    const targetSafety = asPlainObject(targetPolicy?.['safety']);
+                    if (targetSafety) {
+                      const currentDom = app.store.getDomainBySlug(targetEntry.entityKey);
+                      const currentSafety = currentDom?.policy?.safety;
+                      const escalatedPrefs: Record<string, unknown> = {};
+                      if (
+                        targetSafety['permissionMode'] === 'auto' &&
+                        currentSafety?.permissionMode !== 'auto'
+                      ) {
+                        escalatedPrefs['permissionMode'] = 'auto';
+                      }
+                      const targetGuardOff =
+                        targetSafety['dangerGuard'] === false ||
+                        targetSafety['dangerGuard'] === 'off';
+                      const currentGuardOff = currentSafety?.dangerGuard === 'off';
+                      if (targetGuardOff && !currentGuardOff) {
+                        escalatedPrefs['dangerGuard'] = false;
+                      }
+                      if (Object.keys(escalatedPrefs).length > 0) {
+                        const danger = assessDangerousAction({
+                          toolName: 'orc_update_config',
+                          toolKind: 'execute',
+                          title: `orc_audit_rollback(${targetEntry.id})`,
+                          input: { preferences: escalatedPrefs },
+                        });
+                        if (danger) {
+                          return {
+                            content: `Blocked orc_audit_rollback: target domain policy restores dangerous safety setting (${danger.matched}). Roll back privilege-escalation settings directly via CLI/REPL/TUI.`,
+                            isError: true,
+                          };
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              const rollbackOpts = {
+                ...(dryRun ? { dryRun: true } : {}),
+                ...(args['force'] === true ? { force: true } : {}),
+                ...(typeof args['reason'] === 'string' && args['reason'].trim()
+                  ? { reason: args['reason'].trim() }
+                  : {}),
+                actor: 'main',
+              };
+              const res = batchId
+                ? app.configAudit.rollbackBatch(batchId, rollbackOpts)
+                : app.configAudit.rollback(auditId, rollbackOpts);
+              if (!res.dryRun) {
+                ctx.processControl?.onStateChanged?.();
+              }
+              return {
+                content: JSON.stringify(
+                  {
+                    ok: true,
+                    dryRun: res.dryRun,
+                    forced: res.forced,
+                    ...(res.batchId !== undefined ? { batchId: res.batchId } : {}),
+                    items: res.items,
+                    auditEntryIds: res.auditEntries.map((e) => e.id),
+                  },
+                  null,
+                  2,
+                ),
+                isError: false,
+              };
+            } catch (err) {
+              return { content: err instanceof Error ? err.message : String(err), isError: true };
+            }
+          },
+        };
+        tools.push(auditRollbackTool);
 
         const promptControlTool: RegisteredPluginTool = {
           pluginId: 'orc-control',
@@ -2535,6 +2925,31 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               return {
                 content:
                   "Recursive '$orc <prompt>' is blocked inside orc_exec_command. Call orc_get_config, orc_update_config, orc_init_workspace, or a specific '$' command directly.",
+                isError: true,
+              };
+            }
+          }
+          if (head === 'audit') {
+            const auditTokens = rest
+              .split(/\s+/u)
+              .filter(Boolean)
+              .map((t) => t.toLowerCase());
+            const auditSub = auditTokens[0] ?? 'list';
+            if (auditSub === 'show' && auditTokens.includes('--raw')) {
+              return {
+                content: `Command '${normalized}' is blocked from agent invocation: '--raw' cannot be used via orc_exec_command to prevent exposing unmasked secrets. Use 'orc_audit_show' instead.`,
+                isError: true,
+              };
+            }
+            if (auditSub === 'rollback' && !auditTokens.includes('--dry-run')) {
+              return {
+                content: `Command '${normalized}' is blocked via orc_exec_command. Use the dedicated 'orc_audit_rollback' tool so permission and safety checks are enforced.`,
+                isError: true,
+              };
+            }
+            if (ctx.mode === 'work_session' && !isReadOnlyOrcSlashCommand(normalized)) {
+              return {
+                content: `Command '${normalized}' is blocked inside a WorkSession: only read-only $audit commands (list, show, diff, rollback --dry-run) are allowed.`,
                 isError: true,
               };
             }

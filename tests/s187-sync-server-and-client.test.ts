@@ -65,7 +65,7 @@ async function runCliJson(orcHome: string, argv: string[]): Promise<Record<strin
   try {
     const cli = buildCli(() => createOrcApp({ orcHome, bridge: new FakeBridge(), env: {} }));
     cli.exitOverride();
-    await cli.parseAsync(['node', 'orc', ...argv]);
+    await cli.parseAsync(['node', 'orc', '-y', ...argv]);
     return JSON.parse(chunks.join('')) as Record<string, unknown>;
   } finally {
     process.stdout.write = origWrite;

@@ -280,11 +280,15 @@ describe('s238: Fixed large overlay dimensions & scroll invariance across siblin
     );
     picker.setMaxHeightProvider(() => maxHeight);
 
-    // 1. Initial full list: exact maxHeight and shows > 13 items
+    // 1. Initial full list: exact maxHeight, uses full listBudget (24 items), and shows progress counter only once (in rightFooter)
     const initial = picker.render(width);
     expect(initial.length).toBe(maxHeight);
-    const initialText = stripAnsi(initial.join('\n'));
+    const initialPlain = initial.map(stripAnsi);
+    const initialText = initialPlain.join('\n');
     expect(initialText).toContain('Option Item 18');
+    expect(initialText).toContain('Option Item 23');
+    expect(initialText.match(/\(1\/36\)/g)?.length).toBe(1);
+    expect(initialPlain[initialPlain.length - 1]).toContain('(1/36)');
 
     // 2. Trigger multiSelectNotice on non-toggleable item (sys_action at index 0)
     picker.handleInput('\t');
@@ -296,7 +300,11 @@ describe('s238: Fixed large overlay dimensions & scroll invariance across siblin
     for (let i = 0; i < 25; i += 1) picker.handleInput('\x1b[B'); // Down
     const scrolled = picker.render(width);
     expect(scrolled.length).toBe(maxHeight);
-    expect(stripAnsi(scrolled.join('\n'))).toContain('Option Item 35');
+    const scrolledPlain = scrolled.map(stripAnsi);
+    const scrolledText = scrolledPlain.join('\n');
+    expect(scrolledText).toContain('Option Item 35');
+    expect(scrolledText.match(/\(26\/36\)/g)?.length).toBe(1);
+    expect(scrolledPlain[scrolledPlain.length - 1]).toContain('(26/36)');
 
     // 4. Filter down to 1 match, then 0 matches
     for (const ch of 'Item 35') picker.handleInput(ch);

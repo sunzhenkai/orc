@@ -312,6 +312,7 @@ describe('s48: Providers, ACP readonly deprecation, Roles/Council, Review storag
       '--provider',
       'openai',
       '--global',
+      '-y',
       '--json',
     ]);
     expect(useNativeRes.error).toBeUndefined();

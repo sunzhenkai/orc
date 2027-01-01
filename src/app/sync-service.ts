@@ -11,6 +11,7 @@ import {
   type SyncTransport,
 } from '../adapters/sync/http-sync-client.js';
 import { isExternalSecretRef } from '../domain/credential-helper.js';
+import { runWithConfigAuditContext } from '../domain/config-audit.js';
 import { normalizeStoredDomainPolicy } from '../domain/domain-policy.js';
 import {
   normalizePromptOverrideMap,
@@ -1240,6 +1241,7 @@ export class SyncService {
     const warnings: string[] = [];
 
     const limit = options.limit ?? DEFAULT_SYNC_CHANGES_LIMIT;
+    const pullBatchId = `sync_pull_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     let hasMore = true;
 
     while (hasMore) {
@@ -1267,21 +1269,31 @@ export class SyncService {
           a.seq - b.seq,
       );
 
-      for (const change of orderedChanges) {
-        const outcome = this.processPulledChange(
-          change,
-          config,
-          Boolean(options.initialBootstrap),
-          conflicts,
-          lwwBackups,
-          warnings,
-        );
-        if (outcome === 'applied') {
-          applied += 1;
-        } else {
-          skipped += 1;
-        }
-      }
+      runWithConfigAuditContext(
+        {
+          source: 'sync',
+          actor: config.deviceId,
+          reason: options.initialBootstrap ? 'sync bootstrap pull' : 'sync pull',
+          batchId: pullBatchId,
+        },
+        () => {
+          for (const change of orderedChanges) {
+            const outcome = this.processPulledChange(
+              change,
+              config,
+              Boolean(options.initialBootstrap),
+              conflicts,
+              lwwBackups,
+              warnings,
+            );
+            if (outcome === 'applied') {
+              applied += 1;
+            } else {
+              skipped += 1;
+            }
+          }
+        },
+      );
 
       cursor = page.nextSeq;
       hasMore = page.hasMore && page.changes.length > 0;
@@ -1596,12 +1608,22 @@ export class SyncService {
       });
       lwwBackups.push(backup);
 
-      const appliedRes = this.applyRemoteEntity(
-        conflict.entityType,
-        conflict.entityId,
-        conflict.remoteOp,
-        remotePayload,
-        warnings,
+      const lwwBatchId = `sync_lww_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const appliedRes = runWithConfigAuditContext(
+        {
+          source: 'sync',
+          actor: config.deviceId,
+          reason: 'sync push lww conflict',
+          batchId: lwwBatchId,
+        },
+        () =>
+          this.applyRemoteEntity(
+            conflict.entityType,
+            conflict.entityId,
+            conflict.remoteOp,
+            remotePayload,
+            warnings,
+          ),
       );
       if (appliedRes.applied) {
         this.store.upsertSyncEntityVersion({
@@ -1681,12 +1703,22 @@ export class SyncService {
     const warnings: string[] = [];
 
     if (resolution === 'remote') {
-      const applied = this.applyRemoteEntity(
-        conflict.entityType,
-        conflict.entityId,
-        conflict.remoteOp,
-        conflict.remotePayload,
-        warnings,
+      const syncConfig = this.getConfig();
+      const applied = runWithConfigAuditContext(
+        {
+          source: 'sync',
+          ...(syncConfig?.deviceId ? { actor: syncConfig.deviceId } : {}),
+          reason: `sync resolve conflict ${conflictId}`,
+          batchId: `sync_conflict_${conflictId}`,
+        },
+        () =>
+          this.applyRemoteEntity(
+            conflict.entityType,
+            conflict.entityId,
+            conflict.remoteOp,
+            conflict.remotePayload,
+            warnings,
+          ),
       );
       if (!applied.applied) {
         throw new Error(

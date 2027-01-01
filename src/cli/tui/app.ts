@@ -1,5 +1,7 @@
 import { sanitizeArtifacts } from '../../domain/handoff-content.js';
+import { runWithConfigAuditContext } from '../../domain/config-audit.js';
 import { isInternalOrcMcpServerName } from '../../domain/internal-mcp.js';
+import { executeAuditDollarCommand } from '../audit-command.js';
 import {
   isTaskActivelyExecuting,
   isTaskWaitingUserApproval,
@@ -99,6 +101,7 @@ import { VerificationGateError } from '../../domain/verification-gate.js';
 import {
   formatDomainDetailLines,
   parseDomainDeleteSlashArgs,
+  parseDomainRenameSlashArgs,
 } from '../../app/domain-service.js';
 import { executeDomainConfigSlashCommand } from '../domain-config-command.js';
 import {
@@ -16627,7 +16630,11 @@ export class OrcTuiController {
     finalizeDigest(finished);
   }
 
-  private async handleSlashCommand(trimmed: string): Promise<void> {
+  private handleSlashCommand(trimmed: string): Promise<void> {
+    return runWithConfigAuditContext({ source: 'tui' }, () => this.handleSlashCommandInner(trimmed));
+  }
+
+  private async handleSlashCommandInner(trimmed: string): Promise<void> {
     const spaceIdx = trimmed.indexOf(' ');
     const cmdName = (spaceIdx >= 0 ? trimmed.slice(1, spaceIdx) : trimmed.slice(1)).toLowerCase();
     const rest = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : '';
@@ -16712,6 +16719,16 @@ export class OrcTuiController {
         case 'settings':
           await this.handleSettingSlashCommand(rest);
           return;
+
+        case 'audit': {
+          const res = executeAuditDollarCommand(this.app, rest);
+          if (res.mutated) {
+            this.syncRuntimeStateFromApp();
+          }
+          this.feed.addNotice(res.ok ? 'info' : 'warn', res.title, res.body);
+          this.refreshUi();
+          return;
+        }
 
         case 'main': {
           const res = applyMainSettingCommand(this.app, rest, {
@@ -18345,6 +18362,28 @@ export class OrcTuiController {
             const name = parts.slice(2).join(' ') || slug;
             const created = this.app.domains.create({ slug, name });
             this.feed.addNotice('ok', `Created domain '${created.slug}' (${created.name})`);
+          } else if (sub === 'rename' || sub === 'mv') {
+            const parsed = parseDomainRenameSlashArgs(parts.slice(1));
+            if (!parsed.oldSlug || !parsed.newSlug) {
+              this.feed.addNotice('warn', t('cli.domain.usage'));
+            } else {
+              const res = this.app.domains.rename(parsed.oldSlug, parsed.newSlug, {
+                ...(parsed.name ? { name: parsed.name } : {}),
+              });
+              if (res.domain.id === this.domain.id) {
+                this.domain = res.domain;
+                this.applyEffectiveDomainPolicy(this.domain);
+                void this.refreshWorkspaceAndDiagnostics();
+              }
+              this.feed.addNotice(
+                'ok',
+                t('cli.domain.renamed', {
+                  oldSlug: res.oldSlug,
+                  newSlug: res.newSlug,
+                  name: res.domain.name,
+                }),
+              );
+            }
           } else if (sub === 'config' || sub === 'policy') {
             const subArgs = rest.slice(parts[0]!.length).trim();
             const res = executeDomainConfigSlashCommand(this.app, subArgs, this.domain.slug);

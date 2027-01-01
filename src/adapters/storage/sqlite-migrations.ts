@@ -1377,6 +1377,36 @@ export const MIGRATIONS: readonly {
     ],
     sql: '',
   },
+  {
+    version: 28,
+    sql: `
+      CREATE TABLE IF NOT EXISTS config_audit_logs (
+        id TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_key TEXT NOT NULL,
+        action TEXT NOT NULL,
+        before_json TEXT,
+        after_json TEXT,
+        source TEXT NOT NULL,
+        actor TEXT,
+        reason TEXT,
+        batch_id TEXT,
+        rollback_of_id TEXT,
+        summary TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_config_audit_logs_created_seq
+        ON config_audit_logs (created_at DESC, seq DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_config_audit_logs_entity_seq
+        ON config_audit_logs (entity_type, entity_key, seq DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_config_audit_logs_batch
+        ON config_audit_logs (batch_id);
+    `,
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

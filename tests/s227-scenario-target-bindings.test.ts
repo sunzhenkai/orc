@@ -762,7 +762,7 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
     };
 
     // Role override
-    const roleRes = await runCli(['role', 'scenario', 'set', 'diagnostics_analyze', 'oracle', '--json']);
+    const roleRes = await runCli(['role', 'scenario', 'set', 'diagnostics_analyze', 'oracle', '-y', '--json']);
     expect(roleRes.exitCode).toBe(0);
     expect(JSON.parse(roleRes.stdout)).toMatchObject({
       id: 'diagnostics_analyze',
@@ -772,7 +772,7 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
     });
 
     // Preset override via preset:<id>
-    const presetRes = await runCli(['role', 'scenario', 'set', 'session_title', 'preset:cli-fast', '--json']);
+    const presetRes = await runCli(['role', 'scenario', 'set', 'session_title', 'preset:cli-fast', '-y', '--json']);
     expect(presetRes.exitCode).toBe(0);
     expect(JSON.parse(presetRes.stdout)).toMatchObject({
       id: 'session_title',
@@ -783,7 +783,7 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
     });
 
     // Preset override via --preset <id>
-    const presetFlagRes = await runCli(['role', 'scenario', 'set', 'handoff_distill', '--preset', 'cli-fast', '--json']);
+    const presetFlagRes = await runCli(['role', 'scenario', 'set', 'handoff_distill', '--preset', 'cli-fast', '-y', '--json']);
     expect(presetFlagRes.exitCode).toBe(0);
     expect(JSON.parse(presetFlagRes.stdout)).toMatchObject({
       id: 'handoff_distill',
@@ -800,6 +800,7 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
       'native:direct-p@direct-m',
       '--effort',
       'low',
+      '-y',
       '--json',
     ]);
     expect(bindRes.exitCode).toBe(0);
@@ -840,11 +841,11 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
     expect(listTable.stdout).toContain('locked');
 
     // Reset single & all
-    const resetOne = await runCli(['role', 'scenario', 'reset', 'main_route', '--json']);
+    const resetOne = await runCli(['role', 'scenario', 'reset', 'main_route', '-y', '--json']);
     expect(resetOne.exitCode).toBe(0);
     expect(JSON.parse(resetOne.stdout).targetKind).toBe('default');
 
-    const resetAll = await runCli(['role', 'scenario', 'reset', 'all', '--json']);
+    const resetAll = await runCli(['role', 'scenario', 'reset', 'all', '-y', '--json']);
     expect(resetAll.exitCode).toBe(0);
     expect((JSON.parse(resetAll.stdout).scenarios as Array<{ overridden: boolean }>).every((s) => !s.overridden)).toBe(true);
   });

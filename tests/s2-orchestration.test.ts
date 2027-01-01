@@ -378,6 +378,7 @@ describe('S2: work session planning, heterogeneous multi-task DAG, handoff, retr
         'https://api.openai.com/v1',
         '--model',
         'gpt-4o',
+        '-y',
         '--json',
       ]);
       chunks.length = 0;
