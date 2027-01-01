@@ -114,6 +114,7 @@ import {
 import { NotificationService } from './notification-service.js';
 import { PostCompletionService } from './post-completion-service.js';
 import { PromptService } from './prompt-service.js';
+import { QuickPromptService } from './quick-prompt-service.js';
 import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
 import { SessionHandoffService } from './session-handoff-service.js';
@@ -173,6 +174,7 @@ export class OrcApp {
   readonly domains: DomainService;
   readonly configAudit: ConfigAuditService;
   readonly prompts: PromptService;
+  readonly quickPrompts: QuickPromptService;
   readonly agents: AgentService;
   readonly roles: RoleService;
   readonly decisions: DecisionService;
@@ -247,6 +249,7 @@ export class OrcApp {
       },
     });
     this.prompts = new PromptService(this.store, this.domains);
+    this.quickPrompts = new QuickPromptService(this.store);
     this.mcpClients = new McpClientManager({
       getConfig: () => this.getExternalMcpConfig(),
       secrets: this.secrets,

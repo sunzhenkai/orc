@@ -27,6 +27,11 @@ import {
   type PromptOverrideMap,
 } from '../../domain/prompt-overrides.js';
 import {
+  normalizeStoredQuickPrompts,
+  QUICK_PROMPTS_SETTING_KEY,
+  type StoredQuickPrompt,
+} from '../../domain/quick-prompts.js';
+import {
   DEFAULT_UI_PREFERENCES,
   DEFAULT_WORK_SESSION_POLICY,
   QUICK_ACTION_SOURCES,
@@ -1738,6 +1743,20 @@ export class SqliteStore {
     }
     this.setSetting(PROMPT_OVERRIDES_SETTING_KEY, validated);
     return validated;
+  }
+
+  getQuickPrompts(): StoredQuickPrompt[] {
+    const raw = this.getSetting<unknown>(QUICK_PROMPTS_SETTING_KEY);
+    return normalizeStoredQuickPrompts(raw);
+  }
+
+  setQuickPrompts(items: readonly StoredQuickPrompt[]): void {
+    const normalized = normalizeStoredQuickPrompts(items);
+    if (normalized.length === 0) {
+      this.deleteSetting(QUICK_PROMPTS_SETTING_KEY);
+      return;
+    }
+    this.setSetting(QUICK_PROMPTS_SETTING_KEY, normalized);
   }
 
   getUiPreferences(): UiPreferences {

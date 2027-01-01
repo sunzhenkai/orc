@@ -893,6 +893,108 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
       });
     });
 
+  const qpCmd = program
+    .command('qp')
+    .alias('quick-prompt')
+    .description('Manage custom quick prompts triggered via %<name>');
+
+  qpCmd
+    .command('list')
+    .description('List built-in and custom quick prompts')
+    .option('--json', 'Output JSON')
+    .action(async (opts: { json?: boolean }) => {
+      const { renderTable } = await loadRender();
+      await withApp(async (app) => {
+        const items = app.quickPrompts.list();
+        if (opts.json) {
+          printJson({ count: items.length, items });
+          return;
+        }
+        process.stdout.write(
+          `${renderTable(
+            ['Trigger', 'Source', 'Description', 'Content'],
+            items.map((item) => [
+              `%${item.name}`,
+              item.overridesBuiltin ? 'custom*' : item.source,
+              item.description || '-',
+              item.content.length > 64 ? `${item.content.slice(0, 63)}…` : item.content,
+            ]),
+          )}\n`,
+        );
+      });
+    });
+
+  qpCmd
+    .command('get <name>')
+    .description('Inspect a built-in or custom quick prompt')
+    .option('--json', 'Output JSON')
+    .action(async (name: string, opts: { json?: boolean }) => {
+      await withApp(async (app) => {
+        const item = app.quickPrompts.get(name);
+        if (opts.json) {
+          printJson({ found: Boolean(item), item: item ?? null });
+          return;
+        }
+        if (!item) {
+          throw new Error(`未知快捷提示词 '%${name.replace(/^%/u, '')}'，输入 orc qp list 查看可用项`);
+        }
+        const sourceLabel = item.overridesBuiltin ? 'custom (overrides builtin)' : item.source;
+        const lines = [
+          `Trigger: %${item.name}`,
+          `Source: ${sourceLabel}`,
+          ...(item.description ? [`Description: ${item.description}`] : []),
+          '',
+          item.content,
+        ];
+        process.stdout.write(`${lines.join('\n')}\n`);
+      });
+    });
+
+  qpCmd
+    .command('set <name> <content>')
+    .description('Create or update a custom quick prompt (can override built-in)')
+    .option('-d, --desc <text>', 'Short description for the quick prompt')
+    .option('--json', 'Output JSON')
+    .action(async (name: string, content: string, opts: { desc?: string; json?: boolean }) => {
+      await withApp(async (app) => {
+        const saved = app.quickPrompts.upsert({
+          name,
+          content,
+          ...(opts.desc ? { description: opts.desc } : {}),
+        });
+        if (opts.json) {
+          printJson({ ok: true, item: saved });
+          return;
+        }
+        const verb = saved.overridesBuiltin ? 'Overrode built-in' : 'Saved';
+        process.stdout.write(`${fmt.green(`${verb} quick prompt '%${saved.name}'`)}\n`);
+      });
+    });
+
+  qpCmd
+    .command('unset <name>')
+    .alias('rm')
+    .description('Remove a custom quick prompt (or restore built-in default if overridden)')
+    .option('--json', 'Output JSON')
+    .action(async (name: string, opts: { json?: boolean }) => {
+      await withApp(async (app) => {
+        const res = app.quickPrompts.remove(name);
+        if (opts.json) {
+          printJson({ ok: true, ...res });
+          return;
+        }
+        if (res.restoredBuiltin) {
+          process.stdout.write(
+            `${fmt.green(`Reset '%${res.name}' to built-in default`)}\n`,
+          );
+        } else {
+          process.stdout.write(
+            `${fmt.green(`Removed custom quick prompt '%${res.name}'`)}\n`,
+          );
+        }
+      });
+    });
+
   const domainCmd = program.command('domain').description(t('cli.cmd.domain'));
 
   domainCmd

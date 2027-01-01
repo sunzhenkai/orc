@@ -170,6 +170,11 @@ import {
 } from '../plugins/orc-control-plugin.js';
 import type { AgentMode, LiveOrcStateSnapshot, OrcProcessControlPort } from '../plugins/types.js';
 import {
+  QUICK_PROMPT_PREFIX,
+  parseQuickPromptCommandArgs,
+  parseQuickPromptInput,
+} from '../domain/quick-prompts.js';
+import {
   getTuiOnlyCommandHint,
   parseDollarCommand,
 } from './command-parity.js';
@@ -1032,6 +1037,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
         '  $orc <prompt> | init [--no-gitignore] | config  Chat directly in Main, init workspace (.tmp/.worktrees), or inspect config',
         '  $worktree [status|list|create|clean|prune|on|off]  Manage WorkSession Git worktrees & default isolation',
         '  $prompt [template] [args] | $tpl:<name>       List or expand custom prompt templates (.orc/prompts/)',
+        '  $qp [list|show|add|set|rm|reset] | %<name>    Manage or invoke custom quick prompts (e.g. %why)',
         '  $doctor [evolve [--offline] [--out <file>] [focus] | history | show [1|id]]  Diagnostics & context-based self-evolution',
         '  $audit [list|show <id>|diff <id>|rollback <id> [--batch] [--dry-run] [--force]|prune]  Config audit history & rollback',
         '  $issue [<desc> | list | show [1|id] | errors | path]  Record problem snapshot to ~/.orc/logs/ (alias: $bug)',
@@ -3350,6 +3356,82 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
               continue;
             }
 
+            case 'qp':
+            case 'quick-prompt': {
+              const parsedQp = parseQuickPromptCommandArgs(rest);
+              if (parsedQp.kind === 'help') {
+                process.stdout.write(
+                  `${fmt.cyan('Usage: $qp [list | show <name> | add|set <name> [--desc "..."] <content> | rm|reset <name>]')}\n` +
+                    `${fmt.dim('Invoke any quick prompt with %<name> [args] (e.g. %why)')}\n\n`,
+                );
+                continue;
+              }
+              if (parsedQp.kind === 'error') {
+                process.stdout.write(`${fmt.yellow(parsedQp.message)}\n\n`);
+                continue;
+              }
+              if (parsedQp.kind === 'list') {
+                const items = app.quickPrompts.list();
+                process.stdout.write(
+                  `${renderTable(
+                    ['Trigger', 'Source', 'Description', 'Content'],
+                    items.map((item) => [
+                      `${QUICK_PROMPT_PREFIX}${item.name}`,
+                      item.overridesBuiltin ? 'custom*' : item.source,
+                      item.description || '-',
+                      item.content.length > 60
+                        ? `${item.content.slice(0, 59)}…`
+                        : item.content,
+                    ]),
+                  )}\n\n`,
+                );
+                continue;
+              }
+              if (parsedQp.kind === 'show') {
+                const item = app.quickPrompts.get(parsedQp.name);
+                if (!item) {
+                  process.stdout.write(
+                    `${fmt.yellow(`未知快捷提示词 '${QUICK_PROMPT_PREFIX}${parsedQp.name}'，输入 $qp list 查看可用项`)}\n\n`,
+                  );
+                  continue;
+                }
+                const sourceLabel = item.overridesBuiltin ? 'custom (overrides builtin)' : item.source;
+                process.stdout.write(
+                  [
+                    `${fmt.bold(`${QUICK_PROMPT_PREFIX}${item.name}`)} ${fmt.dim(`[${sourceLabel}]`)}`,
+                    ...(item.description ? [`Description: ${item.description}`] : []),
+                    '',
+                    item.content,
+                    '',
+                  ].join('\n') + '\n',
+                );
+                continue;
+              }
+              if (parsedQp.kind === 'set') {
+                const saved = app.quickPrompts.upsert({
+                  name: parsedQp.name,
+                  content: parsedQp.content,
+                  ...(parsedQp.description ? { description: parsedQp.description } : {}),
+                });
+                const verb = saved.overridesBuiltin ? 'Overrode built-in' : 'Saved';
+                process.stdout.write(
+                  `${fmt.green(`${verb} quick prompt '${QUICK_PROMPT_PREFIX}${saved.name}'`)}\n\n`,
+                );
+                continue;
+              }
+              const removed = app.quickPrompts.remove(parsedQp.name);
+              if (removed.restoredBuiltin) {
+                process.stdout.write(
+                  `${fmt.green(`Reset '${QUICK_PROMPT_PREFIX}${removed.name}' to built-in default`)}\n\n`,
+                );
+              } else {
+                process.stdout.write(
+                  `${fmt.green(`Removed custom quick prompt '${QUICK_PROMPT_PREFIX}${removed.name}'`)}\n\n`,
+                );
+              }
+              continue;
+            }
+
             case 'prompt': {
               if (!rest) {
                 const ws = await app.workspace.inspect(currentCwd());
@@ -5570,6 +5652,16 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
               `${fmt.dim(`[@${roleInvocation.roleId} | ${res.bindingLabel}]`)}\n\n`,
             );
           }
+          continue;
+        }
+
+        const parsedQpInput = parseQuickPromptInput(trimmed);
+        if (parsedQpInput) {
+          const expanded = app.quickPrompts.expand(parsedQpInput.name, parsedQpInput.rest);
+          process.stdout.write(
+            `${fmt.dim(`Expanded quick prompt '${QUICK_PROMPT_PREFIX}${expanded.item.name}'`)}\n`,
+          );
+          await runChatTurn(expanded.prompt);
           continue;
         }
 

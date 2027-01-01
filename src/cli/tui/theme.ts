@@ -61,6 +61,7 @@ export const palette = {
   skillPill: (s: string) => bg(88, 28, 135, fg(245, 208, 254, s)), // #581c87 bg / #f5d0fe fg
   commandToken: (s: string) => style('1', '22', fg(251, 191, 36, s)), // bold warm amber for $command
   commandPill: (s: string) => bg(120, 53, 15, fg(254, 243, 199, s)), // #78350f bg / #fef3c7 fg
+  quickPromptToken: (s: string) => style('1', '22', fg(52, 211, 153, s)), // bold bright emerald for %quick-prompt
   roleToken: (s: string) => style('1', '22', fg(56, 189, 248, s)), // bold cool cyan for @role
   rolePill: (s: string) => bg(30, 58, 138, fg(219, 234, 254, s)), // #1e3a8a bg / #dbeafe fg
 
