@@ -20,7 +20,7 @@ import {
   type OrcSyncServerHandle,
   type OrcSyncServerOptions,
 } from '../src/server/sync-server.js';
-import { WEB_UI_JS } from '../src/server/web-ui/assets.js';
+import { WEB_UI_CSS, WEB_UI_JS } from '../src/server/web-ui/assets.js';
 
 const tempDirs: string[] = [];
 const liveServers: OrcSyncServerHandle[] = [];
@@ -121,13 +121,21 @@ describe('S-230 · Static Web UI serving, CSP headers & --no-ui toggle', () => {
     const cssRes = await fetch(`${server.url}/ui/app.css`);
     expect(cssRes.status).toBe(200);
     assertUiSecurityHeaders(cssRes, 'text/css; charset=utf-8');
-    expect((await cssRes.text()).length).toBeGreaterThan(0);
+    const cssBody = await cssRes.text();
+    expect(cssBody).toBe(WEB_UI_CSS);
+    expect(cssBody).toContain('color-scheme: light;');
+    expect(cssBody).toContain('--bg-canvas: #faf7f2;');
+    expect(cssBody).toContain('--bg-surface: #ffffff;');
+    expect(cssBody).toContain('position: sticky;');
+    expect(cssBody).toContain('margin: 0 auto;');
+    expect(cssBody).not.toMatch(/https?:\/\/|@import/i);
 
     const jsRes = await fetch(`${server.url}/ui/app.js`);
     expect(jsRes.status).toBe(200);
     assertUiSecurityHeaders(jsRes, 'application/javascript; charset=utf-8');
     const jsBody = await jsRes.text();
     expect(jsBody).toBe(WEB_UI_JS);
+    expect(jsBody).toContain('const PAGE_LIMIT = 20;');
     expect(() => new Function(jsBody)).not.toThrow();
 
     // Non-GET on static UI routes returns 405
@@ -740,6 +748,49 @@ describe('S-230 · Read-only UI data endpoints', () => {
     ).json()) as { items: Array<{ seq: number; entityId: string; deviceId: string }>; hasMore: boolean };
     expect(filteredChanges.hasMore).toBe(false);
     expect(filteredChanges.items.map((c) => c.seq)).toEqual([6]);
+  });
+
+  it('defaults /api/v1/ui/entities and /api/v1/ui/changes pagination to 20 items per page', async () => {
+    const bootstrapToken = 's230-page-limit-bootstrap';
+    const { server } = await startTestServer({ bootstrapToken });
+    const dev = await registerDevice(server.url, bootstrapToken, 'dev-page', 'Paging Device');
+    const uiHeaders = { Authorization: `Bearer ${bootstrapToken}` };
+
+    const changes = Array.from({ length: 25 }, (_, i) => ({
+      entityType: 'domain' as const,
+      entityId: `dom-${String(i + 1).padStart(2, '0')}`,
+      baseVersion: 0,
+      op: 'upsert' as const,
+      payload: {
+        slug: `dom-${String(i + 1).padStart(2, '0')}`,
+        name: `Domain ${i + 1}`,
+        description: `Record ${i + 1}`,
+      },
+    }));
+    const pushRes = await fetch(`${server.url}/api/v1/sync/push`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dev.token}`,
+      },
+      body: JSON.stringify({ deviceId: 'dev-page', changes }),
+    });
+    expect(pushRes.status).toBe(200);
+
+    const defaultEntities = (await (
+      await fetch(`${server.url}/api/v1/ui/entities`, { headers: uiHeaders })
+    ).json()) as { items: unknown[]; total: number; limit: number; offset: number };
+    expect(defaultEntities.total).toBe(25);
+    expect(defaultEntities.limit).toBe(20);
+    expect(defaultEntities.offset).toBe(0);
+    expect(defaultEntities.items).toHaveLength(20);
+
+    const defaultChanges = (await (
+      await fetch(`${server.url}/api/v1/ui/changes`, { headers: uiHeaders })
+    ).json()) as { items: Array<{ seq: number }>; hasMore: boolean; nextBeforeSeq: number | null };
+    expect(defaultChanges.items).toHaveLength(20);
+    expect(defaultChanges.hasMore).toBe(true);
+    expect(defaultChanges.nextBeforeSeq).toBe(6);
   });
 });
 
