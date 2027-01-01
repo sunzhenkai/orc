@@ -1477,6 +1477,7 @@ export interface SessionHandoffDispositionInput {
 
 export const SESSION_QUICK_ACTION_KINDS = [
   'reply',
+  'local_delivery',
   'approve_plan',
   'complete',
   'archive',
@@ -1501,6 +1502,14 @@ export const QUICK_ACTION_SOURCES = [
 ] as const;
 export type SessionQuickActionSource = (typeof QUICK_ACTION_SOURCES)[number];
 
+export interface SessionQuickActionDirectDelivery {
+  readonly repoPaths?: readonly string[];
+  readonly push?: boolean;
+  readonly secretScan?: boolean;
+  readonly completeSession?: boolean;
+  readonly autoWrap?: boolean;
+}
+
 export interface SessionQuickAction {
   readonly id: string;
   readonly label: string;
@@ -1511,6 +1520,8 @@ export interface SessionQuickAction {
   readonly turnGrants?: readonly QuickActionTurnGrant[];
   readonly autoWrap?: boolean;
   readonly source?: SessionQuickActionSource;
+  readonly contextual?: boolean;
+  readonly directDelivery?: SessionQuickActionDirectDelivery;
 }
 
 export interface StructuredHandoffDeliverable {

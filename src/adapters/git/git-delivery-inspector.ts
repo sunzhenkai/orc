@@ -961,15 +961,69 @@ export function buildGitDeliveryQuickActions(
   }
 
   if (hasUnpushed) {
-    actions.push({
-      id: String(actions.length + 1),
-      label: '推送到远端',
-      kind: 'reply',
-      prompt: `将 ${targetDesc} 领先远端的本地提交经密钥扫描后推送到远端（禁止 --force）。`,
-      description: `推送 ${primary.repoName} 本地提交至远端`,
-      recommended: true,
-      turnGrants: ['git_push'],
-    });
+    const canDirectPush =
+      hasRemote &&
+      pending.every(
+        (r) =>
+          r.hasRemote &&
+          !r.isWorktree &&
+          r.dirtyCount === 0 &&
+          r.untrackedCount === 0 &&
+          r.unmergedCount === 0 &&
+          (!r.defaultBranch || r.branch === r.defaultBranch),
+      );
+    if (canDirectPush) {
+      const repoPaths = pending.map((r) => r.repoRoot);
+      actions.push({
+        id: String(actions.length + 1),
+        label: '推送到远端',
+        kind: 'local_delivery',
+        description: `本地直执：密钥扫描 + git push ${primary.repoName}（禁止 --force）并结束会话`,
+        recommended: true,
+        turnGrants: ['git_push'],
+        contextual: true,
+        directDelivery: {
+          repoPaths,
+          push: true,
+          secretScan: true,
+          completeSession: true,
+          autoWrap: false,
+        },
+      });
+      actions.push({
+        id: String(actions.length + 1),
+        label: '推送并统一收尾',
+        kind: 'local_delivery',
+        description: `本地直执：密钥扫描 + git push ${primary.repoName}，完成后自动触发统一收尾`,
+        turnGrants: ['git_push'],
+        autoWrap: true,
+        contextual: true,
+        directDelivery: {
+          repoPaths,
+          push: true,
+          secretScan: true,
+          completeSession: true,
+          autoWrap: true,
+        },
+      });
+      actions.push({
+        id: String(actions.length + 1),
+        label: '暂不推送，保留本地',
+        kind: 'complete',
+        description: '直接验收完成并结束等待，本地提交保留不推送（不唤醒 LLM）',
+        contextual: true,
+      });
+    } else {
+      actions.push({
+        id: String(actions.length + 1),
+        label: '推送到远端',
+        kind: 'reply',
+        prompt: `将 ${targetDesc} 领先远端的本地提交经密钥扫描后推送到远端（禁止 --force）。`,
+        description: `推送 ${primary.repoName} 本地提交至远端`,
+        recommended: true,
+        turnGrants: ['git_push'],
+      });
+    }
   }
 
   return finalize(actions);

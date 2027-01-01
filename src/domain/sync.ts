@@ -1299,7 +1299,24 @@ export function sanitizeWorkSessionForSync(
       ...(h.distillFailureReason !== undefined ? { distillFailureReason: h.distillFailureReason } : {}),
       artifacts: [...h.artifacts],
       ...(h.followUpHint !== undefined ? { followUpHint: h.followUpHint } : {}),
-      ...(h.quickActions !== undefined ? { quickActions: h.quickActions } : {}),
+      ...(h.quickActions !== undefined
+        ? {
+            quickActions: h.quickActions.map((a) => ({
+              ...a,
+              ...(a.turnGrants ? { turnGrants: [...a.turnGrants] } : {}),
+              ...(a.directDelivery
+                ? {
+                    directDelivery: {
+                      ...a.directDelivery,
+                      ...(a.directDelivery.repoPaths
+                        ? { repoPaths: [...a.directDelivery.repoPaths] }
+                        : {}),
+                    },
+                  }
+                : {}),
+            })),
+          }
+        : {}),
       summarySource: h.summarySource,
       deliveryState: h.deliveryState,
       ...(h.dispositionKind !== undefined ? { dispositionKind: h.dispositionKind } : {}),

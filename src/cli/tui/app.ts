@@ -50,6 +50,7 @@ import {
   type WorkspaceSnapshot,
 } from '../../adapters/workspace/workspace-inspector.js';
 import { formatOrcAboutText } from '../../app/about-service.js';
+import { executeLocalDeliveryAction } from '../../app/local-delivery-executor.js';
 import {
   formatEvolutionHistory,
   parseDoctorCommandArgs,
@@ -7446,6 +7447,16 @@ export class OrcTuiController {
         void this.digestHandoffsInMainSession('all');
         return;
 
+      case 'local_delivery': {
+        const overlay = this.activeInboxOverlay;
+        void this.executeLocalDeliveryInUi(action.sessionCode, action.action, {
+          ...(action.note ? { note: action.note } : {}),
+          source: 'inbox',
+          ...(overlay ? { overlay } : {}),
+        });
+        return;
+      }
+
       case 'approve_plan': {
         const overlay = this.activeInboxOverlay;
         const res = this.approvePlanAndContinueInUi(action.sessionCode, {
@@ -7752,6 +7763,12 @@ export class OrcTuiController {
         });
         return;
       }
+      case 'local_delivery':
+        void this.executeLocalDeliveryInUi(handoff.sessionCode, action, {
+          ...(options?.summaryOverride ? { note: options.summaryOverride } : {}),
+          source: 'do',
+        });
+        return;
       case 'approve_plan':
         this.approvePlanAndContinueInUi(handoff.sessionCode, {
           ...(options?.summaryOverride ? { note: options.summaryOverride } : {}),
@@ -8131,6 +8148,66 @@ export class OrcTuiController {
       this.app.workSessions.getWorkSessionOptional(sessionRef)?.code ??
       (/^S-\d+$/iu.test(sessionRef.trim()) ? sessionRef.trim().toUpperCase() : undefined);
     return formatSessionScopedError(code, err);
+  }
+
+  private async executeLocalDeliveryInUi(
+    sessionRef: string,
+    action: SessionQuickAction,
+    options?: {
+      readonly note?: string;
+      readonly source?: 'inbox' | 'do';
+      readonly overlay?: TaskInboxOverlayComponent;
+    },
+  ): Promise<void> {
+    const overlay = options?.overlay;
+    const targetPrefix = this.formatInboxTargetPrefix(sessionRef);
+    if (overlay && this.activeInboxOverlay === overlay) {
+      overlay.setFeedback({
+        level: 'ok',
+        message: `${targetPrefix} 正在本地直执「${action.label}」…`,
+      });
+    }
+    const res = await executeLocalDeliveryAction({
+      sessionRef,
+      action,
+      handoffs: this.app.handoffs,
+      workSessions: this.app.workSessions,
+      ...(options?.note ? { note: options.note } : {}),
+      triggerAutoWrap: async (completed) => {
+        await this.triggerPostCompletionInUi(completed.code, 'unified', {
+          ...(options?.note ? { userNote: options.note } : {}),
+          source: options?.source ?? 'do',
+        });
+      },
+    });
+    if (res.ok) {
+      if (res.completedSession && this.activeWorkSession?.id === res.completedSession.id) {
+        this.activeWorkSession = res.completedSession;
+      }
+      if (res.completedSession) {
+        this.recordSessionDispositionNotice(
+          res.completedSession,
+          'ok',
+          `Local delivery completed for ${res.completedSession.code}: ${res.completedSession.title}`,
+          res.summary,
+        );
+      } else {
+        this.feed.addNotice('ok', res.summary);
+      }
+      this.refreshOrCloseInboxOverlay();
+      if (overlay && this.activeInboxOverlay === overlay) {
+        overlay.setFeedback({ level: 'ok', message: `${targetPrefix} ${res.summary}` });
+      }
+      this.refreshUi();
+      return;
+    }
+
+    const errMsg = res.error ?? res.summary;
+    this.feed.addNotice('err', `${targetPrefix} ${errMsg}`);
+    if (overlay && this.activeInboxOverlay === overlay) {
+      overlay.setFeedback({ level: 'err', message: `${targetPrefix} ${errMsg}` });
+    }
+    this.refreshUi();
   }
 
   private pendingForceCompleteSessionCode: string | undefined;

@@ -403,9 +403,9 @@ describe('Slice 47: Quick Actions Placeholder Cleanup & Multi-Select Disposition
         expect(ctrl.isInboxOverlayOpen()).toBe(true);
         const overlay = ctrl.getInboxOverlay()!;
         const initialPlain = stripAnsi(overlay.render(124).join('\n'));
-        expect(initialPlain).toContain(
-          t('tui.inboxFmt.secQuickActionsMultiHint', { hint: '$1/$2/$3', first: '1', second: '2' }),
-        );
+        expect(initialPlain).toContain('[☑ 1:官网 site 双语]');
+        expect(initialPlain).toContain('[🤖 2:README 中英]');
+        expect(initialPlain).toContain('[🤖 3:CLI/TUI i18n]');
         expect(initialPlain).not.toContain('保持现状');
         expect(initialPlain).not.toContain('我提供文案路径');
 

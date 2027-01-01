@@ -1251,7 +1251,7 @@ describe('Slice 34: Session Inbox Disposition Scannability & Explicit View Switc
     expect(overlay.getSelectedReplyIds()).toEqual(['1']);
     const rendered = stripAnsi(overlay.render(132).join('\n'));
     expect(rendered).toContain('[☑ 1:');
-    expect(rendered).toContain('[▸ 2:');
+    expect(rendered).toContain('[🤖 2:');
 
     // Non-done (waiting, without pending draft plan) also recovers selectable dispositions when replies are empty
     const persistedWaiting = makeHandoffFixture({
