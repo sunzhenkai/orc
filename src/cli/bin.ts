@@ -9,6 +9,11 @@ import type { HarnessKind } from 'harnix';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type { IpcContextScope, OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
 import type { DiagnosticsReport, DoctorEvolutionMode } from '../app/diagnostics-service.js';
+import {
+  formatMutationScope,
+  formatMutationScopeTag,
+  type MutationScopeOptions,
+} from '../app/mutation-scope.js';
 import type { OrcApp } from '../app/orc-app.js';
 import type { ConfigAuditFilter } from '../domain/config-audit.js';
 import { resolveCliLazyLoadEnabled } from '../domain/efficiency-flags.js';
@@ -59,6 +64,20 @@ import type { ReplOptions } from './repl.js';
 const DEFAULT_LEDGER_CONTRACT = 'ledger/v1';
 const DEFAULT_LEDGER_HISTORY_LIMIT = 50;
 const DEFAULT_PROMPT_OVERRIDE_MODE = 'append';
+
+import { resolveRegistryScopeGuard } from './setting-command-helpers.js';
+
+function buildCliScopeOptions(opts: {
+  readonly domain?: unknown;
+  readonly global?: unknown;
+}): MutationScopeOptions {
+  return {
+    ...(typeof opts.domain === 'string' && opts.domain.trim()
+      ? { domain: opts.domain.trim() }
+      : {}),
+    ...(opts.global === true ? { global: true } : {}),
+  };
+}
 
 export type CliAppFactory = () => OrcApp | Promise<OrcApp>;
 
@@ -830,11 +849,12 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
 
   promptCmd
     .command('set <target>')
-    .description('Set a global or per-domain custom prompt override')
+    .description('Set a per-domain (default: active domain) or global custom prompt override')
     .option('--content <text>', 'Prompt override text')
     .option('--file <path>', 'Read prompt override text from a UTF-8 file')
     .option('--mode <mode>', 'Override mode: append | prepend | replace', DEFAULT_PROMPT_OVERRIDE_MODE)
-    .option('--domain <ref>', 'Resolve domain by id, slug, or name')
+    .option('-d, --domain <ref>', 'Target domain by id, slug, or name (default: active domain)')
+    .option('--global', 'Apply to global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(
@@ -845,6 +865,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           file?: string;
           mode?: string;
           domain?: string;
+          global?: boolean;
           yes?: boolean;
           json?: boolean;
         },
@@ -859,11 +880,12 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
 
   promptCmd
     .command('unset <target>')
-    .description('Remove a global or per-domain custom prompt override')
-    .option('--domain <ref>', 'Resolve domain by id, slug, or name')
+    .description('Remove a per-domain (default: active domain) or global custom prompt override')
+    .option('-d, --domain <ref>', 'Target domain by id, slug, or name (default: active domain)')
+    .option('--global', 'Remove from global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
-    .action(async (target: string, opts: { domain?: string; yes?: boolean; json?: boolean }) => {
+    .action(async (target: string, opts: { domain?: string; global?: boolean; yes?: boolean; json?: boolean }) => {
       const { runPromptUnsetCommand } = await loadPromptCommands();
       await runPromptUnsetCommand(withApp, target, {
         ...opts,
@@ -1580,7 +1602,14 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
       (val: string, prev: string[]) => [...prev, val],
       [] as string[],
     )
+    .option(
+      '-d, --domain <slug>',
+      'Restrict source to domain slug(s) (repeatable/csv)',
+      (val: string, prev: string[]) => [...prev, ...parseCsvList(val)],
+      [] as string[],
+    )
     .option('--domains <csv>', 'Comma-separated orc domain slugs allowed to use this source')
+    .option('--global', 'Expose this knowledge source to all domains')
     .option('--visibility <level>', 'private | shared | public', 'private')
     .option('--write-mode <mode>', 'Default write mode: create | append | patch | ingest')
     .option('--readonly', 'Mark knowledge source read-only')
@@ -1589,16 +1618,27 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .action(async (id: string, opts) => {
       const { executeKbSlashCommand } = await loadKbWrapCommands();
       await withApp(async (app) => {
+        const mergedDomains: string[] = [
+          ...(Array.isArray(opts.domain) ? (opts.domain as string[]) : []),
+          ...(typeof opts.domains === 'string' ? parseCsvList(opts.domains) : []),
+        ];
+        const registryScope = resolveRegistryScopeGuard({
+          domains: mergedDomains,
+          global: Boolean(opts.global),
+        });
         const existing = app.knowledge.getSource(id);
         const kbChanges: ConfigChangeItem[] = [
           { field: 'kind', before: existing?.kind ?? '(new)', after: String(opts.kind) },
+          { field: 'scope', after: registryScope.scopeLabel },
         ];
         if (opts.name) kbChanges.push({ field: 'name', before: existing?.name ?? '(none)', after: String(opts.name) });
         if (opts.url) kbChanges.push({ field: 'url', after: String(opts.url) });
         if (opts.dir) kbChanges.push({ field: 'dir', after: String(opts.dir) });
         if (opts.serverId) kbChanges.push({ field: 'serverId', after: String(opts.serverId) });
         if (opts.space) kbChanges.push({ field: 'space', after: String(opts.space) });
-        if (opts.domains) kbChanges.push({ field: 'domains', after: String(opts.domains) });
+        if (registryScope.domains && registryScope.domains.length > 0) {
+          kbChanges.push({ field: 'domains', after: registryScope.domains.join(',') });
+        }
         if (opts.visibility) kbChanges.push({ field: 'visibility', after: String(opts.visibility) });
         if (opts.writeMode) kbChanges.push({ field: 'writeMode', after: String(opts.writeMode) });
         if (opts.readonly) kbChanges.push({ field: 'readonly', after: 'true' });
@@ -1621,7 +1661,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         for (const ds of (opts.domainSpace as string[]) ?? []) {
           parts.push('--domain-space', ds);
         }
-        if (opts.domains) parts.push('--domains', String(opts.domains));
+        if (registryScope.domains && registryScope.domains.length > 0) {
+          parts.push('--domains', registryScope.domains.join(','));
+        } else if (opts.global) {
+          parts.push('--global');
+        }
         if (opts.visibility) parts.push('--visibility', String(opts.visibility));
         if (opts.writeMode) parts.push('--write-mode', String(opts.writeMode));
         if (opts.readonly) parts.push('--readonly');
@@ -1634,7 +1678,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           rest: quoted,
         });
         if (opts.json) {
-          printJson(res.data);
+          const payload =
+            res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+              ? { ...(res.data as Record<string, unknown>), scope: registryScope.scopeLabel }
+              : { data: res.data, scope: registryScope.scopeLabel };
+          printJson(payload);
           return;
         }
         process.stdout.write(`${fmt.green(res.title)}\n${res.body}\n`);
@@ -1823,11 +1871,17 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
 
   providerCmd
     .command('use <id>')
-    .description('Set the active LLM provider (focuses $model picker and default native/pi binding)')
+    .description('Set the global default LLM provider (affects all domains inheriting global defaults; requires --global)')
+    .option('--global', 'Confirm updating the global default LLM provider')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (id: string, opts) => {
       await withApp(async (app) => {
+        if (!opts.global) {
+          throw new Error(
+            "Refusing to switch the global default LLM provider without --global (this affects all domains inheriting the global default). Pass --global to update the global default, or use 'orc role set <role> <spec>' / 'orc main agent <spec>' for the active domain.",
+          );
+        }
         const settings = app.agents.getHarnixSettings();
         const prevProvider = settings.native.providerInstanceId ?? '(none)';
         if (
@@ -1844,11 +1898,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         }
         const active = app.agents.useProvider(id);
         if (opts.json) {
-          printJson(active);
+          printJson({ ...active, scope: 'global' });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Active provider set to '${active.id}'`)} (${active.defaultModel}, ${active.models.length} models)\n`,
+          `${fmt.green(`Active provider set to '${active.id}'`)} (${active.defaultModel}, ${active.models.length} models) [scope: global]\n`,
         );
       });
     });
@@ -2048,11 +2102,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .option('--api-key <key>', 'Store API key in local 0600 secrets file')
     .option('-m, --model <model>', 'Override default model id')
     .option('--models <list>', 'Comma-separated subset of model ids')
-    .option('--no-activate', 'Do not switch active provider to the newly added one')
+    .option('--activate', 'Also switch the global default active provider (requires --global)')
+    .option('--global', 'Confirm activating the newly added provider as the global default')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (catalogId: string, opts) => {
       await withApp(async (app) => {
+        if (opts.activate && !opts.global) {
+          throw new Error(
+            "Refusing to activate the global default LLM provider without --global (this affects all domains inheriting the global default). Pass --activate --global (or --global) to activate globally, or omit --activate to only register the provider.",
+          );
+        }
+        const shouldActivate = Boolean(opts.global);
         const targetId = opts.id ? String(opts.id) : catalogId;
         const changes: ConfigChangeItem[] = [{ field: 'catalogId', after: catalogId }];
         if (opts.kind) changes.push({ field: 'kind', after: String(opts.kind) });
@@ -2060,7 +2121,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         if (opts.model) changes.push({ field: 'defaultModel', after: String(opts.model) });
         if (opts.apiKeyEnv) changes.push({ field: 'apiKeyEnv', after: String(opts.apiKeyEnv) });
         if (opts.apiKey) changes.push({ field: 'apiKey', after: '(stored in local secrets)' });
-        changes.push({ field: 'activate', after: String(opts.activate !== false) });
+        changes.push({ field: 'activate', after: String(shouldActivate) });
         if (
           !(await confirmConfig({ action: 'provider add-catalog', target: targetId, changes }, opts))
         ) {
@@ -2082,14 +2143,14 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
                   .filter(Boolean),
               }
             : {}),
-          activate: opts.activate !== false,
+          activate: shouldActivate,
         });
         if (opts.json) {
-          printJson(saved);
+          printJson(shouldActivate ? { ...saved, scope: 'global' } : saved);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Added provider '${saved.id}' from models.dev`)} (${saved.models.length} models, default ${saved.defaultModel}, key=${saved.apiKeyEnv ? `env:${saved.apiKeyEnv}` : 'local-secret'})\n`,
+          `${fmt.green(`Added provider '${saved.id}' from models.dev`)} (${saved.models.length} models, default ${saved.defaultModel}, key=${saved.apiKeyEnv ? `env:${saved.apiKeyEnv}` : 'local-secret'})${shouldActivate ? ' [scope: global]' : ''}\n`,
         );
       });
     });
@@ -2363,10 +2424,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
 
   agentCmd
     .command('use <kind>')
-    .description('Set default harness kind (native | pi | acp) while preserving other engine configs')
+    .description('Set global default harness kind (native | pi | acp; affects all inheriting domains; requires --global)')
     .option('--provider <id>', 'Bind provider instance id (for native/pi)')
     .option('--model <model>', 'Bind model id (for native/pi)')
     .option('--acp-agent <id>', 'Set default ACP agent id (for acp)')
+    .option('--global', 'Confirm updating the global default harness')
     .option('--readonly-only [bool]', '[Deprecated] Use --permission readonly or $permission readonly instead')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
@@ -2378,6 +2440,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         if (opts.readonlyOnly !== undefined) {
           throw new Error(
             "Option '--readonly-only' has been removed because ACP permissions are controlled uniformly by permissionMode. Use '--permission readonly' (CLI) or '$permission readonly' (TUI/REPL).",
+          );
+        }
+        if (!opts.global) {
+          throw new Error(
+            "Refusing to switch the global default harness without --global (this affects all domains inheriting the global default). Pass --global to update the global default, or use 'orc role set <role> <spec>' / 'orc main agent <spec>' for the active domain.",
           );
         }
         const current = app.agents.getHarnixSettings();
@@ -2428,10 +2495,12 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           }
         }
         if (opts.json) {
-          printJson(updated);
+          printJson({ ...updated, scope: 'global' });
           return;
         }
-        process.stdout.write(`${fmt.green(`Default harness set to '${updated.defaultKind}'`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`Default harness set to '${updated.defaultKind}'`)} [scope: global]\n`,
+        );
       });
     });
 
@@ -2641,14 +2710,21 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .option('--label <text>', 'Optional display label')
     .option('--desc <text>', 'Optional description')
     .option('--domains <csv>', 'Comma-separated domain slugs allowed to use this preset (empty to allow all)')
-    .option('-d, --domain <slug>', 'Domain context for validation')
-    .option('--activate', 'Immediately activate this preset')
+    .option('-d, --domain <slug>', 'Target domain for validation / --activate (default: active domain)')
+    .option('--global', 'When combined with --activate, activate globally instead of for a single domain')
+    .option('--activate', 'Immediately activate this preset (default: active domain; pass --global for global)')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (id: string, spec: string, opts) => {
       const { formatAgentPresetSpec, formatBinding, parseBindingSpec, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const activationScope = opts.activate
+          ? app.resolveMutationScope(buildCliScopeOptions(opts))
+          : undefined;
+        const domain =
+          activationScope?.kind === 'domain'
+            ? activationScope.domain
+            : app.domains.resolve(opts.domain);
         const effort = parseReasoningEffortStrict(String(opts.effort));
         const binding = parseBindingSpec(spec, {
           ...(opts.model ? { model: String(opts.model) } : {}),
@@ -2706,41 +2782,54 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           ...(domainsOpt !== undefined ? { domains: domainsOpt } : {}),
           ...(allowedInValidationDomain ? { domain } : {}),
         });
+        let activatedScopeStr: string | undefined;
+        let activatedScopeTag = '';
         if (opts.activate) {
-          app.agents.activateAgentPreset(saved.id, { domain });
-          app.updateUiPreferences({
-            reasoningEffort: saved.reasoningEffort,
-            ...(saved.binding.harnessKind !== 'acp' ? { llmHarnessKind: saved.binding.harnessKind } : {}),
-          });
+          const activated = app.agents.activateAgentPreset(
+            saved.id,
+            buildCliScopeOptions(opts),
+          );
+          if (activated.scope.kind === 'global') {
+            app.updateUiPreferences({
+              reasoningEffort: saved.reasoningEffort,
+              ...(saved.binding.harnessKind !== 'acp'
+                ? { llmHarnessKind: saved.binding.harnessKind }
+                : {}),
+            });
+          }
+          activatedScopeStr = formatMutationScope(activated.scope);
+          activatedScopeTag = ` ${formatMutationScopeTag(activated.scope)}`;
         }
         if (opts.json) {
-          printJson(saved);
+          printJson(activatedScopeStr ? { ...saved, scope: activatedScopeStr } : saved);
           return;
         }
         const scopeTag =
           saved.domains && saved.domains.length > 0 ? ` [domains: ${saved.domains.join(', ')}]` : '';
         process.stdout.write(
-          `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}${scopeTag}\n`,
+          `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}${scopeTag}${activatedScopeTag}\n`,
         );
       });
     });
 
   presetCmd
     .command('use <id>')
-    .description('Activate a saved preset as the default agent + model + reasoning effort')
-    .option('-d, --domain <slug>', 'Domain context')
+    .description('Activate a saved preset for the active domain (or globally with --global)')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Activate preset as the global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (id: string, opts) => {
       const { formatAgentPresetSpec } = await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
         const currentCfg = app.agents.getAgentPresetsConfig();
         if (
           !(await confirmConfig(
             {
               action: 'preset use',
-              target: id,
+              target: `${id} (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'activePreset',
@@ -2754,19 +2843,23 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const activated = app.agents.activateAgentPreset(id, { domain });
-        app.updateUiPreferences({
-          reasoningEffort: activated.preset.reasoningEffort,
-          ...(activated.preset.binding.harnessKind !== 'acp'
-            ? { llmHarnessKind: activated.preset.binding.harnessKind }
-            : {}),
-        });
+        const activated = app.agents.activateAgentPreset(id, scopeOpts);
+        if (activated.scope.kind === 'global') {
+          app.updateUiPreferences({
+            reasoningEffort: activated.preset.reasoningEffort,
+            ...(activated.preset.binding.harnessKind !== 'acp'
+              ? { llmHarnessKind: activated.preset.binding.harnessKind }
+              : {}),
+          });
+        }
+        const scopeStr = formatMutationScope(activated.scope);
+        const scopeTag = formatMutationScopeTag(activated.scope);
         if (opts.json) {
-          printJson(activated);
+          printJson({ ...activated, scope: scopeStr });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Active preset -> '${activated.preset.id}'`)} (${formatAgentPresetSpec(activated.preset)})\n`,
+          `${fmt.green(`Active preset -> '${activated.preset.id}'`)} (${formatAgentPresetSpec(activated.preset)}) ${scopeTag}\n`,
         );
       });
     });
@@ -2925,18 +3018,25 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   mainCmd
     .command('think <level>')
     .description('Set Main session reasoning effort (off | minimal | low | medium | high | xhigh | max | inherit)')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (level: string, opts) => {
       const { parseMainReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const mainReasoningEffort = parseMainReasoningEffortStrict(level);
-        const current = app.getUiPreferences();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.getEffectiveUiPreferences(scope.domain)
+            : app.getUiPreferences();
         if (
           !(await confirmConfig(
             {
               action: 'main think',
-              target: 'main session',
+              target: `main session (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'mainReasoningEffort',
@@ -2950,13 +3050,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.updateUiPreferences({ mainReasoningEffort });
+        const res = app.updateScopedPreferences({ mainReasoningEffort }, scopeOpts);
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson({ mainReasoningEffort: updated.mainReasoningEffort });
+          printJson({
+            scope: scopeStr,
+            mainReasoningEffort: res.preferences.mainReasoningEffort,
+          });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Main reasoning effort set to ${updated.mainReasoningEffort}`)}\n`,
+          `${fmt.green(`Main reasoning effort set to ${res.preferences.mainReasoningEffort}`)} ${scopeTag}\n`,
         );
       });
     });
@@ -2964,18 +3069,25 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   mainCmd
     .command('style <style>')
     .description('Set default WorkSession style created from Main (sage | orchestrator)')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (styleRaw: string, opts) => {
       const { parseSessionStyleStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const defaultSessionStyle = parseSessionStyleStrict(styleRaw);
-        const current = app.getUiPreferences();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.getEffectiveUiPreferences(scope.domain)
+            : app.getUiPreferences();
         if (
           !(await confirmConfig(
             {
               action: 'main style',
-              target: 'main session',
+              target: `main session (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'defaultSessionStyle',
@@ -2989,13 +3101,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.updateUiPreferences({ defaultSessionStyle });
+        const res = app.updateScopedPreferences({ defaultSessionStyle }, scopeOpts);
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson({ defaultSessionStyle: updated.defaultSessionStyle });
+          printJson({
+            scope: scopeStr,
+            defaultSessionStyle: res.preferences.defaultSessionStyle,
+          });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Default WorkSession style set to ${updated.defaultSessionStyle}`)}\n`,
+          `${fmt.green(`Default WorkSession style set to ${res.preferences.defaultSessionStyle}`)} ${scopeTag}\n`,
         );
       });
     });
@@ -3003,20 +3120,27 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   mainCmd
     .command('agent <spec>')
     .description('Set dedicated Main session agent binding (<preset|kind:id[@model]> or "inherit")')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (spec: string, opts) => {
       const { formatBinding, stripBindingPermission } = await loadDomainTypes();
       await withApp(async (app) => {
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
         const lower = spec.trim().toLowerCase();
-        const current = app.getUiPreferences();
+        const current =
+          scope.kind === 'domain'
+            ? app.getEffectiveUiPreferences(scope.domain)
+            : app.getUiPreferences();
         const beforeLabel = current.mainBinding ? formatBinding(current.mainBinding) : 'inherit';
         if (lower === 'inherit' || lower === 'clear') {
           if (
             !(await confirmConfig(
               {
                 action: 'main agent',
-                target: 'main session',
+                target: `main session (${formatMutationScope(scope)})`,
                 changes: [{ field: 'mainBinding', before: beforeLabel, after: 'inherit' }],
               },
               opts,
@@ -3024,21 +3148,27 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           ) {
             return;
           }
-          const updated = app.updateUiPreferences({ mainBinding: undefined });
+          const res = app.updateScopedPreferences({ mainBinding: undefined }, scopeOpts);
+          const scopeStr = formatMutationScope(res.scope);
+          const scopeTag = formatMutationScopeTag(res.scope);
           if (opts.json) {
-            printJson({ mainBinding: updated.mainBinding ?? null });
+            printJson({ scope: scopeStr, mainBinding: res.preferences.mainBinding ?? null });
             return;
           }
-          process.stdout.write(`${fmt.green('Main agent reset to inherited domain default')}\n`);
+          process.stdout.write(
+            `${fmt.green('Main agent reset to inherited domain default')} ${scopeTag}\n`,
+          );
           return;
         }
-        const resolved = app.agents.resolveBindingOrPresetSpec(spec);
+        const resolved = app.agents.resolveBindingOrPresetSpec(spec, {
+          ...(scope.kind === 'domain' ? { domain: scope.domain } : {}),
+        });
         const nextBinding = stripBindingPermission(resolved.binding);
         if (
           !(await confirmConfig(
             {
               action: 'main agent',
-              target: 'main session',
+              target: `main session (${formatMutationScope(scope)})`,
               changes: [
                 { field: 'mainBinding', before: beforeLabel, after: formatBinding(nextBinding) },
               ],
@@ -3048,15 +3178,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.updateUiPreferences({
-          mainBinding: nextBinding,
-        });
+        const res = app.updateScopedPreferences(
+          { mainBinding: nextBinding },
+          scopeOpts,
+        );
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson({ mainBinding: updated.mainBinding ?? null });
+          printJson({ scope: scopeStr, mainBinding: res.preferences.mainBinding ?? null });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Main agent set to ${formatBinding(updated.mainBinding)}`)}\n`,
+          `${fmt.green(`Main agent set to ${formatBinding(res.preferences.mainBinding)}`)} ${scopeTag}\n`,
         );
       });
     });
@@ -3086,16 +3219,23 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   decisionCmd
     .command('on')
     .description('Enable Decision engine')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
-        const current = app.decisions.getConfig();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.decisions.getEffectiveConfig(scope.domain.slug)
+            : app.decisions.getConfig();
         if (
           !(await confirmConfig(
             {
               action: 'decision on',
-              target: 'decision engine',
+              target: `decision engine (${formatMutationScope(scope)})`,
               changes: [{ field: 'enabled', before: String(current.enabled), after: 'true' }],
             },
             opts,
@@ -3103,28 +3243,37 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const config = app.decisions.updateConfig({ enabled: true });
+        const res = app.decisions.updateScopedConfig({ enabled: true }, scopeOpts);
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson(config);
+          printJson({ ...res.config, scope: scopeStr });
           return;
         }
-        process.stdout.write(`${fmt.green('Decision engine enabled')}\n`);
+        process.stdout.write(`${fmt.green('Decision engine enabled')} ${scopeTag}\n`);
       });
     });
 
   decisionCmd
     .command('off')
     .description('Disable Decision LLM calls (fast-path & heuristic fallback only)')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
-        const current = app.decisions.getConfig();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.decisions.getEffectiveConfig(scope.domain.slug)
+            : app.decisions.getConfig();
         if (
           !(await confirmConfig(
             {
               action: 'decision off',
-              target: 'decision engine',
+              target: `decision engine (${formatMutationScope(scope)})`,
               changes: [{ field: 'enabled', before: String(current.enabled), after: 'false' }],
             },
             opts,
@@ -3132,30 +3281,37 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const config = app.decisions.updateConfig({ enabled: false });
+        const res = app.decisions.updateScopedConfig({ enabled: false }, scopeOpts);
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson(config);
+          printJson({ ...res.config, scope: scopeStr });
           return;
         }
-        process.stdout.write(`${fmt.yellow('Decision engine disabled (fast-path & heuristic only)')}\n`);
+        process.stdout.write(
+          `${fmt.yellow('Decision engine disabled (fast-path & heuristic only)')} ${scopeTag}\n`,
+        );
       });
     });
 
   decisionCmd
     .command('agent <spec>')
     .description('Bind dedicated Decision LLM (<preset|kind:id[@model]>), "inherit", or "auto"')
-    .option('-d, --domain <slug>', 'Target domain slug')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (spec: string, opts) => {
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
-        const beforeStatus = app.decisions.getEffectiveStatus(domain.slug);
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const statusDomain = scope.kind === 'domain' ? scope.domain : app.domains.getActive();
+        const beforeStatus = app.decisions.getEffectiveStatus(statusDomain.slug);
         if (
           !(await confirmConfig(
             {
               action: 'decision agent',
-              target: `decision engine (${domain.slug})`,
+              target: `decision engine (${formatMutationScope(scope)})`,
               changes: [{ field: 'agent', before: beforeStatus.effectiveLabel, after: spec }],
             },
             opts,
@@ -3163,31 +3319,42 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const config = app.decisions.setAgentBinding(spec, { domain });
-        const status = app.decisions.getEffectiveStatus(domain.slug);
+        const config = app.decisions.setAgentBinding(spec, scopeOpts);
+        const status = app.decisions.getEffectiveStatus(statusDomain.slug);
+        const scopeStr = formatMutationScope(scope);
+        const scopeTag = formatMutationScopeTag(scope);
         if (opts.json) {
-          printJson({ config, effective: status });
+          printJson({ scope: scopeStr, config, effective: status });
           return;
         }
-        process.stdout.write(`${fmt.green(`Decision agent set to ${status.effectiveLabel}`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`Decision agent set to ${status.effectiveLabel}`)} ${scopeTag}\n`,
+        );
       });
     });
 
   decisionCmd
     .command('think <level>')
     .description('Set Decision reasoning effort (off | minimal | low | medium | high | xhigh | max)')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (level: string, opts) => {
       const { parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const reasoningEffort = parseReasoningEffortStrict(level);
-        const current = app.decisions.getConfig();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.decisions.getEffectiveConfig(scope.domain.slug)
+            : app.decisions.getConfig();
         if (
           !(await confirmConfig(
             {
               action: 'decision think',
-              target: 'decision engine',
+              target: `decision engine (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'reasoningEffort',
@@ -3201,18 +3368,24 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const config = app.decisions.updateConfig({ reasoningEffort });
+        const res = app.decisions.updateScopedConfig({ reasoningEffort }, scopeOpts);
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson(config);
+          printJson({ ...res.config, scope: scopeStr });
           return;
         }
-        process.stdout.write(`${fmt.green(`Decision reasoning effort set to ${config.reasoningEffort}`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`Decision reasoning effort set to ${res.config.reasoningEffort}`)} ${scopeTag}\n`,
+        );
       });
     });
 
   decisionCmd
     .command('timeout <ms>')
     .description('Set Decision timeout in milliseconds (500..60000)')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (msRaw: string, opts) => {
@@ -3221,12 +3394,17 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         if (!Number.isFinite(ms) || ms <= 0) {
           throw new Error(`Invalid timeout '${msRaw}'. Expected a positive integer in ms.`);
         }
-        const current = app.decisions.getConfig();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.decisions.getEffectiveConfig(scope.domain.slug)
+            : app.decisions.getConfig();
         if (
           !(await confirmConfig(
             {
               action: 'decision timeout',
-              target: 'decision engine',
+              target: `decision engine (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'timeoutMs',
@@ -3240,30 +3418,41 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const config = app.decisions.updateConfig({ timeoutMs: ms });
+        const res = app.decisions.updateScopedConfig({ timeoutMs: ms }, scopeOpts);
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson(config);
+          printJson({ ...res.config, scope: scopeStr });
           return;
         }
-        process.stdout.write(`${fmt.green(`Decision timeout set to ${config.timeoutMs}ms`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`Decision timeout set to ${res.config.timeoutMs}ms`)} ${scopeTag}\n`,
+        );
       });
     });
 
   decisionCmd
     .command('confidence <level>')
     .description('Set minimum Decision confidence threshold (low | medium | high)')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (level: string, opts) => {
       const { parseDecisionConfidenceStrict } = await loadDomainTypes();
       await withApp(async (app) => {
         const minConfidence = parseDecisionConfidenceStrict(level);
-        const current = app.decisions.getConfig();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.decisions.getEffectiveConfig(scope.domain.slug)
+            : app.decisions.getConfig();
         if (
           !(await confirmConfig(
             {
               action: 'decision confidence',
-              target: 'decision engine',
+              target: `decision engine (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'minConfidence',
@@ -3277,12 +3466,16 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const config = app.decisions.updateConfig({ minConfidence });
+        const res = app.decisions.updateScopedConfig({ minConfidence }, scopeOpts);
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson(config);
+          printJson({ ...res.config, scope: scopeStr });
           return;
         }
-        process.stdout.write(`${fmt.green(`Decision minConfidence set to ${config.minConfidence}`)}\n`);
+        process.stdout.write(
+          `${fmt.green(`Decision minConfidence set to ${res.config.minConfidence}`)} ${scopeTag}\n`,
+        );
       });
     });
 
@@ -3291,6 +3484,8 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .description(
       'Toggle a Decision scenario (main_route|main_offload|handoff_distill|task_health|danger_guard|session_title) on or off',
     )
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (nameRaw: string, stateRaw: string, opts) => {
@@ -3302,13 +3497,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           throw new Error(`Invalid state '${stateRaw}'. Expected 'on' or 'off'.`);
         }
         const enabled = cleaned === 'on' || cleaned === 'true';
-        const current = app.decisions.getConfig();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.decisions.getEffectiveConfig(scope.domain.slug)
+            : app.decisions.getConfig();
         const prevState = current.scenarios[scenario] !== false;
         if (
           !(await confirmConfig(
             {
               action: 'decision scenario',
-              target: scenario,
+              target: `${scenario} (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'enabled',
@@ -3322,13 +3522,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const config = app.decisions.setScenarioEnabled(scenario, enabled);
+        const res = app.decisions.updateScopedConfig(
+          { scenarios: { [scenario]: enabled } },
+          scopeOpts,
+        );
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson(config);
+          printJson({ ...res.config, scope: scopeStr });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Decision scenario '${scenario}' set to ${enabled ? 'on' : 'off'}`)}\n`,
+          `${fmt.green(`Decision scenario '${scenario}' set to ${enabled ? 'on' : 'off'}`)} ${scopeTag}\n`,
         );
       });
     });
@@ -5082,18 +5287,22 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
       [] as string[],
     )
     .option('--prompt <text>', 'Optional custom role guidance')
-    .option('-d, --domain <slug>', 'Domain context for validation')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, spec: string, opts) => {
       const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const targetDomain = scope.kind === 'domain' ? scope.domain : undefined;
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const binding: AgentBinding | null =
           spec.toLowerCase() === 'inherit'
             ? null
             : app.agents.resolveBindingOrPresetSpec(spec, {
+                ...(targetDomain ? { domain: targetDomain } : {}),
                 ...(opts.model ? { model: opts.model } : {}),
                 ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
                 ...(effort ? { reasoningEffort: effort } : {}),
@@ -5103,10 +5312,15 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           : [];
         const fallbacks =
           fallbackSpecs.length > 0
-            ? fallbackSpecs.map((fbSpec) => app.agents.resolveBindingOrPresetSpec(fbSpec).binding)
+            ? fallbackSpecs.map(
+                (fbSpec) =>
+                  app.agents.resolveBindingOrPresetSpec(fbSpec, {
+                    ...(targetDomain ? { domain: targetDomain } : {}),
+                  }).binding,
+              )
             : undefined;
         const roleId = app.roles.requireRoleId(roleArg);
-        const currentView = app.roles.getRoleView(roleId, domain);
+        const currentView = app.roles.getRoleView(roleId, targetDomain);
         const changes: ConfigChangeItem[] = [
           {
             field: 'binding',
@@ -5131,7 +5345,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           return;
         }
         const updated = app.roles.setRoleBinding(roleArg, binding, {
-          domain,
+          ...(scope.kind === 'domain' ? { domain: scope.domain } : { global: true }),
           ...(fallbacks !== undefined ? { fallbacks } : {}),
           ...(opts.prompt !== undefined ? { systemPromptOverride: String(opts.prompt) } : {}),
         });
@@ -5143,7 +5357,9 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           updated.configuredFallbacks.length > 0
             ? `${updated.effectiveLabel} -> ${updated.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
             : updated.effectiveLabel;
-        process.stdout.write(`${fmt.green(`Updated @${updated.id}`)} -> ${label}\n`);
+        process.stdout.write(
+          `${fmt.green(`Updated @${updated.id}`)} -> ${label} ${formatMutationScopeTag(scope)}\n`,
+        );
       });
     });
 
@@ -5155,24 +5371,27 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .command('add <role> <spec>')
     .description('Append an ordered fallback candidate to a specialist role')
     .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
-    .option('-d, --domain <slug>', 'Domain context for validation')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, spec: string, opts) => {
       const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const targetDomain = scope.kind === 'domain' ? scope.domain : undefined;
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const binding = app.agents.resolveBindingOrPresetSpec(spec, {
+          ...(targetDomain ? { domain: targetDomain } : {}),
           ...(effort ? { reasoningEffort: effort } : {}),
         }).binding;
         const roleId = app.roles.requireRoleId(roleArg);
-        const currentView = app.roles.getRoleView(roleId, domain);
+        const currentView = app.roles.getRoleView(roleId, targetDomain);
         if (
           !(await confirmConfig(
             {
               action: 'role fallback add',
-              target: `@${roleId}`,
+              target: `@${roleId} (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'fallbacks',
@@ -5191,7 +5410,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.roles.addRoleFallback(roleArg, binding, { domain });
+        const updated = app.roles.addRoleFallback(
+          roleArg,
+          binding,
+          scope.kind === 'domain' ? { domain: scope.domain } : { global: true },
+        );
         if (opts.json) {
           printJson(updated);
           return;
@@ -5200,7 +5423,9 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           updated.configuredFallbacks.length > 0
             ? `${updated.effectiveLabel} -> ${updated.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
             : updated.effectiveLabel;
-        process.stdout.write(`${fmt.green(`Added fallback to @${updated.id}`)} -> ${chain}\n`);
+        process.stdout.write(
+          `${fmt.green(`Added fallback to @${updated.id}`)} -> ${chain} ${formatMutationScopeTag(scope)}\n`,
+        );
       });
     });
 
@@ -5208,19 +5433,20 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .command('remove <role> <indexOrSpec>')
     .alias('rm')
     .description('Remove a configured fallback by 0-based index (or #1-based) or binding spec')
-    .option('-d, --domain <slug>', 'Domain context')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, indexOrSpec: string, opts) => {
       const { formatBinding } = await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
         const roleId = app.roles.requireRoleId(roleArg);
         if (
           !(await confirmConfig(
             {
               action: 'role fallback remove',
-              target: `@${roleId}`,
+              target: `@${roleId} (${formatMutationScope(scope)})`,
               danger: true,
               changes: [{ field: 'fallback', before: indexOrSpec, after: '(removed)' }],
             },
@@ -5229,9 +5455,13 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const res = app.roles.removeRoleFallback(roleArg, indexOrSpec, { domain });
+        const res = app.roles.removeRoleFallback(
+          roleArg,
+          indexOrSpec,
+          scope.kind === 'domain' ? { domain: scope.domain } : { global: true },
+        );
         if (opts.json) {
-          printJson(res);
+          printJson({ ...res, scope: formatMutationScope(scope) });
           return;
         }
         const chain =
@@ -5239,9 +5469,13 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
             ? `${res.view.effectiveLabel} -> ${res.view.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
             : res.view.effectiveLabel;
         if (res.removed) {
-          process.stdout.write(`${fmt.green(`Removed fallback from @${res.view.id}`)} -> ${chain}\n`);
+          process.stdout.write(
+            `${fmt.green(`Removed fallback from @${res.view.id}`)} -> ${chain} ${formatMutationScopeTag(scope)}\n`,
+          );
         } else {
-          process.stdout.write(`${fmt.yellow(`Fallback '${indexOrSpec}' not found on @${res.view.id}`)}\n`);
+          process.stdout.write(
+            `${fmt.yellow(`Fallback '${indexOrSpec}' not found on @${res.view.id}`)} ${formatMutationScopeTag(scope)}\n`,
+          );
         }
       });
     });
@@ -5249,19 +5483,21 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   roleFallbackCmd
     .command('clear <role>')
     .description('Clear all configured fallbacks for a specialist role (keeps primary binding)')
-    .option('-d, --domain <slug>', 'Domain context')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, opts) => {
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const targetDomain = scope.kind === 'domain' ? scope.domain : undefined;
         const roleId = app.roles.requireRoleId(roleArg);
-        const currentView = app.roles.getRoleView(roleId, domain);
+        const currentView = app.roles.getRoleView(roleId, targetDomain);
         if (
           !(await confirmConfig(
             {
               action: 'role fallback clear',
-              target: `@${roleId}`,
+              target: `@${roleId} (${formatMutationScope(scope)})`,
               danger: true,
               changes: [
                 {
@@ -5276,12 +5512,17 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.roles.clearRoleFallbacks(roleArg, { domain });
+        const updated = app.roles.clearRoleFallbacks(
+          roleArg,
+          scope.kind === 'domain' ? { domain: scope.domain } : { global: true },
+        );
         if (opts.json) {
           printJson(updated);
           return;
         }
-        process.stdout.write(`${fmt.green(`Cleared fallbacks on @${updated.id}`)} -> ${updated.effectiveLabel}\n`);
+        process.stdout.write(
+          `${fmt.green(`Cleared fallbacks on @${updated.id}`)} -> ${updated.effectiveLabel} ${formatMutationScopeTag(scope)}\n`,
+        );
       });
     });
 
@@ -5289,13 +5530,15 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .command('set <role> <specs...>')
     .description('Replace the ordered fallback list for a specialist role')
     .option('--effort <level>', 'Reasoning effort applied to each fallback: off | minimal | low | medium | high | xhigh | max')
-    .option('-d, --domain <slug>', 'Domain context for validation')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, specs: string[], opts) => {
       const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const targetDomain = scope.kind === 'domain' ? scope.domain : undefined;
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const bindings =
           specs.length === 1 && (specs[0]!.toLowerCase() === 'none' || specs[0]!.toLowerCase() === 'clear')
@@ -5303,16 +5546,17 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
             : specs.map(
                 (spec) =>
                   app.agents.resolveBindingOrPresetSpec(spec, {
+                    ...(targetDomain ? { domain: targetDomain } : {}),
                     ...(effort ? { reasoningEffort: effort } : {}),
                   }).binding,
               );
         const roleId = app.roles.requireRoleId(roleArg);
-        const currentView = app.roles.getRoleView(roleId, domain);
+        const currentView = app.roles.getRoleView(roleId, targetDomain);
         if (
           !(await confirmConfig(
             {
               action: 'role fallback set',
-              target: `@${roleId}`,
+              target: `@${roleId} (${formatMutationScope(scope)})`,
               ...(bindings.length === 0 ? { danger: true } : {}),
               changes: [
                 {
@@ -5333,7 +5577,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.roles.setRoleFallbacks(roleArg, bindings, { domain });
+        const updated = app.roles.setRoleFallbacks(
+          roleArg,
+          bindings,
+          scope.kind === 'domain' ? { domain: scope.domain } : { global: true },
+        );
         if (opts.json) {
           printJson(updated);
           return;
@@ -5342,7 +5590,9 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           updated.configuredFallbacks.length > 0
             ? `${updated.effectiveLabel} -> ${updated.configuredFallbacks.map((fb) => formatBinding(fb)).join(' -> ')}`
             : updated.effectiveLabel;
-        process.stdout.write(`${fmt.green(`Updated fallbacks for @${updated.id}`)} -> ${chain}\n`);
+        process.stdout.write(
+          `${fmt.green(`Updated fallbacks for @${updated.id}`)} -> ${chain} ${formatMutationScopeTag(scope)}\n`,
+        );
       });
     });
 
@@ -5442,14 +5692,16 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     )
     .option('--preset <id>', 'Bind scenario to a saved agent preset id')
     .option('--effort <level>', 'Reasoning effort for direct binding targets (off|minimal|low|medium|high|xhigh|max)')
-    .option('-d, --domain <slug>', 'Domain context for validating binding specs')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (scenarioArg: string, specArg: string | undefined, opts) => {
       const { BUILT_IN_SCENARIO_SPECS, parseLlmScenarioIdStrict, parseReasoningEffortStrict } =
         await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const validationDomain = scope.kind === 'domain' ? scope.domain : app.domains.getActive();
         const scenarioId = parseLlmScenarioIdStrict(scenarioArg);
         const presetOpt = typeof opts.preset === 'string' ? opts.preset.trim() : '';
         if (presetOpt && specArg?.trim()) {
@@ -5473,19 +5725,22 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         }
         if (target.kind === 'binding') {
           app.agents.resolveBinding({
-            domain,
+            domain: validationDomain,
             overrideBinding: target.binding,
             ...(BUILT_IN_SCENARIO_SPECS[scenarioId].readonlyRequired
               ? { permissionModeOverride: 'readonly' as const }
               : {}),
           });
         }
-        const currentView = app.roles.getScenarioView(scenarioId, domain);
+        const currentView = app.roles.getScenarioView(
+          scenarioId,
+          scope.kind === 'domain' ? scope.domain : undefined,
+        );
         if (
           !(await confirmConfig(
             {
               action: 'role scenario set',
-              target: scenarioId,
+              target: `${scenarioId} (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'target',
@@ -5499,13 +5754,17 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.roles.setScenarioTarget(scenarioId, target, domain);
+        const updated = app.roles.setScenarioTarget(
+          scenarioId,
+          target,
+          scope.kind === 'domain' ? { domain: scope.domain } : { global: true },
+        );
         if (opts.json) {
           printJson(updated);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Scenario ${updated.id}`)} -> ${formatScenarioTargetLabel(updated)}\n`,
+          `${fmt.green(`Scenario ${updated.id}`)} -> ${formatScenarioTargetLabel(updated)} ${formatMutationScopeTag(scope)}\n`,
         );
       });
     });
@@ -5513,18 +5772,20 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   roleScenarioCmd
     .command('reset <scenario>')
     .description('Reset a scenario target override (or `all`) back to its built-in default role')
-    .option('-d, --domain <slug>', 'Domain context for inherited binding preview')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Reset global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (scenarioArg: string, opts) => {
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const roleScopeArg = scope.kind === 'domain' ? { domain: scope.domain } : { global: true };
         if (scenarioArg.trim().toLowerCase() === 'all') {
           if (
             !(await confirmConfig(
               {
                 action: 'role scenario reset',
-                target: 'all scenarios',
+                target: `all scenarios (${formatMutationScope(scope)})`,
                 danger: true,
                 changes: [{ field: 'scenarioOverrides', after: '(reset all to defaults)' }],
               },
@@ -5533,20 +5794,25 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           ) {
             return;
           }
-          const scenarios = app.roles.resetAllScenarioTargets(domain);
+          const scenarios = app.roles.resetAllScenarioTargets(roleScopeArg);
           if (opts.json) {
-            printJson({ scenarios });
+            printJson({ scope: formatMutationScope(scope), scenarios });
             return;
           }
-          process.stdout.write(`${fmt.green('Reset all scenario target overrides to defaults.')}\n`);
+          process.stdout.write(
+            `${fmt.green('Reset all scenario target overrides to defaults.')} ${formatMutationScopeTag(scope)}\n`,
+          );
           return;
         }
-        const currentView = app.roles.getScenarioView(scenarioArg, domain);
+        const currentView = app.roles.getScenarioView(
+          scenarioArg,
+          scope.kind === 'domain' ? scope.domain : undefined,
+        );
         if (
           !(await confirmConfig(
             {
               action: 'role scenario reset',
-              target: currentView.id,
+              target: `${currentView.id} (${formatMutationScope(scope)})`,
               danger: true,
               changes: [
                 {
@@ -5561,13 +5827,13 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.roles.resetScenarioTarget(scenarioArg, domain);
+        const updated = app.roles.resetScenarioTarget(scenarioArg, roleScopeArg);
         if (opts.json) {
           printJson(updated);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Reset scenario ${updated.id}`)} -> @${updated.effectiveRole} (default)\n`,
+          `${fmt.green(`Reset scenario ${updated.id}`)} -> @${updated.effectiveRole} (default) ${formatMutationScopeTag(scope)}\n`,
         );
       });
     });
@@ -5575,18 +5841,20 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   roleCmd
     .command('reset <role>')
     .description('Reset a role (or `all`) back to default inheritance')
-    .option('-d, --domain <slug>', 'Domain context')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Reset global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (roleArg: string, opts) => {
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const roleScopeArg = scope.kind === 'domain' ? { domain: scope.domain } : { global: true };
         if (roleArg.toLowerCase() === 'all') {
           if (
             !(await confirmConfig(
               {
                 action: 'role reset',
-                target: 'all roles',
+                target: `all roles (${formatMutationScope(scope)})`,
                 danger: true,
                 changes: [
                   {
@@ -5600,23 +5868,26 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           ) {
             return;
           }
-          const roles = app.roles.resetAllRoles(domain);
+          const roles = app.roles.resetAllRoles(roleScopeArg);
           if (opts.json) {
-            printJson({ roles });
+            printJson({ scope: formatMutationScope(scope), roles });
             return;
           }
           process.stdout.write(
-            `${fmt.green('Reset all 10 built-in roles, scenario overrides, and Council seats.')}\n`,
+            `${fmt.green('Reset all 10 built-in roles, scenario overrides, and Council seats.')} ${formatMutationScopeTag(scope)}\n`,
           );
           return;
         }
         const roleId = app.roles.requireRoleId(roleArg);
-        const currentView = app.roles.getRoleView(roleId, domain);
+        const currentView = app.roles.getRoleView(
+          roleId,
+          scope.kind === 'domain' ? scope.domain : undefined,
+        );
         if (
           !(await confirmConfig(
             {
               action: 'role reset',
-              target: `@${roleId}`,
+              target: `@${roleId} (${formatMutationScope(scope)})`,
               danger: true,
               changes: [
                 {
@@ -5631,12 +5902,14 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.roles.resetRole(roleArg, domain);
+        const updated = app.roles.resetRole(roleArg, roleScopeArg);
         if (opts.json) {
           printJson(updated);
           return;
         }
-        process.stdout.write(`${fmt.green(`Reset @${updated.id}`)} -> ${updated.effectiveLabel}\n`);
+        process.stdout.write(
+          `${fmt.green(`Reset @${updated.id}`)} -> ${updated.effectiveLabel} ${formatMutationScopeTag(scope)}\n`,
+        );
       });
     });
 
@@ -5718,7 +5991,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const view = app.roles.getRoleView('council', domain);
-        const presets = app.roles.listCouncilPresets();
+        const presets = app.roles.listCouncilPresets(domain);
         if (opts.json) {
           printJson({ council: view.council, presets });
           return;
@@ -5740,27 +6013,30 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .description('Set Council synthesis Master binding (preset, `<native|pi|acp>:<id>[@model]`, or `inherit`)')
     .option('-m, --model <model>', 'Model override')
     .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
-    .option('-d, --domain <slug>', 'Domain context')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (spec: string, opts) => {
       const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const targetDomain = scope.kind === 'domain' ? scope.domain : undefined;
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const binding: AgentBinding | null =
           spec.toLowerCase() === 'inherit'
             ? null
             : app.agents.resolveBindingOrPresetSpec(spec, {
+                ...(targetDomain ? { domain: targetDomain } : {}),
                 ...(opts.model ? { model: opts.model } : {}),
                 ...(effort ? { reasoningEffort: effort } : {}),
               }).binding;
-        const currentView = app.roles.getRoleView('council', domain);
+        const currentView = app.roles.getRoleView('council', targetDomain);
         if (
           !(await confirmConfig(
             {
               action: 'role council master',
-              target: '@council',
+              target: `@council (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'master',
@@ -5774,13 +6050,16 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.roles.setCouncilMaster(binding, { domain });
+        const updated = app.roles.setCouncilMaster(
+          binding,
+          scope.kind === 'domain' ? { domain: scope.domain } : { global: true },
+        );
         if (opts.json) {
           printJson(updated);
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Council master -> ${updated.council?.effectiveMasterLabel}`)}\n`,
+          `${fmt.green(`Council master -> ${updated.council?.effectiveMasterLabel}`)} ${formatMutationScopeTag(scope)}\n`,
         );
       });
     });
@@ -5792,15 +6071,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .option('--effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max')
     .option('--focus <text>', 'Optional councillor focus perspective')
     .option('--preset <name>', 'Target preset name (defaults to active preset)')
-    .option('-d, --domain <slug>', 'Domain context')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (name: string, spec: string, opts) => {
       const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const targetDomain = scope.kind === 'domain' ? scope.domain : undefined;
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const binding: AgentBinding = app.agents.resolveBindingOrPresetSpec(spec, {
+          ...(targetDomain ? { domain: targetDomain } : {}),
           ...(opts.model ? { model: opts.model } : {}),
           ...(effort ? { reasoningEffort: effort } : {}),
         }).binding;
@@ -5818,7 +6100,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           return;
         }
         const updated = app.roles.setCouncilSeat(name, binding, {
-          domain,
+          ...(scope.kind === 'domain' ? { domain: scope.domain } : { global: true }),
           ...(opts.preset ? { preset: opts.preset } : {}),
           ...(opts.focus ? { focus: opts.focus } : {}),
         });
@@ -5827,7 +6109,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Added Council seat [${name}] -> ${formatBinding(binding)}`)}\n`,
+          `${fmt.green(`Added Council seat [${name}] -> ${formatBinding(binding)}`)} ${formatMutationScopeTag(scope)}\n`,
         );
       });
     });
@@ -5836,17 +6118,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .command('remove-seat <name>')
     .description('Remove a councillor seat by name')
     .option('--preset <name>', 'Target preset name')
-    .option('-d, --domain <slug>', 'Domain context')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (name: string, opts) => {
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
         if (
           !(await confirmConfig(
             {
               action: 'role council remove-seat',
-              target: `@council (${name})`,
+              target: `@council (${name}, ${formatMutationScope(scope)})`,
               danger: true,
               changes: [
                 { field: `seat[${name}]`, before: name, after: '(removed)' },
@@ -5859,15 +6142,15 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           return;
         }
         const res = app.roles.removeCouncilSeat(name, {
-          domain,
+          ...(scope.kind === 'domain' ? { domain: scope.domain } : { global: true }),
           ...(opts.preset ? { preset: opts.preset } : {}),
         });
         if (opts.json) {
-          printJson(res);
+          printJson({ ...res, scope: formatMutationScope(scope) });
           return;
         }
         process.stdout.write(
-          `${res.removed ? fmt.green(`Removed Council seat '${name}'`) : fmt.yellow(`Seat '${name}' not found`)}\n`,
+          `${res.removed ? fmt.green(`Removed Council seat '${name}'`) : fmt.yellow(`Seat '${name}' not found`)} ${formatMutationScopeTag(scope)}\n`,
         );
       });
     });
@@ -5876,19 +6159,23 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .command('clear-seats')
     .description('Remove all councillor seats in a preset')
     .option('--preset <name>', 'Target preset name')
-    .option('-d, --domain <slug>', 'Domain context')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
-        const currentView = app.roles.getRoleView('council', domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const currentView = app.roles.getRoleView(
+          'council',
+          scope.kind === 'domain' ? scope.domain : undefined,
+        );
         const presetLabel = opts.preset ? String(opts.preset) : (currentView.council?.activePreset ?? 'default');
         if (
           !(await confirmConfig(
             {
               action: 'role council clear-seats',
-              target: `@council (preset: ${presetLabel})`,
+              target: `@council (preset: ${presetLabel}, ${formatMutationScope(scope)})`,
               danger: true,
               changes: [{ field: 'seats', after: '(cleared)' }],
             },
@@ -5898,14 +6185,16 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           return;
         }
         const updated = app.roles.clearCouncilSeats({
-          domain,
+          ...(scope.kind === 'domain' ? { domain: scope.domain } : { global: true }),
           ...(opts.preset ? { preset: opts.preset } : {}),
         });
         if (opts.json) {
           printJson(updated);
           return;
         }
-        process.stdout.write(`${fmt.green('Cleared Council seats.')}\n`);
+        process.stdout.write(
+          `${fmt.green('Cleared Council seats.')} ${formatMutationScopeTag(scope)}\n`,
+        );
       });
     });
 
@@ -5913,18 +6202,22 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .command('use-preset <name>')
     .description('Switch (or create with --create) the active Council preset')
     .option('--create', 'Create the preset if it does not exist')
-    .option('-d, --domain <slug>', 'Domain context')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (name: string, opts) => {
       await withApp(async (app) => {
-        const domain = app.domains.resolve(opts.domain);
-        const currentView = app.roles.getRoleView('council', domain);
+        const scope = app.resolveMutationScope(buildCliScopeOptions(opts));
+        const currentView = app.roles.getRoleView(
+          'council',
+          scope.kind === 'domain' ? scope.domain : undefined,
+        );
         if (
           !(await confirmConfig(
             {
               action: 'role council use-preset',
-              target: '@council',
+              target: `@council (${formatMutationScope(scope)})`,
               changes: [
                 {
                   field: 'activePreset',
@@ -5939,7 +6232,8 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.roles.useCouncilPreset(name, domain, {
+        const updated = app.roles.useCouncilPreset(name, {
+          ...(scope.kind === 'domain' ? { domain: scope.domain } : { global: true }),
           create: Boolean(opts.create),
         });
         if (opts.json) {
@@ -5947,7 +6241,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Active Council preset -> '${updated.council?.activePreset}'`)}\n`,
+          `${fmt.green(`Active Council preset -> '${updated.council?.activePreset}'`)} ${formatMutationScopeTag(scope)}\n`,
         );
       });
     });
@@ -6295,6 +6589,8 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .description('Update persisted review preferences')
     .option('-e, --engine <engine>', 'Default engine: builtin | acp | clear')
     .option('--save <bool>', 'Save reports by default: on | off | true | false')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (opts) => {
@@ -6315,7 +6611,12 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           else if (val === 'off' || val === 'no' || val === 'false') saveByDefault = false;
           else throw new Error(`Invalid --save value '${opts.save}'. Expected on|off or true|false.`);
         }
-        const current = app.review.getPreferences();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.review.getEffectivePreferences(scope.domain)
+            : app.review.getPreferences();
         const changes: ConfigChangeItem[] = [];
         if (defaultEngine !== undefined) {
           changes.push({
@@ -6333,20 +6634,33 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         }
         if (
           changes.length > 0 &&
-          !(await confirmConfig({ action: 'review prefs set', target: 'review preferences', changes }, opts))
+          !(await confirmConfig(
+            {
+              action: 'review prefs set',
+              target: `review preferences (${formatMutationScope(scope)})`,
+              changes,
+            },
+            opts,
+          ))
         ) {
           return;
         }
-        const updated = app.review.updatePreferences({
-          ...(defaultEngine !== undefined ? { defaultEngine } : {}),
-          ...(saveByDefault !== undefined ? { saveByDefault } : {}),
-        });
+        const res = app.review.updateScopedPreferences(
+          {
+            ...(defaultEngine !== undefined ? { defaultEngine } : {}),
+            ...(saveByDefault !== undefined ? { saveByDefault } : {}),
+          },
+          scopeOpts,
+        );
+        const updated = res.preferences;
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson(updated);
+          printJson({ ...updated, scope: scopeStr });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Updated review prefs: defaultEngine=${updated.defaultEngine ?? 'builtin (default)'} saveByDefault=${updated.saveByDefault ? 'on' : 'off'}`)}\n`,
+          `${fmt.green(`Updated review prefs: defaultEngine=${updated.defaultEngine ?? 'builtin (default)'} saveByDefault=${updated.saveByDefault ? 'on' : 'off'}`)} ${scopeTag}\n`,
         );
       });
     });
@@ -6354,16 +6668,23 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   reviewPrefsCmd
     .command('reset')
     .description('Reset review preferences to defaults')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Reset global defaults instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       await withApp(async (app) => {
-        const current = app.review.getPreferences();
+        const scopeOpts = buildCliScopeOptions(opts);
+        const scope = app.resolveMutationScope(scopeOpts);
+        const current =
+          scope.kind === 'domain'
+            ? app.review.getEffectivePreferences(scope.domain)
+            : app.review.getPreferences();
         if (
           !(await confirmConfig(
             {
               action: 'review prefs reset',
-              target: 'review preferences',
+              target: `review preferences (${formatMutationScope(scope)})`,
               danger: true,
               changes: [
                 {
@@ -6383,12 +6704,16 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         ) {
           return;
         }
-        const updated = app.review.resetPreferences();
+        const res = app.review.resetScopedPreferences(scopeOpts);
+        const scopeStr = formatMutationScope(res.scope);
+        const scopeTag = formatMutationScopeTag(res.scope);
         if (opts.json) {
-          printJson(updated);
+          printJson({ ...res.preferences, scope: scopeStr });
           return;
         }
-        process.stdout.write(`${fmt.green('Reset review preferences to defaults.')}\n`);
+        process.stdout.write(
+          `${fmt.green('Reset review preferences to defaults.')} ${scopeTag}\n`,
+        );
       });
     });
 
@@ -6396,18 +6721,25 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   program
     .command('lang [preference]')
     .description(t('lang.cli.description'))
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default language instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', t('cli.opt.json'))
     .action(async (preference: string | undefined, opts) => {
       await withApp(async (app) => {
         if (preference !== undefined) {
           const parsed = requireLanguagePreference(preference);
-          const beforeInfo = app.getLocaleInfo();
+          const scopeOpts = buildCliScopeOptions(opts);
+          const scope = app.resolveMutationScope(scopeOpts);
+          const beforeInfo = app.getLocaleInfo(
+            undefined,
+            scope.kind === 'domain' ? scope.domain : undefined,
+          );
           if (
             !(await confirmConfig(
               {
                 action: 'lang',
-                target: 'ui language',
+                target: `ui language (${formatMutationScope(scope)})`,
                 changes: [{ field: 'language', before: beforeInfo.preference, after: parsed }],
               },
               opts,
@@ -6415,10 +6747,12 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           ) {
             return;
           }
-          app.updateUiPreferences({ language: parsed });
-          const info = app.getLocaleInfo();
+          const res = app.updateScopedPreferences({ language: parsed }, scopeOpts);
+          const info = app.getLocaleInfo(undefined, res.domain);
+          const scopeStr = formatMutationScope(res.scope);
+          const scopeTag = formatMutationScopeTag(res.scope);
           if (opts.json) {
-            printJson(info);
+            printJson({ ...info, scope: scopeStr });
             return;
           }
           process.stdout.write(
@@ -6427,11 +6761,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
                 localeName: formatLocaleName(info.locale, info.locale),
                 pref: parsed,
               }),
-            )}\n`,
+            )} ${scopeTag}\n`,
           );
           return;
         }
-        const info = app.getLocaleInfo();
+        const info = app.getLocaleInfo(undefined, opts.domain);
         if (opts.json) {
           printJson(info);
           return;
@@ -6967,22 +7301,32 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
   wtCmd
     .command('mode [state]')
     .description('Inspect or toggle default automatic Git worktree isolation (on | off)')
+    .option('-d, --domain <slug>', 'Target domain slug (default: active domain)')
+    .option('--global', 'Update global default instead of a single domain')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (state: string | undefined, opts) => {
       await withApp(async (app) => {
+        let scopeStr: string | undefined;
+        let scopeTag = '';
+        let targetDomain = opts.domain ? app.domains.resolve(opts.domain) : app.domains.getActive();
         if (state) {
           const lower = state.trim().toLowerCase();
           if (lower !== 'on' && lower !== 'off' && lower !== 'true' && lower !== 'false') {
             throw new Error(`Invalid worktree mode '${state}'. Expected 'on' or 'off'.`);
           }
           const nextEnabled = lower === 'on' || lower === 'true';
-          const prevEnabled = app.worktrees.getPreferenceEnabled();
+          const scopeOpts = buildCliScopeOptions(opts);
+          const scope = app.resolveMutationScope(scopeOpts);
+          const prevEnabled =
+            scope.kind === 'domain'
+              ? app.worktrees.isAutoWorktreeEnabled(scope.domain)
+              : app.worktrees.getPreferenceEnabled();
           if (
             !(await confirmConfig(
               {
                 action: 'worktree mode',
-                target: 'auto-worktree',
+                target: `auto-worktree (${formatMutationScope(scope)})`,
                 changes: [
                   {
                     field: 'useWorktree',
@@ -6996,21 +7340,25 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           ) {
             return;
           }
-          app.worktrees.setPreferenceEnabled(nextEnabled);
+          const res = app.worktrees.setScopedPreferenceEnabled(nextEnabled, scopeOpts);
+          scopeStr = formatMutationScope(res.scope);
+          scopeTag = ` ${formatMutationScopeTag(res.scope)}`;
+          if (res.domain) targetDomain = res.domain;
         }
-        const effective = app.worktrees.isAutoWorktreeEnabled();
+        const effective = app.worktrees.isAutoWorktreeEnabled(targetDomain);
         const pref = app.worktrees.getPreferenceEnabled();
         const envOverride = app.worktrees.getEnvOverride();
         if (opts.json) {
           printJson({
-            useWorktree: pref,
+            ...(scopeStr ? { scope: scopeStr } : {}),
+            useWorktree: state ? effective : pref,
             effective,
             ...(envOverride !== undefined ? { envOverride } : {}),
           });
           return;
         }
         process.stdout.write(
-          `Default auto-worktree: ${effective ? fmt.green('on') : fmt.yellow('off')} (saved=${pref ? 'on' : 'off'}${envOverride !== undefined ? `, ORC_WORKTREE=${envOverride ? 'on' : 'off'}` : ''})\n`,
+          `Default auto-worktree: ${effective ? fmt.green('on') : fmt.yellow('off')} (saved=${(state ? effective : pref) ? 'on' : 'off'}${envOverride !== undefined ? `, ORC_WORKTREE=${envOverride ? 'on' : 'off'}` : ''})${scopeTag}\n`,
         );
       });
     });
@@ -8194,17 +8542,22 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     )
     .option('--no-allow-readonly', 'Treat even readOnlyHint tools as side_effect')
     .option(
-      '--domain <slug>',
+      '-d, --domain <slug>',
       'Restrict server to domain slug(s) (repeatable/csv)',
       collectCsvOrRepeated,
       [] as string[],
     )
+    .option('--global', 'Expose this MCP server to all domains')
     .option('--timeout-ms <ms>', 'Request timeout in ms (500..120000, default 15000)')
     .option('--disabled', 'Save server in disabled state')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (id: string, passthroughArgs: string[], opts) => {
       await withApp(async (app) => {
+        const registryScope = resolveRegistryScopeGuard({
+          domains: Array.isArray(opts.domain) ? (opts.domain as string[]) : [],
+          global: Boolean(opts.global),
+        });
         const transportRaw = String(opts.transport).trim().toLowerCase();
         if (transportRaw !== 'stdio' && transportRaw !== 'http') {
           throw new Error(`Invalid transport '${opts.transport}'. Expected 'stdio' or 'http'.`);
@@ -8258,18 +8611,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
             ? { forceDestructiveTools: opts.forceDestructive as string[] }
             : {}),
           ...(opts.allowReadonly === false ? { allowReadonlyTools: false } : {}),
-          ...(Array.isArray(opts.domain) && opts.domain.length > 0
-            ? { domains: opts.domain as string[] }
+          ...(registryScope.domains && registryScope.domains.length > 0
+            ? { domains: [...registryScope.domains] }
             : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         });
 
         if (opts.json) {
-          printJson(saved);
+          printJson({ ...saved, scope: registryScope.scopeLabel });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Saved external MCP server '${saved.id}'`)} (${saved.transport}, allowTools=${saved.allowTools.length}, enabled=${saved.enabled ? 'yes' : 'no'})\n`,
+          `${fmt.green(`Saved external MCP server '${saved.id}'`)} (${saved.transport}, allowTools=${saved.allowTools.length}, enabled=${saved.enabled ? 'yes' : 'no'}) ${registryScope.scopeTag}\n`,
         );
       });
     });
@@ -8458,12 +8811,17 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
       [] as string[],
     )
     .option('--description <text>', 'Optional profile description')
-    .option('--domain <slug>', 'Restrict profile to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option('-d, --domain <slug>', 'Restrict profile to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option('--global', 'Expose this MCP profile to all domains')
     .option('--disabled', 'Save profile in disabled state')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (id: string, opts) => {
       await withApp(async (app) => {
+        const registryScope = resolveRegistryScopeGuard({
+          domains: Array.isArray(opts.domain) ? (opts.domain as string[]) : [],
+          global: Boolean(opts.global),
+        });
         const specs: string[] = Array.isArray(opts.serverTool) ? opts.serverTool : [];
         const serverTools: Record<string, string[]> = {};
         for (const spec of specs) {
@@ -8505,17 +8863,17 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           id,
           ...(opts.description ? { description: String(opts.description) } : {}),
           serverTools,
-          ...(Array.isArray(opts.domain) && opts.domain.length > 0
-            ? { domains: opts.domain as string[] }
+          ...(registryScope.domains && registryScope.domains.length > 0
+            ? { domains: [...registryScope.domains] }
             : {}),
           enabled: !opts.disabled,
         });
         if (opts.json) {
-          printJson(saved);
+          printJson({ ...saved, scope: registryScope.scopeLabel });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Saved external MCP profile '${saved.id}'`)} (${Object.keys(saved.serverTools).length} server(s))\n`,
+          `${fmt.green(`Saved external MCP profile '${saved.id}'`)} (${Object.keys(saved.serverTools).length} server(s)) ${registryScope.scopeTag}\n`,
         );
       });
     });
@@ -8626,13 +8984,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
       (val: string, prev: string[]) => [...prev, val],
       [] as string[],
     )
-    .option('--domain <slug>', 'Restrict hook to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option('-d, --domain <slug>', 'Restrict hook to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option('--global', 'Expose this lifecycle hook to all domains')
     .option('--timeout-ms <ms>', 'Per-hook timeout in ms (100..30000, default 5000)')
     .option('--disabled', 'Register hook in disabled state')
     .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', 'Output JSON')
     .action(async (id: string, passthroughArgs: string[], opts) => {
       await withApp(async (app) => {
+        const registryScope = resolveRegistryScopeGuard({
+          domains: Array.isArray(opts.domain) ? (opts.domain as string[]) : [],
+          global: Boolean(opts.global),
+        });
         const transportRaw = String(opts.transport).trim().toLowerCase();
         if (transportRaw !== 'webhook' && transportRaw !== 'exec') {
           throw new Error(`Invalid transport '${opts.transport}'. Expected 'webhook' or 'exec'.`);
@@ -8677,18 +9040,18 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           ...(opts.caCertEnv ? { caCertEnv: String(opts.caCertEnv) } : {}),
           ...(opts.command ? { command: String(opts.command) } : {}),
           ...(transport === 'exec' ? { args } : {}),
-          ...(Array.isArray(opts.domain) && opts.domain.length > 0
-            ? { domains: opts.domain as string[] }
+          ...(registryScope.domains && registryScope.domains.length > 0
+            ? { domains: [...registryScope.domains] }
             : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         });
 
         if (opts.json) {
-          printJson(saved);
+          printJson({ ...saved, scope: registryScope.scopeLabel });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Saved lifecycle hook '${saved.id}'`)} (${saved.transport}, events=[${saved.events.join(', ')}], enabled=${saved.enabled ? 'yes' : 'no'})\n`,
+          `${fmt.green(`Saved lifecycle hook '${saved.id}'`)} (${saved.transport}, events=[${saved.events.join(', ')}], enabled=${saved.enabled ? 'yes' : 'no'}) ${registryScope.scopeTag}\n`,
         );
       });
     });
@@ -8875,9 +9238,10 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
 
   skillPolicyCmd
     .command('set <skillName>')
-    .description('Create or update a global skill activation policy')
+    .description('Create or update a skill activation policy')
     .option('--load-mode <mode>', 'Activation mode: on-demand | eager', 'on-demand')
-    .option('--domain <slug>', 'Restrict policy to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option('-d, --domain <slug>', 'Restrict policy to domain slug(s)', collectCsvOrRepeated, [] as string[])
+    .option('--global', 'Expose this skill activation policy to all domains')
     .option(
       '--mode <agentMode>',
       'Restrict policy to agent mode(s): main | work_session | task_worker',
@@ -8891,6 +9255,10 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .action(async (skillName: string, opts) => {
       const { parseSkillLoadModeStrict } = await loadSkillPolicy();
       await withApp(async (app) => {
+        const registryScope = resolveRegistryScopeGuard({
+          domains: Array.isArray(opts.domain) ? (opts.domain as string[]) : [],
+          global: Boolean(opts.global),
+        });
         const loadMode = parseSkillLoadModeStrict(String(opts.loadMode ?? 'on-demand'));
         const rawProfile = opts.mcpProfile !== undefined ? String(opts.mcpProfile).trim() : undefined;
         const mcpProfile =
@@ -8923,8 +9291,8 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         const saved = app.upsertSkillPolicy({
           skillName,
           loadMode,
-          ...(Array.isArray(opts.domain) && opts.domain.length > 0
-            ? { domains: opts.domain as string[] }
+          ...(registryScope.domains && registryScope.domains.length > 0
+            ? { domains: [...registryScope.domains] }
             : {}),
           ...(Array.isArray(opts.mode) && opts.mode.length > 0
             ? { modes: opts.mode as string[] }
@@ -8933,11 +9301,11 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           enabled: !opts.disabled,
         });
         if (opts.json) {
-          printJson(saved);
+          printJson({ ...saved, scope: registryScope.scopeLabel });
           return;
         }
         process.stdout.write(
-          `${fmt.green(`Saved skill policy '${saved.skillName}'`)} (loadMode=${saved.loadMode}, mcpProfile=${saved.mcpProfile ?? '-'}, enabled=${saved.enabled ? 'yes' : 'no'})\n`,
+          `${fmt.green(`Saved skill policy '${saved.skillName}'`)} (loadMode=${saved.loadMode}, mcpProfile=${saved.mcpProfile ?? '-'}, enabled=${saved.enabled ? 'yes' : 'no'}) ${registryScope.scopeTag}\n`,
         );
       });
     });

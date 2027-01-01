@@ -524,6 +524,7 @@ describe('PromptService & OrcApp.prompts persistence, listing, and resolution', 
 
       // Configure legacy systemPromptOverride on role:fixer via RoleService
       app.roles.setRoleBinding('fixer', null, {
+        global: true,
         systemPromptOverride: 'Legacy fixer rule: always run vitest.',
       });
 

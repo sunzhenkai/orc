@@ -153,13 +153,13 @@ describe('S-225: 10-Role unified base & scenario mapping table', () => {
 
     // listScenarios & diagnostics_analyze default -> decider, override -> oracle
     expect(app.roles.listScenarios()).toHaveLength(14);
-    expect(app.roles.getScenarioRole('diagnostics_analyze')).toBe('decider');
-    const updated = app.roles.setScenarioRole('diagnostics_analyze', 'oracle');
+    expect(app.roles.getScenarioRole('diagnostics_analyze', domain)).toBe('decider');
+    const updated = app.roles.setScenarioRole('diagnostics_analyze', 'oracle', domain);
     expect(updated.effectiveRole).toBe('oracle');
     expect(updated.overridden).toBe(true);
-    expect(app.roles.getScenarioRole('diagnostics_analyze')).toBe('oracle');
+    expect(app.roles.getScenarioRole('diagnostics_analyze', domain)).toBe('oracle');
 
-    const reset = app.roles.resetScenarioRole('diagnostics_analyze');
+    const reset = app.roles.resetScenarioRole('diagnostics_analyze', domain);
     expect(reset.effectiveRole).toBe('decider');
     expect(reset.overridden).toBe(false);
 
@@ -236,26 +236,29 @@ describe('S-225: 10-Role unified base & scenario mapping table', () => {
       model: 'decider-m',
     });
 
-    // Once role_profiles explicitly configures roles.main / roles.decider, role_profiles is SSOT
-    app.roles.setRoleBinding('main', parseBindingSpec('native:oracle-p@oracle-m'));
-    app.roles.setRoleBinding('decider', parseBindingSpec('native:backup-p@backup-m'));
+    // Once role_profiles explicitly configures roles.main / roles.decider globally, role_profiles is SSOT
+    app.roles.setRoleBinding('main', parseBindingSpec('native:oracle-p@oracle-m'), { global: true });
+    app.roles.setRoleBinding('decider', parseBindingSpec('native:backup-p@backup-m'), { global: true });
     expect(app.roles.getRoleBinding('main')?.providerId).toBe('oracle-p');
     expect(app.roles.getRoleBinding('decider')?.providerId).toBe('backup-p');
 
-    // Bidirectional sync from updateUiPreferences & DecisionService.updateConfig
+    // Bidirectional sync from updateUiPreferences & DecisionService.updateConfig (global)
     app.updateUiPreferences({ mainBinding: parseBindingSpec('native:main-p@main-m') });
     expect(app.roles.getRoleBinding('main')?.providerId).toBe('main-p');
-    app.decisions.updateConfig({
-      binding: parseBindingSpec('native:decider-p@decider-m'),
-      reasoningEffort: 'low',
-    });
+    app.decisions.updateConfig(
+      {
+        binding: parseBindingSpec('native:decider-p@decider-m'),
+        reasoningEffort: 'low',
+      },
+      { global: true },
+    );
     expect(app.roles.getRoleBinding('decider')).toMatchObject({
       providerId: 'decider-p',
       model: 'decider-m',
       reasoningEffort: 'low',
     });
     // Mode-only cycle does not wipe roles.decider
-    app.decisions.updateConfig({ mode: 'inherit' });
+    app.decisions.updateConfig({ mode: 'inherit' }, { global: true });
     expect(app.roles.getRoleBinding('decider')?.providerId).toBe('decider-p');
   });
 
@@ -509,27 +512,35 @@ describe('S-225: 10-Role unified base & scenario mapping table', () => {
     expect(app.roles.getRoleView('main', domain).inherited).toBe(false);
     expect(app.roles.getRoleView('decider', domain).inherited).toBe(false);
 
-    // RoleService writes reverse-sync legacy keys
-    app.roles.setRoleBinding('main', {
-      ...parseBindingSpec('native:oracle-p@oracle-m'),
-      reasoningEffort: 'high',
-    });
-    app.roles.setRoleBinding('decider', {
-      ...parseBindingSpec('native:backup-p@backup-m'),
-      reasoningEffort: 'minimal',
-    });
+    // Global RoleService writes reverse-sync legacy keys
+    app.roles.setRoleBinding(
+      'main',
+      {
+        ...parseBindingSpec('native:oracle-p@oracle-m'),
+        reasoningEffort: 'high',
+      },
+      { global: true },
+    );
+    app.roles.setRoleBinding(
+      'decider',
+      {
+        ...parseBindingSpec('native:backup-p@backup-m'),
+        reasoningEffort: 'minimal',
+      },
+      { global: true },
+    );
     expect(app.getUiPreferences().mainBinding?.providerId).toBe('oracle-p');
     expect(app.getUiPreferences().mainReasoningEffort).toBe('high');
     expect(app.decisions.getConfig().binding?.providerId).toBe('backup-p');
     expect(app.decisions.getConfig().reasoningEffort).toBe('minimal');
 
-    // resetRole('main') removes legacy mainBinding and stays inherited
-    app.roles.resetRole('main', domain);
+    // resetRole('main', { global: true }) removes legacy mainBinding and stays inherited
+    app.roles.resetRole('main', { global: true });
     expect(app.roles.getRoleView('main', domain).inherited).toBe(true);
     expect(app.getUiPreferences().mainBinding).toBeUndefined();
 
-    // setRoleBinding('decider', null) removes legacy binding, flips dedicated -> auto, and stays inherited
-    app.roles.setRoleBinding('decider', null, { domain });
+    // setRoleBinding('decider', null, { global: true }) removes legacy binding, flips dedicated -> auto, and stays inherited
+    app.roles.setRoleBinding('decider', null, { global: true });
     expect(app.roles.getRoleView('decider', domain).inherited).toBe(true);
     expect(app.decisions.getConfig().binding).toBeUndefined();
     expect(app.decisions.getConfig().mode).toBe('auto');
@@ -545,7 +556,7 @@ describe('S-225: 10-Role unified base & scenario mapping table', () => {
       reasoningEffort: 'low',
       binding: { harnessKind: 'native', providerId: 'decider-p', model: 'decider-m' },
     });
-    app.roles.resetAllRoles(domain);
+    app.roles.resetAllRoles({ global: true });
     expect(app.roles.getRoleView('main', domain).inherited).toBe(true);
     expect(app.roles.getRoleView('decider', domain).inherited).toBe(true);
     expect(app.getUiPreferences().mainBinding).toBeUndefined();

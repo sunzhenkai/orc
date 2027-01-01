@@ -284,17 +284,18 @@ describe('CLI config change confirmation (strict mode)', () => {
         '--json',
       ]);
       expect(nestedPrefix.error).toBeUndefined();
-      expect(JSON.parse(nestedPrefix.stdout)).toEqual({
+      expect(JSON.parse(nestedPrefix.stdout)).toMatchObject({
         defaultEngine: 'acp',
         saveByDefault: true,
+        scope: 'domain:default',
       });
 
       // Postfix with nested subcommand: orc review prefs reset --yes
       const nestedPostfix = await runCliCapture(orcHome, ['review', 'prefs', 'reset', '--yes', '--json']);
       expect(nestedPostfix.error).toBeUndefined();
-      expect(JSON.parse(nestedPostfix.stdout)).toEqual({
-        defaultEngine: undefined,
+      expect(JSON.parse(nestedPostfix.stdout)).toMatchObject({
         saveByDefault: false,
+        scope: 'domain:default',
       });
     });
 
@@ -334,7 +335,7 @@ describe('CLI config change confirmation (strict mode)', () => {
 
       const appAfterConfirm = createOrcApp({ orcHome, bridge: new FakeBridge(), env: {} });
       try {
-        expect(appAfterConfirm.getUiPreferences().mainReasoningEffort).toBe('max');
+        expect(appAfterConfirm.getEffectiveUiPreferences().mainReasoningEffort).toBe('max');
       } finally {
         await appAfterConfirm.close();
       }

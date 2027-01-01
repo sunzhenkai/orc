@@ -374,11 +374,12 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
       const updateResult = updateResp?.['result'] as { isError: boolean; content: Array<{ text: string }> };
       expect(updateResult.isError).toBe(false);
       expect(stateChangedCount).toBe(1);
-      expect(app.getUiPreferences().outputMode).toBe('minimal');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
-      expect(app.review.getPreferences().saveByDefault).toBe(true);
-      expect(app.agents.getActiveAgentPresetId()).toBe('fast');
-      expect(app.roles.getRoleBinding('oracle')?.providerId).toBe('openai');
+      const activeDom = app.domains.getActive();
+      expect(app.getEffectiveUiPreferences(activeDom).outputMode).toBe('minimal');
+      expect(app.getEffectiveUiPreferences(activeDom).reasoningEffort).toBe('high');
+      expect(app.review.getEffectivePreferences(activeDom).saveByDefault).toBe(true);
+      expect(activeDom.policy?.session?.mainBinding?.providerId).toBe('openai');
+      expect(app.roles.getRoleBinding('oracle', activeDom)?.providerId).toBe('openai');
       expect(app.domains.list().some((d) => d.slug === 'lab')).toBe(true);
 
       // 4. orc_init_workspace creates .tmp/.worktrees and adds to .gitignore by default
@@ -484,8 +485,8 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
 
       expect(capturedPrompt).toContain('$orc');
       expect(capturedPrompt).toContain('orc_update_config');
-      expect(app.getUiPreferences().outputMode).toBe('minimal');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().outputMode).toBe('minimal');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
       expect(app.workSessions.listWorkSessions('default')).toHaveLength(0);
 
       ctrl.stop();
@@ -541,7 +542,7 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
       input.write('\n');
       await waitFor(() => collectedOut.includes('Workspace:'));
       input.write('$orc 把 output 改成 minimal\n');
-      await waitFor(() => app.getUiPreferences().outputMode === 'minimal');
+      await waitFor(() => app.getEffectiveUiPreferences().outputMode === 'minimal');
       input.write('$exit\n');
       input.end();
       await replPromise;
@@ -549,7 +550,7 @@ describe('Slice 46: $orc command, workspace initialization (.tmp/.worktrees/.git
       const gi = await fs.readFile(path.join(replDir, '.gitignore'), 'utf8');
       expect(gi).toContain('.tmp/');
       expect(gi).toContain('.worktrees/');
-      expect(app.getUiPreferences().outputMode).toBe('minimal');
+      expect(app.getEffectiveUiPreferences().outputMode).toBe('minimal');
       expect(collectedOut).toContain('Workspace:');
     } finally {
       await app.close();

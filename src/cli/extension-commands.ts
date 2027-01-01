@@ -7,6 +7,7 @@ import {
 import { parseLifecycleHookEventStrict } from '../domain/lifecycle-hooks.js';
 import { parseSkillLoadModeStrict } from '../domain/skill-policy.js';
 import { tokenizeCommandArgs } from './kb-wrap-commands.js';
+import { resolveRegistryScopeGuard } from './setting-command-helpers.js';
 
 export interface ExtensionCommandExecutionResult {
   readonly ok: boolean;
@@ -230,11 +231,12 @@ export async function executeMcpSlashCommand(
         return {
           ok: false,
           title: 'Usage: $setting mcp profile set',
-          body: 'Usage: $setting mcp profile set <id> --server-tool <serverId>:<t1,t2> [--domain <slug>] [--description <text>] [--disabled]',
+          body: 'Usage: $setting mcp profile set <id> --server-tool <serverId>:<t1,t2> (--domain <slug> | --domains <a,b> | --global) [--description <text>] [--disabled]',
         };
       }
       const serverTools: Record<string, string[]> = {};
       const domains: string[] = [];
+      let globalFlag = false;
       let description: string | undefined;
       let disabled = false;
       for (let i = 3; i < tokens.length; i += 1) {
@@ -256,8 +258,10 @@ export async function executeMcpSlashCommand(
           if (tools.length > 0) {
             serverTools[sid] = [...new Set([...(serverTools[sid] ?? []), ...tools])];
           }
-        } else if (tok === '--domain' || tok === '--domains') {
+        } else if (tok === '-d' || tok === '--domain' || tok === '--domains') {
           domains.push(...splitCsv(next()));
+        } else if (tok === '--global') {
+          globalFlag = true;
         } else if (tok === '--description') {
           description = next();
         } else if (tok === '--disabled') {
@@ -273,17 +277,23 @@ export async function executeMcpSlashCommand(
           body: 'At least one --server-tool <serverId>:<t1,t2> mapping is required.',
         };
       }
+      const registryScope = resolveRegistryScopeGuard({
+        domains,
+        global: globalFlag,
+      });
       const saved = app.upsertExternalMcpProfile({
         id,
         serverTools,
         ...(description ? { description } : {}),
-        ...(domains.length > 0 ? { domains } : {}),
+        ...(registryScope.domains && registryScope.domains.length > 0
+          ? { domains: [...registryScope.domains] }
+          : {}),
         enabled: !disabled,
       });
       return {
         ok: true,
         stateChanged: true,
-        title: `Saved external MCP profile '${saved.id}'`,
+        title: `Saved external MCP profile '${saved.id}' ${registryScope.scopeTag}`,
         body: `servers=${Object.keys(saved.serverTools).join(', ')}  enabled=${saved.enabled ? 'yes' : 'no'}`,
         data: saved,
       };
@@ -487,11 +497,12 @@ export function executeSkillSlashCommand(
       return {
         ok: false,
         title: 'Usage: $setting skill policy set',
-        body: 'Usage: $setting skill policy set <skillName> [--load-mode on-demand|eager] [--domain <slug>] [--mode <main|work_session|task_worker>] [--mcp-profile <id|none>] [--disabled]',
+        body: 'Usage: $setting skill policy set <skillName> [--load-mode on-demand|eager] (--domain <slug> | --domains <a,b> | --global) [--mode <main|work_session|task_worker>] [--mcp-profile <id|none>] [--disabled]',
       };
     }
     let loadModeRaw = 'on-demand';
     const domains: string[] = [];
+    let globalFlag = false;
     const modes: string[] = [];
     let mcpProfileRaw: string | undefined;
     let disabled = false;
@@ -508,9 +519,13 @@ export function executeSkillSlashCommand(
         case '--load-mode':
           loadModeRaw = next();
           break;
+        case '-d':
         case '--domain':
         case '--domains':
           domains.push(...splitCsv(next()));
+          break;
+        case '--global':
+          globalFlag = true;
           break;
         case '--mode':
         case '--modes':
@@ -527,6 +542,10 @@ export function executeSkillSlashCommand(
       }
     }
 
+    const registryScope = resolveRegistryScopeGuard({
+      domains,
+      global: globalFlag,
+    });
     const loadMode = parseSkillLoadModeStrict(loadModeRaw);
     const mcpProfile =
       mcpProfileRaw && mcpProfileRaw.toLowerCase() !== 'none' && mcpProfileRaw !== '-'
@@ -535,7 +554,9 @@ export function executeSkillSlashCommand(
     const saved = app.upsertSkillPolicy({
       skillName,
       loadMode,
-      ...(domains.length > 0 ? { domains } : {}),
+      ...(registryScope.domains && registryScope.domains.length > 0
+        ? { domains: [...registryScope.domains] }
+        : {}),
       ...(modes.length > 0 ? { modes } : {}),
       ...(mcpProfile ? { mcpProfile } : {}),
       enabled: !disabled,
@@ -543,7 +564,7 @@ export function executeSkillSlashCommand(
     return {
       ok: true,
       stateChanged: true,
-      title: `Saved skill policy '${saved.skillName}'`,
+      title: `Saved skill policy '${saved.skillName}' ${registryScope.scopeTag}`,
       body: `loadMode=${saved.loadMode}  enabled=${saved.enabled ? 'yes' : 'no'}  domains=${saved.domains?.join(', ') || '*'}  modes=${saved.modes?.join(', ') || '*'}  mcpProfile=${saved.mcpProfile ?? '-'}`,
       data: saved,
     };

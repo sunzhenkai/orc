@@ -228,7 +228,7 @@ describe('Slash command help handling & orc_exec_command TUI feed isolation', ()
       };
       expect(mutParsed.ok).toBe(true);
       expect(mutParsed.stateChanged).toBe(true);
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
 
       // Live TUI feed must remain completely untouched by all internal orc_exec_command calls above
       expect(ctrl.feed.getItems().length).toBe(feedCountBefore);

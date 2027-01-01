@@ -270,8 +270,8 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
       app.roles.setScenarioTarget('session_title', { kind: 'preset', presetId: 'missing-preset' }),
     ).toThrow(/not found/i);
 
-    // Setting a role target syncs both scenarioTargets and legacy scenarioRoles
-    const roleView = app.roles.setScenarioRole('diagnostics_analyze', 'oracle');
+    // Setting a global role target syncs both scenarioTargets and legacy scenarioRoles
+    const roleView = app.roles.setScenarioRole('diagnostics_analyze', 'oracle', { global: true });
     expect(roleView.targetKind).toBe('role');
     expect(roleView.effectiveRole).toBe('oracle');
     expect(roleView.overridden).toBe(true);
@@ -283,10 +283,14 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
     expect((stored['scenarioRoles'] as Record<string, unknown>)['diagnostics_analyze']).toBe('oracle');
 
     // Switching same scenario to a preset deletes legacy scenarioRoles entry
-    const presetView = app.roles.setScenarioTarget('diagnostics_analyze', {
-      kind: 'preset',
-      presetId: 'fast-mini',
-    });
+    const presetView = app.roles.setScenarioTarget(
+      'diagnostics_analyze',
+      {
+        kind: 'preset',
+        presetId: 'fast-mini',
+      },
+      { global: true },
+    );
     expect(presetView.targetKind).toBe('preset');
     expect(presetView.presetId).toBe('fast-mini');
     expect(presetView.presetLabel).toBe('Fast Mini');
@@ -373,7 +377,7 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
     expect(directExec.effectiveReasoningEffort).toBe('low');
 
     // Reset clears both scenarioTargets and scenarioRoles
-    app.roles.resetScenarioTarget('handoff_distill');
+    app.roles.resetScenarioTarget('handoff_distill', { global: true });
     expect(app.roles.getScenarioView('handoff_distill').targetKind).toBe('default');
   });
 
@@ -415,6 +419,8 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
     expect(inheritBinding.target?.targetKind).toBe('binding');
 
     // dedicated/auto explicit failure on unresolvable direct binding does NOT substitute decider fallbacks
+    app.roles.resetAllScenarioTargets(domain);
+    app.domains.updatePolicy(domain.slug, { decision: null, roles: { decider: null } });
     app.store.setSetting('role_profiles', {
       roles: {
         decider: {
@@ -430,7 +436,10 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
         },
       },
     });
-    app.decisions.updateConfig({ mode: 'dedicated' });
+    app.decisions.updateConfig(
+      { mode: 'dedicated', binding: parseBindingSpec('native:decider-p@decider-m') },
+      { global: true },
+    );
     const failedExplicit = app.decisions.resolveExecutionTarget(domain, undefined, undefined, 'main_route');
     expect(failedExplicit.target).toBeUndefined();
     expect(failedExplicit.unavailableReason).toContain('role_binding_unavailable:main_route:binding');
@@ -983,16 +992,17 @@ describe('S-227: Scenario 3-way target bindings (role | preset | binding)', () =
     };
     const tui = new OrcTuiController(app, { cwd, terminal: memTerm });
     try {
+      const activeDomain = app.domains.getActive();
       await (tui as unknown as { handleRoleSlashCommand: (args: string) => Promise<void> }).handleRoleSlashCommand(
         'scenario set review preset:tui-fast',
       );
-      expect(app.roles.getScenarioView('review').targetKind).toBe('preset');
-      expect(app.roles.getScenarioView('review').presetId).toBe('tui-fast');
+      expect(app.roles.getScenarioView('review', activeDomain).targetKind).toBe('preset');
+      expect(app.roles.getScenarioView('review', activeDomain).presetId).toBe('tui-fast');
 
       await (tui as unknown as { handleRoleSlashCommand: (args: string) => Promise<void> }).handleRoleSlashCommand(
         'scenario set diagnostics_analyze native:direct-p@direct-m --effort high',
       );
-      expect(app.roles.getScenarioView('diagnostics_analyze')).toMatchObject({
+      expect(app.roles.getScenarioView('diagnostics_analyze', activeDomain)).toMatchObject({
         targetKind: 'binding',
         directBinding: {
           harnessKind: 'native',

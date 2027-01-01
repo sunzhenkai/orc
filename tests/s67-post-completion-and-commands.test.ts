@@ -465,7 +465,7 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
       await executeKbSlashCommand(app, {
         domainSlug: 'personal',
         cwd: dir,
-        rest: `add notes --kind local-markdown --dir ${JSON.stringify(kbDir)} --visibility private`,
+        rest: `add notes --kind local-markdown --dir ${JSON.stringify(kbDir)} --domain personal --visibility private`,
       });
       app.postCompletion.updateConfig({
         hook: {
@@ -544,7 +544,7 @@ describe('Post-Completion Workflows ($wrap) & Done Shortcuts', () => {
       const addRes = await executeKbSlashCommand(app, {
         domainSlug: 'personal',
         cwd: dir,
-        rest: `add notes --kind local-markdown --dir ${JSON.stringify(kbDir)} --visibility private`,
+        rest: `add notes --kind local-markdown --dir ${JSON.stringify(kbDir)} --global --visibility private`,
       });
       expect(addRes.ok).toBe(true);
 

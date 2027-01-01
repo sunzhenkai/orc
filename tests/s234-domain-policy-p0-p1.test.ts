@@ -384,13 +384,16 @@ describe('S-234 · Runtime wiring across Role, Decision, KR, Chat, WorkSession &
       });
       app.agents.useProvider('openai');
 
-      app.decisions.updateConfig({
-        enabled: true,
-        timeoutMs: 8_000,
-        minConfidence: 'medium',
-        safeHttpGetHosts: ['global.example.com'],
-        scenarioTimeouts: { main_route: 4_000 },
-      });
+      app.decisions.updateConfig(
+        {
+          enabled: true,
+          timeoutMs: 8_000,
+          minConfidence: 'medium',
+          safeHttpGetHosts: ['global.example.com'],
+          scenarioTimeouts: { main_route: 4_000 },
+        },
+        { global: true },
+      );
       app.knowledgeRetrieval.updateConfig({
         enabled: true,
         timeoutMs: 3_500,
@@ -963,17 +966,19 @@ describe('S-234 · Reviewer remediation regressions (F-1..F-6)', () => {
       const def = app.domains.resolve('default');
       const work = app.domains.resolve('work');
 
-      // Activate work-only-preset in work domain
+      // Activate work-only-preset in work domain (writes to work domain policy, does not mutate global activePresetId)
       const activated = app.agents.activateAgentPreset('work-only-preset', { domain: work });
       expect(activated.preset.id).toBe('work-only-preset');
-      expect(app.agents.getActiveAgentPresetId()).toBe('work-only-preset');
+      expect(activated.scope.kind).toBe('domain');
+      expect(app.agents.getActiveAgentPresetId()).toBeUndefined();
+      expect(app.domains.get('work')?.policy?.session?.mainReasoningEffort).toBe('high');
 
       // resolveBinding in disallowed 'default' domain must NOT inherit work-only-preset's reasoningEffort
       const resolvedDefault = app.agents.resolveBinding({ domain: def });
       expect(resolvedDefault.binding.reasoningEffort).toBeUndefined();
 
-      // resolveBinding in allowed 'work' domain may apply the active preset
-      const resolvedWork = app.agents.resolveBinding({ domain: work });
+      // resolveBinding in allowed 'work' domain uses the updated work domain binding
+      const resolvedWork = app.agents.resolveBinding({ domain: app.domains.resolve('work') });
       expect(resolvedWork.binding.reasoningEffort).toBe('high');
 
       // resolveBindingOrPresetSpec rejects disallowed domain for both bare and preset: refs
@@ -1097,7 +1102,7 @@ describe('S-234 · Reviewer remediation regressions (F-1..F-6)', () => {
         models: ['gpt-5'],
       });
       app.agents.useProvider('openai');
-      app.decisions.updateConfig({ enabled: true, mode: 'inherit' });
+      app.decisions.updateConfig({ enabled: true, mode: 'inherit' }, { global: true });
 
       const relaxed = app.domains.create({
         slug: 'relaxed',

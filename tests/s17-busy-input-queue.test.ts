@@ -325,7 +325,7 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
 
       // While turn 1 is still streaming, run $permission auto via real keyboard input + Enter
       term.typeAndEnter('$permission auto');
-      await waitFor(() => app.getUiPreferences().permissionMode === 'auto');
+      await waitFor(() => app.getEffectiveUiPreferences().permissionMode === 'auto');
 
       // Turn 1 is still active, and /perm notice indicates next-turn effect
       let rendered = stripAnsi(ctrl.tui.render(120).join('\n'));
@@ -420,8 +420,8 @@ describe('Slice 17: TUI busy-turn config commands & queued follow-up messages', 
       await ctrl.handleSubmit('$output minimal');
       await ctrl.handleSubmit('$model gpt-4.1');
 
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
-      expect(app.getUiPreferences().outputMode).toBe('minimal');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().outputMode).toBe('minimal');
 
       // Queue 4 $orc Main messages -> preview caps at 3 + "+1 more queued"
       await ctrl.handleSubmit('$orc queued one');

@@ -59,6 +59,12 @@ import {
   type ReasoningEffort,
 } from '../domain/types.js';
 
+import { DomainService } from './domain-service.js';
+import {
+  resolveMutationScope,
+  type MutationScope,
+} from './mutation-scope.js';
+
 const HARNIX_SETTINGS_KEY = 'harnix_settings';
 const ACTIVE_PROVIDER_KEY = 'active_provider_id';
 const PROVIDER_MODEL_META_KEY = 'provider_model_meta';
@@ -76,6 +82,7 @@ export class AgentService {
   readonly catalog: ModelsDevCatalog;
   private readonly acpModelCache: AcpModelDiskCache;
   private readonly homeDir: string | undefined;
+  private readonly domains: DomainService;
   private readonly cachedAcpModelMemo = new Map<
     string,
     { readonly value: string | undefined; readonly at: number }
@@ -88,12 +95,17 @@ export class AgentService {
     private readonly bridge: AgentExecutionPort,
     senvLoader?: SenvProviderLoader,
     catalog?: ModelsDevCatalog,
-    options?: { readonly acpModelCache?: AcpModelDiskCache; readonly homeDir?: string },
+    options?: {
+      readonly acpModelCache?: AcpModelDiskCache;
+      readonly homeDir?: string;
+      readonly domains?: DomainService;
+    },
   ) {
     this.senvLoader = senvLoader ?? new SenvProviderLoader();
     this.catalog = catalog ?? new ModelsDevCatalog();
     this.acpModelCache = options?.acpModelCache ?? new AcpModelDiskCache();
     this.homeDir = options?.homeDir;
+    this.domains = options?.domains ?? new DomainService(store);
   }
 
   listDescriptors(): readonly HarnessDescriptor[] {
@@ -1110,13 +1122,23 @@ export class AgentService {
   }
 
   /**
-   * Activates a saved preset in persisted agent/provider settings and records it as activePresetId.
-   * Callers in TUI/REPL/CLI should also sync UiPreferences.reasoningEffort (and llmHarnessKind).
+   * Activates a saved preset. Defaults to the active domain (writing `domain.defaultBinding`,
+   * `domain.policy.session.mainBinding`, `mainReasoningEffort`, and `domain.policy.roles.main`)
+   * unless `global: true` is passed, in which case global `harnix_settings`, `active_provider_id`,
+   * and `activePresetId` are updated.
    */
   activateAgentPreset(
     idRaw: string,
-    options?: { readonly domain?: Domain; readonly permissionMode?: PermissionMode },
-  ): { readonly preset: AgentPreset; readonly binding: AgentBinding } {
+    options?: {
+      readonly domain?: Domain | string;
+      readonly global?: boolean;
+      readonly permissionMode?: PermissionMode;
+    },
+  ): {
+    readonly preset: AgentPreset;
+    readonly binding: AgentBinding;
+    readonly scope: MutationScope;
+  } {
     const preset = this.getAgentPreset(idRaw);
     if (!preset) {
       const known = this.listAgentPresets().map((p) => p.id).join(', ');
@@ -1124,7 +1146,44 @@ export class AgentService {
         `Agent preset '${idRaw}' not found.${known ? ` Available presets: ${known}.` : ''}`,
       );
     }
-    this.validatePresetUsable(preset, options?.domain);
+
+    const scope = resolveMutationScope(this.domains, {
+      ...(options?.domain !== undefined ? { domain: options.domain } : {}),
+      ...(options?.global !== undefined ? { global: options.global } : {}),
+    });
+    const validationDomain = scope.kind === 'domain' ? scope.domain : undefined;
+    this.validatePresetUsable(preset, validationDomain);
+
+    const binding = toAgentPresetBinding(
+      preset,
+      options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
+    );
+
+    if (scope.kind === 'domain') {
+      const cleanBinding: AgentBinding = {
+        ...stripBindingPermission(binding),
+        reasoningEffort: preset.reasoningEffort,
+      };
+      this.domains.update(scope.domain.slug, {
+        defaultBinding: cleanBinding,
+      });
+      const updatedDomain = this.domains.updatePolicy(scope.domain.slug, {
+        session: {
+          mainBinding: cleanBinding,
+          mainReasoningEffort: preset.reasoningEffort,
+        },
+        roles: {
+          main: {
+            binding: cleanBinding,
+          },
+        },
+      });
+      return {
+        preset,
+        binding,
+        scope: { kind: 'domain', domain: updatedDomain },
+      };
+    }
 
     if (preset.binding.harnessKind === 'acp') {
       this.updateHarnixSettings({
@@ -1149,11 +1208,7 @@ export class AgentService {
     }
 
     this.setActiveAgentPresetId(preset.id);
-    const binding = toAgentPresetBinding(
-      preset,
-      options?.permissionMode ? { permissionMode: options.permissionMode } : undefined,
-    );
-    return { preset, binding };
+    return { preset, binding, scope };
   }
 
   /**

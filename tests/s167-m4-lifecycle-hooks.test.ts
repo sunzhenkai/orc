@@ -431,6 +431,7 @@ process.stdin.on('end', () => {
       'handoff.created,session.finished',
       '--url',
       `${srv.url}/alert`,
+      '--global',
       '-y',
       '--json',
     ]);

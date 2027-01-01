@@ -1014,6 +1014,7 @@ describe('S156: WorkSession automatic knowledge & prior experience retrieval', (
     expect(updateTool).toBeDefined();
 
     const updateRes = await updateTool!.execute({
+      scope: 'global',
       knowledgeRetrieval: {
         enabled: true,
         timeoutMs: 4200,

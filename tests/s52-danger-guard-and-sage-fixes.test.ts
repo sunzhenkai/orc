@@ -847,11 +847,11 @@ describe('Slice 52: Dangerous-Action Guard & Sage Mode Hardening', () => {
         expect(tui.getActiveWorkSession()?.id).toBe(orchWs.id);
 
         // $permission guard off / on
-        expect(app.getUiPreferences().dangerGuard).toBe(true);
+        expect(app.getEffectiveUiPreferences().dangerGuard).toBe(true);
         await tui.handleSubmit('$permission guard off');
-        expect(app.getUiPreferences().dangerGuard).toBe(false);
+        expect(app.getEffectiveUiPreferences().dangerGuard).toBe(false);
         await tui.handleSubmit('$permission guard on');
-        expect(app.getUiPreferences().dangerGuard).toBe(true);
+        expect(app.getEffectiveUiPreferences().dangerGuard).toBe(true);
 
         // $session wrapup <code> & $session wrapup <code> clear
         await tui.handleSubmit(`$session wrapup ${sageWs.code}`);

@@ -683,7 +683,7 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
 
         const outMin = await sendAndReadDelta('$setting output minimal');
         expect(outMin).toMatch(/minimal/i);
-        expect(app.getUiPreferences().outputMode).toBe('minimal');
+        expect(app.getEffectiveUiPreferences().outputMode).toBe('minimal');
 
         const langZh = await sendAndReadDelta('$setting lang zh');
         expect(langZh).toMatch(/zh-CN|简体中文/);
@@ -691,7 +691,7 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
 
         const guardOff = await sendAndReadDelta('$setting permission guard off');
         expect(guardOff).toMatch(/guard|off/i);
-        expect(app.getUiPreferences().dangerGuard).toBe(false);
+        expect(app.getEffectiveUiPreferences().dangerGuard).toBe(false);
 
         const mainCfg = await sendAndReadDelta('$setting main');
         expect(mainCfg).toContain('Main Session');
@@ -711,7 +711,7 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
         expect(mcpList).toContain('External MCP (0 server(s), 0 profile(s))');
 
         const mcpProfSet = await sendAndReadDelta(
-          '$setting mcp profile set ops --server-tool demo:status',
+          '$setting mcp profile set ops --server-tool demo:status --global',
         );
         expect(mcpProfSet).toContain("Saved external MCP profile 'ops'");
         expect(app.listExternalMcpProfiles().map((p) => p.id)).toEqual(['ops']);
@@ -828,7 +828,7 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
         // $setting output minimal
         await ctrl.handleSubmit('$setting output minimal');
         expect(ctrl.getOutputMode()).toBe('minimal');
-        expect(app.getUiPreferences().outputMode).toBe('minimal');
+        expect(app.getEffectiveUiPreferences().outputMode).toBe('minimal');
 
         // $setting lang zh
         await ctrl.handleSubmit('$setting lang zh');
@@ -878,7 +878,7 @@ describe('s142: $setting command convergence, routing, autocomplete, REPL & TUI 
         await ctrl.handleSubmit('$setting mcp list');
         await ctrl.handleSubmit('$setting hook list');
         await ctrl.handleSubmit(
-          '$setting skill policy set tui-skill --load-mode eager --mcp-profile ops',
+          '$setting skill policy set tui-skill --load-mode eager --mcp-profile ops --global',
         );
         await ctrl.handleSubmit('$setting skill policy list');
         const extNotices = ctrl.feed

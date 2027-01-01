@@ -114,6 +114,7 @@ describe('S-236 T4 · CLI orc prompt & domain summary', () => {
       'prompt',
       'set',
       'plan',
+      '--global',
       '--content',
       'Always include rollback steps.',
       '--mode',
@@ -128,6 +129,7 @@ describe('S-236 T4 · CLI orc prompt & domain summary', () => {
       'prompt',
       'set',
       'council:master',
+      '--global',
       '--file',
       promptFile,
       '--mode',
@@ -164,7 +166,7 @@ describe('S-236 T4 · CLI orc prompt & domain summary', () => {
       'append',
       '--json',
     ]);
-    expect(setBySlug['scope']).toBe('domain');
+    expect(setBySlug['scope']).toBe('domain:acme-work');
     expect(setBySlug['domainSlug']).toBe('acme-work');
 
     const setById = await runCliJson(orcHome, [
@@ -228,7 +230,7 @@ describe('S-236 T4 · CLI orc prompt & domain summary', () => {
     ]);
     expect(unsetDomain['removed']).toBe(true);
 
-    const unsetGlobal = await runCliJson(orcHome, ['prompt', 'unset', 'plan', '--json']);
+    const unsetGlobal = await runCliJson(orcHome, ['prompt', 'unset', 'plan', '--global', '--json']);
     expect(unsetGlobal['removed']).toBe(true);
 
     const afterUnset = await runCliJson(orcHome, ['prompt', 'get', 'plan', '--json']);
@@ -296,6 +298,7 @@ describe('S-236 T4 · MCP orc_control prompt actions & permissions', () => {
       // Set global & domain overrides via orc_prompt
       const setGlobalRes = await promptTool.execute({
         action: 'prompt_set',
+        scope: 'global',
         target: 'scenario:review',
         content: 'Prioritize security and regression checks.',
         mode: 'append',
@@ -367,6 +370,7 @@ describe('S-236 T4 · MCP orc_control prompt actions & permissions', () => {
 
       const blockedGlobalWs = await wsPrompt.execute({
         action: 'prompt_set',
+        scope: 'global',
         target: 'plan',
         content: 'global from ws',
       });
@@ -397,6 +401,7 @@ describe('S-236 T4 · MCP orc_control prompt actions & permissions', () => {
       expect((JSON.parse(unsetRes.content) as Record<string, unknown>)['removed']).toBe(true);
 
       const updateUnsetGlobal = await updateConfigTool.execute({
+        scope: 'global',
         prompt: { action: 'unset', target: 'scenario:review' },
       });
       expect(updateUnsetGlobal.isError).toBe(false);

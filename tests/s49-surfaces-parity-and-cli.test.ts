@@ -339,7 +339,7 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
         reasoningEffort: 'high',
         activate: true,
       });
-      app.agents.activateAgentPreset('codex-deep');
+      app.agents.activateAgentPreset('codex-deep', { global: true });
 
       // Direct resolveBinding (used by CLI & REPL) now preserves ACP model + reasoningEffort!
       const domain = app.domains.resolve('default');
@@ -364,7 +364,7 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
         binding: { harnessKind: 'native', providerId: 'openai', model: 'gpt-4o-mini' },
         reasoningEffort: 'medium',
       });
-      app.agents.activateAgentPreset('mini-fast');
+      app.agents.activateAgentPreset('mini-fast', { global: true });
       // Simulate manual model switch updating harnix_settings.native.model without clearing activePresetId
       app.agents.updateHarnixSettings({
         native: { providerInstanceId: 'openai', model: 'gpt-4o' },

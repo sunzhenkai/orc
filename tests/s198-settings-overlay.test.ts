@@ -498,14 +498,14 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
         // 1. Live language cycle in-place (auto -> zh-CN)
         expect(modal!.getSelectedItemId()).toBe('lang');
         modal!.handleInput('\r');
-        expect(app.getUiPreferences().language).toBe('zh-CN');
+        expect(app.getEffectiveUiPreferences().language).toBe('zh-CN');
         expect(getActiveLocale()).toBe('zh-CN');
         expect(stripAnsi(modal!.render(96).join('\n'))).toContain('设置中心');
         expect(stripAnsi(modal!.render(96).join('\n'))).toContain('✓ 已保存');
 
         // Switch back to en-US (zh-CN -> en-US)
         modal!.handleInput('\r');
-        expect(app.getUiPreferences().language).toBe('en-US');
+        expect(app.getEffectiveUiPreferences().language).toBe('en-US');
         expect(getActiveLocale()).toBe('en-US');
 
         // 2. Output mode toggle in-place
@@ -513,32 +513,32 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
         expect(modal!.getSelectedItemId()).toBe('output');
         modal!.handleInput(' ');
         expect(ctrl.getOutputMode()).toBe('minimal');
-        expect(app.getUiPreferences().outputMode).toBe('minimal');
+        expect(app.getEffectiveUiPreferences().outputMode).toBe('minimal');
 
         // 3. Permission mode cycle in-place
         modal!.handleInput('\x1b[B'); // permission
         expect(modal!.getSelectedItemId()).toBe('permission');
-        const beforePerm = app.getUiPreferences().permissionMode;
+        const beforePerm = app.getEffectiveUiPreferences().permissionMode;
         modal!.handleInput('\r');
-        expect(app.getUiPreferences().permissionMode).not.toBe(beforePerm);
+        expect(app.getEffectiveUiPreferences().permissionMode).not.toBe(beforePerm);
 
         // 4. DangerGuard toggle in-place
         modal!.handleInput('\x1b[B'); // dangerGuard
         expect(modal!.getSelectedItemId()).toBe('dangerGuard');
-        const beforeGuard = app.getUiPreferences().dangerGuard;
+        const beforeGuard = app.getEffectiveUiPreferences().dangerGuard;
         modal!.handleInput('\r');
-        expect(app.getUiPreferences().dangerGuard).toBe(!beforeGuard);
+        expect(app.getEffectiveUiPreferences().dangerGuard).toBe(!beforeGuard);
 
         // 5. Workflows tab in-place toggles (review engine, review save, decision enabled, wrap quick)
         modal!.handleInput('3');
         expect(modal!.getActiveTab()).toBe('workflows');
         expect(modal!.getSelectedItemId()).toBe('review_engine');
         modal!.handleInput('\r');
-        expect(app.review.getPreferences().defaultEngine).toBe('builtin');
+        expect(app.review.getEffectivePreferences().defaultEngine).toBe('builtin');
 
         modal!.handleInput('\x1b[B'); // review_save
         modal!.handleInput('\r');
-        expect(app.review.getPreferences().saveByDefault).toBe(true);
+        expect(app.review.getEffectivePreferences().saveByDefault).toBe(true);
 
         modal!.handleInput('\x1b[B'); // decision_enabled
         const beforeDecision = app.decisions.getEffectiveStatus().config.enabled;
@@ -682,7 +682,7 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
       setActiveLocale('en-US');
 
       app.decisions.setAgentBinding('native:openai@gpt-4o-mini');
-      const initialCfg = app.decisions.getConfig();
+      const initialCfg = app.decisions.getEffectiveConfig();
       expect(initialCfg.mode).toBe('dedicated');
       expect(initialCfg.binding).toEqual({
         harnessKind: 'native',
@@ -709,16 +709,16 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
 
         // Cycling dedicated -> auto -> inherit -> dedicated never wipes binding
         modal.handleInput('\r');
-        expect(app.decisions.getConfig().mode).toBe('auto');
-        expect(app.decisions.getConfig().binding).toEqual(initialCfg.binding);
+        expect(app.decisions.getEffectiveConfig().mode).toBe('auto');
+        expect(app.decisions.getEffectiveConfig().binding).toEqual(initialCfg.binding);
 
         modal.handleInput('\r');
-        expect(app.decisions.getConfig().mode).toBe('inherit');
-        expect(app.decisions.getConfig().binding).toEqual(initialCfg.binding);
+        expect(app.decisions.getEffectiveConfig().mode).toBe('inherit');
+        expect(app.decisions.getEffectiveConfig().binding).toEqual(initialCfg.binding);
 
         modal.handleInput('\r');
-        expect(app.decisions.getConfig().mode).toBe('dedicated');
-        expect(app.decisions.getConfig().binding).toEqual(initialCfg.binding);
+        expect(app.decisions.getEffectiveConfig().mode).toBe('dedicated');
+        expect(app.decisions.getEffectiveConfig().binding).toEqual(initialCfg.binding);
       } finally {
         ctrl.stop();
       }
@@ -754,33 +754,33 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
 
         // Lang cycles persisted preference auto -> zh-CN -> en-US -> auto while keeping activeLocale = zh-CN (--lang override)
         expect(modal.getSelectedItemId()).toBe('lang');
-        expect(appEnv.getUiPreferences().language).toBe('auto');
+        expect(appEnv.getEffectiveUiPreferences().language).toBe('auto');
         expect(stripAnsi(modal.render(96).join('\n'))).toContain('--lang 覆盖：zh-CN');
 
         modal.handleInput('\r');
-        expect(appEnv.getUiPreferences().language).toBe('zh-CN');
+        expect(appEnv.getEffectiveUiPreferences().language).toBe('zh-CN');
         expect(getActiveLocale()).toBe('zh-CN');
 
         modal.handleInput('\r');
-        expect(appEnv.getUiPreferences().language).toBe('en-US');
+        expect(appEnv.getEffectiveUiPreferences().language).toBe('en-US');
         expect(getActiveLocale()).toBe('zh-CN');
 
         modal.handleInput('\r');
-        expect(appEnv.getUiPreferences().language).toBe('auto');
+        expect(appEnv.getEffectiveUiPreferences().language).toBe('auto');
         expect(getActiveLocale()).toBe('zh-CN');
 
         // Worktree reads & toggles persisted preference even with ORC_WORKTREE=1
         modal.handleInput('G'); // jump to bottom row (worktree)
         expect(modal.getSelectedItemId()).toBe('worktree');
-        expect(appEnv.worktrees.getPreferenceEnabled()).toBe(false);
+        expect(appEnv.getEffectiveUiPreferences().useWorktree).toBe(false);
         expect(stripAnsi(modal.render(96).join('\n'))).toContain('环境变量覆盖：开启');
 
         modal.handleInput('\r');
-        expect(appEnv.worktrees.getPreferenceEnabled()).toBe(true);
+        expect(appEnv.getEffectiveUiPreferences().useWorktree).toBe(true);
         expect(modal.getSavedFeedback()).toContain('自动 Worktree → 开启');
 
         modal.handleInput('\r');
-        expect(appEnv.worktrees.getPreferenceEnabled()).toBe(false);
+        expect(appEnv.getEffectiveUiPreferences().useWorktree).toBe(false);
         expect(modal.getSavedFeedback()).toContain('自动 Worktree → 关闭');
       } finally {
         ctrl.stop();
@@ -821,15 +821,15 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
         expect(stripAnsi(modal.render(96).join('\n'))).toContain('ORC_LANG 覆盖：zh-CN');
         modal.handleInput('\r'); // auto -> zh-CN
         modal.handleInput('\r'); // zh-CN -> en-US
-        expect(appDomain.getUiPreferences().language).toBe('en-US');
+        expect(appDomain.getEffectiveUiPreferences().language).toBe('en-US');
         expect(getActiveLocale()).toBe('zh-CN');
 
         modal.handleInput('G'); // worktree
         expect(modal.getSelectedItemId()).toBe('worktree');
         expect(stripAnsi(modal.render(96).join('\n'))).toContain('域策略覆盖：关闭');
-        expect(appDomain.worktrees.getPreferenceEnabled()).toBe(true);
+        expect(appDomain.getEffectiveUiPreferences().useWorktree).toBe(false);
         modal.handleInput('\r');
-        expect(appDomain.worktrees.getPreferenceEnabled()).toBe(false);
+        expect(appDomain.getEffectiveUiPreferences().useWorktree).toBe(true);
       } finally {
         ctrl.stop();
       }
@@ -863,14 +863,14 @@ describe('s198: Live OrcTuiController $setting modal integration', () => {
         await ctrl.handleSubmit('$setting');
         let modal = ctrl.getSettingsOverlay()!;
 
-        // Verify zh-CN saved feedback has no leaked English labels/on/off
+        // Verify zh-CN saved feedback has no leaked English labels/on/off and displays target scope
         modal.handleInput('\x1b[B'); // output
         modal.handleInput('\r');
-        expect(modal.getSavedFeedback()).toBe('✓ 已保存 · 输出模式 → minimal');
+        expect(modal.getSavedFeedback()).toBe('✓ 已保存 · 输出模式 → minimal [scope: domain:default]');
         modal.handleInput('\x1b[B'); // permission
         modal.handleInput('\x1b[B'); // dangerGuard
         modal.handleInput('\r');
-        expect(modal.getSavedFeedback()).toBe('✓ 已保存 · 高危命令防护 → 关闭');
+        expect(modal.getSavedFeedback()).toBe('✓ 已保存 · 高危命令防护 → 关闭 [scope: domain:default]');
 
         // Agents tab -> role (index 3) -> Role Studio -> 2nd-level RoleBindingPicker -> Esc -> Role Studio -> Esc -> Settings (Agents, role)
         modal.handleInput('2');

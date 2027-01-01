@@ -23,6 +23,11 @@ import {
   type WorktreeInfo,
 } from '../domain/types.js';
 import type { DomainService } from './domain-service.js';
+import {
+  resolveMutationScope,
+  type MutationScope,
+  type MutationScopeOptions,
+} from './mutation-scope.js';
 import type { WorkSessionService } from './work-session-service.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
@@ -136,7 +141,9 @@ export class WorktreeService {
     if (envVal !== undefined) return envVal;
     if (domainOrSlug !== undefined) {
       const domain =
-        typeof domainOrSlug === 'string' ? this.domains.get(domainOrSlug) : domainOrSlug;
+        typeof domainOrSlug === 'string'
+          ? this.domains.get(domainOrSlug)
+          : (this.domains.getById(domainOrSlug.id) ?? domainOrSlug);
       if (domain?.policy?.safety?.useWorktree !== undefined) {
         return domain.policy.safety.useWorktree;
       }
@@ -144,7 +151,21 @@ export class WorktreeService {
     return this.getPreferenceEnabled();
   }
 
-  setPreferenceEnabled(enabled: boolean): UiPreferences {
+  setScopedPreferenceEnabled(
+    enabled: boolean,
+    scopeOpts?: MutationScopeOptions,
+  ): { readonly scope: MutationScope; readonly enabled: boolean; readonly domain?: Domain } {
+    const scope = resolveMutationScope(this.domains, scopeOpts);
+    if (scope.kind === 'domain') {
+      const updated = this.domains.updatePolicy(scope.domain.slug, {
+        safety: { useWorktree: enabled },
+      });
+      return {
+        scope: { kind: 'domain', domain: updated },
+        enabled,
+        domain: updated,
+      };
+    }
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     const next: UiPreferences = {
       ...DEFAULT_UI_PREFERENCES,
@@ -152,7 +173,17 @@ export class WorktreeService {
       useWorktree: enabled,
     };
     this.store.setSetting(UI_PREFERENCES_KEY, next);
-    return next;
+    return { scope, enabled };
+  }
+
+  setPreferenceEnabled(enabled: boolean, scopeOpts?: MutationScopeOptions): UiPreferences {
+    const result = this.setScopedPreferenceEnabled(enabled, scopeOpts);
+    const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
+    return {
+      ...DEFAULT_UI_PREFERENCES,
+      ...(raw ?? {}),
+      useWorktree: result.enabled,
+    };
   }
 
   async ensureSessionWorktree(
@@ -232,11 +263,11 @@ export class WorktreeService {
           ? 'opted_out'
           : ws.policy.phaseGate === 'readonly_only' || ws.policy.preset === 'research'
             ? 'readonly_session'
-            : ws.policy.noWorktree || (ws.policy.preset === 'quick' && options.useWorktree !== true)
-              ? 'opted_out'
-              : this.isAutoWorktreeEnabled()
-                ? 'on_demand_deferred'
-                : 'disabled_by_config';
+            : !this.isAutoWorktreeEnabled(domain)
+              ? 'disabled_by_config'
+              : ws.policy.noWorktree || (ws.policy.preset === 'quick' && options.useWorktree !== true)
+                ? 'opted_out'
+                : 'on_demand_deferred';
       return { session: ws, status: 'skipped', reason };
     }
 
@@ -468,7 +499,7 @@ export class WorktreeService {
 
     const envOverride = this.getEnvOverride();
     return {
-      autoWorktreeEnabled: this.isAutoWorktreeEnabled(),
+      autoWorktreeEnabled: this.isAutoWorktreeEnabled(domain),
       ...(envOverride !== undefined ? { envOverride } : {}),
       repoWorktrees,
       sessionWorktrees,

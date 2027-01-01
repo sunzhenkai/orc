@@ -135,7 +135,7 @@ describe('Slice 4: $main style switcher, command/picker convergence, live Sessio
       // $main style orchestrator switches defaultSessionStyle and persists
       await ctrl.handleSubmit('$main style orchestrator');
       expect(ctrl.getDefaultSessionStyle()).toBe('orchestrator');
-      expect(app1.getUiPreferences().defaultSessionStyle).toBe('orchestrator');
+      expect(app1.getEffectiveUiPreferences().defaultSessionStyle).toBe('orchestrator');
 
       // Opening an explicit WorkSession focuses it while preserving global defaultSessionStyle
       const termWsResume = new MemoryTerminal(124, 36);
@@ -381,7 +381,7 @@ describe('Slice 4: $main style switcher, command/picker convergence, live Sessio
 
       // 1. Main agent ($orc) executes task_set_tree + orc_exec_command('$think high') -> live UI updates immediately
       await ctrl.handleSubmit('$orc Audit commands and set thinking high');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
       const liveRender = stripAnsi(ctrl.tui.render(124).join('\n'));
       expect(liveRender).toContain('Todos');
       expect(liveRender).toContain('Audit commands');

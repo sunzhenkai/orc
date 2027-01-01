@@ -144,7 +144,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       expect(app1.getUiPreferences().outputMode).toBe('standard');
 
       app1.updateUiPreferences({ outputMode: 'minimal' });
-      expect(app1.getUiPreferences().outputMode).toBe('minimal');
+      expect(app1.getEffectiveUiPreferences().outputMode).toBe('minimal');
     } finally {
       await app1.close();
     }
@@ -448,7 +448,7 @@ describe('Output modes: standard vs minimal (domain, Chat/ACP, Roles/Council, TU
       // Toggle without arg -> minimal
       await ctrl.handleSubmit('$output');
       expect(ctrl.getOutputMode()).toBe('minimal');
-      expect(app1.getUiPreferences().outputMode).toBe('minimal');
+      expect(app1.getEffectiveUiPreferences().outputMode).toBe('minimal');
       expect(stripAnsi(ctrl.composer.render(128).join('\n'))).toContain('out:min');
 
       // Narrow viewport safety: composer lines stay within exact terminal width with output badge

@@ -190,26 +190,26 @@ describe('S57 Slice 3 — 3-Layer TUI, Unified Sidebar, 3-Tab Board, Ctrl+J Offl
 
     await controller.handleSubmit('$main think high');
     expect(controller.getMainReasoningEffort()).toBe('high');
-    expect(app.getUiPreferences().mainReasoningEffort).toBe('high');
+    expect(app.getEffectiveUiPreferences().mainReasoningEffort).toBe('high');
 
     await controller.handleSubmit('$main style orchestrator');
     expect(controller.getDefaultSessionStyle()).toBe('orchestrator');
-    expect(app.getUiPreferences().defaultSessionStyle).toBe('orchestrator');
+    expect(app.getEffectiveUiPreferences().defaultSessionStyle).toBe('orchestrator');
 
     await controller.handleSubmit('$main agent native:openai@gpt-4o');
-    expect(app.getUiPreferences().mainBinding).toMatchObject({
+    expect(app.getEffectiveUiPreferences().mainBinding).toMatchObject({
       harnessKind: 'native',
       providerId: 'openai',
       model: 'gpt-4o',
     });
 
     await controller.handleSubmit('$main agent inherit');
-    expect(app.getUiPreferences().mainBinding).toBeUndefined();
+    expect(app.getEffectiveUiPreferences().mainBinding).toBeUndefined();
 
     // setDefaultSessionStyle switches defaultSessionStyle (no legacy 3-mode split)
     controller.setDefaultSessionStyle('sage');
     expect(controller.getDefaultSessionStyle()).toBe('sage');
-    expect(app.getUiPreferences().defaultSessionStyle).toBe('sage');
+    expect(app.getEffectiveUiPreferences().defaultSessionStyle).toBe('sage');
   });
 
   it('renders unified Sessions sidebar with pinned MAIN row + WorkSessions and supports select_main / select_session', () => {

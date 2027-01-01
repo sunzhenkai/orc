@@ -343,6 +343,7 @@ describe('config audit interfaces (CLI / REPL $audit / Main MCP)', () => {
 
       // 1. orc_update_config records audit with source='mcp' and actor='main'
       const updRes = await updateConfig.execute({
+        scope: 'global',
         reviewPreferences: { saveByDefault: true },
       });
       expect(updRes.isError).toBe(false);

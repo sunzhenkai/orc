@@ -1381,10 +1381,11 @@ describe('S-206 (DemoApp #373): Specialist role ordered primary + fallback candi
       app.workSessions.getRoleFailoverState(quickWs.id, 'helper')?.activeBinding.providerId,
     ).toBe('prov-beta');
 
-    // Global role_profiles must remain untouched
-    expect(app.roles.getRoleBinding('oracle')?.providerId).toBe('prov-alpha');
-    expect(app.roles.getRoleBinding('orchestrator')?.providerId).toBe('prov-alpha');
-    expect(app.roles.getRoleBinding('helper')?.providerId).toBe('prov-alpha');
+    // Effective role bindings in active domain must remain untouched
+    const activeDomain = app.domains.getActive();
+    expect(app.roles.getRoleBinding('oracle', activeDomain)?.providerId).toBe('prov-alpha');
+    expect(app.roles.getRoleBinding('orchestrator', activeDomain)?.providerId).toBe('prov-alpha');
+    expect(app.roles.getRoleBinding('helper', activeDomain)?.providerId).toBe('prov-alpha');
   });
 
   it('[P2-1 & P3-1] preserves explicit binding override in retryTask/restart and includes fallback in $setting help', async () => {

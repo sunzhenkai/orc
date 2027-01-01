@@ -54,6 +54,7 @@ import {
   type CredentialHelpersConfig,
   type CredentialHelperTestResult,
   type Domain,
+  type DomainPolicyPatch,
   type UiPreferences,
 } from '../domain/types.js';
 import {
@@ -103,6 +104,13 @@ import { KnowledgeRetrievalService } from './knowledge-retrieval-service.js';
 import { KnowledgeService } from './knowledge-service.js';
 import { LifecycleHookService } from './lifecycle-hook-service.js';
 import { MainSessionRunner } from './main-session-runner.js';
+import {
+  formatMutationScope,
+  formatMutationScopeTag,
+  resolveMutationScope,
+  type MutationScope,
+  type MutationScopeOptions,
+} from './mutation-scope.js';
 import { NotificationService } from './notification-service.js';
 import { PostCompletionService } from './post-completion-service.js';
 import { PromptService } from './prompt-service.js';
@@ -153,7 +161,7 @@ export class OrcApp {
   readonly staleLeaseTtlMs: number;
   readonly efficiencyFlags: EfficiencyFlags;
   private readonly runtimeEnv: Readonly<Record<string, string | undefined>> | undefined;
-  private readonly cliLanguageOverride: string | undefined;
+  private cliLanguageOverride: string | undefined;
   readonly store: SqliteStore;
   readonly secrets: SecretStore;
   readonly mcpClients: McpClientManager;
@@ -273,13 +281,17 @@ export class OrcApp {
     this.capabilities.setLifecycleHooks(this.lifecycleHooks);
     this.agents = new AgentService(this.store, this.secrets, this.bridge, senvLoader, catalog, {
       acpModelCache,
+      domains: this.domains,
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     });
     this.workspace = new WorkspaceService({
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
       getSkillPolicies: () => this.getSkillPoliciesConfig(),
     });
-    this.roles = new RoleService(this.store, this.agents, { prompts: this.prompts });
+    this.roles = new RoleService(this.store, this.agents, {
+      prompts: this.prompts,
+      domains: this.domains,
+    });
     this.decisions = new DecisionService(
       this.store,
       this.domains,
@@ -852,9 +864,174 @@ export class OrcApp {
   }
 
   syncActiveLocale(cliLang?: string, domainOrSlug?: Domain | string): ResolvedLocaleInfo {
-    const info = this.getLocaleInfo(cliLang, domainOrSlug);
+    if (cliLang !== undefined) {
+      this.cliLanguageOverride = cliLang;
+    }
+    const info = this.getLocaleInfo(cliLang ?? this.cliLanguageOverride, domainOrSlug);
     setActiveLocale(info.locale);
     return info;
+  }
+
+  resolveMutationScope(opts?: MutationScopeOptions): MutationScope {
+    return resolveMutationScope(this.domains, opts);
+  }
+
+  getEffectiveUiPreferences(domainOrSlug?: Domain | string): UiPreferences {
+    const base = this.getUiPreferences();
+    const effective = this.domains.resolveEffectivePolicy(domainOrSlug);
+    return {
+      ...base,
+      deliveryMode: normalizeDeliveryMode(effective.delivery.mode, base.deliveryMode),
+      permissionMode: effective.safety.permissionMode,
+      dangerGuard: effective.safety.dangerGuard,
+      useWorktree: effective.safety.useWorktree,
+      ...(effective.safety.safeReadonlyScripts !== undefined
+        ? { safeReadonlyScripts: effective.safety.safeReadonlyScripts }
+        : {}),
+      ...(effective.session.mainBinding ? { mainBinding: effective.session.mainBinding } : {}),
+      mainReasoningEffort: effective.session.mainReasoningEffort,
+      reasoningEffort: effective.session.reasoningEffort,
+      defaultSessionStyle: effective.session.defaultSessionStyle,
+      outputMode: effective.session.outputMode,
+      language: effective.session.language,
+      injectWorkspaceContext: effective.session.injectWorkspaceContext,
+      mainOffloadMaxReadonlySteps: effective.session.mainOffloadMaxReadonlySteps,
+      mainOffloadMaxElapsedMs: effective.session.mainOffloadMaxElapsedMs,
+    };
+  }
+
+  updateScopedPreferences(
+    patch: Partial<Omit<UiPreferences, 'mainBinding'>> & {
+      readonly mainBinding?: AgentBinding | null | undefined;
+    },
+    scopeOpts?: MutationScopeOptions,
+  ): {
+    readonly scope: MutationScope;
+    readonly preferences: UiPreferences;
+    readonly domain?: Domain;
+  } {
+    const scope = this.resolveMutationScope(scopeOpts);
+    if (scope.kind === 'global') {
+      const { mainBinding, ...rest } = patch;
+      const globalPatch: Partial<Omit<UiPreferences, 'mainBinding'>> & {
+        readonly mainBinding?: AgentBinding | undefined;
+      } = {
+        ...rest,
+        ...('mainBinding' in patch ? { mainBinding: mainBinding ?? undefined } : {}),
+      };
+      return {
+        scope,
+        preferences: this.updateUiPreferences(globalPatch),
+      };
+    }
+
+    const domain = scope.domain;
+    const sessionPatch: Record<string, unknown> = {};
+    const safetyPatch: Record<string, unknown> = {};
+    const deliveryPatch: Record<string, unknown> = {};
+    const rolesPatch: Record<string, unknown> = {};
+
+    if ('mainBinding' in patch) {
+      if (patch.mainBinding === undefined || patch.mainBinding === null) {
+        sessionPatch['mainBinding'] = null;
+        rolesPatch['main'] = { binding: null };
+      } else {
+        const { permissionMode: _ignoredPerm, ...rest } = patch.mainBinding;
+        const effectiveMainEffort =
+          patch.mainReasoningEffort ?? domain.policy?.session?.mainReasoningEffort;
+        const syncedBinding: AgentBinding = {
+          ...rest,
+          ...(effectiveMainEffort && effectiveMainEffort !== 'inherit' && !rest.reasoningEffort
+            ? { reasoningEffort: effectiveMainEffort }
+            : {}),
+        };
+        sessionPatch['mainBinding'] = rest;
+        rolesPatch['main'] = { binding: syncedBinding };
+      }
+    } else if (patch.mainReasoningEffort !== undefined) {
+      const existingMainBinding =
+        domain.policy?.roles?.main?.binding ?? domain.policy?.session?.mainBinding;
+      if (existingMainBinding) {
+        const { reasoningEffort: _ignoredEffort, ...rest } = existingMainBinding;
+        const syncedBinding: AgentBinding =
+          patch.mainReasoningEffort === 'inherit'
+            ? rest
+            : { ...rest, reasoningEffort: patch.mainReasoningEffort };
+        rolesPatch['main'] = { binding: syncedBinding };
+      }
+    }
+
+    if (patch.mainReasoningEffort !== undefined) {
+      sessionPatch['mainReasoningEffort'] = patch.mainReasoningEffort;
+    }
+    if (patch.reasoningEffort !== undefined) {
+      sessionPatch['reasoningEffort'] = patch.reasoningEffort;
+    }
+    if (patch.defaultSessionStyle !== undefined) {
+      sessionPatch['defaultSessionStyle'] = patch.defaultSessionStyle;
+    }
+    if (patch.outputMode !== undefined) {
+      sessionPatch['outputMode'] = normalizeOutputMode(patch.outputMode);
+    }
+    if (patch.language !== undefined) {
+      sessionPatch['language'] = normalizeLanguagePreference(patch.language);
+    }
+    if (patch.injectWorkspaceContext !== undefined) {
+      sessionPatch['injectWorkspaceContext'] = patch.injectWorkspaceContext;
+    }
+    if (patch.mainOffloadMaxReadonlySteps !== undefined) {
+      sessionPatch['mainOffloadMaxReadonlySteps'] = clampMainOffloadSteps(
+        patch.mainOffloadMaxReadonlySteps,
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxReadonlySteps,
+      );
+    }
+    if (patch.mainOffloadMaxElapsedMs !== undefined) {
+      sessionPatch['mainOffloadMaxElapsedMs'] = clampMainOffloadElapsedMs(
+        patch.mainOffloadMaxElapsedMs,
+        DEFAULT_UI_PREFERENCES.mainOffloadMaxElapsedMs,
+      );
+    }
+
+    if (patch.useWorktree !== undefined) {
+      safetyPatch['useWorktree'] = patch.useWorktree;
+    }
+    if (patch.permissionMode !== undefined) {
+      safetyPatch['permissionMode'] = patch.permissionMode;
+    }
+    if (patch.dangerGuard !== undefined) {
+      safetyPatch['dangerGuard'] = patch.dangerGuard;
+    }
+    if (patch.safeReadonlyScripts !== undefined) {
+      safetyPatch['safeReadonlyScripts'] = normalizeSafeReadonlyScripts(patch.safeReadonlyScripts);
+    }
+
+    if (patch.deliveryMode !== undefined) {
+      deliveryPatch['mode'] = normalizeDeliveryMode(
+        patch.deliveryMode,
+        DEFAULT_UI_PREFERENCES.deliveryMode,
+      );
+    }
+
+    const policyPatch: Record<string, unknown> = {};
+    if (Object.keys(sessionPatch).length > 0) policyPatch['session'] = sessionPatch;
+    if (Object.keys(safetyPatch).length > 0) policyPatch['safety'] = safetyPatch;
+    if (Object.keys(deliveryPatch).length > 0) policyPatch['delivery'] = deliveryPatch;
+    if (Object.keys(rolesPatch).length > 0) policyPatch['roles'] = rolesPatch;
+
+    const updatedDomain =
+      Object.keys(policyPatch).length > 0
+        ? this.domains.updatePolicy(domain.slug, policyPatch as DomainPolicyPatch)
+        : domain;
+
+    if (patch.language !== undefined) {
+      this.syncActiveLocale(this.cliLanguageOverride, updatedDomain);
+    }
+
+    return {
+      scope: { kind: 'domain', domain: updatedDomain },
+      preferences: this.getEffectiveUiPreferences(updatedDomain),
+      domain: updatedDomain,
+    };
   }
 
   updateUiPreferences(
@@ -897,7 +1074,7 @@ export class OrcApp {
     this.store.setSetting(UI_PREFERENCES_KEY, next);
     if ('mainBinding' in patch) {
       if (patch.mainBinding === undefined) {
-        this.roles.setRoleBinding('main', null, { skipValidation: true });
+        this.roles.setRoleBinding('main', null, { global: true, skipValidation: true });
       } else {
         const { permissionMode: _ignoredPerm, ...rest } = patch.mainBinding;
         const syncedBinding: AgentBinding = {
@@ -906,7 +1083,7 @@ export class OrcApp {
             ? { reasoningEffort: next.mainReasoningEffort }
             : {}),
         };
-        this.roles.setRoleBinding('main', syncedBinding, { skipValidation: true });
+        this.roles.setRoleBinding('main', syncedBinding, { global: true, skipValidation: true });
       }
     } else if (patch.mainReasoningEffort !== undefined) {
       const existingMain = this.roles.getRoleProfile('main');
@@ -916,7 +1093,7 @@ export class OrcApp {
           next.mainReasoningEffort === 'inherit'
             ? rest
             : { ...rest, reasoningEffort: next.mainReasoningEffort };
-        this.roles.setRoleBinding('main', syncedBinding, { skipValidation: true });
+        this.roles.setRoleBinding('main', syncedBinding, { global: true, skipValidation: true });
       }
     }
     if (patch.language !== undefined) {
@@ -1210,6 +1387,14 @@ export class OrcApp {
     this.store.close();
   }
 }
+
+export {
+  formatMutationScope,
+  formatMutationScopeTag,
+  resolveMutationScope,
+  type MutationScope,
+  type MutationScopeOptions,
+};
 
 export function createOrcApp(options: CreateOrcAppOptions = {}): OrcApp {
   return new OrcApp(options);

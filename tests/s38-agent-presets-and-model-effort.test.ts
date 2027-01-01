@@ -183,8 +183,8 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
         'codex-deep',
       ]);
 
-      // Activate & validate error paths
-      app1.agents.activateAgentPreset('codex-deep');
+      // Activate globally & validate error paths
+      app1.agents.activateAgentPreset('codex-deep', { global: true });
       expect(app1.agents.getActiveAgentPresetId()).toBe('codex-deep');
 
       expect(() =>
@@ -279,12 +279,12 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       let rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
       expect(rendered).toContain('No agent+model+effort presets configured yet');
       expect(rendered).toContain('Shift+Tab preset');
-      expect(app.getUiPreferences().reasoningEffort).toBe('medium');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('medium');
 
-      // 2. Save current config via $preset save -> single preset
+      // 2. Save current config via $preset save -> single preset (activates in active domain)
       await ctrl.handleSubmit('$preset save primary');
       expect(app.agents.listAgentPresets().map((p) => p.id)).toEqual(['primary']);
-      expect(app.agents.getActiveAgentPresetId()).toBe('primary');
+      expect(app.domains.getActive().policy?.session?.mainBinding).toBeDefined();
 
       // Single preset already active -> pressing Shift+Tab gives clear single-preset guidance
       term.sendInput('\x1b[Z');
@@ -297,17 +297,15 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
 
       // Cycle: primary -> claude-fast -> codex-deep -> primary
       term.sendInput('\x1b[Z');
-      expect(app.agents.getActiveAgentPresetId()).toBe('claude-fast');
-      expect(app.getUiPreferences().reasoningEffort).toBe('low');
-      expect(app.getUiPreferences().permissionMode).toBe('readonly'); // permission untouched!
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('low');
+      expect(app.getEffectiveUiPreferences().permissionMode).toBe('readonly'); // permission untouched!
       rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
       expect(rendered).toContain('★claude-fast');
       expect(rendered).toContain('pi:anthropic@claude-sonnet-4');
       expect(rendered).toContain('think:low');
 
       term.sendInput('\x1b[Z');
-      expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
       rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
       expect(rendered).toContain('★codex-deep');
       expect(rendered).toContain('acp:codex@o3');
@@ -324,26 +322,25 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
 
       // 4. Disable anthropic provider -> Shift+Tab from primary skips claude-fast cleanly with warn & lands on codex-deep
       term.sendInput('\x1b[Z'); // codex-deep -> primary
-      expect(app.agents.getActiveAgentPresetId()).toBe('primary');
+      expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('★primary');
       app.agents.setProviderEnabled('anthropic', false);
       term.sendInput('\x1b[Z'); // skips claude-fast -> codex-deep
-      expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
       rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
+      expect(rendered).toContain('★codex-deep');
       expect(rendered).toContain('skipped unavailable');
       expect(rendered).toContain('claude-fast');
       app.agents.setProviderEnabled('anthropic', true);
 
       // 5. $think still adjusts effort standalone and clears preset badge when mismatched
       await ctrl.handleSubmit('$think low');
-      expect(app.getUiPreferences().reasoningEffort).toBe('low');
-      expect(app.agents.getActiveAgentPresetId()).toBeUndefined();
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('low');
       rendered = stripAnsi(ctrl.tui.render(132).join('\n'));
       expect(rendered).toContain('think:low');
       expect(rendered).not.toContain('★codex-deep');
 
       // Switch back to codex-deep and verify Session Inbox Shift+Tab does NOT cycle presets
       await ctrl.handleSubmit('$preset use codex-deep');
-      expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
+      expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('★codex-deep');
       const ws = app.workSessions.createWorkSession({
         domainSlug: 'default',
         title: 'Inbox Isolation Check',
@@ -364,7 +361,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       term.sendInput('\x0e'); // Ctrl+N opens Task Inbox
       expect(ctrl.isInboxOverlayOpen()).toBe(true);
       term.sendInput('\x1b[Z'); // Shift+Tab inside Task Inbox toggles focus, NOT preset
-      expect(app.agents.getActiveAgentPresetId()).toBe('codex-deep');
+      expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('★codex-deep');
       term.sendInput('\x1b'); // Esc closes Inbox
 
       ctrl.stop();
@@ -437,7 +434,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       term.sendInput('\x1b[B');
       term.sendInput('\r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
 
       await ctrl.handleSubmit('$orc check native model+effort');
       expect(bridge.calls[0]?.binding.model).toBe('gpt-5-mini');
@@ -450,14 +447,14 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       expect(ctrl.tui.hasOverlay()).toBe(true); // Effort Picker opened
       term.sendInput('\x1b'); // Esc keeps existing effort ('high')
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
 
       await ctrl.handleSubmit('$orc check kept effort');
       expect(bridge.calls[1]?.binding.model).toBe('gpt-5');
       expect(bridge.calls[1]?.reasoningEffort).toBe('high');
 
       // 3. ACP $model: switch to acp:codex, open $model, pick o3 -> Effort Picker opens -> pick 'low'
-      await ctrl.handleSubmit('$agent acp:codex');
+      await ctrl.handleSubmit('$agent acp:codex --global');
       await ctrl.handleSubmit('$model');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       rendered = await renderFrameWithOverlays(ctrl);
@@ -472,7 +469,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       term.sendInput('\x1b[A');
       term.sendInput('\r');
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(app.getUiPreferences().reasoningEffort).toBe('low');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('low');
 
       await ctrl.handleSubmit('$orc check acp model+effort');
       const acpCall = bridge.calls[2]!;
@@ -529,13 +526,13 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
 
       term.sendInput('\r'); // pick top item: codex-high
       expect(ctrl.tui.hasOverlay()).toBe(false);
-      expect(app.agents.getActiveAgentPresetId()).toBe('codex-high');
-      expect(app.getUiPreferences().reasoningEffort).toBe('high');
+      expect(app.domains.getActive().policy?.session?.mainBinding?.acpAgentId).toBe('codex');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('high');
 
       // 2. $agent <presetId> direct switch & busy classification
       await ctrl.handleSubmit('$agent claude-low');
-      expect(app.agents.getActiveAgentPresetId()).toBe('claude-low');
-      expect(app.getUiPreferences().reasoningEffort).toBe('low');
+      expect(app.domains.getActive().policy?.session?.mainBinding?.providerId).toBe('anthropic');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('low');
 
       const busyPresetUse = classifyBusySubmission('$preset use codex-high');
       expect(busyPresetUse).toEqual({ kind: 'immediate', affectsNextTurn: true });
@@ -764,15 +761,15 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       const runPromise = ctrl.run();
 
       await ctrl.handleSubmit('$think xhigh');
-      expect(app.getUiPreferences().reasoningEffort).toBe('xhigh');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('xhigh');
       expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('think:xhigh');
 
       await ctrl.handleSubmit('$think max');
-      expect(app.getUiPreferences().reasoningEffort).toBe('max');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('max');
       expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('think:max');
 
       await ctrl.handleSubmit('$think minimal');
-      expect(app.getUiPreferences().reasoningEffort).toBe('minimal');
+      expect(app.getEffectiveUiPreferences().reasoningEffort).toBe('minimal');
       expect(stripAnsi(ctrl.tui.render(132).join('\n'))).toContain('think:min');
 
       await ctrl.handleSubmit('$preset add neon-xhigh acp:codex@o3 --effort xhigh');
@@ -823,7 +820,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
           ],
           source: 'config_option',
         });
-        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(app1.getEffectiveUiPreferences().mainReasoningEffort).toBe('low');
 
         const term1 = new MemoryTerminal(132, 36);
         const ctrl1 = new OrcTuiController(app1, { cwd: dir, terminal: term1 });
@@ -839,8 +836,8 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
         term1.sendInput('\r');
         expect(ctrl1.tui.hasOverlay()).toBe(false);
 
-        expect(app1.getUiPreferences().reasoningEffort).toBe('xhigh');
-        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(app1.getEffectiveUiPreferences().reasoningEffort).toBe('xhigh');
+        expect(app1.getEffectiveUiPreferences().mainReasoningEffort).toBe('low');
         expect(getComposerLine(ctrl1)).toContain('think:xhigh');
 
         ctrl1.stop();
@@ -888,7 +885,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       const app1 = createOrcApp({ dbPath, homeDir: dir, bridge });
       try {
         seedProvidersAndAcp(app1);
-        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(app1.getEffectiveUiPreferences().mainReasoningEffort).toBe('low');
         const ws = app1.workSessions.createWorkSession({
           domainSlug: 'default',
           title: 'Think Restart Check',
@@ -910,8 +907,8 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
         term1.sendInput('\r');
         expect(ctrl1.tui.hasOverlay()).toBe(false);
 
-        expect(app1.getUiPreferences().reasoningEffort).toBe('xhigh');
-        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(app1.getEffectiveUiPreferences().reasoningEffort).toBe('xhigh');
+        expect(app1.getEffectiveUiPreferences().mainReasoningEffort).toBe('low');
         expect(getComposerLine(ctrl1)).toContain('think:xhigh');
 
         ctrl1.stop();
@@ -926,8 +923,8 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
         const ctrl2 = new OrcTuiController(app2, { cwd: dir, terminal: term2 });
         const runPromise2 = ctrl2.run();
 
-        expect(app2.getUiPreferences().reasoningEffort).toBe('xhigh');
-        expect(app2.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(app2.getEffectiveUiPreferences().reasoningEffort).toBe('xhigh');
+        expect(app2.getEffectiveUiPreferences().mainReasoningEffort).toBe('low');
         const composerAfter = getComposerLine(ctrl2);
         expect(composerAfter).toContain('think:xhigh');
         expect(composerAfter).not.toContain('think:low');
@@ -949,7 +946,7 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
       const app1 = createOrcApp({ dbPath, homeDir: dir, bridge });
       try {
         seedProvidersAndAcp(app1);
-        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(app1.getEffectiveUiPreferences().mainReasoningEffort).toBe('low');
 
         const term1 = new MemoryTerminal(132, 36);
         const ctrl1 = new OrcTuiController(app1, { cwd: dir, terminal: term1 });
@@ -964,11 +961,11 @@ describe('Slice 38: Agent+Model+Effort Presets, Shift+Tab Quick Switch, Chained 
         term1.sendInput('high');
         term1.sendInput('\r');
         expect(ctrl1.tui.hasOverlay()).toBe(false);
-        expect(app1.getUiPreferences().reasoningEffort).toBe('high');
+        expect(app1.getEffectiveUiPreferences().reasoningEffort).toBe('high');
 
         await ctrl1.handleSubmit('$think');
-        expect(app1.getUiPreferences().reasoningEffort).toBe('xhigh');
-        expect(app1.getUiPreferences().mainReasoningEffort).toBe('low');
+        expect(app1.getEffectiveUiPreferences().reasoningEffort).toBe('xhigh');
+        expect(app1.getEffectiveUiPreferences().mainReasoningEffort).toBe('low');
         expect(getComposerLine(ctrl1)).toContain('think:xhigh');
 
         ctrl1.stop();

@@ -14,7 +14,7 @@ import {
   resolveScopedWorkSessionPermissionMode,
 } from '../adapters/ipc/ipc-scope-policy.js';
 import { formatOrcAboutText } from '../app/about-service.js';
-import { executeDecisionSlashCommand } from '../app/decision-service.js';
+import { formatMutationScopeTag } from '../app/mutation-scope.js';
 import {
   formatDomainDetailLines,
   parseDomainDeleteSlashArgs,
@@ -100,7 +100,11 @@ import {
   applyLanguageSettingCommand,
   applyMainSettingCommand,
   applyOutputSettingCommand,
+  executeScopedDecisionSlashCommand,
+  extractMutationScopeFlags,
+  extractMutationScopeFromTokens,
   parseScenarioSetArgs,
+  resolveInteractiveMutationScope,
 } from './setting-command-helpers.js';
 import {
   parseReviewCommandArgs,
@@ -751,7 +755,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
               activeWorkSession?.id;
             return isReadOnlyTaskRunInvocation(app, targetId, toolName, args);
           },
-          getDangerGuard: () => app.getUiPreferences().dangerGuard,
+          getDangerGuard: () => app.getEffectiveUiPreferences(domain).dangerGuard,
           assessGreyZoneDanger: createIpcGreyZoneDangerAssessor(app, () => ({
             domainId: domain.id,
             cwd: currentCwd(),
@@ -1511,14 +1515,14 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
           if (cmdName === 'setting' || cmdName === 'settings') {
             const resolved = resolveSettingCommand(rest);
             if (resolved.kind === 'hub') {
-              const curPrefs = app.getUiPreferences();
-              const localeInfo = app.getLocaleInfo(options.language);
-              const wtEnabled = app.worktrees.isAutoWorktreeEnabled();
+              const curPrefs = app.getEffectiveUiPreferences(domain);
+              const localeInfo = app.getLocaleInfo(options.language, domain);
+              const wtEnabled = app.worktrees.isAutoWorktreeEnabled(domain);
               const decisionStatus = app.decisions.getEffectiveStatus(domain.slug);
               const mainAgentLabel = resolveReplMainBindingInfo().label;
               process.stdout.write(
                 `${[
-                  fmt.bold('Settings Overview ($setting)'),
+                  fmt.bold(`Settings Overview ($setting) [scope: domain:${domain.slug}]`),
                   `  output:     ${outputMode}`,
                   `  lang:       ${localeInfo.locale} (${localeInfo.preference})`,
                   `  permission: ${permissionMode} (dangerGuard=${curPrefs.dangerGuard ? 'on' : 'off'})`,
@@ -1577,11 +1581,11 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
             }
 
             case 'delivery': {
-              const res = applyDeliverySettingCommand(app, rest);
+              const res = applyDeliverySettingCommand(app, rest, domain);
               if (res.kind === 'show') {
                 process.stdout.write(
-                  `${fmt.bold('Delivery Mode')}: ${fmt.cyan(res.deliveryMode)}\n` +
-                    `${fmt.dim('Usage: $setting delivery <confirm_all|auto_local_confirm_remote>')}\n\n`,
+                  `${fmt.bold('Delivery Mode')}: ${fmt.cyan(res.deliveryMode)} ${fmt.dim(res.scopeTag)}\n` +
+                    `${fmt.dim('Usage: $setting delivery <confirm_all|auto_local_confirm_remote> [--global | --domain <slug>]')}\n\n`,
                 );
                 continue;
               }
@@ -1592,7 +1596,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 continue;
               }
               process.stdout.write(
-                `${fmt.green(`Delivery mode -> ${res.deliveryMode}`)}\n\n`,
+                `${fmt.green(`Delivery mode -> ${res.deliveryMode}`)} ${fmt.dim(res.scopeTag)}\n\n`,
               );
               continue;
             }
@@ -1601,6 +1605,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
               const res = applyMainSettingCommand(app, rest, {
                 allowStatusAlias: true,
                 strictStyleParse: true,
+                activeDomain: domain,
               });
               if (res.kind === 'empty') {
                 activeWorkSession = undefined;
@@ -1614,7 +1619,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 const curPrefs = res.prefs;
                 const mainInfo = resolveReplMainBindingInfo();
                 process.stdout.write(
-                  `${fmt.bold('Main Session')} id=${mainSession.id} domain=${domain.slug} cwd=${mainSession.cwd}\n` +
+                  `${fmt.bold('Main Session')} id=${mainSession.id} domain=${domain.slug} cwd=${mainSession.cwd} ${fmt.dim(res.scopeTag)}\n` +
                     `  workspace: readonly (auto-offloads writes & long work to WorkSession)\n` +
                     `  think: ${curPrefs.mainReasoningEffort}\n` +
                     `  default session style: ${curPrefs.defaultSessionStyle}\n` +
@@ -1624,53 +1629,67 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 continue;
               }
               if (res.kind === 'think') {
-                mainReasoningEffort = res.effort;
+                if (res.scope.kind === 'global' || res.scope.domain.id === domain.id) {
+                  mainReasoningEffort = res.effort;
+                  domain = app.domains.getById(domain.id) ?? domain;
+                }
                 process.stdout.write(
-                  `${fmt.green(`Main reasoning effort -> ${mainReasoningEffort}`)}\n\n`,
+                  `${fmt.green(`Main reasoning effort -> ${res.effort}`)} ${fmt.dim(res.scopeTag)}\n\n`,
                 );
                 continue;
               }
               if (res.kind === 'style') {
-                defaultSessionStyle = res.style;
-                app.updateUiPreferences({ defaultSessionStyle });
+                const updated = app.updateScopedPreferences(
+                  { defaultSessionStyle: res.style },
+                  res.scopeOpts,
+                );
+                if (updated.scope.kind === 'global' || updated.scope.domain.id === domain.id) {
+                  defaultSessionStyle = res.style;
+                  domain = app.domains.getById(domain.id) ?? domain;
+                }
                 process.stdout.write(
-                  `${fmt.green(`Default WorkSession style -> ${defaultSessionStyle}`)}\n\n`,
+                  `${fmt.green(`Default WorkSession style -> ${res.style}`)} ${fmt.dim(formatMutationScopeTag(updated.scope))}\n\n`,
                 );
                 continue;
               }
               if (res.kind === 'agent_inherit') {
-                process.stdout.write(`${fmt.green('Main agent -> inherited domain default')}\n\n`);
+                if (res.scope.kind === 'domain' && res.scope.domain.id === domain.id) {
+                  domain = res.scope.domain;
+                }
+                process.stdout.write(
+                  `${fmt.green('Main agent -> inherited domain default')} ${fmt.dim(res.scopeTag)}\n\n`,
+                );
                 continue;
               }
               if (res.kind === 'agent_binding') {
+                if (res.scope.kind === 'domain' && res.scope.domain.id === domain.id) {
+                  domain = res.scope.domain;
+                }
                 process.stdout.write(
-                  `${fmt.green(`Main agent -> ${res.bindingLabel}`)}\n\n`,
+                  `${fmt.green(`Main agent -> ${res.bindingLabel}`)} ${fmt.dim(res.scopeTag)}\n\n`,
                 );
                 continue;
               }
               const usageMsg =
                 res.usage === 'think'
-                  ? 'Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit>'
+                  ? 'Usage: $main think <off|minimal|low|medium|high|xhigh|max|inherit> [--global | --domain <slug>]'
                   : res.usage === 'style'
-                    ? 'Usage: $main style <sage|orchestrator>'
+                    ? 'Usage: $main style <sage|orchestrator> [--global | --domain <slug>]'
                     : res.usage === 'agent'
-                      ? 'Usage: $main agent <preset|harness:id[@model]|inherit>'
-                      : 'Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>]';
+                      ? 'Usage: $main agent <preset|harness:id[@model]|inherit> [--global | --domain <slug>]'
+                      : 'Usage: $main [show | think <off|minimal|low|medium|high|xhigh|max|inherit> | style <sage|orchestrator> | agent <spec|inherit>] [--global | --domain <slug>]';
               process.stdout.write(`${fmt.yellow(usageMsg)}\n\n`);
               continue;
             }
 
             case 'decision': {
-              const res = await executeDecisionSlashCommand(
-                app.decisions,
-                app.store,
-                rest,
-                {
-                  domainSlug: domain.slug,
-                  domainId: domain.id,
-                  cwd: activeWorkSession?.cwd ?? mainSession.cwd,
-                },
-              );
+              const res = await executeScopedDecisionSlashCommand(app, rest, {
+                domain,
+                cwd: activeWorkSession?.cwd ?? mainSession.cwd,
+              });
+              if (res.scope.kind === 'domain' && res.scope.domain.id === domain.id) {
+                domain = app.domains.getById(domain.id) ?? domain;
+              }
               const header = res.ok ? fmt.green(res.title) : fmt.yellow(res.title);
               process.stdout.write(`${header}${res.body ? `\n${res.body}` : ''}\n\n`);
               continue;
@@ -1783,7 +1802,9 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
             }
 
             case 'switch': {
-              const target = rest.toLowerCase();
+              const extracted = extractMutationScopeFlags(rest);
+              const resolvedScope = resolveInteractiveMutationScope(app, extracted.scopeOpts, domain);
+              const target = extracted.rest.toLowerCase();
               let nextStyle: SessionStyle;
               if (!target) {
                 nextStyle = defaultSessionStyle === 'sage' ? 'orchestrator' : 'sage';
@@ -1792,13 +1813,21 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
               } else if (target === 'orchestrator' || target === 'orch') {
                 nextStyle = 'orchestrator';
               } else {
-                process.stdout.write(`${fmt.yellow('Usage: $switch [sage | orchestrator]')}\n\n`);
+                process.stdout.write(
+                  `${fmt.yellow('Usage: $switch [sage | orchestrator] [--global | --domain <slug>]')}\n\n`,
+                );
                 continue;
               }
-              defaultSessionStyle = nextStyle;
-              app.updateUiPreferences({ defaultSessionStyle: nextStyle });
+              const updated = app.updateScopedPreferences(
+                { defaultSessionStyle: nextStyle },
+                resolvedScope.scopeOpts,
+              );
+              if (updated.scope.kind === 'global' || updated.scope.domain.id === domain.id) {
+                defaultSessionStyle = nextStyle;
+                domain = app.domains.getById(domain.id) ?? domain;
+              }
               process.stdout.write(
-                `${fmt.green(`Default WorkSession style -> ${nextStyle}`)}\n\n`,
+                `${fmt.green(`Default WorkSession style -> ${nextStyle}`)} ${fmt.dim(formatMutationScopeTag(updated.scope))}\n\n`,
               );
               continue;
             }
@@ -3008,14 +3037,20 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
 
             case 'permission':
             case 'perm': {
-              const permTokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
+              const extracted = extractMutationScopeFlags(rest);
+              const resolvedScope = resolveInteractiveMutationScope(app, extracted.scopeOpts, domain);
+              const permTokens = extracted.tokens;
               const permSub = (permTokens[0] ?? '').toLowerCase();
               if (permSub === 'guard') {
                 const guardArg = (permTokens[1] ?? '').toLowerCase();
-                const currentGuard = app.getUiPreferences().dangerGuard;
+                const currentGuard = (
+                  resolvedScope.scope.kind === 'domain'
+                    ? app.getEffectiveUiPreferences(resolvedScope.scope.domain)
+                    : app.getUiPreferences()
+                ).dangerGuard;
                 if (guardArg === 'status' || guardArg === 'show') {
                   process.stdout.write(
-                    `Dangerous-action guard: ${currentGuard ? fmt.green('on') : fmt.yellow('off')}\n\n`,
+                    `Dangerous-action guard: ${currentGuard ? fmt.green('on') : fmt.yellow('off')} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                   );
                   continue;
                 }
@@ -3028,65 +3063,94 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                   nextGuard = false;
                 } else {
                   process.stdout.write(
-                    `${fmt.yellow('Usage: $permission guard [on | off | status]')}\n\n`,
+                    `${fmt.yellow('Usage: $permission guard [on | off | status] [--global | --domain <slug>]')}\n\n`,
                   );
                   continue;
                 }
-                app.updateUiPreferences({ dangerGuard: nextGuard });
+                const updated = app.updateScopedPreferences(
+                  { dangerGuard: nextGuard },
+                  resolvedScope.scopeOpts,
+                );
+                if (updated.scope.kind === 'domain' && updated.scope.domain.id === domain.id) {
+                  domain = updated.scope.domain;
+                }
                 process.stdout.write(
-                  `${nextGuard ? fmt.green('Dangerous-action guard set to on') : fmt.yellow('Dangerous-action guard set to off')}\n\n`,
+                  `${nextGuard ? fmt.green('Dangerous-action guard set to on') : fmt.yellow('Dangerous-action guard set to off')} ${fmt.dim(formatMutationScopeTag(updated.scope))}\n\n`,
                 );
                 continue;
               }
-              if (!rest) {
+              let nextPermissionMode: PermissionMode;
+              if (!extracted.rest) {
                 const nextIdx =
                   (PERMISSION_MODES.indexOf(permissionMode) + 1) % PERMISSION_MODES.length;
-                permissionMode = PERMISSION_MODES[nextIdx]!;
+                nextPermissionMode = PERMISSION_MODES[nextIdx]!;
               } else {
-                permissionMode = parsePermissionModeStrict(rest);
+                nextPermissionMode = parsePermissionModeStrict(extracted.rest);
               }
-              app.permissionApprovals.clear();
-              app.updateUiPreferences({ permissionMode });
-              if (bindingOverride) {
-                bindingOverride = { ...bindingOverride, permissionMode };
+              const updated = app.updateScopedPreferences(
+                { permissionMode: nextPermissionMode },
+                resolvedScope.scopeOpts,
+              );
+              if (updated.scope.kind === 'global' || updated.scope.domain.id === domain.id) {
+                permissionMode = nextPermissionMode;
+                domain = app.domains.getById(domain.id) ?? domain;
+                app.permissionApprovals.clear();
+                if (bindingOverride) {
+                  bindingOverride = { ...bindingOverride, permissionMode };
+                }
+                if (activeWorkSession) {
+                  activeWorkSession = app.workSessions.setPermissionMode(
+                    activeWorkSession.id,
+                    permissionMode,
+                  );
+                }
               }
-              if (activeWorkSession) {
-                activeWorkSession = app.workSessions.setPermissionMode(
-                  activeWorkSession.id,
-                  permissionMode,
-                );
-              }
-              process.stdout.write(`${fmt.green(`Permission mode set to ${permissionMode}`)}\n\n`);
+              process.stdout.write(
+                `${fmt.green(`Permission mode set to ${nextPermissionMode}`)} ${fmt.dim(formatMutationScopeTag(updated.scope))}\n\n`,
+              );
               continue;
             }
 
             case 'think': {
-              if (!rest) {
+              const extracted = extractMutationScopeFlags(rest);
+              const resolvedScope = resolveInteractiveMutationScope(app, extracted.scopeOpts, domain);
+              let nextEffort: ReasoningEffort;
+              if (!extracted.rest) {
                 const idx = REASONING_EFFORT_OPTIONS.findIndex((o) => o.value === reasoningEffort);
-                reasoningEffort =
+                nextEffort =
                   REASONING_EFFORT_OPTIONS[(idx + 1) % REASONING_EFFORT_OPTIONS.length]!.value;
               } else {
-                reasoningEffort = parseReasoningEffortStrict(rest);
+                nextEffort = parseReasoningEffortStrict(extracted.rest);
               }
-              app.updateUiPreferences({ reasoningEffort });
-              if (bindingOverride) {
-                bindingOverride = { ...bindingOverride, reasoningEffort };
+              const updated = app.updateScopedPreferences(
+                { reasoningEffort: nextEffort },
+                resolvedScope.scopeOpts,
+              );
+              if (updated.scope.kind === 'global' || updated.scope.domain.id === domain.id) {
+                reasoningEffort = nextEffort;
+                domain = app.domains.getById(domain.id) ?? domain;
+                if (bindingOverride) {
+                  bindingOverride = { ...bindingOverride, reasoningEffort };
+                }
+                if (activeWorkSession && !attachedTask) {
+                  sessionReasoningEffortOverrides.set(activeWorkSession.id, reasoningEffort);
+                }
               }
-              if (activeWorkSession && !attachedTask) {
-                sessionReasoningEffortOverrides.set(activeWorkSession.id, reasoningEffort);
-              }
-              process.stdout.write(`${fmt.green(`Reasoning effort set to ${reasoningEffort}`)}\n\n`);
+              process.stdout.write(
+                `${fmt.green(`Reasoning effort set to ${nextEffort}`)} ${fmt.dim(formatMutationScopeTag(updated.scope))}\n\n`,
+              );
               continue;
             }
 
             case 'model': {
+              const extracted = extractMutationScopeFlags(rest);
               const resolved = app.agents.resolveBinding({
                 domain,
                 ...(mainSession.binding ? { sessionBinding: mainSession.binding } : {}),
                 ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
                 permissionModeOverride: permissionMode,
               });
-              if (!rest || rest.toLowerCase() === 'list') {
+              if (!extracted.rest || extracted.rest.toLowerCase() === 'list') {
                 if (resolved.binding.harnessKind === 'acp' && resolved.binding.acpAgentId) {
                   const state = await app.agents.listAcpModels(
                     resolved.binding.acpAgentId,
@@ -3106,36 +3170,55 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                   );
                 }
               } else {
-                const nextModel = rest.trim();
-                bindingOverride = {
+                const resolvedScope = resolveInteractiveMutationScope(
+                  app,
+                  extracted.scopeOpts,
+                  domain,
+                );
+                const nextModel = extracted.rest;
+                const nextBinding: AgentBinding = {
                   ...resolved.binding,
                   model: nextModel,
                   permissionMode,
                 };
-                bindingOverrideFromPreset = false;
-                activePresetOverrideId = undefined;
-                if (resolved.binding.harnessKind === 'native' && resolved.provider) {
-                  app.agents.updateHarnixSettings({
-                    native: { providerInstanceId: resolved.provider.id, model: nextModel },
-                  });
-                } else if (resolved.binding.harnessKind === 'pi' && resolved.provider) {
-                  app.agents.updateHarnixSettings({
-                    pi: { providerInstanceId: resolved.provider.id, model: nextModel },
-                  });
-                }
-                const activePresetId = app.agents.getActiveAgentPresetId();
-                const activePreset = activePresetId
-                  ? app.agents.getAgentPreset(activePresetId)
-                  : undefined;
-                if (
-                  activePreset &&
-                  activePreset.binding.model &&
-                  activePreset.binding.model !== nextModel
-                ) {
-                  app.agents.setActiveAgentPresetId(null);
+                if (resolvedScope.scope.kind === 'global') {
+                  bindingOverride = nextBinding;
+                  bindingOverrideFromPreset = false;
+                  activePresetOverrideId = undefined;
+                  if (resolved.binding.harnessKind === 'native' && resolved.provider) {
+                    app.agents.updateHarnixSettings({
+                      native: { providerInstanceId: resolved.provider.id, model: nextModel },
+                    });
+                  } else if (resolved.binding.harnessKind === 'pi' && resolved.provider) {
+                    app.agents.updateHarnixSettings({
+                      pi: { providerInstanceId: resolved.provider.id, model: nextModel },
+                    });
+                  }
+                  const activePresetId = app.agents.getActiveAgentPresetId();
+                  const activePreset = activePresetId
+                    ? app.agents.getAgentPreset(activePresetId)
+                    : undefined;
+                  if (
+                    activePreset &&
+                    activePreset.binding.model &&
+                    activePreset.binding.model !== nextModel
+                  ) {
+                    app.agents.setActiveAgentPresetId(null);
+                  }
+                } else {
+                  app.updateScopedPreferences(
+                    { mainBinding: nextBinding },
+                    resolvedScope.scopeOpts,
+                  );
+                  if (resolvedScope.scope.domain.id === domain.id) {
+                    domain = app.domains.getById(domain.id) ?? domain;
+                    bindingOverride = nextBinding;
+                    bindingOverrideFromPreset = false;
+                    activePresetOverrideId = undefined;
+                  }
                 }
                 process.stdout.write(
-                  `${fmt.green(`Active model -> ${formatBinding(bindingOverride)}`)}\n\n`,
+                  `${fmt.green(`Active model -> ${formatBinding(nextBinding)}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                 );
               }
               continue;
@@ -3148,7 +3231,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
               const subArgs = cmdName === 'senv' ? tokens : tokens.slice(1);
               if (sub === 'help' || sub === '--help' || sub === '-h') {
                 process.stdout.write(
-                  `${fmt.cyan('Usage: $provider [list | use <id> | add <catalogId> | senv [alias|--all] | refresh | enable|disable|remove <id>]')}\n\n`,
+                  `${fmt.cyan('Usage: $provider [list | use <id> --global | add <catalogId> | senv [alias|--all] | refresh | enable|disable|remove <id>]')}\n\n`,
                 );
               } else if (sub === 'list' || sub === 'ls') {
                 const providers = app.agents.listProviders();
@@ -3168,11 +3251,27 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                       )}\n\n`
                     : `${fmt.dim('(No providers configured — run orc provider add or $provider senv)')}\n\n`,
                 );
-              } else if (sub === 'use' && subArgs[0]) {
-                const p = app.agents.useProvider(subArgs[0]);
-                process.stdout.write(
-                  `${fmt.green(`Active provider -> ${p.id} (${p.defaultModel})`)}\n\n`,
-                );
+              } else if (sub === 'use') {
+                const extracted = extractMutationScopeFromTokens(subArgs);
+                const targetId = extracted.tokens[0]?.trim();
+                if (!targetId) {
+                  process.stdout.write(
+                    `${fmt.yellow('Usage: $provider use <id> --global')}\n\n`,
+                  );
+                } else if (extracted.scopeOpts.domain !== undefined) {
+                  throw new Error(
+                    "$provider use updates the global default LLM provider and cannot be combined with --domain. Pass --global to update the global default, or use '$model <id>' / '$role set main <spec>' for the active domain.",
+                  );
+                } else if (extracted.scopeOpts.global !== true) {
+                  throw new Error(
+                    "Refusing to switch the global default LLM provider without --global (this affects all domains inheriting the global default). Pass '$provider use <id> --global' to update the global default, or use '$model <id>' / '$role set main <spec>' for the active domain.",
+                  );
+                } else {
+                  const p = app.agents.useProvider(targetId);
+                  process.stdout.write(
+                    `${fmt.green(`Active provider -> ${p.id} (${p.defaultModel})`)} ${fmt.dim('[scope: global]')}\n\n`,
+                  );
+                }
               } else if (sub === 'catalog') {
                 await app.agents.ensureCatalogLoaded(false);
                 const query = subArgs.join(' ').trim();
@@ -3223,12 +3322,21 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
             }
 
             case 'context': {
-              const sub = (rest || 'list').toLowerCase();
+              const extracted = extractMutationScopeFlags(rest);
+              const resolvedScope = resolveInteractiveMutationScope(app, extracted.scopeOpts, domain);
+              const sub = (extracted.rest || 'list').toLowerCase();
               if (sub === 'on' || sub === 'off') {
-                injectWorkspaceContext = sub === 'on';
-                app.updateUiPreferences({ injectWorkspaceContext });
+                const nextVal = sub === 'on';
+                const updated = app.updateScopedPreferences(
+                  { injectWorkspaceContext: nextVal },
+                  resolvedScope.scopeOpts,
+                );
+                if (updated.scope.kind === 'global' || updated.scope.domain.id === domain.id) {
+                  injectWorkspaceContext = nextVal;
+                  domain = app.domains.getById(domain.id) ?? domain;
+                }
                 process.stdout.write(
-                  `${fmt.green(`Workspace context injection -> ${injectWorkspaceContext ? 'on' : 'off'}`)}\n\n`,
+                  `${fmt.green(`Workspace context injection -> ${nextVal ? 'on' : 'off'}`)} ${fmt.dim(formatMutationScopeTag(updated.scope))}\n\n`,
                 );
               } else {
                 const ws = await app.workspace.inspect(currentCwd());
@@ -4105,24 +4213,28 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
 
             case 'preset':
             case 'presets': {
-              const tokens = rest ? rest.split(/\s+/u) : [];
+              const extracted = extractMutationScopeFlags(rest);
+              const resolvedScope = resolveInteractiveMutationScope(app, extracted.scopeOpts, domain);
+              const targetDomain =
+                resolvedScope.scope.kind === 'domain' ? resolvedScope.scope.domain : domain;
+              const tokens = extracted.tokens;
               const sub = (tokens[0] ?? 'list').toLowerCase();
               if (sub === 'help' || sub === '--help' || sub === '-h') {
                 process.stdout.write(
-                  `${fmt.cyan('Usage: $preset [list [--all] | use <name> | save <name> [--domains <csv>] | add <name> <spec> [--effort <level>] [--domains <csv>] | remove <name> | move <name> <pos> | next]')}\n\n`,
+                  `${fmt.cyan('Usage: $preset [list [--all] | use <name> [--global | --domain <slug>] | save <name> [--domains <csv>] | add <name> <spec> [--effort <level>] [--domains <csv>] | remove <name> | move <name> <pos> | next [--global | --domain <slug>]]')}\n\n`,
                 );
               } else if (sub === 'list' || sub === 'ls') {
                 const showAll = tokens.includes('--all') || tokens.includes('-a');
                 const presets = showAll
                   ? app.agents.listAgentPresets()
-                  : app.agents.listAgentPresets({ domainSlug: domain.slug });
+                  : app.agents.listAgentPresets({ domainSlug: targetDomain.slug });
                 const activeId = app.agents.getActiveAgentPresetId();
                 if (presets.length === 0) {
                   process.stdout.write(
                     `${fmt.dim(
                       showAll
                         ? '(No presets saved — use $preset save <name> or $preset add <name> <spec> --effort <level>)'
-                        : `(No presets available for domain '${domain.slug}' — pass --all to view all domains or add one with $preset add)`,
+                        : `(No presets available for domain '${targetDomain.slug}' — pass --all to view all domains or add one with $preset add)`,
                     )}\n\n`,
                   );
                 } else {
@@ -4140,46 +4252,59 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                   );
                 }
               } else if (sub === 'next' || sub === 'cycle') {
-                const presets = app.agents.listAgentPresets({ domainSlug: domain.slug });
+                const presets = app.agents.listAgentPresets({ domainSlug: targetDomain.slug });
                 const next = getNextAgentPreset(presets, app.agents.getActiveAgentPresetId());
                 if (!next) {
-                  process.stdout.write(`${fmt.yellow(`No presets available for domain '${domain.slug}'.`)}\n\n`);
+                  process.stdout.write(`${fmt.yellow(`No presets available for domain '${targetDomain.slug}'.`)}\n\n`);
                 } else {
                   const activated = app.agents.activateAgentPreset(next.id, {
-                    domain,
+                    ...resolvedScope.scopeOpts,
                     permissionMode,
                   });
-                  bindingOverride = activated.binding;
-                  bindingOverrideFromPreset = true;
-                  activePresetOverrideId = next.id;
-                  reasoningEffort = next.reasoningEffort;
-                  app.updateUiPreferences({
-                    reasoningEffort,
-                    ...(next.binding.harnessKind !== 'acp'
-                      ? { llmHarnessKind: next.binding.harnessKind }
-                      : {}),
-                  });
+                  app.updateScopedPreferences(
+                    {
+                      reasoningEffort: next.reasoningEffort,
+                      ...(resolvedScope.scope.kind === 'global' && next.binding.harnessKind !== 'acp'
+                        ? { llmHarnessKind: next.binding.harnessKind }
+                        : {}),
+                    },
+                    resolvedScope.scopeOpts,
+                  );
+                  if (activated.scope.kind === 'global' || activated.scope.domain.id === domain.id) {
+                    bindingOverride = activated.binding;
+                    bindingOverrideFromPreset = true;
+                    activePresetOverrideId = next.id;
+                    reasoningEffort = next.reasoningEffort;
+                    domain = app.domains.getById(domain.id) ?? domain;
+                  }
                   process.stdout.write(
-                    `${fmt.green(`Active preset -> ${next.id}`)} (${formatAgentPresetSpec(next)})\n\n`,
+                    `${fmt.green(`Active preset -> ${next.id}`)} (${formatAgentPresetSpec(next)}) ${fmt.dim(formatMutationScopeTag(activated.scope))}\n\n`,
                   );
                 }
               } else if (sub === 'use' && tokens[1]) {
                 const activated = app.agents.activateAgentPreset(tokens[1], {
-                  domain,
+                  ...resolvedScope.scopeOpts,
                   permissionMode,
                 });
-                bindingOverride = activated.binding;
-                bindingOverrideFromPreset = true;
-                activePresetOverrideId = activated.preset.id;
-                reasoningEffort = activated.preset.reasoningEffort;
-                app.updateUiPreferences({
-                  reasoningEffort,
-                  ...(activated.preset.binding.harnessKind !== 'acp'
-                    ? { llmHarnessKind: activated.preset.binding.harnessKind }
-                    : {}),
-                });
+                app.updateScopedPreferences(
+                  {
+                    reasoningEffort: activated.preset.reasoningEffort,
+                    ...(resolvedScope.scope.kind === 'global' &&
+                    activated.preset.binding.harnessKind !== 'acp'
+                      ? { llmHarnessKind: activated.preset.binding.harnessKind }
+                      : {}),
+                  },
+                  resolvedScope.scopeOpts,
+                );
+                if (activated.scope.kind === 'global' || activated.scope.domain.id === domain.id) {
+                  bindingOverride = activated.binding;
+                  bindingOverrideFromPreset = true;
+                  activePresetOverrideId = activated.preset.id;
+                  reasoningEffort = activated.preset.reasoningEffort;
+                  domain = app.domains.getById(domain.id) ?? domain;
+                }
                 process.stdout.write(
-                  `${fmt.green(`Active preset -> ${activated.preset.id}`)} (${formatAgentPresetSpec(activated.preset)})\n\n`,
+                  `${fmt.green(`Active preset -> ${activated.preset.id}`)} (${formatAgentPresetSpec(activated.preset)}) ${fmt.dim(formatMutationScopeTag(activated.scope))}\n\n`,
                 );
               } else if (sub === 'save' && tokens[1]) {
                 const domainsIdx = tokens.indexOf('--domains');
@@ -4209,24 +4334,33 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 const allowedInCurrentDomain =
                   !effectiveDomains ||
                   effectiveDomains.length === 0 ||
-                  effectiveDomains.some((d) => d.toLowerCase() === domain.slug.toLowerCase());
+                  effectiveDomains.some((d) => d.toLowerCase() === targetDomain.slug.toLowerCase());
                 const saved = app.agents.saveAgentPreset({
                   id: tokens[1],
                   binding: resolved.binding,
                   reasoningEffort,
                   ...(domainsOpt !== undefined ? { domains: domainsOpt } : {}),
-                  ...(allowedInCurrentDomain ? { domain, activate: true } : {}),
+                  ...(allowedInCurrentDomain ? { domain: targetDomain } : {}),
                 });
+                let activatedScopeTag = '';
                 if (allowedInCurrentDomain) {
-                  bindingOverrideFromPreset = true;
-                  activePresetOverrideId = saved.id;
+                  const activated = app.agents.activateAgentPreset(saved.id, {
+                    ...resolvedScope.scopeOpts,
+                    permissionMode,
+                  });
+                  activatedScopeTag = ` ${formatMutationScopeTag(activated.scope)}`;
+                  if (activated.scope.kind === 'global' || activated.scope.domain.id === domain.id) {
+                    bindingOverrideFromPreset = true;
+                    activePresetOverrideId = saved.id;
+                    domain = app.domains.getById(domain.id) ?? domain;
+                  }
                 }
                 const scopeTag =
                   saved.domains && saved.domains.length > 0
                     ? ` [domains: ${saved.domains.join(', ')}]`
                     : '';
                 process.stdout.write(
-                  `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}${scopeTag}\n\n`,
+                  `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}${scopeTag}${activatedScopeTag ? fmt.dim(activatedScopeTag) : ''}\n\n`,
                 );
               } else if ((sub === 'add' || sub === 'set') && tokens[1] && tokens[2]) {
                 const effortIdx = tokens.indexOf('--effort');
@@ -4287,25 +4421,32 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 const direct = app.agents.getAgentPreset(sub);
                 if (direct && tokens.length === 1) {
                   const activated = app.agents.activateAgentPreset(direct.id, {
-                    domain,
+                    ...resolvedScope.scopeOpts,
                     permissionMode,
                   });
-                  bindingOverride = activated.binding;
-                  bindingOverrideFromPreset = true;
-                  activePresetOverrideId = direct.id;
-                  reasoningEffort = direct.reasoningEffort;
-                  app.updateUiPreferences({
-                    reasoningEffort,
-                    ...(direct.binding.harnessKind !== 'acp'
-                      ? { llmHarnessKind: direct.binding.harnessKind }
-                      : {}),
-                  });
+                  app.updateScopedPreferences(
+                    {
+                      reasoningEffort: direct.reasoningEffort,
+                      ...(resolvedScope.scope.kind === 'global' &&
+                      direct.binding.harnessKind !== 'acp'
+                        ? { llmHarnessKind: direct.binding.harnessKind }
+                        : {}),
+                    },
+                    resolvedScope.scopeOpts,
+                  );
+                  if (activated.scope.kind === 'global' || activated.scope.domain.id === domain.id) {
+                    bindingOverride = activated.binding;
+                    bindingOverrideFromPreset = true;
+                    activePresetOverrideId = direct.id;
+                    reasoningEffort = direct.reasoningEffort;
+                    domain = app.domains.getById(domain.id) ?? domain;
+                  }
                   process.stdout.write(
-                    `${fmt.green(`Active preset -> ${direct.id}`)} (${formatAgentPresetSpec(direct)})\n\n`,
+                    `${fmt.green(`Active preset -> ${direct.id}`)} (${formatAgentPresetSpec(direct)}) ${fmt.dim(formatMutationScopeTag(activated.scope))}\n\n`,
                   );
                 } else {
                   process.stdout.write(
-                    `${fmt.yellow('Usage: $preset [list | use <id> | save <id> | add <id> <spec> [--effort <level>] | remove <id> | move <id> <pos> | next]')}\n\n`,
+                    `${fmt.yellow('Usage: $preset [list | use <id> [--global | --domain <slug>] | save <id> | add <id> <spec> [--effort <level>] | remove <id> | move <id> <pos> | next]')}\n\n`,
                   );
                 }
               }
@@ -4367,19 +4508,21 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                   domain,
                 });
                 if (resolved.preset) {
-                  app.agents.activateAgentPreset(resolved.preset.id, { domain, permissionMode });
+                  const activated = app.agents.activateAgentPreset(resolved.preset.id, {
+                    domain,
+                    permissionMode,
+                  });
                   bindingOverride = resolved.binding;
                   bindingOverrideFromPreset = true;
                   activePresetOverrideId = resolved.preset.id;
                   reasoningEffort = resolved.preset.reasoningEffort;
-                  app.updateUiPreferences({
-                    reasoningEffort,
-                    ...(resolved.preset.binding.harnessKind !== 'acp'
-                      ? { llmHarnessKind: resolved.preset.binding.harnessKind }
-                      : {}),
-                  });
+                  app.updateScopedPreferences(
+                    { reasoningEffort },
+                    { domain },
+                  );
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${fmt.green(`Active preset -> ${resolved.preset.id}`)} (${formatAgentPresetSpec(resolved.preset)})\n\n`,
+                    `${fmt.green(`Active preset -> ${resolved.preset.id}`)} (${formatAgentPresetSpec(resolved.preset)}) ${fmt.dim(formatMutationScopeTag(activated.scope))}\n\n`,
                   );
                 } else {
                   bindingOverride = resolved.binding;
@@ -4394,27 +4537,35 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
             }
 
             case 'output': {
-              const res = applyOutputSettingCommand(app, outputMode, rest);
+              const res = applyOutputSettingCommand(app, outputMode, rest, domain);
               if (res.kind === 'invalid') {
                 process.stdout.write(`${fmt.yellow(t('repl.outputUsage'))}\n\n`);
                 continue;
               }
-              outputMode = res.outputMode;
+              if (res.scope.kind === 'global' || res.scope.domain.id === domain.id) {
+                outputMode = res.outputMode;
+                domain = app.domains.getById(domain.id) ?? domain;
+              }
               process.stdout.write(
-                `${fmt.green(t('repl.outputUpdated', { desc: formatOutputModeDescription(outputMode) }))}\n\n`,
+                `${fmt.green(t('repl.outputUpdated', { desc: formatOutputModeDescription(res.outputMode) }))} ${fmt.dim(res.scopeTag)}\n\n`,
               );
               continue;
             }
 
             case 'lang': {
-              const res = applyLanguageSettingCommand(app, rest, options.language);
+              const res = applyLanguageSettingCommand(app, rest, options.language, domain);
               if (res.kind === 'show') {
-                process.stdout.write(`${fmt.cyan(formatLanguageStatus(res.info))}\n\n`);
+                process.stdout.write(
+                  `${fmt.cyan(formatLanguageStatus(res.info))} ${fmt.dim(res.scopeTag)}\n\n`,
+                );
                 continue;
               }
               if (res.kind === 'invalid') {
                 process.stdout.write(`${fmt.yellow(t('lang.usage'))}\n\n`);
                 continue;
+              }
+              if (res.scope.kind === 'domain' && res.scope.domain.id === domain.id) {
+                domain = res.scope.domain;
               }
               process.stdout.write(
                 `${fmt.green(
@@ -4422,14 +4573,19 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                     localeName: formatLocaleName(res.effectiveLocale, res.effectiveLocale),
                     pref: res.preference,
                   }),
-                )}\n\n`,
+                )} ${fmt.dim(res.scopeTag)}\n\n`,
               );
               continue;
             }
 
             case 'role':
             case 'roles': {
-              const tokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
+              const rawTokens = rest ? rest.split(/\s+/u).filter(Boolean) : [];
+              const extracted = extractMutationScopeFromTokens(rawTokens);
+              const resolvedScope = resolveInteractiveMutationScope(app, extracted.scopeOpts, domain);
+              const targetDomain =
+                resolvedScope.scope.kind === 'domain' ? resolvedScope.scope.domain : domain;
+              const tokens = extracted.tokens;
               const sub = (tokens[0] ?? 'list').toLowerCase();
               const formatRoleChain = (r: ReturnType<typeof app.roles.getRoleView>): string =>
                 r.configuredFallbacks.length > 0
@@ -4437,10 +4593,12 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                   : r.effectiveLabel;
               if (sub === 'help' || sub === '--help' || sub === '-h') {
                 process.stdout.write(
-                  `${fmt.cyan('Usage: $role [list | show <role> | set <role> <spec|inherit> [--effort <level>] [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | scenarios | scenario <list|set <scenario> <role|preset:id|harness:id[@model]> [--effort <level>]|reset <scenario|all>> | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
+                  `${fmt.cyan('Usage: $role [list | show <role> | set <role> <spec|inherit> [--effort <level>] [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | scenarios | scenario <list|set <scenario> <role|preset:id|harness:id[@model]> [--effort <level>]|reset <scenario|all>> | reset <role|all> | council [list|master|add|remove]] [--global | --domain <slug>]')}\n\n`,
                 );
               } else if (sub === 'list' || sub === 'ls') {
-                const roles = app.roles.listRoles(domain);
+                const roles = app.roles.listRoles(
+                  resolvedScope.scope.kind === 'global' ? undefined : targetDomain,
+                );
                 process.stdout.write(
                   `${renderTable(
                     ['Role', 'Policy', 'Binding / Seats', 'Summary'],
@@ -4454,9 +4612,10 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 );
               } else if (sub === 'show') {
                 const target = tokens[1];
+                const readDomain = resolvedScope.scope.kind === 'global' ? undefined : targetDomain;
                 const views = target
-                  ? [app.roles.getRoleView(app.roles.requireRoleId(target), domain)]
-                  : app.roles.listRoles(domain);
+                  ? [app.roles.getRoleView(app.roles.requireRoleId(target), readDomain)]
+                  : app.roles.listRoles(readDomain);
                 for (const v of views) {
                   process.stdout.write(
                     `${fmt.bold(`@${v.id}`)} [${v.permissionPolicy}] ${formatRoleChain(v)}\n`,
@@ -4492,11 +4651,12 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                     ? fallbackSpecs.map((s) => app.agents.resolveBindingOrPresetSpec(s).binding)
                     : undefined;
                 const updated = app.roles.setRoleBinding(tokens[1], binding, {
-                  domain,
+                  ...resolvedScope.scopeOpts,
                   ...(fallbacks !== undefined ? { fallbacks } : {}),
                 });
+                domain = app.domains.getById(domain.id) ?? domain;
                 process.stdout.write(
-                  `${fmt.green(`Role @${updated.id} -> ${formatRoleChain(updated)}`)}\n\n`,
+                  `${fmt.green(`Role @${updated.id} -> ${formatRoleChain(updated)}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                 );
               } else if (sub === 'fallback' || sub === 'fallbacks') {
                 const fbActions = new Set(['add', 'remove', 'rm', 'clear', 'set', 'list', 'show']);
@@ -4509,7 +4669,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
 
                 if (!roleArg) {
                   process.stdout.write(
-                    `${fmt.yellow('Usage: $role fallback <role> <add <spec> | remove <index|spec> | clear | set <specs...>>')}\n\n`,
+                    `${fmt.yellow('Usage: $role fallback <role> <add <spec> | remove <index|spec> | clear | set <specs...>> [--global | --domain <slug>]')}\n\n`,
                   );
                 } else if (action === 'add' && extraArgs[0]) {
                   const effortIdx = extraArgs.indexOf('--effort');
@@ -4520,19 +4680,26 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                   const binding = app.agents.resolveBindingOrPresetSpec(extraArgs[0], {
                     ...(effort ? { reasoningEffort: effort } : {}),
                   }).binding;
-                  const updated = app.roles.addRoleFallback(roleArg, binding, { domain });
+                  const updated = app.roles.addRoleFallback(roleArg, binding, resolvedScope.scopeOpts);
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${fmt.green(`Added fallback to @${updated.id} -> ${formatRoleChain(updated)}`)}\n\n`,
+                    `${fmt.green(`Added fallback to @${updated.id} -> ${formatRoleChain(updated)}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                   );
                 } else if ((action === 'remove' || action === 'rm') && extraArgs[0]) {
-                  const res = app.roles.removeRoleFallback(roleArg, extraArgs[0], { domain });
+                  const res = app.roles.removeRoleFallback(
+                    roleArg,
+                    extraArgs[0],
+                    resolvedScope.scopeOpts,
+                  );
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${res.removed ? fmt.green(`Removed fallback from @${res.view.id} -> ${formatRoleChain(res.view)}`) : fmt.yellow(`Fallback '${extraArgs[0]}' not found on @${res.view.id}`)}\n\n`,
+                    `${res.removed ? `${fmt.green(`Removed fallback from @${res.view.id} -> ${formatRoleChain(res.view)}`)} ${fmt.dim(resolvedScope.scopeTag)}` : fmt.yellow(`Fallback '${extraArgs[0]}' not found on @${res.view.id}`)}\n\n`,
                   );
                 } else if (action === 'clear') {
-                  const updated = app.roles.clearRoleFallbacks(roleArg, { domain });
+                  const updated = app.roles.clearRoleFallbacks(roleArg, resolvedScope.scopeOpts);
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${fmt.green(`Cleared fallbacks on @${updated.id} -> ${formatRoleChain(updated)}`)}\n\n`,
+                    `${fmt.green(`Cleared fallbacks on @${updated.id} -> ${formatRoleChain(updated)}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                   );
                 } else if (action === 'set' && extraArgs.length > 0) {
                   let effort: ReasoningEffort | undefined;
@@ -4555,24 +4722,34 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                               ...(effort ? { reasoningEffort: effort } : {}),
                             }).binding,
                         );
-                  const updated = app.roles.setRoleFallbacks(roleArg, bindings, { domain });
+                  const updated = app.roles.setRoleFallbacks(
+                    roleArg,
+                    bindings,
+                    resolvedScope.scopeOpts,
+                  );
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${fmt.green(`Updated fallbacks for @${updated.id} -> ${formatRoleChain(updated)}`)}\n\n`,
+                    `${fmt.green(`Updated fallbacks for @${updated.id} -> ${formatRoleChain(updated)}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                   );
                 } else if (action === 'list' || action === 'show') {
-                  const view = app.roles.getRoleView(app.roles.requireRoleId(roleArg), domain);
+                  const view = app.roles.getRoleView(
+                    app.roles.requireRoleId(roleArg),
+                    resolvedScope.scope.kind === 'global' ? undefined : targetDomain,
+                  );
                   process.stdout.write(
                     `${fmt.bold(`@${view.id}`)} ${formatRoleChain(view)}\n\n`,
                   );
                 } else {
                   process.stdout.write(
-                    `${fmt.yellow('Usage: $role fallback <role> <add <spec> | remove <index|spec> | clear | set <specs...>>')}\n\n`,
+                    `${fmt.yellow('Usage: $role fallback <role> <add <spec> | remove <index|spec> | clear | set <specs...>> [--global | --domain <slug>]')}\n\n`,
                   );
                 }
               } else if (sub === 'scenarios' || sub === 'scenario') {
                 const action = sub === 'scenarios' ? 'list' : (tokens[1] ?? 'list').toLowerCase();
                 if (action === 'list' || action === 'ls' || action === 'show') {
-                  const scenarios = app.roles.listScenarios(domain);
+                  const scenarios = app.roles.listScenarios(
+                    resolvedScope.scope.kind === 'global' ? undefined : targetDomain,
+                  );
                   process.stdout.write(
                     `${renderTable(
                       ['Scenario', 'Target', 'Effective', 'Status', 'Policy', 'Summary'],
@@ -4622,46 +4799,62 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                   }
                   if (target.kind === 'binding') {
                     app.agents.resolveBinding({
-                      domain,
+                      domain: targetDomain,
                       overrideBinding: target.binding,
                       ...(BUILT_IN_SCENARIO_SPECS[scenarioId].readonlyRequired
                         ? { permissionModeOverride: 'readonly' as const }
                         : {}),
                     });
                   }
-                  const updated = app.roles.setScenarioTarget(scenarioId, target, domain);
+                  const updated = app.roles.setScenarioTarget(
+                    scenarioId,
+                    target,
+                    resolvedScope.scopeOpts,
+                  );
+                  domain = app.domains.getById(domain.id) ?? domain;
                   const detail =
                     updated.targetKind === 'preset'
                       ? `preset:${updated.presetId} (${updated.bindingLabel})`
                       : updated.targetKind === 'binding'
                         ? `binding ${updated.bindingLabel}`
                         : `@${updated.effectiveRole}${updated.overridden ? ` (default @${updated.defaultRole})` : ' (default)'}`;
-                  process.stdout.write(`${fmt.green(`Scenario ${updated.id} -> ${detail}`)}\n\n`);
+                  process.stdout.write(
+                    `${fmt.green(`Scenario ${updated.id} -> ${detail}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
+                  );
                 } else if (action === 'reset' && tokens[2]) {
                   if (tokens[2].toLowerCase() === 'all') {
-                    app.roles.resetAllScenarioTargets(domain);
+                    app.roles.resetAllScenarioTargets(resolvedScope.scopeOpts);
+                    domain = app.domains.getById(domain.id) ?? domain;
                     process.stdout.write(
-                      `${fmt.green('Reset all scenario target overrides to defaults')}\n\n`,
+                      `${fmt.green('Reset all scenario target overrides to defaults')} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                     );
                   } else {
-                    const updated = app.roles.resetScenarioTarget(tokens[2], domain);
+                    const updated = app.roles.resetScenarioTarget(
+                      tokens[2],
+                      resolvedScope.scopeOpts,
+                    );
+                    domain = app.domains.getById(domain.id) ?? domain;
                     process.stdout.write(
-                      `${fmt.green(`Reset scenario ${updated.id} -> @${updated.effectiveRole} (default)`)}\n\n`,
+                      `${fmt.green(`Reset scenario ${updated.id} -> @${updated.effectiveRole} (default)`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                     );
                   }
                 } else {
                   process.stdout.write(
-                    `${fmt.yellow('Usage: $role scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>>')}\n\n`,
+                    `${fmt.yellow('Usage: $role scenario <list | set <scenario> <role|preset:<id>|<native|pi|acp>:<target>[@model]> [--effort <level>] | reset <scenario|all>> [--global | --domain <slug>]')}\n\n`,
                   );
                 }
               } else if (sub === 'reset' && tokens[1]) {
                 if (tokens[1].toLowerCase() === 'all') {
-                  app.roles.resetAllRoles(domain);
-                  process.stdout.write(`${fmt.green('Reset all roles to defaults')}\n\n`);
-                } else {
-                  const updated = app.roles.resetRole(tokens[1], domain);
+                  app.roles.resetAllRoles(resolvedScope.scopeOpts);
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${fmt.green(`Reset @${updated.id} -> ${updated.effectiveLabel}`)}\n\n`,
+                    `${fmt.green('Reset all roles to defaults')} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
+                  );
+                } else {
+                  const updated = app.roles.resetRole(tokens[1], resolvedScope.scopeOpts);
+                  domain = app.domains.getById(domain.id) ?? domain;
+                  process.stdout.write(
+                    `${fmt.green(`Reset @${updated.id} -> ${updated.effectiveLabel}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                   );
                 }
               } else if (sub === 'council') {
@@ -4671,26 +4864,32 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                     tokens[2].toLowerCase() === 'inherit'
                       ? null
                       : app.agents.resolveBindingOrPresetSpec(tokens[2]).binding;
-                  const updated = app.roles.setCouncilMaster(binding, { domain });
+                  const updated = app.roles.setCouncilMaster(binding, resolvedScope.scopeOpts);
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${fmt.green(`Council master -> ${updated.council?.effectiveMasterLabel ?? 'default'}`)}\n\n`,
+                    `${fmt.green(`Council master -> ${updated.council?.effectiveMasterLabel ?? 'default'}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                   );
                 } else if ((action === 'add' || action === 'add-seat') && tokens[2] && tokens[3]) {
                   const binding = app.agents.resolveBindingOrPresetSpec(tokens[3]).binding;
-                  app.roles.setCouncilSeat(tokens[2], binding, { domain });
+                  app.roles.setCouncilSeat(tokens[2], binding, resolvedScope.scopeOpts);
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${fmt.green(`Added Council seat [${tokens[2]}] -> ${formatBinding(binding)}`)}\n\n`,
+                    `${fmt.green(`Added Council seat [${tokens[2]}] -> ${formatBinding(binding)}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
                   );
                 } else if ((action === 'remove' || action === 'rm') && tokens[2]) {
-                  const res = app.roles.removeCouncilSeat(tokens[2], { domain });
+                  const res = app.roles.removeCouncilSeat(tokens[2], resolvedScope.scopeOpts);
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${res.removed ? fmt.green(`Removed seat '${tokens[2]}'`) : fmt.yellow(`Seat '${tokens[2]}' not found`)}\n\n`,
+                    `${res.removed ? `${fmt.green(`Removed seat '${tokens[2]}'`)} ${fmt.dim(resolvedScope.scopeTag)}` : fmt.yellow(`Seat '${tokens[2]}' not found`)}\n\n`,
                   );
                 } else {
-                  const view = app.roles.getRoleView('council', domain);
+                  const view = app.roles.getRoleView(
+                    'council',
+                    resolvedScope.scope.kind === 'global' ? undefined : targetDomain,
+                  );
                   const c = view.council!;
                   process.stdout.write(
-                    `${fmt.bold(`Council (${c.activePreset})`)} master=${c.effectiveMasterLabel}\n` +
+                    `${fmt.bold(`Council (${c.activePreset})`)} master=${c.effectiveMasterLabel} ${fmt.dim(resolvedScope.scopeTag)}\n` +
                       (c.seats.length > 0
                         ? c.seats.map((s) => `  - [${s.name}] ${formatBinding(s.binding)}`).join('\n')
                         : '  (no seats configured)') +
@@ -4699,7 +4898,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 }
               } else {
                 process.stdout.write(
-                  `${fmt.yellow('Usage: $role [list | show <role> | set <role> <spec|inherit> [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | reset <role|all> | council [list|master|add|remove]]')}\n\n`,
+                  `${fmt.yellow('Usage: $role [list | show <role> | set <role> <spec|inherit> [--fallback <spec>...] | fallback <role> add|remove|clear|set ... | reset <role|all> | council [list|master|add|remove]] [--global | --domain <slug>]')}\n\n`,
                 );
               }
               continue;
@@ -4745,10 +4944,12 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
             }
 
             case 'wrap': {
-              const parsed = parsePostCompletionCommand(rest);
+              const extracted = extractMutationScopeFlags(rest);
+              const resolvedScope = resolveInteractiveMutationScope(app, extracted.scopeOpts, domain);
+              const parsed = parsePostCompletionCommand(extracted.rest);
               if (parsed.kind === 'help') {
                 process.stdout.write(
-                  `${fmt.cyan('Usage: $wrap [check|memory|better|mb|all] [sessionCode] [:: <note>] | config | quick <on|off> | repo <owner/repo|show|none> | hook <action> [--skill ...] [--extra ...]')}\n\n`,
+                  `${fmt.cyan('Usage: $wrap [check|memory|better|mb|all] [sessionCode] [:: <note>] | config | quick <on|off> --global | repo <owner/repo|show|none> --global | hook <action> [--skill ...] [--extra ...] --global')}\n\n`,
                 );
                 continue;
               }
@@ -4758,25 +4959,35 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 );
                 continue;
               }
-              if (parsed.kind === 'toggle_quick_actions') {
-                const next = app.postCompletion.updateConfig({
-                  showDoneQuickActions: parsed.enabled,
-                });
-                process.stdout.write(
-                  `${fmt.green(`Done quick actions -> ${next.showDoneQuickActions ? 'on' : 'off'}`)}\n\n`,
-                );
-                continue;
-              }
-              if (parsed.kind === 'set_issue_repo') {
-                const next = app.postCompletion.updateConfig({
-                  issueRepo: parsed.issueRepo,
-                });
-                process.stdout.write(
-                  `${fmt.green(`orc GitHub Issue repo -> ${next.issueRepo ?? 'off (local only)'}`)}\n\n`,
-                );
-                continue;
-              }
-              if (parsed.kind === 'set_hook') {
+              if (
+                parsed.kind === 'toggle_quick_actions' ||
+                parsed.kind === 'set_issue_repo' ||
+                parsed.kind === 'set_hook'
+              ) {
+                if (resolvedScope.scope.kind !== 'global') {
+                  process.stdout.write(
+                    `${fmt.yellow('Post-completion config ($wrap quick/repo/hook) is global-only; pass --global to update global defaults.')}\n\n`,
+                  );
+                  continue;
+                }
+                if (parsed.kind === 'toggle_quick_actions') {
+                  const next = app.postCompletion.updateConfig({
+                    showDoneQuickActions: parsed.enabled,
+                  });
+                  process.stdout.write(
+                    `${fmt.green(`Done quick actions -> ${next.showDoneQuickActions ? 'on' : 'off'}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
+                  );
+                  continue;
+                }
+                if (parsed.kind === 'set_issue_repo') {
+                  const next = app.postCompletion.updateConfig({
+                    issueRepo: parsed.issueRepo,
+                  });
+                  process.stdout.write(
+                    `${fmt.green(`orc GitHub Issue repo -> ${next.issueRepo ?? 'off (local only)'}`)} ${fmt.dim(resolvedScope.scopeTag)}\n\n`,
+                  );
+                  continue;
+                }
                 const next = app.postCompletion.updateConfig({
                   hook: {
                     action: parsed.action,
@@ -4788,7 +4999,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 });
                 const spec = POST_COMPLETION_ACTION_SPECS[parsed.action];
                 process.stdout.write(
-                  `${fmt.green(`Updated local hook for $${spec.command}`)}\n${formatPostCompletionConfigSummary(next)}\n\n`,
+                  `${fmt.green(`Updated local hook for $${spec.command}`)} ${fmt.dim(resolvedScope.scopeTag)}\n${formatPostCompletionConfigSummary(next)}\n\n`,
                 );
                 continue;
               }
@@ -4830,7 +5041,13 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
             }
 
             case 'review': {
-              const parsed = parseReviewCommandArgs(rest);
+              const extractedReview = extractMutationScopeFlags(rest);
+              const resolvedReviewScope = resolveInteractiveMutationScope(
+                app,
+                extractedReview.scopeOpts,
+                domain,
+              );
+              const parsed = parseReviewCommandArgs(extractedReview.rest);
               const baseCwd = currentCwd();
 
               if (parsed.action === 'help') {
@@ -4893,24 +5110,34 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
 
               if (parsed.action === 'prefs') {
                 if (parsed.subAction === 'reset') {
-                  app.review.resetPreferences();
-                  process.stdout.write(`${fmt.green('Reset review preferences to defaults.')}\n\n`);
-                } else if (parsed.subAction === 'set') {
-                  const updated = app.review.updatePreferences({
-                    ...(parsed.defaultEngine !== undefined
-                      ? { defaultEngine: parsed.defaultEngine }
-                      : {}),
-                    ...(parsed.saveByDefault !== undefined
-                      ? { saveByDefault: parsed.saveByDefault }
-                      : {}),
-                  });
+                  const res = app.review.resetScopedPreferences(resolvedReviewScope.scopeOpts);
+                  domain = app.domains.getById(domain.id) ?? domain;
                   process.stdout.write(
-                    `${fmt.green(`Updated review prefs: defaultEngine=${updated.defaultEngine ?? 'builtin (default)'} saveByDefault=${updated.saveByDefault ? 'on' : 'off'}`)}\n\n`,
+                    `${fmt.green('Reset review preferences to defaults.')} ${fmt.dim(formatMutationScopeTag(res.scope))}\n\n`,
+                  );
+                } else if (parsed.subAction === 'set') {
+                  const res = app.review.updateScopedPreferences(
+                    {
+                      ...(parsed.defaultEngine !== undefined
+                        ? { defaultEngine: parsed.defaultEngine }
+                        : {}),
+                      ...(parsed.saveByDefault !== undefined
+                        ? { saveByDefault: parsed.saveByDefault }
+                        : {}),
+                    },
+                    resolvedReviewScope.scopeOpts,
+                  );
+                  domain = app.domains.getById(domain.id) ?? domain;
+                  process.stdout.write(
+                    `${fmt.green(`Updated review prefs: defaultEngine=${res.preferences.defaultEngine ?? 'builtin (default)'} saveByDefault=${res.preferences.saveByDefault ? 'on' : 'off'}`)} ${fmt.dim(formatMutationScopeTag(res.scope))}\n\n`,
                   );
                 } else {
-                  const revPrefs = app.review.getPreferences();
+                  const revPrefs =
+                    resolvedReviewScope.scope.kind === 'domain'
+                      ? app.review.getEffectivePreferences(resolvedReviewScope.scope.domain)
+                      : app.review.getPreferences();
                   process.stdout.write(
-                    `Review prefs: defaultEngine=${revPrefs.defaultEngine ?? 'builtin (default)'}  saveByDefault=${revPrefs.saveByDefault ? 'on' : 'off'}\n\n`,
+                    `Review prefs: defaultEngine=${revPrefs.defaultEngine ?? 'builtin (default)'}  saveByDefault=${revPrefs.saveByDefault ? 'on' : 'off'} ${fmt.dim(resolvedReviewScope.scopeTag)}\n\n`,
                   );
                 }
                 continue;
@@ -5048,19 +5275,28 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
             }
 
             case 'worktree': {
-              const parsedWt = parseWorktreeSlashArgs(rest);
+              const extractedWt = extractMutationScopeFlags(rest);
+              const resolvedWtScope = resolveInteractiveMutationScope(
+                app,
+                extractedWt.scopeOpts,
+                domain,
+              );
+              const parsedWt = parseWorktreeSlashArgs(extractedWt.rest);
               if (parsedWt.action === 'usage') {
                 out.write(
-                  `${fmt.yellow(parsedWt.error ?? 'Usage: $worktree [status [session] | list | create [session] [--base <ref>] | clean [session] [--keep-branch] [--force] | prune | on | off]')}\n\n`,
+                  `${fmt.yellow(parsedWt.error ?? 'Usage: $worktree [status [session] | list | create [session] [--base <ref>] | clean [session] [--keep-branch] [--force] | prune | on | off] [--global | --domain <slug>]')}\n\n`,
                 );
                 continue;
               }
               if (parsedWt.action === 'mode') {
-                app.worktrees.setPreferenceEnabled(parsedWt.enabled);
-                const effective = app.worktrees.isAutoWorktreeEnabled();
+                app.worktrees.setPreferenceEnabled(parsedWt.enabled, resolvedWtScope.scopeOpts);
+                domain = app.domains.getById(domain.id) ?? domain;
+                const effective = app.worktrees.isAutoWorktreeEnabled(
+                  resolvedWtScope.scope.kind === 'domain' ? resolvedWtScope.scope.domain : undefined,
+                );
                 const envOv = app.worktrees.getEnvOverride();
                 out.write(
-                  `${fmt.green(`Default auto-worktree set to ${parsedWt.enabled ? 'on' : 'off'}`)}${envOv !== undefined ? ` (effective: ${effective ? 'on' : 'off'} via ORC_WORKTREE)` : ''}\n\n`,
+                  `${fmt.green(`Default auto-worktree set to ${parsedWt.enabled ? 'on' : 'off'}`)}${envOv !== undefined ? ` (effective: ${effective ? 'on' : 'off'} via ORC_WORKTREE)` : ''} ${fmt.dim(resolvedWtScope.scopeTag)}\n\n`,
                 );
                 continue;
               }

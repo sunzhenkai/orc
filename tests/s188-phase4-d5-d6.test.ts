@@ -296,7 +296,7 @@ describe('S-188 Phase 4 Batch 2 (D5 tiered tool exposure & D6 multi-turn history
       { runId: 'r_direct', sessionId: wsOn.transcriptSessionId, signal: new AbortController().signal },
     );
     expect(directRes.isError).toBe(false);
-    expect(appOn.getUiPreferences().outputMode).toBe('minimal');
+    expect(appOn.getEffectiveUiPreferences().outputMode).toBe('minimal');
 
     const ipc = new OrcIpcServer({
       registry: appOn.plugins,
