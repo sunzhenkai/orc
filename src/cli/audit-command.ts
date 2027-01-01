@@ -205,6 +205,17 @@ export interface AuditDollarCommandResult {
 }
 
 export function executeAuditDollarCommand(app: OrcApp, rest: string): AuditDollarCommandResult {
+  try {
+    return executeAuditDollarCommandInner(app, rest);
+  } catch (err) {
+    return {
+      ok: false,
+      title: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function executeAuditDollarCommandInner(app: OrcApp, rest: string): AuditDollarCommandResult {
   const tokens = tokenizeDollarArgs(rest.trim());
   const sub = (tokens[0] ?? 'list').toLowerCase();
   const args = tokens.slice(1);
@@ -351,10 +362,18 @@ export function executeAuditDollarCommand(app: OrcApp, rest: string): AuditDolla
     let keepCount: number | undefined;
     for (let i = 0; i < args.length; i += 1) {
       const tok = args[i]!;
-      if (tok === '--keep-days' && args[i + 1]) {
-        keepDays = Number.parseInt(args[++i]!, 10);
-      } else if (tok === '--keep-count' && args[i + 1]) {
-        keepCount = Number.parseInt(args[++i]!, 10);
+      if (tok === '--keep-days') {
+        const rawVal = args[++i];
+        if (rawVal === undefined || !/^\d+$/u.test(rawVal)) {
+          throw new Error(`Invalid --keep-days value '${rawVal ?? ''}'. Expected a non-negative integer.`);
+        }
+        keepDays = Number.parseInt(rawVal, 10);
+      } else if (tok === '--keep-count') {
+        const rawVal = args[++i];
+        if (rawVal === undefined || !/^\d+$/u.test(rawVal)) {
+          throw new Error(`Invalid --keep-count value '${rawVal ?? ''}'. Expected a non-negative integer.`);
+        }
+        keepCount = Number.parseInt(rawVal, 10);
       }
     }
     if (keepDays === undefined && keepCount === undefined) {

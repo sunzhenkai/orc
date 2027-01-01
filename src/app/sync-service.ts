@@ -1608,12 +1608,22 @@ export class SyncService {
       });
       lwwBackups.push(backup);
 
-      const appliedRes = this.applyRemoteEntity(
-        conflict.entityType,
-        conflict.entityId,
-        conflict.remoteOp,
-        remotePayload,
-        warnings,
+      const lwwBatchId = `sync_lww_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const appliedRes = runWithConfigAuditContext(
+        {
+          source: 'sync',
+          actor: config.deviceId,
+          reason: 'sync push lww conflict',
+          batchId: lwwBatchId,
+        },
+        () =>
+          this.applyRemoteEntity(
+            conflict.entityType,
+            conflict.entityId,
+            conflict.remoteOp,
+            remotePayload,
+            warnings,
+          ),
       );
       if (appliedRes.applied) {
         this.store.upsertSyncEntityVersion({
@@ -1693,12 +1703,22 @@ export class SyncService {
     const warnings: string[] = [];
 
     if (resolution === 'remote') {
-      const applied = this.applyRemoteEntity(
-        conflict.entityType,
-        conflict.entityId,
-        conflict.remoteOp,
-        conflict.remotePayload,
-        warnings,
+      const syncConfig = this.getConfig();
+      const applied = runWithConfigAuditContext(
+        {
+          source: 'sync',
+          ...(syncConfig?.deviceId ? { actor: syncConfig.deviceId } : {}),
+          reason: `sync resolve conflict ${conflictId}`,
+          batchId: `sync_conflict_${conflictId}`,
+        },
+        () =>
+          this.applyRemoteEntity(
+            conflict.entityType,
+            conflict.entityId,
+            conflict.remoteOp,
+            conflict.remotePayload,
+            warnings,
+          ),
       );
       if (!applied.applied) {
         throw new Error(

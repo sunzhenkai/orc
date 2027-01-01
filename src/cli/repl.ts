@@ -369,7 +369,7 @@ function formatTaskTreeLines(
   return lines;
 }
 
-export async function startChatRepl(app: OrcApp, options: ReplOptions = {}): Promise<void> {
+export function startChatRepl(app: OrcApp, options: ReplOptions = {}): Promise<void> {
   return runWithConfigAuditContext({ source: 'repl' }, () => startChatReplInner(app, options));
 }
 

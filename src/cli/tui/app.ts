@@ -16318,7 +16318,7 @@ export class OrcTuiController {
     finalizeDigest(finished);
   }
 
-  private async handleSlashCommand(trimmed: string): Promise<void> {
+  private handleSlashCommand(trimmed: string): Promise<void> {
     return runWithConfigAuditContext({ source: 'tui' }, () => this.handleSlashCommandInner(trimmed));
   }
 
@@ -16410,6 +16410,9 @@ export class OrcTuiController {
 
         case 'audit': {
           const res = executeAuditDollarCommand(this.app, rest);
+          if (res.mutated) {
+            this.syncRuntimeStateFromApp();
+          }
           this.feed.addNotice(res.ok ? 'info' : 'warn', res.title, res.body);
           this.refreshUi();
           return;

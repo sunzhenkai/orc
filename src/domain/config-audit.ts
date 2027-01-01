@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { redactSyncSecretsInString, SYNC_REDACTED_PLACEHOLDER } from './sync.js';
 
 export const CONFIG_AUDIT_ENTITY_TYPES = [
   'domain',
@@ -197,36 +198,111 @@ function normalizeKeyForSensitivity(key: string): string {
     .toLowerCase();
 }
 
-const PRESERVED_REFERENCE_KEY_PATTERN = /(?:^|_)(?:ref|refs|env|env_var|env_name)$/u;
+const PRESERVED_REFERENCE_KEYS: ReadonlySet<string> = new Set([
+  'secret_ref',
+  'secretref',
+  'api_key_env',
+  'apikeyenv',
+  'token_secret_ref',
+  'tokensecretref',
+]);
+
+const NON_SENSITIVE_STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
+  'key',
+  'entity_key',
+  'task_key',
+  'dedup_key',
+  'sort_key',
+  'primary_key',
+  'cache_key',
+  'setting_key',
+  'target_key',
+  'target_keys',
+  'check_key',
+  'group_key',
+  'public_key',
+  'hotkey',
+]);
+
 const SENSITIVE_KEY_PATTERN =
-  /(?:^|_)(?:token|secret|password|passwd|pwd|api_?key|access_?key|private_?key|client_?secret|authorization|bearer|cookie|credential)(?:$|_)/u;
+  /(?:^|_)(?:token|secret|password|passwd|pwd|pat|api_?key|access_?key|private_?key|client_?secret|authorization|bearer|cookie|credential)(?:$|_)|_key$/u;
+
+const URL_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/giu;
+const CLI_SENSITIVE_INLINE_ARG_RE =
+  /(--?(?:token|api[-_]?key|apikey|password|passwd|pwd|secret|pat|auth[-_]?token|access[-_]?key|client[-_]?secret)=)(\S+)/giu;
+const CLI_SENSITIVE_FLAG_RE =
+  /^--?(?:token|api[-_]?key|apikey|password|passwd|pwd|secret|pat|auth[-_]?token|access[-_]?key|client[-_]?secret)$/iu;
+
+export function isPreservedReferenceKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  return PRESERVED_REFERENCE_KEYS.has(lower);
+}
 
 export function isSensitiveConfigKey(key: string): boolean {
+  if (isPreservedReferenceKey(key)) {
+    return false;
+  }
   const normalized = normalizeKeyForSensitivity(key);
-  if (PRESERVED_REFERENCE_KEY_PATTERN.test(normalized)) {
+  if (NON_SENSITIVE_STRUCTURAL_KEYS.has(normalized)) {
     return false;
   }
   return SENSITIVE_KEY_PATTERN.test(normalized);
 }
 
+export function redactSensitiveStringValue(text: string): string {
+  if (!text) return text;
+  let current = redactSyncSecretsInString(text).text;
+  if (current.includes(SYNC_REDACTED_PLACEHOLDER)) {
+    current = current.split(SYNC_REDACTED_PLACEHOLDER).join(CONFIG_AUDIT_REDACTED_VALUE);
+  }
+  current = current.replace(URL_CREDENTIALS_RE, `$1${CONFIG_AUDIT_REDACTED_VALUE}$3`);
+  current = current.replace(CLI_SENSITIVE_INLINE_ARG_RE, `$1${CONFIG_AUDIT_REDACTED_VALUE}`);
+  return current;
+}
+
 /**
- * Recursively masks sensitive leaf values for human-facing display (`show` / `diff`).
- * Preserves reference/env-var pointer keys (`secret_ref`, `secretRef`, `api_key_env`,
- * `apiKeyEnv`, etc.) as-is, and keeps raw snapshots untouched in SQLite for exact rollback.
+ * Recursively masks sensitive leaf values, value-pattern secrets (API keys, tokens,
+ * Bearer headers, URL credentials), and sensitive CLI flag arguments for human-facing
+ * display (`show` / `diff`). Preserves exact reference/env-var pointer keys
+ * (`secret_ref`, `secretRef`, `api_key_env`, `apiKeyEnv`, `token_secret_ref`, `tokenSecretRef`)
+ * as-is, and keeps raw snapshots untouched in SQLite for exact rollback.
  */
 export function maskSensitiveConfigValue(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return redactSensitiveStringValue(value);
+  }
   if (Array.isArray(value)) {
-    return value.map((item) => maskSensitiveConfigValue(item));
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      const prev = i > 0 ? value[i - 1] : undefined;
+      if (
+        typeof prev === 'string' &&
+        CLI_SENSITIVE_FLAG_RE.test(prev.trim()) &&
+        typeof item === 'string' &&
+        item.length > 0 &&
+        !item.startsWith('-')
+      ) {
+        out.push(CONFIG_AUDIT_REDACTED_VALUE);
+      } else {
+        out.push(maskSensitiveConfigValue(item));
+      }
+    }
+    return out;
   }
   if (isPlainObject(value)) {
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value)) {
       const prop = value[key];
       if (prop === undefined) continue;
-      if (isPlainObject(prop) || Array.isArray(prop)) {
+      if (isPreservedReferenceKey(key)) {
+        out[key] = prop;
+      } else if (isPlainObject(prop) || Array.isArray(prop)) {
         out[key] = maskSensitiveConfigValue(prop);
       } else if (isSensitiveConfigKey(key) && prop !== null && prop !== '') {
         out[key] = CONFIG_AUDIT_REDACTED_VALUE;
+      } else if (typeof prop === 'string') {
+        out[key] = redactSensitiveStringValue(prop);
       } else {
         out[key] = prop;
       }
@@ -316,11 +392,17 @@ export function computeConfigAuditDiff(entry: ConfigAuditEntry): ConfigAuditDiff
   const changes: ConfigAuditFieldChange[] = rawChanges.map((ch) => {
     const leafKey = ch.path.split('.').pop() ?? ch.path;
     const maskLeaf = (val: unknown): unknown => {
+      if (isPreservedReferenceKey(leafKey)) {
+        return val;
+      }
       if (isPlainObject(val) || Array.isArray(val)) {
         return maskSensitiveConfigValue(val);
       }
       if (isSensitiveConfigKey(leafKey) && val !== null && val !== undefined && val !== '') {
         return CONFIG_AUDIT_REDACTED_VALUE;
+      }
+      if (typeof val === 'string') {
+        return redactSensitiveStringValue(val);
       }
       return val;
     };

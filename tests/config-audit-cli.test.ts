@@ -6,11 +6,17 @@ import { createOrcApp, OrcApp } from '../src/app/orc-app.js';
 import { executeAuditDollarCommand } from '../src/cli/audit-command.js';
 import { runCliEntrypoint } from '../src/cli/bin.js';
 import { COMMAND_PARITY_TABLE, isKnownDollarCommand } from '../src/cli/command-parity.js';
+import { classifyBusySubmission } from '../src/cli/tui/busy-submission.js';
 import { ORC_SLASH_COMMANDS } from '../src/cli/tui/commands.js';
 import {
   CONFIG_AUDIT_REDACTED_VALUE,
   runWithConfigAuditContext,
 } from '../src/domain/config-audit.js';
+import {
+  isReadOnlyOrcPluginInvocation,
+  isReadOnlyOrcSlashCommand,
+  MAIN_ALLOWED_CONTROL_PLUGINS,
+} from '../src/domain/orc-command.js';
 import { createOrcControlPlugin } from '../src/plugins/orc-control-plugin.js';
 
 async function withTempOrcHome(fn: (orcHome: string) => Promise<void>): Promise<void> {
@@ -60,6 +66,7 @@ describe('config audit interfaces (CLI / REPL $audit / Main MCP)', () => {
         'audit-lab',
         '--name',
         'Audit Lab',
+        '--yes',
         '--json',
       ]);
       expect(createRes.exitCode).toBe(0);
@@ -175,7 +182,13 @@ describe('config audit interfaces (CLI / REPL $audit / Main MCP)', () => {
         await app2.close();
       }
 
-      const conflictRes = await runCli(orcHome, ['audit', 'rollback', settingUpdateId, '--json']);
+      const conflictRes = await runCli(orcHome, [
+        'audit',
+        'rollback',
+        settingUpdateId,
+        '--yes',
+        '--json',
+      ]);
       expect(conflictRes.exitCode).toBe(1);
       const conflictObj = JSON.parse(conflictRes.stdout) as {
         ok: boolean;
@@ -184,31 +197,63 @@ describe('config audit interfaces (CLI / REPL $audit / Main MCP)', () => {
       expect(conflictObj.ok).toBe(false);
       expect(conflictObj.error.code).toBe('CONFIG_AUDIT_DRIFT_CONFLICT');
 
+      // RF-4: non-dry-run rollback without --yes requires confirmation
+      const confirmReqRes = await runCli(orcHome, [
+        'audit',
+        'rollback',
+        settingUpdateId,
+        '--force',
+        '--json',
+      ]);
+      expect(confirmReqRes.exitCode).toBe(1);
+      const confirmReqObj = JSON.parse(confirmReqRes.stdout) as {
+        ok: boolean;
+        error: { code: string };
+      };
+      expect(confirmReqObj.error.code).toBe('CONFIG_CONFIRM_REQUIRED');
+
       const forceRes = await runCli(orcHome, [
         'audit',
         'rollback',
         settingUpdateId,
         '--force',
+        '--yes',
         '--reason',
         'cli force restore',
         '--json',
       ]);
       expect(forceRes.exitCode).toBe(0);
 
-      // Batch rollback via CLI --batch
+      // Batch rollback via CLI --batch --yes
       const batchRbRes = await runCli(orcHome, [
         'audit',
         'rollback',
         batchId,
         '--batch',
+        '--yes',
         '--json',
       ]);
       expect(batchRbRes.exitCode).toBe(0);
       const batchRbObj = JSON.parse(batchRbRes.stdout) as { items: unknown[] };
       expect(batchRbObj.items).toHaveLength(2);
 
-      // Prune via CLI
-      const pruneRes = await runCli(orcHome, ['audit', 'prune', '--keep-count', '2', '--json']);
+      // RF-4: prune rejects non-integer --keep-count and requires --yes
+      const badPrune = await runCli(orcHome, ['audit', 'prune', '--keep-count', '2abc', '--yes', '--json']);
+      expect(badPrune.exitCode).toBe(1);
+
+      const pruneNoYes = await runCli(orcHome, ['audit', 'prune', '--keep-count', '2', '--json']);
+      expect(pruneNoYes.exitCode).toBe(1);
+      expect(JSON.parse(pruneNoYes.stdout).error.code).toBe('CONFIG_CONFIRM_REQUIRED');
+
+      // Prune via CLI --yes
+      const pruneRes = await runCli(orcHome, [
+        'audit',
+        'prune',
+        '--keep-count',
+        '2',
+        '--yes',
+        '--json',
+      ]);
       expect(pruneRes.exitCode).toBe(0);
       const pruneObj = JSON.parse(pruneRes.stdout) as { deleted: number; remaining: number };
       expect(pruneObj.remaining).toBe(2);
@@ -357,6 +402,132 @@ describe('config audit interfaces (CLI / REPL $audit / Main MCP)', () => {
       const blocked = await roRollback.execute({ auditId: entryId });
       expect(blocked.isError).toBe(true);
       expect(blocked.content).toContain('readonly');
+
+      // 5. F-2: WorkSession mode is blocked from calling orc_audit_rollback
+      const wsTools = plugin.createTools({ ...ctx, mode: 'work_session' });
+      const wsRollback = wsTools.find((t) => t.name === 'orc_audit_rollback')!;
+      const wsBlocked = await wsRollback.execute({ auditId: entryId });
+      expect(wsBlocked.isError).toBe(true);
+      expect(wsBlocked.content).toContain('Main mode');
+
+      // 6. F-2: MAIN_ALLOWED_CONTROL_PLUGINS & isReadOnlyOrcPluginInvocation
+      expect(MAIN_ALLOWED_CONTROL_PLUGINS.has('orc_audit_list')).toBe(true);
+      expect(MAIN_ALLOWED_CONTROL_PLUGINS.has('orc_audit_show')).toBe(true);
+      expect(MAIN_ALLOWED_CONTROL_PLUGINS.has('orc_audit_rollback')).toBe(true);
+      expect(isReadOnlyOrcPluginInvocation('orc_audit_list')).toBe(true);
+      expect(isReadOnlyOrcPluginInvocation('orc_audit_show', { id: 'x' })).toBe(true);
+      expect(isReadOnlyOrcPluginInvocation('orc_audit_rollback', { auditId: 'x', dryRun: true })).toBe(true);
+      expect(isReadOnlyOrcPluginInvocation('orc_audit_rollback', { auditId: 'x' })).toBe(false);
+
+      // 7. F-2 & RF-2: incremental privilege-escalation check
+      app.updateUiPreferences({ permissionMode: 'auto', dangerGuard: false });
+      app.updateUiPreferences({ permissionMode: 'ask', dangerGuard: true });
+      const [safeUpd] = app.configAudit.list({
+        entityType: 'setting',
+        entityKey: 'ui_preferences',
+        action: 'update',
+      });
+      const dangerBlocked = await auditRollback.execute({ auditId: safeUpd!.id });
+      expect(dangerBlocked.isError).toBe(true);
+      expect(dangerBlocked.content).toContain('dangerous preference');
+
+      // RF-2: When already in permissionMode=auto, rolling back an unrelated field (useWorktree) succeeds!
+      app.updateUiPreferences({ permissionMode: 'auto', dangerGuard: true, useWorktree: true });
+      app.updateUiPreferences({ useWorktree: false });
+      const [wtUpd] = app.configAudit.list({
+        entityType: 'setting',
+        entityKey: 'ui_preferences',
+        action: 'update',
+      });
+      const allowedNonEscalating = await auditRollback.execute({ auditId: wtUpd!.id });
+      expect(allowedNonEscalating.isError).toBe(false);
+      expect(app.getUiPreferences().useWorktree).toBe(true);
+
+      // RF-1: orc_exec_command blocks $audit show --raw, $audit rollback (non-dry-run), and WorkSession mutating $audit
+      const mainExec = byName.get('orc_exec_command')!;
+      const wsExec = wsTools.find((t) => t.name === 'orc_exec_command')!;
+      expect((await mainExec.execute({ command: `$audit show ${entryId} --raw` })).isError).toBe(true);
+      expect((await wsExec.execute({ command: `$audit show ${entryId} --raw` })).isError).toBe(true);
+      expect((await mainExec.execute({ command: `$audit rollback ${entryId}` })).isError).toBe(true);
+      expect((await wsExec.execute({ command: `$audit rollback ${entryId}` })).isError).toBe(true);
+      expect((await wsExec.execute({ command: '$audit prune --keep-count 1' })).isError).toBe(true);
+      expect((await wsExec.execute({ command: '$audit list' })).isError).toBe(false);
+
+      // 8. F-8: orc_update_config multi-field call shares one batchId
+      const multiRes = await updateConfig.execute({
+        reviewPreferences: { saveByDefault: false },
+        preferences: { useWorktree: false },
+      });
+      expect(multiRes.isError).toBe(false);
+      const recentMcp = app.configAudit.list({ source: 'mcp', limit: 2 });
+      expect(recentMcp).toHaveLength(2);
+      expect(recentMcp[0]!.batchId).toBeDefined();
+      expect(recentMcp[0]!.batchId).toBe(recentMcp[1]!.batchId);
+    } finally {
+      app.close();
+    }
+  });
+
+  it('F-8: handles busy submission classification, readonly slash checks, error catching, and cache invalidation', () => {
+    const busyCtx = { hasActiveWorkSession: false, isAttachedTask: false };
+    expect(classifyBusySubmission('$audit', busyCtx)).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: false,
+    });
+    expect(classifyBusySubmission('$audit list', busyCtx)).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: false,
+    });
+    expect(classifyBusySubmission('$audit rollback aud_1 --dry-run', busyCtx)).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: false,
+    });
+    expect(classifyBusySubmission('$audit rollback aud_1', busyCtx)).toEqual({
+      kind: 'immediate',
+      affectsNextTurn: true,
+    });
+
+    expect(isReadOnlyOrcSlashCommand('$audit')).toBe(true);
+    expect(isReadOnlyOrcSlashCommand('$audit list')).toBe(true);
+    expect(isReadOnlyOrcSlashCommand('$audit show aud_1')).toBe(true);
+    expect(isReadOnlyOrcSlashCommand('$audit show aud_1 --raw')).toBe(false);
+    expect(isReadOnlyOrcSlashCommand('$audit diff aud_1')).toBe(true);
+    expect(isReadOnlyOrcSlashCommand('$audit rollback aud_1 --dry-run')).toBe(true);
+    expect(isReadOnlyOrcSlashCommand('$audit rollback aud_1')).toBe(false);
+    expect(isReadOnlyOrcSlashCommand('$audit prune --keep-count 10')).toBe(false);
+
+    const clearSecretCache = vi.fn();
+    const app = new OrcApp({
+      dbPath: ':memory:',
+      secrets: {
+        get: () => undefined,
+        set: () => {},
+        delete: () => false,
+        has: () => false,
+        listRefs: () => [],
+        clearSecretCache,
+      },
+    });
+    try {
+      // Invalid prune args return ok: false instead of throwing
+      const badDays = executeAuditDollarCommand(app, 'prune --keep-days abc');
+      expect(badDays.ok).toBe(false);
+      const negCount = executeAuditDollarCommand(app, 'prune --keep-count -5');
+      expect(negCount.ok).toBe(false);
+
+      // Drift conflict returns ok: false instead of throwing
+      app.store.setSetting('k_err', { v: 1 });
+      app.store.setSetting('k_err', { v: 2 });
+      const [v2] = app.configAudit.list({ entityType: 'setting', entityKey: 'k_err', action: 'update' });
+      app.store.setSetting('k_err', { v: 3 });
+      const conflictDollar = executeAuditDollarCommand(app, `rollback ${v2!.id}`);
+      expect(conflictDollar.ok).toBe(false);
+      expect(conflictDollar.title).toContain('CONFIG_AUDIT_DRIFT_CONFLICT');
+
+      // Successful rollback triggers secrets.clearSecretCache()
+      const okDollar = executeAuditDollarCommand(app, `rollback ${v2!.id} --force`);
+      expect(okDollar.ok).toBe(true);
+      expect(clearSecretCache).toHaveBeenCalledTimes(1);
     } finally {
       app.close();
     }

@@ -569,4 +569,337 @@ describe('config audit & rollback core (v28)', () => {
       app.close();
     }
   });
+
+  it('F-1: blocks domain creation rollback when active or linked to sessions/work_sessions', () => {
+    const store = new SqliteStore({ dbPath: ':memory:' });
+    const service = new ConfigAuditService(store);
+    try {
+      const dom = store.createDomain({ slug: 'busy-dom', name: 'Busy' });
+      const [createLog] = service.list({
+        entityType: 'domain',
+        entityKey: 'busy-dom',
+        action: 'create',
+      });
+      expect(createLog).toBeDefined();
+
+      // Active domain cannot be rolled back to deleted
+      store.setActiveDomain('busy-dom');
+      expect(() => service.rollback(createLog!.id, { force: true })).toThrow(/active domain/iu);
+      expect(store.getDomainBySlug('busy-dom')).toBeDefined();
+
+      // Switch back to default, attach a session -> rollback still blocked
+      store.setActiveDomain('default');
+      store.createSession({
+        domainId: dom.id,
+        kind: 'main',
+        title: 'Main',
+        cwd: '/tmp',
+      });
+      expect(() => service.rollback(createLog!.id, { force: true })).toThrow(/session/iu);
+      expect(store.getDomainBySlug('busy-dom')).toBeDefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('F-3 & F-5: groups domain ops & renameDomain with shared batchId, audits ensureDefaultDomain, and preserves single active domain on rollback', () => {
+    const store = new SqliteStore({ dbPath: ':memory:' });
+    const service = new ConfigAuditService(store);
+    try {
+      store.createDomain({ slug: 'alpha', name: 'Alpha' });
+      store.setSetting('agent_presets', {
+        presets: [{ id: 'p1', domains: ['alpha'] }],
+      });
+
+      // setActiveDomain groups all affected rows under one batchId
+      store.setActiveDomain('alpha');
+      const activeLogs = service.list({ limit: 4 });
+      const activeBatchIds = new Set(activeLogs.map((l) => l.batchId));
+      expect(activeBatchIds.size).toBe(1);
+      expect(activeLogs[0]!.batchId).toBeDefined();
+
+      // renameDomain audits domain + override + settings under one shared batchId
+      store.renameDomain('alpha', 'beta');
+      const renameLogs = service.list({ limit: 5 });
+      const renameBatchId = renameLogs[0]!.batchId!;
+      expect(renameBatchId).toBeDefined();
+      const batchEntries = store.listConfigAuditLogsByBatch(renameBatchId);
+      expect(batchEntries.some((e) => e.entityType === 'domain' && e.entityKey === 'alpha' && e.action === 'delete')).toBe(true);
+      expect(batchEntries.some((e) => e.entityType === 'domain' && e.entityKey === 'beta' && e.action === 'create')).toBe(true);
+      expect(batchEntries.some((e) => e.entityType === 'setting' && e.entityKey === 'agent_presets' && e.action === 'update')).toBe(true);
+
+      // Single active domain invariant on rollback: switch to default, then force-rollback beta deactivation -> only 1 active domain
+      store.setActiveDomain('default');
+      const [betaDeactLog] = service.list({ entityType: 'domain', entityKey: 'beta', action: 'update' });
+      expect(betaDeactLog).toBeDefined();
+      service.rollback(betaDeactLog!.id, { force: true });
+      const activeCount = store.listDomains().filter((d) => d.isActive).length;
+      expect(activeCount).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('F-4: suppresses sync_config cursor-only updates and audits applySyncedWorkSessionSnapshot placeholder domain & resolveConflict', async () => {
+    const store = new SqliteStore({ dbPath: ':memory:' });
+    const audit = new ConfigAuditService(store);
+    const secrets = createInMemorySecretStore({
+      [DEFAULT_SYNC_TOKEN_SECRET_REF]: 'orc_sync_test_token',
+    });
+    try {
+      store.setSetting(SYNC_CONFIG_SETTING_KEY, {
+        serverUrl: 'http://sync.invalid',
+        deviceId: 'dev_local',
+        deviceName: 'Local',
+        tokenSecretRef: DEFAULT_SYNC_TOKEN_SECRET_REF,
+        lastSeq: 0,
+        conflictStrategy: 'manual',
+        excludeDomains: [],
+        syncTasks: true,
+        autoSync: false,
+      });
+      const countBeforeCursor = audit.list({ entityType: 'setting', entityKey: SYNC_CONFIG_SETTING_KEY }).length;
+      // Updating only lastSeq / lastSyncAt must NOT emit audit entry
+      store.setSetting(SYNC_CONFIG_SETTING_KEY, {
+        serverUrl: 'http://sync.invalid',
+        deviceId: 'dev_local',
+        deviceName: 'Local',
+        tokenSecretRef: DEFAULT_SYNC_TOKEN_SECRET_REF,
+        lastSeq: 42,
+        lastSyncAt: '2026-06-01T00:00:00.000Z',
+        conflictStrategy: 'manual',
+        excludeDomains: [],
+        syncTasks: true,
+        autoSync: false,
+      });
+      expect(audit.list({ entityType: 'setting', entityKey: SYNC_CONFIG_SETTING_KEY }).length).toBe(
+        countBeforeCursor,
+      );
+
+      // Updating a real config field DOES emit audit entry
+      store.setSetting(SYNC_CONFIG_SETTING_KEY, {
+        serverUrl: 'http://sync.invalid',
+        deviceId: 'dev_local',
+        deviceName: 'Renamed Device',
+        tokenSecretRef: DEFAULT_SYNC_TOKEN_SECRET_REF,
+        lastSeq: 42,
+        lastSyncAt: '2026-06-01T00:00:00.000Z',
+        conflictStrategy: 'manual',
+        excludeDomains: [],
+        syncTasks: true,
+        autoSync: false,
+      });
+      expect(audit.list({ entityType: 'setting', entityKey: SYNC_CONFIG_SETTING_KEY }).length).toBe(
+        countBeforeCursor + 1,
+      );
+
+      // applySyncedWorkSessionSnapshot placeholder domain creation is audited
+      store.applySyncedWorkSessionSnapshot({
+        schemaVersion: 1,
+        id: 'ws_remote_1',
+        code: 'S-901',
+        domainSlug: 'remote-auto-dom',
+        title: 'Remote Session',
+        goal: 'Test',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        tasks: [],
+        plans: [],
+        checkpoints: [],
+        handoffs: [],
+      });
+      expect(
+        audit.list({ entityType: 'domain', entityKey: 'remote-auto-dom', action: 'create' }),
+      ).toHaveLength(1);
+
+      // resolveConflict(..., 'remote') records source='sync' + batchId
+      const conflict = store.createSyncConflict({
+        entityType: 'setting',
+        entityId: 'review_preferences',
+        baseVersion: 1,
+        remoteVersion: 2,
+        remoteOp: 'upsert',
+        localPayload: { value: { saveByDefault: false } },
+        remotePayload: { value: { saveByDefault: true } },
+        reason: 'version_mismatch',
+      });
+      const sync = new SyncService(store, secrets);
+      await sync.resolveConflict(conflict.id, 'remote');
+      const [resolvedLog] = audit.list({
+        entityType: 'setting',
+        entityKey: 'review_preferences',
+        source: 'sync',
+      });
+      expect(resolvedLog).toBeDefined();
+      expect(resolvedLog!.batchId).toBe(`sync_conflict_${conflict.id}`);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('F-6: second rollback of a recreated domain succeeds without false drift conflict', () => {
+    const store = new SqliteStore({ dbPath: ':memory:' });
+    const service = new ConfigAuditService(store);
+    try {
+      store.createDomain({ slug: 'reborn', name: 'Reborn v1' });
+      store.deleteDomain('reborn');
+      const [delLog] = service.list({ entityType: 'domain', entityKey: 'reborn', action: 'delete' });
+      // Recreate via rollback #1
+      const rb1 = service.rollback(delLog!.id);
+      const rb1AuditId = rb1.auditEntries[0]!.id;
+      expect(store.getDomainBySlug('reborn')?.name).toBe('Reborn v1');
+
+      // Second rollback (undo rb1 -> delete again) must not hit false drift conflict
+      const rb2 = service.rollback(rb1AuditId);
+      expect(rb2.items[0]?.drifted).toBe(false);
+      expect(store.getDomainBySlug('reborn')).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('F-7: masks value-pattern secrets, arrays/CLI flags, and tightens preserved reference keys', () => {
+    const masked = maskSensitiveConfigValue({
+      secret_ref: 'vault:prod/db',
+      api_key_env: 'OPENAI_API_KEY',
+      secretRef: 'senv:foo',
+      apiKeyEnv: 'ANTHROPIC_API_KEY',
+      custom_token_ref: 'should-be-masked',
+      custom_secret_env: 'should-also-be-masked',
+      GITHUB_PAT: 'ghp_1234567890abcdef1234567890abcdef1234',
+      OPENAI_KEY: 'raw-key-value',
+      endpoint: 'https://admin:supersecret@db.internal:5432/app',
+      note: 'Use Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig and sk-abcdefghijklmnopqrstuvwxyz123456',
+      args: ['--token', 'inline-secret-val', '--api-key=abc123', 'ghp_1234567890abcdef1234567890abcdef1234'],
+    }) as Record<string, unknown>;
+
+    expect(masked['secret_ref']).toBe('vault:prod/db');
+    expect(masked['api_key_env']).toBe('OPENAI_API_KEY');
+    expect(masked['secretRef']).toBe('senv:foo');
+    expect(masked['apiKeyEnv']).toBe('ANTHROPIC_API_KEY');
+    expect(masked['custom_token_ref']).toBe(CONFIG_AUDIT_REDACTED_VALUE);
+    expect(masked['custom_secret_env']).toBe(CONFIG_AUDIT_REDACTED_VALUE);
+    expect(masked['GITHUB_PAT']).toBe(CONFIG_AUDIT_REDACTED_VALUE);
+    expect(masked['OPENAI_KEY']).toBe(CONFIG_AUDIT_REDACTED_VALUE);
+    expect(String(masked['endpoint'])).not.toContain('supersecret');
+    expect(String(masked['endpoint'])).toContain(CONFIG_AUDIT_REDACTED_VALUE);
+    expect(String(masked['note'])).not.toContain('sk-abcdefghijklmnopqrstuvwxyz123456');
+    expect(masked['args']).toEqual([
+      '--token',
+      CONFIG_AUDIT_REDACTED_VALUE,
+      `--api-key=${CONFIG_AUDIT_REDACTED_VALUE}`,
+      CONFIG_AUDIT_REDACTED_VALUE,
+    ]);
+  });
+
+  it('RF-3: rolls back renameDomain batch in place for sole/active domain with linked sessions and settings without cascade loss', () => {
+    const store = new SqliteStore({ dbPath: ':memory:' });
+    const service = new ConfigAuditService(store);
+    try {
+      // Only domain in DB ('default'), active, with a linked session & setting referencing 'default'
+      const def = store.getActiveDomain();
+      expect(store.listDomains()).toHaveLength(1);
+      const ses = store.createSession({
+        domainId: def.id,
+        kind: 'main',
+        title: 'Main Thread',
+        cwd: '/tmp',
+      });
+      store.setSetting('agent_presets', {
+        presets: [{ id: 'p_def', domains: ['default'] }],
+      });
+
+      // Rename sole active domain 'default' -> 'primary'
+      store.renameDomain('default', 'primary');
+      expect(store.getDomainBySlug('primary')?.id).toBe(def.id);
+      expect(store.getDomainBySlug('default')).toBeUndefined();
+      expect(store.getSetting<{ presets: Array<{ domains: string[] }> }>('agent_presets')?.presets[0]?.domains).toEqual(['primary']);
+
+      const renameLogs = service.list({ entityType: 'domain', entityKey: 'primary', action: 'create' });
+      const renameBatchId = renameLogs[0]!.batchId!;
+      expect(renameBatchId).toBeDefined();
+
+      // Dry-run succeeds
+      const dry = service.rollbackBatch(renameBatchId, { dryRun: true });
+      expect(dry.dryRun).toBe(true);
+      expect(dry.items.length).toBeGreaterThanOrEqual(3);
+
+      // Real rollbackBatch restores 'default' in place without triggering sole/active/session-linked deletion guards or CASCADE loss
+      const rb = service.rollbackBatch(renameBatchId, { reason: 'undo rename' });
+      expect(rb.dryRun).toBe(false);
+      const restored = store.getDomainBySlug('default');
+      expect(restored).toBeDefined();
+      expect(restored!.id).toBe(def.id);
+      expect(restored!.isActive).toBe(true);
+      expect(store.getDomainBySlug('primary')).toBeUndefined();
+      // Linked session survived intact!
+      expect(store.getSession(ses.id)?.domainId).toBe(def.id);
+      // Setting slug reference restored!
+      expect(store.getSetting<{ presets: Array<{ domains: string[] }> }>('agent_presets')?.presets[0]?.domains).toEqual(['default']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('RF-4: ignores sync_config cursor drift and preserves latest lastSeq/lastSyncAt on rollback', () => {
+    const store = new SqliteStore({ dbPath: ':memory:' });
+    const service = new ConfigAuditService(store);
+    try {
+      store.setSetting(SYNC_CONFIG_SETTING_KEY, {
+        serverUrl: 'http://sync.invalid',
+        deviceId: 'dev_1',
+        deviceName: 'OldName',
+        tokenSecretRef: DEFAULT_SYNC_TOKEN_SECRET_REF,
+        lastSeq: 10,
+        lastSyncAt: '2026-06-01T00:00:00.000Z',
+        conflictStrategy: 'lww',
+        excludeDomains: [],
+        syncTasks: true,
+        autoSync: false,
+      });
+      store.setSetting(SYNC_CONFIG_SETTING_KEY, {
+        serverUrl: 'http://sync.invalid',
+        deviceId: 'dev_1',
+        deviceName: 'NewName',
+        tokenSecretRef: DEFAULT_SYNC_TOKEN_SECRET_REF,
+        lastSeq: 10,
+        lastSyncAt: '2026-06-01T00:00:00.000Z',
+        conflictStrategy: 'lww',
+        excludeDomains: [],
+        syncTasks: true,
+        autoSync: false,
+      });
+      const [renameDeviceLog] = service.list({
+        entityType: 'setting',
+        entityKey: SYNC_CONFIG_SETTING_KEY,
+        action: 'update',
+      });
+      expect(renameDeviceLog).toBeDefined();
+
+      // Advance sync cursor only (background pull/push)
+      store.setSetting(SYNC_CONFIG_SETTING_KEY, {
+        serverUrl: 'http://sync.invalid',
+        deviceId: 'dev_1',
+        deviceName: 'NewName',
+        tokenSecretRef: DEFAULT_SYNC_TOKEN_SECRET_REF,
+        lastSeq: 99,
+        lastSyncAt: '2026-06-02T12:00:00.000Z',
+        conflictStrategy: 'lww',
+        excludeDomains: [],
+        syncTasks: true,
+        autoSync: false,
+      });
+
+      // Rolling back deviceName without force must NOT report cursor drift, AND must preserve lastSeq=99 / lastSyncAt!
+      const rb = service.rollback(renameDeviceLog!.id);
+      expect(rb.items[0]?.drifted).toBe(false);
+      const afterCfg = store.getSetting<Record<string, unknown>>(SYNC_CONFIG_SETTING_KEY)!;
+      expect(afterCfg['deviceName']).toBe('OldName');
+      expect(afterCfg['lastSeq']).toBe(99);
+      expect(afterCfg['lastSyncAt']).toBe('2026-06-02T12:00:00.000Z');
+    } finally {
+      store.close();
+    }
+  });
 });

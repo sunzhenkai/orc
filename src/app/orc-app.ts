@@ -227,7 +227,17 @@ export class OrcApp {
     this.githubIssueClient = options.githubIssueClient ?? new GithubIssueClient();
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
-    this.configAudit = new ConfigAuditService(this.store);
+    this.configAudit = new ConfigAuditService(this.store, {
+      onMutated: () => {
+        this.secrets.clearSecretCache?.();
+        void this.mcpClients.invalidateAll().catch(() => {});
+        try {
+          this.syncActiveLocale(this.cliLanguageOverride);
+        } catch {
+          // Non-fatal locale sync
+        }
+      },
+    });
     this.prompts = new PromptService(this.store, this.domains);
     this.mcpClients = new McpClientManager({
       getConfig: () => this.getExternalMcpConfig(),

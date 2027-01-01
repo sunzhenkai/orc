@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import type { HarnessKind } from 'harnix';
 import type { OrcApp } from '../app/orc-app.js';
@@ -12,12 +13,14 @@ import {
   CONFIG_AUDIT_ACTIONS,
   CONFIG_AUDIT_ENTITY_TYPES,
   CONFIG_AUDIT_SOURCES,
+  parseConfigAuditJson,
   runWithConfigAuditContext,
   type ConfigAuditAction,
   type ConfigAuditEntityType,
   type ConfigAuditFilter,
   type ConfigAuditSource,
 } from '../domain/config-audit.js';
+import { assessDangerousAction } from '../domain/dangerous-actions.js';
 import {
   formatWorkspaceInitReport,
   isOrcConfigSection,
@@ -751,8 +754,13 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 };
               }
             }
+            const mcpBatchId = `mcp_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
             return runWithConfigAuditContext(
-              { source: 'mcp', actor: ctx.mode === 'main' ? 'main' : ctx.mode },
+              {
+                source: 'mcp',
+                actor: ctx.mode === 'main' ? 'main' : ctx.mode,
+                batchId: mcpBatchId,
+              },
               () => {
             try {
               const applied: string[] = [];
@@ -1870,6 +1878,13 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                 isError: true,
               };
             }
+            if (ctx.mode !== 'main') {
+              return {
+                content:
+                  'Blocked orc_audit_rollback: only Main mode is permitted to roll back global orc configuration.',
+                isError: true,
+              };
+            }
             try {
               const auditId = typeof args['auditId'] === 'string' ? args['auditId'].trim() : '';
               const batchId = typeof args['batchId'] === 'string' ? args['batchId'].trim() : '';
@@ -1885,13 +1900,100 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   isError: true,
                 };
               }
+              const dryRun = args['dryRun'] === true;
+              if (!dryRun) {
+                const candidateEntries = batchId
+                  ? app.store.listConfigAuditLogsByBatch(batchId)
+                  : (() => {
+                      const single = app.configAudit.get(auditId);
+                      return single ? [single] : [];
+                    })();
+                const currentPrefs = app.getUiPreferences();
+                for (const targetEntry of candidateEntries) {
+                  if (
+                    targetEntry.entityType === 'setting' &&
+                    targetEntry.entityKey === 'ui_preferences' &&
+                    targetEntry.beforeJson !== null
+                  ) {
+                    const targetPrefs = asPlainObject(parseConfigAuditJson(targetEntry.beforeJson));
+                    if (targetPrefs) {
+                      const escalatedPrefs: Record<string, unknown> = {};
+                      if (
+                        targetPrefs['permissionMode'] === 'auto' &&
+                        currentPrefs.permissionMode !== 'auto'
+                      ) {
+                        escalatedPrefs['permissionMode'] = 'auto';
+                      }
+                      if (
+                        targetPrefs['dangerGuard'] === false &&
+                        currentPrefs.dangerGuard !== false
+                      ) {
+                        escalatedPrefs['dangerGuard'] = false;
+                      }
+                      if (Object.keys(escalatedPrefs).length > 0) {
+                        const danger = assessDangerousAction({
+                          toolName: 'orc_update_config',
+                          toolKind: 'execute',
+                          title: `orc_audit_rollback(${targetEntry.id})`,
+                          input: { preferences: escalatedPrefs },
+                        });
+                        if (danger) {
+                          return {
+                            content: `Blocked orc_audit_rollback: target snapshot restores dangerous preference (${danger.matched}). Roll back privilege-escalation settings directly via CLI/REPL/TUI.`,
+                            isError: true,
+                          };
+                        }
+                      }
+                    }
+                  } else if (
+                    targetEntry.entityType === 'domain' &&
+                    targetEntry.beforeJson !== null
+                  ) {
+                    const targetDom = asPlainObject(parseConfigAuditJson(targetEntry.beforeJson));
+                    const targetPolicy = asPlainObject(targetDom?.['policy']);
+                    const targetSafety = asPlainObject(targetPolicy?.['safety']);
+                    if (targetSafety) {
+                      const currentDom = app.store.getDomainBySlug(targetEntry.entityKey);
+                      const currentSafety = currentDom?.policy?.safety;
+                      const escalatedPrefs: Record<string, unknown> = {};
+                      if (
+                        targetSafety['permissionMode'] === 'auto' &&
+                        currentSafety?.permissionMode !== 'auto'
+                      ) {
+                        escalatedPrefs['permissionMode'] = 'auto';
+                      }
+                      const targetGuardOff =
+                        targetSafety['dangerGuard'] === false ||
+                        targetSafety['dangerGuard'] === 'off';
+                      const currentGuardOff = currentSafety?.dangerGuard === 'off';
+                      if (targetGuardOff && !currentGuardOff) {
+                        escalatedPrefs['dangerGuard'] = false;
+                      }
+                      if (Object.keys(escalatedPrefs).length > 0) {
+                        const danger = assessDangerousAction({
+                          toolName: 'orc_update_config',
+                          toolKind: 'execute',
+                          title: `orc_audit_rollback(${targetEntry.id})`,
+                          input: { preferences: escalatedPrefs },
+                        });
+                        if (danger) {
+                          return {
+                            content: `Blocked orc_audit_rollback: target domain policy restores dangerous safety setting (${danger.matched}). Roll back privilege-escalation settings directly via CLI/REPL/TUI.`,
+                            isError: true,
+                          };
+                        }
+                      }
+                    }
+                  }
+                }
+              }
               const rollbackOpts = {
-                ...(args['dryRun'] === true ? { dryRun: true } : {}),
+                ...(dryRun ? { dryRun: true } : {}),
                 ...(args['force'] === true ? { force: true } : {}),
                 ...(typeof args['reason'] === 'string' && args['reason'].trim()
                   ? { reason: args['reason'].trim() }
                   : {}),
-                actor: ctx.mode === 'main' ? 'main' : ctx.mode,
+                actor: 'main',
               };
               const res = batchId
                 ? app.configAudit.rollbackBatch(batchId, rollbackOpts)
@@ -2625,6 +2727,31 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               return {
                 content:
                   "Recursive '$orc <prompt>' is blocked inside orc_exec_command. Call orc_get_config, orc_update_config, orc_init_workspace, or a specific '$' command directly.",
+                isError: true,
+              };
+            }
+          }
+          if (head === 'audit') {
+            const auditTokens = rest
+              .split(/\s+/u)
+              .filter(Boolean)
+              .map((t) => t.toLowerCase());
+            const auditSub = auditTokens[0] ?? 'list';
+            if (auditSub === 'show' && auditTokens.includes('--raw')) {
+              return {
+                content: `Command '${normalized}' is blocked from agent invocation: '--raw' cannot be used via orc_exec_command to prevent exposing unmasked secrets. Use 'orc_audit_show' instead.`,
+                isError: true,
+              };
+            }
+            if (auditSub === 'rollback' && !auditTokens.includes('--dry-run')) {
+              return {
+                content: `Command '${normalized}' is blocked via orc_exec_command. Use the dedicated 'orc_audit_rollback' tool so permission and safety checks are enforced.`,
+                isError: true,
+              };
+            }
+            if (ctx.mode === 'work_session' && !isReadOnlyOrcSlashCommand(normalized)) {
+              return {
+                content: `Command '${normalized}' is blocked inside a WorkSession: only read-only $audit commands (list, show, diff, rollback --dry-run) are allowed.`,
                 isError: true,
               };
             }

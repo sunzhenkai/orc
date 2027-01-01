@@ -10,21 +10,8 @@ import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import type { IpcContextScope, OrcIpcServer } from '../adapters/ipc/orc-ipc-server.js';
 import type { DiagnosticsReport, DoctorEvolutionMode } from '../app/diagnostics-service.js';
 import type { OrcApp } from '../app/orc-app.js';
-import {
-  runWithConfigAuditContext,
-  type ConfigAuditFilter,
-} from '../domain/config-audit.js';
+import type { ConfigAuditFilter } from '../domain/config-audit.js';
 import { resolveCliLazyLoadEnabled } from '../domain/efficiency-flags.js';
-import {
-  buildConfigAuditShowPayload,
-  formatConfigAuditDiff,
-  formatConfigAuditEntry,
-  formatConfigAuditList,
-  formatConfigAuditPruneResult,
-  formatConfigAuditRollbackResult,
-  parseConfigAuditEntityType,
-  parseConfigAuditSource,
-} from './audit-command.js';
 import type { ExternalMcpTransportKind } from '../domain/external-mcp.js';
 import type { SyncConflictResolution } from '../domain/sync.js';
 import {
@@ -631,6 +618,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
       process.once('SIGTERM', onSignal);
     }
     try {
+      const { runWithConfigAuditContext } = await import('../domain/config-audit.js');
       return await runWithConfigAuditContext({ source: 'cli' }, () => fn(app));
     } catch (err) {
       if (!(err instanceof ConfigConfirmError)) {
@@ -9672,14 +9660,15 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
         readonly json?: boolean;
       }) => {
         await withApp(async (app) => {
+          const auditCli = await import('./audit-command.js');
           const parsedLimit = opts.limit !== undefined ? Number.parseInt(opts.limit, 10) : 20;
           if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) {
             throw new Error(`Invalid --limit value '${opts.limit}'. Expected a positive integer.`);
           }
           const filter: ConfigAuditFilter = {
-            ...(opts.entity ? { entityType: parseConfigAuditEntityType(opts.entity) } : {}),
+            ...(opts.entity ? { entityType: auditCli.parseConfigAuditEntityType(opts.entity) } : {}),
             ...(opts.key ? { entityKey: opts.key } : {}),
-            ...(opts.source ? { source: parseConfigAuditSource(opts.source) } : {}),
+            ...(opts.source ? { source: auditCli.parseConfigAuditSource(opts.source) } : {}),
             ...(opts.batch ? { batchId: opts.batch } : {}),
             limit: parsedLimit,
           };
@@ -9703,7 +9692,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
             );
             return;
           }
-          process.stdout.write(`${formatConfigAuditList(entries)}\n`);
+          process.stdout.write(`${auditCli.formatConfigAuditList(entries)}\n`);
         });
       },
     );
@@ -9715,15 +9704,16 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .option('--json', t('cli.opt.json'))
     .action(async (id: string, opts: { readonly raw?: boolean; readonly json?: boolean }) => {
       await withApp(async (app) => {
+        const auditCli = await import('./audit-command.js');
         const entry = app.configAudit.get(id.trim());
         if (!entry) {
           throw new Error(`Config audit entry '${id}' not found`);
         }
         if (opts.json) {
-          printJson(buildConfigAuditShowPayload(entry, { raw: Boolean(opts.raw) }));
+          printJson(auditCli.buildConfigAuditShowPayload(entry, { raw: Boolean(opts.raw) }));
           return;
         }
-        process.stdout.write(`${formatConfigAuditEntry(entry, { raw: Boolean(opts.raw) })}\n`);
+        process.stdout.write(`${auditCli.formatConfigAuditEntry(entry, { raw: Boolean(opts.raw) })}\n`);
       });
     });
 
@@ -9733,6 +9723,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .option('--json', t('cli.opt.json'))
     .action(async (id: string, opts: { readonly json?: boolean }) => {
       await withApp(async (app) => {
+        const auditCli = await import('./audit-command.js');
         const diff = app.configAudit.diff(id.trim());
         if (!diff) {
           throw new Error(`Config audit entry '${id}' not found`);
@@ -9747,7 +9738,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           });
           return;
         }
-        process.stdout.write(`${formatConfigAuditDiff(diff)}\n`);
+        process.stdout.write(`${auditCli.formatConfigAuditDiff(diff)}\n`);
       });
     });
 
@@ -9758,6 +9749,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .option('--dry-run', 'Preview rollback operations and drift checks without modifying state')
     .option('--force', 'Override drift conflict checks and force rollback')
     .option('--reason <text>', 'Reason recorded on the rollback audit entry')
+    .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', t('cli.opt.json'))
     .action(
       async (
@@ -9767,23 +9759,44 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
           readonly dryRun?: boolean;
           readonly force?: boolean;
           readonly reason?: string;
+          readonly yes?: boolean;
           readonly json?: boolean;
         },
       ) => {
         await withApp(async (app) => {
+          const auditCli = await import('./audit-command.js');
+          const targetId = id.trim();
           const rollbackOpts = {
             ...(opts.dryRun ? { dryRun: true } : {}),
             ...(opts.force ? { force: true } : {}),
             ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
           };
+          if (!opts.dryRun) {
+            const previewRes = opts.batch
+              ? app.configAudit.rollbackBatch(targetId, { ...rollbackOpts, dryRun: true })
+              : app.configAudit.rollback(targetId, { ...rollbackOpts, dryRun: true });
+            const confirmed = await confirmConfig(
+              {
+                action: opts.batch ? 'Rollback config audit batch' : 'Rollback config audit entry',
+                target: targetId,
+                changes: previewRes.items.map((item) => ({
+                  field: `${item.entityType}:${item.entityKey}`,
+                  detail: `${item.operation} (undo ${item.originalAction} ${item.targetAuditId})${item.drifted ? ' [drifted]' : ''}`,
+                })),
+                danger: Boolean(opts.force),
+              },
+              opts,
+            );
+            if (!confirmed) return;
+          }
           const res = opts.batch
-            ? app.configAudit.rollbackBatch(id.trim(), rollbackOpts)
-            : app.configAudit.rollback(id.trim(), rollbackOpts);
+            ? app.configAudit.rollbackBatch(targetId, rollbackOpts)
+            : app.configAudit.rollback(targetId, rollbackOpts);
           if (opts.json) {
             printJson(res);
             return;
           }
-          process.stdout.write(`${formatConfigAuditRollbackResult(res)}\n`);
+          process.stdout.write(`${auditCli.formatConfigAuditRollbackResult(res)}\n`);
         });
       },
     );
@@ -9793,27 +9806,51 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
     .description('Prune old configuration audit logs by age and/or max count')
     .option('--keep-days <n>', 'Delete entries older than N days')
     .option('--keep-count <n>', 'Retain at most N newest entries')
+    .option('-y, --yes', t('cli.opt.yes'))
     .option('--json', t('cli.opt.json'))
     .action(
       async (opts: {
         readonly keepDays?: string;
         readonly keepCount?: string;
+        readonly yes?: boolean;
         readonly json?: boolean;
       }) => {
         await withApp(async (app) => {
+          const auditCli = await import('./audit-command.js');
+          if (opts.keepDays === undefined && opts.keepCount === undefined) {
+            throw new Error('Specify at least one of --keep-days <n> or --keep-count <n>.');
+          }
+          if (opts.keepDays !== undefined && !/^\d+$/u.test(opts.keepDays)) {
+            throw new Error(
+              `Invalid --keep-days value '${opts.keepDays}'. Expected a non-negative integer.`,
+            );
+          }
+          if (opts.keepCount !== undefined && !/^\d+$/u.test(opts.keepCount)) {
+            throw new Error(
+              `Invalid --keep-count value '${opts.keepCount}'. Expected a non-negative integer.`,
+            );
+          }
           const keepDays =
             opts.keepDays !== undefined ? Number.parseInt(opts.keepDays, 10) : undefined;
           const keepCount =
             opts.keepCount !== undefined ? Number.parseInt(opts.keepCount, 10) : undefined;
-          if (keepDays === undefined && keepCount === undefined) {
-            throw new Error('Specify at least one of --keep-days <n> or --keep-count <n>.');
-          }
-          if (keepDays !== undefined && (!Number.isFinite(keepDays) || keepDays < 0)) {
-            throw new Error(`Invalid --keep-days value '${opts.keepDays}'.`);
-          }
-          if (keepCount !== undefined && (!Number.isFinite(keepCount) || keepCount < 0)) {
-            throw new Error(`Invalid --keep-count value '${opts.keepCount}'.`);
-          }
+          const confirmed = await confirmConfig(
+            {
+              action: 'Prune config audit logs',
+              target: 'config_audit_logs',
+              changes: [
+                ...(keepDays !== undefined
+                  ? [{ field: 'keepDays', after: String(keepDays) }]
+                  : []),
+                ...(keepCount !== undefined
+                  ? [{ field: 'keepCount', after: String(keepCount) }]
+                  : []),
+              ],
+              danger: true,
+            },
+            opts,
+          );
+          if (!confirmed) return;
           const res = app.configAudit.prune({
             ...(keepDays !== undefined ? { keepDays } : {}),
             ...(keepCount !== undefined ? { keepCount } : {}),
@@ -9822,7 +9859,7 @@ export function buildCli(appFactory?: CliAppFactory, cliOptions?: BuildCliOption
             printJson(res);
             return;
           }
-          process.stdout.write(`${formatConfigAuditPruneResult(res)}\n`);
+          process.stdout.write(`${auditCli.formatConfigAuditPruneResult(res)}\n`);
         });
       },
     );
