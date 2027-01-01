@@ -494,6 +494,13 @@ interface ComposerHitZone {
   readonly maxCol: number;
 }
 
+interface ListHitZone {
+  readonly handoffIndex: number;
+  readonly row: number;
+  readonly minCol: number;
+  readonly maxCol: number;
+}
+
 /**
  * Interactive Task Handoff Inbox overlay (`Ctrl+N` / `$inbox`):
  * - Always-visible full dialogue composer (`pi-tui` `Editor`) at the bottom, focused on open,
@@ -531,6 +538,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private tabHitZones: TabHitZone[] = [];
   private linkHitZones: LinkHitZone[] = [];
   private linksPanelHitZones: LinksPanelHitZone[] = [];
+  private listHitZones: ListHitZone[] = [];
   private composerHitZone: ComposerHitZone | undefined;
   private secondaryToggleRow: number | undefined;
   private mdCache: { readonly key: string; readonly component: Markdown } | undefined;
@@ -1156,6 +1164,14 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         url: linkHit.url,
         label: linkHit.label,
       });
+      return true;
+    }
+
+    const listHit = this.listHitZones.find(
+      (z) => localRow === z.row && localCol >= z.minCol && localCol <= z.maxCol,
+    );
+    if (listHit) {
+      this.selectIndex(listHit.handoffIndex);
       return true;
     }
 
@@ -3360,6 +3376,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       this.tabHitZones = [];
       this.linkHitZones = [];
       this.linksPanelHitZones = [];
+      this.listHitZones = [];
       this.composerHitZone = undefined;
       this.secondaryToggleRow = undefined;
       lines.push('');
@@ -3369,10 +3386,12 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         lines.push('');
         lines.push(fitWidth(formatFeedbackLine(this.feedback), innerWidth));
       }
-      lines.push('');
+      while (lines.length < innerBudget) {
+        lines.push('');
+      }
       return renderPanel({
         width: safeWidth,
-        lines,
+        lines: lines.slice(0, innerBudget),
         leftTitle: `${palette.amberPill(' ✦ Session Inbox ')} ${palette.muted(`(${this.data.domainSlug})`)}`,
         rightTitle: palette.muted(t('tui.inbox.emptyRightTitle')),
         leftFooter: palette.subtle(t('tui.inbox.emptyFooter')),
@@ -3384,38 +3403,6 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     const acOpen = this.focusArea === 'composer' && this.editor.isShowingAutocomplete();
-
-    // Multi-task compact selector list (hidden when only 1 pending task to maximize detail viewport)
-    if (count > 1) {
-      const maxListCap = acOpen ? 2 : 4;
-      const maxListRows = Math.min(
-        count,
-        Math.max(1, Math.min(maxListCap, Math.floor(innerBudget * 0.22))),
-      );
-      const listStart = Math.max(
-        0,
-        Math.min(this.selectedIdx - Math.floor(maxListRows / 2), count - maxListRows),
-      );
-      const visibleList = this.data.handoffs.slice(listStart, listStart + maxListRows);
-
-      for (let i = 0; i < visibleList.length; i += 1) {
-        const h = visibleList[i]!;
-        const absIdx = listStart + i;
-        const isSel = absIdx === this.selectedIdx;
-        const pointer = isSel ? palette.bold(palette.task('▸')) : ' ';
-        const num = absIdx < 9 ? palette.muted(`${absIdx + 1}`) : ' ';
-        const icon = outcomeIcon(h);
-        const code = palette.bold(isSel ? palette.task(h.sessionCode) : palette.brightInk(h.sessionCode));
-        const tag = outcomeTag(h);
-        const sumTag = h.digestedSessionId ? ` ${palette.ok(t('tui.inbox.summarizedTag'))}` : '';
-        const age = (isSel ? palette.muted : palette.subtle)(formatRelativeTime(h.createdAt));
-        const title = sanitizeInlineText(h.sessionTitle);
-        const row = `${pointer}${num} ${icon} ${code} [${tag}]${sumTag} ${isSel ? palette.brightInk(title) : palette.ink(title)} ${palette.subtle('·')} ${age}`;
-        const fitted = fitWidth(row, innerWidth);
-        lines.push(isSel ? palette.selectedRow(fitted) : fitted);
-      }
-      lines.push(palette.border('─'.repeat(innerWidth)));
-    }
 
     if (this.pendingArchiveConfirm) {
       const pending = this.pendingArchiveConfirm;
@@ -3470,6 +3457,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.tabHitZones = [];
     this.linkHitZones = [];
     this.linksPanelHitZones = [];
+    this.listHitZones = [];
     this.composerHitZone = undefined;
     this.secondaryToggleRow = undefined;
 
@@ -3537,6 +3525,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
             : '';
         const busyHint = this.data.busy ? ` · ${palette.warn(t('tui.inbox.mainBusy'))}` : '';
         const leftTitle = `${palette.amberPill(' ✦ Session Inbox ')} ${palette.muted(t('tui.inbox.titleCount', { count, domain: this.data.domainSlug, sumHint }))}${busyHint}`;
+        while (lines.length < innerBudget) {
+          lines.push('');
+        }
         return renderPanel({
           width: safeWidth,
           lines: lines.slice(0, innerBudget),
@@ -3551,26 +3542,71 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
     }
 
-    // Build bottom chrome (divider + separated Quick/System Action Bars + optional 1-line action preview + Always-On Composer)
+    // Build bottom chrome: [divider + multi-task list (when count > 1)] + [divider + Quick/System Action Bars + optional 1-line action preview + Always-On Composer]
     const minDetailRows = acOpen ? 2 : 4;
-    const headerReserve = acOpen && innerBudget < 22 ? 1 : 2;
+    let headerReserve = acOpen && innerBudget < 22 ? 1 : 2;
     const showActionPreview = this.focusArea === 'actions';
     const quickBarLines = this.renderQuickActionBarLines(selected, innerWidth);
     const actionBarRows = 1 + quickBarLines.length + (showActionPreview ? 1 : 0);
+
+    // Multi-task compact selector list positioned below detail body and directly above quick actions + composer
+    const multiTaskBlockLines: string[] = [];
+    let multiTaskListStart = 0;
+    let multiTaskVisibleCount = 0;
+    if (count > 1) {
+      const minRequiredWithoutList = lines.length + headerReserve + minDetailRows + actionBarRows + 3;
+      const availForList = Math.max(0, innerBudget - minRequiredWithoutList - 1);
+      const maxListCap = acOpen ? 2 : 4;
+      const maxListRows = Math.min(
+        count,
+        Math.max(1, Math.min(maxListCap, Math.floor(innerBudget * 0.22), Math.max(1, availForList))),
+      );
+      const listStart = Math.max(
+        0,
+        Math.min(this.selectedIdx - Math.floor(maxListRows / 2), count - maxListRows),
+      );
+      const visibleList = this.data.handoffs.slice(listStart, listStart + maxListRows);
+      multiTaskListStart = listStart;
+      multiTaskVisibleCount = visibleList.length;
+      multiTaskBlockLines.push(palette.border('─'.repeat(innerWidth)));
+      for (let i = 0; i < visibleList.length; i += 1) {
+        const h = visibleList[i]!;
+        const absIdx = listStart + i;
+        const isSel = absIdx === this.selectedIdx;
+        const pointer = isSel ? palette.bold(palette.task('▸')) : ' ';
+        const num = absIdx < 9 ? palette.muted(`${absIdx + 1}`) : ' ';
+        const icon = outcomeIcon(h);
+        const code = palette.bold(
+          isSel ? palette.task(h.sessionCode) : palette.brightInk(h.sessionCode),
+        );
+        const tag = outcomeTag(h);
+        const sumTag = h.digestedSessionId ? ` ${palette.ok(t('tui.inbox.summarizedTag'))}` : '';
+        const age = (isSel ? palette.muted : palette.subtle)(formatRelativeTime(h.createdAt));
+        const title = sanitizeInlineText(h.sessionTitle);
+        const row = `${pointer}${num} ${icon} ${code} [${tag}]${sumTag} ${isSel ? palette.brightInk(title) : palette.ink(title)} ${palette.subtle('·')} ${age}`;
+        const fitted = fitWidth(row, innerWidth);
+        multiTaskBlockLines.push(isSel ? palette.selectedRow(fitted) : fitted);
+      }
+    }
+
     const maxComposerRows = Math.max(
       3,
-      innerBudget - lines.length - headerReserve - minDetailRows - actionBarRows,
+      innerBudget - lines.length - headerReserve - minDetailRows - multiTaskBlockLines.length - actionBarRows,
     );
     const actionPreviewLine = showActionPreview
       ? this.renderQuickActionPreviewLine(selected, innerWidth)
       : '';
     const composerLines = this.buildComposerSectionLines(selected, innerWidth, maxComposerRows);
     const bottomBlock = [
+      ...multiTaskBlockLines,
       palette.border('─'.repeat(innerWidth)),
       ...quickBarLines,
       ...(actionPreviewLine ? [actionPreviewLine] : []),
       ...composerLines,
     ];
+    if (innerBudget - lines.length - headerReserve - bottomBlock.length < 1 && headerReserve > 1) {
+      headerReserve = 1;
+    }
 
     // Render scrollable detail lines (direct raw reply + quick actions vs task context)
     let renderedDetailLines: string[];
@@ -3616,19 +3652,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     }
 
     const maxDetailBudget = Math.max(
-      2,
+      0,
       innerBudget - lines.length - headerReserve - bottomBlock.length,
     );
-    const desiredInnerHeight = Math.min(innerBudget, Math.max(20, Math.floor(innerBudget * 0.88)));
-    const desiredDetailRows = Math.max(
-      Math.min(4, maxDetailBudget),
-      Math.min(maxDetailBudget, desiredInnerHeight - lines.length - headerReserve - bottomBlock.length),
-    );
-    const detailViewportRows = Math.max(
-      desiredDetailRows,
-      Math.min(maxDetailBudget, renderedDetailLines.length),
-    );
-    this.lastDetailViewportHeight = detailViewportRows;
+    const detailViewportRows = maxDetailBudget;
+    this.lastDetailViewportHeight = Math.max(1, detailViewportRows);
 
     const totalDetailLines = renderedDetailLines.length;
     const rowsWhenAtBottom =
@@ -3644,17 +3672,20 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     let finalHasAbove = false;
     let finalHasBelow = false;
     let visibleContentRows = detailViewportRows;
-    if (totalDetailLines > detailViewportRows) {
+    if (detailViewportRows > 0 && totalDetailLines > detailViewportRows) {
       finalHasAbove = this.detailScrollOffset > 0 && detailViewportRows >= 3;
       const afterAbove = detailViewportRows - (finalHasAbove ? 1 : 0);
       finalHasBelow = this.detailScrollOffset + afterAbove < totalDetailLines && afterAbove >= 2;
       visibleContentRows = Math.max(1, afterAbove - (finalHasBelow ? 1 : 0));
     }
 
-    const slice = renderedDetailLines.slice(
-      this.detailScrollOffset,
-      this.detailScrollOffset + visibleContentRows,
-    );
+    const slice =
+      detailViewportRows > 0
+        ? renderedDetailLines.slice(
+            this.detailScrollOffset,
+            this.detailScrollOffset + visibleContentRows,
+          )
+        : [];
 
     // Build detail header with 3-view tabs, explicit shortcut hint & scroll progress
     const durTag =
@@ -3763,44 +3794,65 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
     const renderedBodyBlock: string[] = [];
     const bodyStartPanelRow = 1 + lines.length;
-    if (finalHasAbove) {
-      renderedBodyBlock.push(
-        fitWidth(
-          palette.subtle(t('tui.inbox.moreAbove', { count: this.detailScrollOffset })),
-          innerWidth,
-        ),
-      );
-    }
-    for (const l of slice) {
-      const panelRow = bodyStartPanelRow + renderedBodyBlock.length;
-      const fitted = fitWidth(l, innerWidth);
-      renderedBodyBlock.push(fitted);
-      const url = extractUrlFromRenderedLine(l);
-      if (url) {
-        this.linkHitZones.push({
-          url,
-          label: url,
-          row: panelRow,
-          minCol: contentLeftCol,
-          maxCol: contentRightCol,
-        });
+    if (detailViewportRows > 0) {
+      if (finalHasAbove) {
+        renderedBodyBlock.push(
+          fitWidth(
+            palette.subtle(t('tui.inbox.moreAbove', { count: this.detailScrollOffset })),
+            innerWidth,
+          ),
+        );
+      }
+      for (const l of slice) {
+        const panelRow = bodyStartPanelRow + renderedBodyBlock.length;
+        const fitted = fitWidth(l, innerWidth);
+        renderedBodyBlock.push(fitted);
+        const url = extractUrlFromRenderedLine(l);
+        if (url) {
+          this.linkHitZones.push({
+            url,
+            label: url,
+            row: panelRow,
+            minCol: contentLeftCol,
+            maxCol: contentRightCol,
+          });
+        }
+      }
+      if (finalHasBelow) {
+        const remBelow = Math.max(0, totalDetailLines - (this.detailScrollOffset + slice.length));
+        renderedBodyBlock.push(
+          fitWidth(
+            palette.subtle(t('tui.inbox.moreBelow', { count: remBelow })),
+            innerWidth,
+          ),
+        );
+      }
+      while (renderedBodyBlock.length < detailViewportRows) {
+        renderedBodyBlock.push('');
       }
     }
-    if (finalHasBelow) {
-      const remBelow = Math.max(0, totalDetailLines - (this.detailScrollOffset + slice.length));
-      renderedBodyBlock.push(
-        fitWidth(
-          palette.subtle(t('tui.inbox.moreBelow', { count: remBelow })),
-          innerWidth,
-        ),
-      );
-    }
-    while (renderedBodyBlock.length < detailViewportRows) {
-      renderedBodyBlock.push('');
-    }
     lines.push(...renderedBodyBlock);
+    if (multiTaskVisibleCount > 0) {
+      const listFirstItemRow = 1 + lines.length + 1; // +1 for top border, +1 for list divider
+      for (let i = 0; i < multiTaskVisibleCount; i += 1) {
+        const panelRow = listFirstItemRow + i;
+        if (panelRow <= innerBudget) {
+          this.listHitZones.push({
+            handoffIndex: multiTaskListStart + i,
+            row: panelRow,
+            minCol: contentLeftCol,
+            maxCol: contentRightCol,
+          });
+        }
+      }
+    }
     const composerStartRow =
-      1 + lines.length + 1 + quickBarLines.length + (actionPreviewLine ? 1 : 0);
+      1 +
+      lines.length +
+      multiTaskBlockLines.length +
+      1 +
+      quickBarLines.length +
+      (actionPreviewLine ? 1 : 0);
     if (composerLines.length > 0 && composerStartRow <= innerBudget) {
       this.composerHitZone = {
         minRow: composerStartRow,
@@ -3810,6 +3862,9 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       };
     }
     lines.push(...bottomBlock);
+    while (lines.length < innerBudget) {
+      lines.push('');
+    }
 
     const summarizedCount = this.data.handoffs.filter((h) => Boolean(h.digestedSessionId)).length;
     const sumHint =

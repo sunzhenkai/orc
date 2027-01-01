@@ -5153,7 +5153,7 @@ export class OrcTuiController {
     }
   }
 
-  private resolveOverlayMaxHeight(maxHeightPct = 82): number {
+  private resolveOverlayMaxHeight(maxHeightPct = 86): number {
     const rows = Math.max(10, this.tui.terminal.rows || 24);
     const availHeight = Math.max(1, rows - 2); // matches margin: 1 (top + bottom)
     const ratio = Math.max(0.4, Math.min(0.95, maxHeightPct / 100));
@@ -5173,7 +5173,7 @@ export class OrcTuiController {
       this.taskSidebar.exitSearchMode();
       this.statusLine.update(this.buildStatusLineState());
     }
-    const maxHeightPct = options?.maxHeightPct ?? 82;
+    const maxHeightPct = options?.maxHeightPct ?? 86;
     const heightAware = component as HeightAwareOverlay;
     if (typeof heightAware.setMaxHeightProvider === 'function') {
       heightAware.setMaxHeightProvider(() => this.resolveOverlayMaxHeight(maxHeightPct));
@@ -5512,7 +5512,7 @@ export class OrcTuiController {
         },
       },
     );
-    this.openOverlay(card, '76%');
+    this.openOverlay(card, '84%', { maxHeightPct: 84, minWidth: 58 });
     this.activeApprovalOverlay = this.activeOverlay;
     this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
   }
@@ -8895,7 +8895,7 @@ export class OrcTuiController {
       (action) => this.handleBoardAction(action),
       () => this.tui.requestRender(),
     );
-    this.openOverlay(board, '90%');
+    this.openOverlay(board, '92%', { maxHeightPct: 88, minWidth: 64 });
     this.activeBoardOverlay = board;
   }
 
@@ -13126,7 +13126,7 @@ export class OrcTuiController {
       },
       () => this.tui.requestRender(),
     );
-    this.openOverlay(viewer, '90%');
+    this.openOverlay(viewer, '92%', { maxHeightPct: 88, minWidth: 60 });
   }
 
   private openHandoffHistoryOverlay(sessionRef?: string): void {
@@ -13179,7 +13179,7 @@ export class OrcTuiController {
       },
       () => this.tui.requestRender(),
     );
-    this.openOverlay(overlay, '92%', { maxHeightPct: 86, minWidth: 56 });
+    this.openOverlay(overlay, '92%', { maxHeightPct: 88, minWidth: 64 });
     this.activeHistoryOverlay = { overlay, workSessionId: target.id };
     this.setMouseTrackingEnabled(true);
   }
@@ -15462,7 +15462,7 @@ export class OrcTuiController {
       initialSelectedIndex,
     );
 
-    this.openOverlay(modal, '86%', { maxHeightPct: 82, minWidth: 56 });
+    this.openOverlay(modal, '92%', { maxHeightPct: 88, minWidth: 60 });
     this.activeSettingsOverlay = modal;
     if (initialTab === 'overview') {
       loadOverviewSnapshot(modal);
@@ -15634,7 +15634,7 @@ export class OrcTuiController {
       },
     });
 
-    this.openOverlay(overlay, '88%', { maxHeightPct: 84, minWidth: 58 });
+    this.openOverlay(overlay, '92%', { maxHeightPct: 88, minWidth: 60 });
     this.activeUsageOverlay = overlay;
 
     if (parsed.scope === 'local') {

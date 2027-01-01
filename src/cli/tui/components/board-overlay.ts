@@ -446,7 +446,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
     } else if (this.confirmDeleteArchivedCode) {
       headerRows = 1;
     }
-    return Math.max(3, bodyBudget - headerRows);
+    return Math.max(1, bodyBudget - headerRows);
   }
 
   private resolveWindowStart(tab: BoardTab, totalRows: number, avail: number): number {
@@ -778,7 +778,8 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           const styled = isRunning
             ? palette.bold(palette.err(promptText))
             : palette.bold(palette.warn(promptText));
-          for (const line of wrapTextWithAnsi(styled, innerWidth)) {
+          const maxBannerLines = Math.max(1, bodyBudget - 1);
+          for (const line of wrapTextWithAnsi(styled, innerWidth).slice(0, maxBannerLines)) {
             bodyLines.push(fitWidth(line, innerWidth));
           }
         }
@@ -790,7 +791,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         this.manualWindowStartByTab.sessions = undefined;
         bodyLines.push(palette.subtle('  (No active work sessions in this domain)'));
       } else {
-        const avail = Math.max(3, bodyBudget - bodyLines.length);
+        const avail = Math.max(1, bodyBudget - bodyLines.length);
         const start = this.resolveWindowStart('sessions', this.data.sessions.length, avail);
         const slice = this.data.sessions.slice(start, start + avail);
         if (this.data.sessions.length > avail) {
@@ -867,7 +868,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         this.manualWindowStartByTab.tasks = undefined;
         bodyLines.push(palette.subtle('  (No session tasks or workers yet)'));
       } else {
-        const avail = Math.max(3, bodyBudget - bodyLines.length);
+        const avail = Math.max(1, bodyBudget - bodyLines.length);
         const start = this.resolveWindowStart('tasks', rows.length, avail);
         const slice = rows.slice(start, start + avail);
         if (rows.length > avail) {
@@ -986,7 +987,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
         this.manualWindowStartByTab.archive = undefined;
         bodyLines.push(palette.subtle('  (No archived sessions)'));
       } else {
-        const avail = Math.max(3, bodyBudget - bodyLines.length);
+        const avail = Math.max(1, bodyBudget - bodyLines.length);
         const start = this.resolveWindowStart('archive', archiveRows.length, avail);
         const slice = archiveRows.slice(start, start + avail);
         if (archiveRows.length > avail) {
@@ -1040,6 +1041,13 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           }
         });
       }
+    }
+
+    if (bodyLines.length > bodyBudget) {
+      bodyLines.length = bodyBudget;
+    }
+    while (bodyLines.length < bodyBudget) {
+      bodyLines.push('');
     }
 
     const panelLines: string[] = [
