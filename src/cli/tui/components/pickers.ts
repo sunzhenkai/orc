@@ -1,4 +1,4 @@
-import { matchesKey, type Component } from '@mariozechner/pi-tui';
+import { matchesKey, truncateToWidth, visibleWidth, type Component } from '@mariozechner/pi-tui';
 import { filterByWeightedFields } from '../../../domain/fuzzy-search.js';
 import type { HeightAwareOverlay } from '../layout-safety.js';
 import { t } from '../../../i18n/index.js';
@@ -8,11 +8,26 @@ export interface PickerItem<T = string> {
   readonly id: string;
   readonly group: string;
   readonly label: string;
+  /** Short secondary label aligned in its own column after `label` (rendered in `palette.muted`). */
+  readonly subtitle?: string;
+  /** Structured primary metadata (e.g. model binding, fallback chain, spec, URL) rendered with clear contrast. */
+  readonly meta?: string;
+  /** Full untruncated description/context displayed in the bottom detail inspector strip when highlighted. */
+  readonly detail?: string;
   readonly description?: string;
   readonly badge?: string;
   /** Optional extra searchable text (e.g. task problem) not shown in the compact row. */
   readonly searchText?: string;
+  /** Renders a thin horizontal hairline divider (`─`) above this item when not the first visible row. */
+  readonly separatorBefore?: boolean;
+  /** Action/navigation rows do not distort aligned column widths of regular data rows. */
+  readonly kind?: 'item' | 'action';
   readonly value: T;
+}
+
+export interface FuzzyPickerOptions {
+  /** Force-show the fixed-height bottom detail inspector strip even if no item provides `detail`. */
+  readonly showDetailBar?: boolean;
 }
 
 export interface PickerMultiSelectConfig<T = string> {
@@ -26,6 +41,76 @@ export interface PickerMultiSelectConfig<T = string> {
   readonly initialSelectedIds?: readonly string[];
 }
 
+interface PickerColumnLayout {
+  readonly groupWidth: number;
+  readonly labelWidth: number;
+  readonly subtitleWidth: number;
+  readonly badgeWidth: number;
+  readonly colGap: string;
+  readonly hasTrailingColumns: boolean;
+}
+
+const SELECTED_ROW_BG_CODE = '\x1b[48;2;43;59;87m';
+
+function padColumn(text: string, width: number): string {
+  if (width <= 0) return '';
+  const clean = sanitizeInlineText(text);
+  const vis = visibleWidth(clean);
+  if (vis > width) {
+    const clipped = truncateToWidth(clean, width, '…', false);
+    const clippedVis = visibleWidth(clipped);
+    return clipped + ' '.repeat(Math.max(0, width - clippedVis));
+  }
+  return clean + ' '.repeat(width - vis);
+}
+
+function applySelectedRowHighlight(fitted: string): string {
+  const probe = palette.selectedRow(' ');
+  if (!probe.includes(SELECTED_ROW_BG_CODE)) {
+    return palette.selectedRow(fitted);
+  }
+  // Restore selectedRow background after nested pills (e.g. surfacePill) that emit \x1b[49m
+  return palette.selectedRow(fitted.replace(/\x1b\[49m/gu, SELECTED_ROW_BG_CODE));
+}
+
+function formatMetaSegment(segment: string, isPrimary: boolean, active: boolean): string {
+  const parts = segment.split(' · ');
+  const primaryFn = isPrimary
+    ? active
+      ? palette.code
+      : palette.chat
+    : active
+      ? palette.ink
+      : palette.muted;
+  const secondaryFn = active ? palette.ink : palette.muted;
+  const dotSep = active ? palette.muted(' · ') : palette.subtle(' · ');
+
+  return parts
+    .map((part, idx) => (idx === 0 ? primaryFn(part) : secondaryFn(part)))
+    .join(dotSep);
+}
+
+function formatMeta(rawMeta: string, active: boolean): string {
+  const clean = sanitizeInlineText(rawMeta);
+  if (!clean) return '';
+  if (!clean.includes('→')) {
+    return formatMetaSegment(clean, true, active);
+  }
+  const arrowSep = active ? palette.muted(' → ') : palette.subtle(' → ');
+  const leadingArrowMatch = clean.match(/^→\s*/u);
+  const rest = leadingArrowMatch ? clean.slice(leadingArrowMatch[0].length) : clean;
+  const leadingPrefix = leadingArrowMatch
+    ? active
+      ? palette.muted('→ ')
+      : palette.subtle('→ ')
+    : '';
+  const chain = rest.split(/\s*→\s*/u);
+  return (
+    leadingPrefix +
+    chain.map((seg, idx) => formatMetaSegment(seg, idx === 0, active)).join(arrowSep)
+  );
+}
+
 /**
  * Reusable interactive fuzzy-search overlay modal used by Style Switcher,
  * $agent Agent Picker, $model Model Picker, and zero-argument $domain, $task, $session, $assign, $do.
@@ -37,6 +122,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
   private maxHeightProvider: (() => number) | undefined;
   private readonly selectedIds = new Set<string>();
   private multiSelectNotice: string | undefined;
+  private readonly hasDetailBar: boolean;
 
   constructor(
     private readonly title: string,
@@ -52,7 +138,11 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     ) => PickerItem<T>[],
     initialSelectedId?: string,
     private readonly multiSelect?: PickerMultiSelectConfig<T>,
+    private readonly options?: FuzzyPickerOptions,
   ) {
+    this.hasDetailBar =
+      this.options?.showDetailBar === true ||
+      this.items.some((item) => Boolean(item.detail && item.detail.trim().length > 0));
     this.filtered = [...items];
     if (initialQuery && initialQuery.trim()) {
       this.query = initialQuery.trim();
@@ -99,15 +189,300 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     } else {
       this.filtered = filterByWeightedFields(this.items, q, (item) => [
         { text: item.label, weight: 1.0, allowBoundaryAcronym: true },
+        { text: item.subtitle ?? '', weight: 0.85, allowBoundaryAcronym: false },
         { text: item.group, weight: 0.72, allowBoundaryAcronym: false },
+        { text: item.meta ?? '', weight: 0.68, allowBoundaryAcronym: false },
         { text: item.badge ?? '', weight: 0.65, allowBoundaryAcronym: false },
         { text: item.description ?? '', weight: 0.55, allowBoundaryAcronym: false },
+        { text: item.detail ?? '', weight: 0.52, allowBoundaryAcronym: false },
         { text: item.searchText ?? '', weight: 0.5, allowBoundaryAcronym: false },
       ]);
     }
     if (this.selectedIndex >= this.filtered.length) {
       this.selectedIndex = Math.max(0, this.filtered.length - 1);
     }
+  }
+
+  private computeColumnLayout(innerWidth: number, checkWidth: number): PickerColumnLayout {
+    const prefixWidth = 2;
+    const groupCap = innerWidth < 36 ? 6 : 12;
+    const maxGroupRaw = this.items.reduce(
+      (max, item) => Math.max(max, visibleWidth(sanitizeInlineText(item.group))),
+      0,
+    );
+    const groupWidth = Math.min(groupCap, maxGroupRaw);
+    const groupSlotWidth = groupWidth > 0 ? groupWidth + 3 : 0;
+    const contentWidth = Math.max(4, innerWidth - prefixWidth - checkWidth - groupSlotWidth);
+
+    const dataItems = this.items.filter((item) => item.kind !== 'action');
+    const sampleItems = dataItems.length > 0 ? dataItems : this.items;
+
+    let rawLabelMax = 0;
+    let rawSubtitleMax = 0;
+    let rawBadgeMax = 0;
+    let rawMetaMax = 0;
+    let rawTailMax = 0;
+    let hasMetaOrDesc = false;
+
+    for (const item of sampleItems) {
+      rawLabelMax = Math.max(rawLabelMax, visibleWidth(sanitizeInlineText(item.label)));
+      if (item.subtitle) {
+        rawSubtitleMax = Math.max(rawSubtitleMax, visibleWidth(sanitizeInlineText(item.subtitle)));
+      }
+      if (item.badge) {
+        rawBadgeMax = Math.max(rawBadgeMax, visibleWidth(sanitizeInlineText(item.badge)));
+      }
+      if (item.meta) {
+        const metaW = visibleWidth(sanitizeInlineText(item.meta));
+        rawMetaMax = Math.max(rawMetaMax, metaW);
+        rawTailMax = Math.max(rawTailMax, metaW);
+      }
+      if (item.description) {
+        const descW = visibleWidth(sanitizeInlineText(item.description));
+        rawTailMax = Math.max(
+          rawTailMax,
+          item.meta ? visibleWidth(sanitizeInlineText(item.meta)) + 2 + descW : descW,
+        );
+      }
+      if (item.meta || item.description) {
+        hasMetaOrDesc = true;
+      }
+    }
+
+    const hasTrailingColumns = rawSubtitleMax > 0 || rawBadgeMax > 0 || hasMetaOrDesc;
+    if (!hasTrailingColumns) {
+      return {
+        groupWidth,
+        labelWidth: contentWidth,
+        subtitleWidth: 0,
+        badgeWidth: 0,
+        colGap: ' ',
+        hasTrailingColumns: false,
+      };
+    }
+
+    let subtitleWidth = rawSubtitleMax > 0 ? Math.min(rawSubtitleMax, 16) : 0;
+    let badgeWidth = rawBadgeMax > 0 ? Math.min(rawBadgeMax, 16) : 0;
+    const labelRatio = subtitleWidth > 0 ? 0.34 : badgeWidth > 0 ? 0.39 : 0.45;
+    const labelCap = Math.max(8, Math.floor(innerWidth * labelRatio));
+    let labelWidth = Math.min(rawLabelMax, labelCap);
+
+    const calcFixedTotal = (gW: number) =>
+      labelWidth +
+      (subtitleWidth > 0 ? gW + subtitleWidth : 0) +
+      (badgeWidth > 0 ? gW + badgeWidth : 0) +
+      (hasMetaOrDesc ? gW : 0);
+
+    let colGap = innerWidth >= 60 ? '  ' : ' ';
+    if (colGap.length > 1 && rawMetaMax > 0 && calcFixedTotal(colGap.length) + rawMetaMax > contentWidth) {
+      colGap = ' ';
+    }
+    const gapW = colGap.length;
+
+    // Reclaim unused right-edge slack for truncated labels when tail content fits comfortably
+    if (labelWidth < rawLabelMax) {
+      const slack = contentWidth - (calcFixedTotal(gapW) + rawTailMax);
+      if (slack > 0) {
+        labelWidth = Math.min(rawLabelMax, labelWidth + slack);
+      }
+    }
+
+    const baseTailReserve = hasMetaOrDesc
+      ? contentWidth >= 72
+        ? 32
+        : contentWidth >= 50
+          ? 22
+          : contentWidth >= 36
+            ? 12
+            : 0
+      : 0;
+    const metaTailReserve =
+      rawMetaMax > 0 ? Math.min(rawMetaMax, Math.floor(contentWidth * 0.54)) : 0;
+    const minTailReserve = Math.max(baseTailReserve, metaTailReserve);
+    const availForFixedCols = Math.max(4, contentWidth - minTailReserve);
+
+    const fixedTotal = () => calcFixedTotal(gapW);
+
+    if (fixedTotal() > availForFixedCols && subtitleWidth > 0) {
+      const overflow = fixedTotal() - availForFixedCols;
+      if (contentWidth < 36 || subtitleWidth - overflow < 4) {
+        subtitleWidth = 0;
+      } else {
+        subtitleWidth -= overflow;
+      }
+    }
+
+    if (fixedTotal() > availForFixedCols && badgeWidth > 0) {
+      const overflow = fixedTotal() - availForFixedCols;
+      if (contentWidth < 28 || badgeWidth - overflow < 4) {
+        badgeWidth = 0;
+      } else {
+        badgeWidth -= overflow;
+      }
+    }
+
+    if (fixedTotal() > availForFixedCols) {
+      const overflow = fixedTotal() - availForFixedCols;
+      labelWidth = Math.max(4, labelWidth - overflow);
+    }
+
+    return {
+      groupWidth,
+      labelWidth,
+      subtitleWidth,
+      badgeWidth,
+      colGap,
+      hasTrailingColumns: true,
+    };
+  }
+
+  private computeVisibleWindow(listBudget: number): { start: number; end: number } {
+    const count = this.filtered.length;
+    if (count === 0 || listBudget <= 0) {
+      return { start: 0, end: 0 };
+    }
+
+    const sel = Math.max(0, Math.min(this.selectedIndex, count - 1));
+    let start = sel;
+    let end = sel + 1;
+    let usedLines = 1;
+    let aboveLines = 0;
+    const targetAbove = Math.floor((listBudget - 1) / 2);
+
+    // 1. Expand upward toward centered position
+    while (start > 0) {
+      const cost = 1 + (this.filtered[start]?.separatorBefore ? 1 : 0);
+      if (aboveLines + cost > targetAbove || usedLines + cost > listBudget) break;
+      start -= 1;
+      aboveLines += cost;
+      usedLines += cost;
+    }
+
+    // 2. Expand downward to fill remaining viewport
+    while (end < count) {
+      const cost = 1 + (this.filtered[end]?.separatorBefore ? 1 : 0);
+      if (usedLines + cost > listBudget) break;
+      end += 1;
+      usedLines += cost;
+    }
+
+    // 3. If bottom reached early, use leftover budget to show more items above
+    while (start > 0) {
+      const cost = 1 + (this.filtered[start]?.separatorBefore ? 1 : 0);
+      if (usedLines + cost > listBudget) break;
+      start -= 1;
+      usedLines += cost;
+    }
+
+    return { start, end };
+  }
+
+  private renderItemRow(
+    item: PickerItem<T>,
+    active: boolean,
+    innerWidth: number,
+    layout: PickerColumnLayout,
+  ): string {
+    const prefix = active ? palette.chat('▸ ') : '  ';
+    const checkPrefix = this.multiSelect
+      ? this.selectedIds.has(item.id)
+        ? `${palette.bold(palette.ok('[✓]'))} `
+        : this.multiSelect.canToggle(item)
+          ? `${palette.subtle('[ ]')} `
+          : `${palette.faint(' · ')} `
+      : '';
+    const groupPart =
+      layout.groupWidth > 0
+        ? `${palette.surfacePill(` ${padColumn(item.group, layout.groupWidth)} `)} `
+        : '';
+
+    const cleanLabel = sanitizeInlineText(item.label);
+    const hasOwnTrailing = Boolean(item.subtitle || item.badge || item.meta || item.description);
+    const isAction = item.kind === 'action';
+
+    let body: string;
+    if (isAction || !layout.hasTrailingColumns || !hasOwnTrailing) {
+      const styledLabel = active
+        ? palette.bold(palette.brightInk(cleanLabel))
+        : palette.ink(cleanLabel);
+      const parts: string[] = [styledLabel];
+      if (item.subtitle) {
+        const cleanSub = sanitizeInlineText(item.subtitle);
+        parts.push(active ? palette.ink(cleanSub) : palette.muted(cleanSub));
+      }
+      if (item.badge) {
+        parts.push(palette.task(sanitizeInlineText(item.badge)));
+      }
+      if (item.meta) {
+        parts.push(formatMeta(item.meta, active));
+      }
+      if (item.description) {
+        const cleanDesc = sanitizeInlineText(item.description);
+        parts.push(active ? palette.muted(cleanDesc) : palette.subtle(cleanDesc));
+      }
+      body = parts.join(isAction ? layout.colGap : ' ');
+    } else {
+      const paddedLabel = padColumn(cleanLabel, layout.labelWidth);
+      const styledLabel = active
+        ? palette.bold(palette.brightInk(paddedLabel))
+        : palette.ink(paddedLabel);
+
+      const hasAfterSubtitle = Boolean(item.badge || item.meta || item.description);
+      const hasAfterBadge = Boolean(item.meta || item.description);
+
+      const segments: string[] = [styledLabel];
+
+      if (layout.subtitleWidth > 0) {
+        if (item.subtitle) {
+          const paddedSub = padColumn(item.subtitle, layout.subtitleWidth);
+          segments.push(active ? palette.ink(paddedSub) : palette.muted(paddedSub));
+        } else if (hasAfterSubtitle) {
+          segments.push(' '.repeat(layout.subtitleWidth));
+        }
+      }
+
+      if (layout.badgeWidth > 0) {
+        if (item.badge) {
+          const paddedBadge = padColumn(item.badge, layout.badgeWidth);
+          segments.push(palette.task(paddedBadge));
+        } else if (hasAfterBadge) {
+          segments.push(' '.repeat(layout.badgeWidth));
+        }
+      }
+
+      if (item.meta) {
+        segments.push(formatMeta(item.meta, active));
+      }
+
+      if (item.description) {
+        const cleanDesc = sanitizeInlineText(item.description);
+        segments.push(active ? palette.muted(cleanDesc) : palette.subtle(cleanDesc));
+      }
+
+      body = segments.join(layout.colGap);
+    }
+
+    const row = `${prefix}${checkPrefix}${groupPart}${body}`;
+    const fitted = fitWidth(row, innerWidth);
+    return active ? applySelectedRowHighlight(fitted) : fitted;
+  }
+
+  private renderDetailLine(innerWidth: number): string {
+    const active = this.filtered[this.selectedIndex];
+    if (!active) {
+      return fitWidth('', innerWidth);
+    }
+    const cleanDetail = active.detail ? sanitizeInlineText(active.detail).trim() : '';
+    if (cleanDetail) {
+      return fitWidth(`${palette.info('ℹ')} ${palette.ink(cleanDetail)}`, innerWidth);
+    }
+    const fallbackParts = [active.label, active.subtitle, active.meta, active.description]
+      .map((part) => (part ? sanitizeInlineText(part).trim() : ''))
+      .filter((part) => part.length > 0);
+    if (fallbackParts.length === 0) {
+      return fitWidth('', innerWidth);
+    }
+    return fitWidth(`${palette.subtle('ℹ')} ${palette.muted(fallbackParts.join(' · '))}`, innerWidth);
   }
 
   private toggleCurrentSelection(): void {
@@ -222,8 +597,11 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     const innerWidth = Math.max(4, safeWidth - 2 - padX * 2);
     const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 17;
     const noticeRows = this.multiSelectNotice ? 1 : 0;
-    // Overhead: top/bottom border (2) + search prompt (1) + divider (1) + optional notice (0|1)
-    const listBudget = Math.max(1, maxTotalHeight - 4 - noticeRows);
+    // Overhead: top/bottom border (2) + search prompt (1) + divider (1) + optional notice (0|1) + optional detail bar (0|2)
+    const detailRows = this.hasDetailBar && maxTotalHeight - 4 - noticeRows >= 3 ? 2 : 0;
+    const listBudget = Math.max(1, maxTotalHeight - 4 - noticeRows - detailRows);
+    const checkWidth = this.multiSelect ? 4 : 0;
+    const layout = this.computeColumnLayout(innerWidth, checkWidth);
     const lines: string[] = [];
 
     const searchPrompt = `${palette.chat('› ')}${
@@ -245,38 +623,28 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     if (this.filtered.length === 0) {
       lines.push(fitWidth(palette.subtle(t('tui.picker.noMatches')), innerWidth));
     } else {
-      const maxVisible = listBudget;
-      const start = Math.max(
-        0,
-        Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filtered.length - maxVisible),
-      );
-      const visible = this.filtered.slice(start, start + maxVisible);
-
-      for (let i = 0; i < visible.length; i += 1) {
-        const item = visible[i]!;
-        const absIdx = start + i;
-        const active = absIdx === this.selectedIndex;
-        const prefix = active ? palette.chat('▸ ') : '  ';
-        const checkPrefix = this.multiSelect
-          ? this.selectedIds.has(item.id)
-            ? `${palette.bold(palette.ok('[✓]'))} `
-            : this.multiSelect.canToggle(item)
-              ? `${palette.subtle('[ ]')} `
-              : `${palette.faint(' · ')} `
-          : '';
-        const groupBadge = palette.surfacePill(` ${sanitizeInlineText(item.group)} `);
-        const cleanLabel = sanitizeInlineText(item.label);
-        const label = active ? palette.bold(palette.ink(cleanLabel)) : palette.ink(cleanLabel);
-        const badge = item.badge ? ` ${palette.task(sanitizeInlineText(item.badge))}` : '';
-        const desc = item.description ? ` ${palette.subtle(sanitizeInlineText(item.description))}` : '';
-        const row = `${prefix}${checkPrefix}${groupBadge} ${label}${badge}${desc}`;
-        lines.push(active ? palette.selectedRow(fitWidth(row, innerWidth)) : fitWidth(row, innerWidth));
+      const { start, end } = this.computeVisibleWindow(listBudget);
+      for (let i = start; i < end; i += 1) {
+        const item = this.filtered[i]!;
+        if (i > start && item.separatorBefore) {
+          lines.push(palette.border('─'.repeat(innerWidth)));
+        }
+        const active = i === this.selectedIndex;
+        lines.push(this.renderItemRow(item, active, innerWidth, layout));
       }
     }
 
-    const targetInnerLines = 2 + noticeRows + listBudget;
-    while (lines.length < targetInnerLines) {
+    const targetListEnd = 2 + noticeRows + listBudget;
+    while (lines.length < targetListEnd) {
       lines.push('');
+    }
+    if (lines.length > targetListEnd) {
+      lines.length = targetListEnd;
+    }
+
+    if (detailRows === 2) {
+      lines.push(palette.border('─'.repeat(innerWidth)));
+      lines.push(this.renderDetailLine(innerWidth));
     }
 
     const rightTitle =
