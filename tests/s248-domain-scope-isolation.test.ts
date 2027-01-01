@@ -81,7 +81,7 @@ async function runCli(app: OrcApp, args: string[]): Promise<{ stdout: string; st
   try {
     const program = buildCli(() => app);
     program.exitOverride();
-    await program.parseAsync(['node', 'orc', ...args]);
+    await program.parseAsync(['node', 'orc', '-y', ...args]);
     return { stdout, stderr };
   } finally {
     stdoutSpy.mockRestore();
