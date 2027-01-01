@@ -18,6 +18,7 @@ import { executeDecisionSlashCommand } from '../app/decision-service.js';
 import {
   formatDomainDetailLines,
   parseDomainDeleteSlashArgs,
+  parseDomainRenameSlashArgs,
 } from '../app/domain-service.js';
 import { executeDomainConfigSlashCommand } from './domain-config-command.js';
 import { executeAuditDollarCommand } from './audit-command.js';
@@ -1724,6 +1725,28 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 process.stdout.write(
                   `${fmt.green(`Created domain '${created.slug}'`)} (${created.name})\n\n`,
                 );
+              } else if (sub === 'rename' || sub === 'mv') {
+                const parsed = parseDomainRenameSlashArgs(parts.slice(1));
+                if (!parsed.oldSlug || !parsed.newSlug) {
+                  process.stdout.write(`${fmt.yellow(t('cli.domain.usage'))}\n\n`);
+                } else {
+                  const res = app.domains.rename(parsed.oldSlug, parsed.newSlug, {
+                    ...(parsed.name ? { name: parsed.name } : {}),
+                  });
+                  if (res.domain.id === domain.id) {
+                    domain = res.domain;
+                    applyEffectiveDomainPolicyToRepl(domain);
+                  }
+                  process.stdout.write(
+                    `${fmt.green(
+                      t('cli.domain.renamed', {
+                        oldSlug: res.oldSlug,
+                        newSlug: res.newSlug,
+                        name: res.domain.name,
+                      }),
+                    )}\n\n`,
+                  );
+                }
               } else if (sub === 'config' || sub === 'policy') {
                 const subArgs = rest.slice(parts[0]!.length).trim();
                 const res = executeDomainConfigSlashCommand(app, subArgs, domain.slug);

@@ -415,7 +415,7 @@ export function classifyBusySubmission(
         : {
             kind: 'blocked',
             command: '$domain',
-            reason: 'Switching, creating, or deleting domains is unavailable while a turn is running.',
+            reason: 'Switching, creating, renaming, or deleting domains is unavailable while a turn is running.',
           };
     }
 

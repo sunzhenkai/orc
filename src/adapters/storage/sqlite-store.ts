@@ -72,6 +72,8 @@ import {
   type DeleteDomainResult,
   type Domain,
   type DomainPolicy,
+  type RenameDomainOptions,
+  type RenameDomainResult,
   DECISION_CONFIDENCES,
   DECISION_SCENARIOS,
   DECISION_SOURCES,
@@ -662,10 +664,12 @@ export class SqliteStore {
   }
 
   private seedDefaults(): void {
-    const countRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM domains').get() as {
-      cnt: number;
-    };
-    if (asNumber(countRow.cnt) > 0) return;
+    this.ensureDefaultDomain();
+  }
+
+  ensureDefaultDomain(): Domain {
+    const existing = this.queryActiveOrFirstDomain();
+    if (existing) return existing;
 
     const now = nowIso();
     this.db.exec('BEGIN IMMEDIATE;');
@@ -700,6 +704,28 @@ export class SqliteStore {
       }
       throw err;
     }
+
+    const ensured = this.queryActiveOrFirstDomain();
+    if (!ensured) {
+      throw new Error('Failed to ensure default domain in orc database');
+    }
+    return ensured;
+  }
+
+  private queryActiveOrFirstDomain(): Domain | undefined {
+    const activeRow = this.db
+      .prepare(
+        `${SqliteStore.DOMAIN_SELECT_SQL}
+         WHERE (CASE WHEN l.domain_slug IS NOT NULL THEN l.is_active ELSE d.is_active END) = 1
+         ORDER BY effective_local_updated_at DESC
+         LIMIT 1`,
+      )
+      .get() as Record<string, unknown> | undefined;
+    if (activeRow) return this.mapDomain(activeRow);
+    const first = this.db
+      .prepare(`${SqliteStore.DOMAIN_SELECT_SQL} ORDER BY d.slug ASC LIMIT 1`)
+      .get() as Record<string, unknown> | undefined;
+    return first ? this.mapDomain(first) : undefined;
   }
 
   // ---- Domains ----
@@ -783,6 +809,9 @@ export class SqliteStore {
     const rows = this.db
       .prepare(`${SqliteStore.DOMAIN_SELECT_SQL} ORDER BY effective_is_active DESC, d.slug ASC`)
       .all() as Array<Record<string, unknown>>;
+    if (rows.length === 0) {
+      return [this.ensureDefaultDomain()];
+    }
     return rows.map((r) => this.mapDomain(r));
   }
 
@@ -801,22 +830,7 @@ export class SqliteStore {
   }
 
   getActiveDomain(): Domain {
-    const row = this.db
-      .prepare(
-        `${SqliteStore.DOMAIN_SELECT_SQL}
-         WHERE (CASE WHEN l.domain_slug IS NOT NULL THEN l.is_active ELSE d.is_active END) = 1
-         ORDER BY effective_local_updated_at DESC
-         LIMIT 1`,
-      )
-      .get() as Record<string, unknown> | undefined;
-    if (row) return this.mapDomain(row);
-    const first = this.db
-      .prepare(`${SqliteStore.DOMAIN_SELECT_SQL} ORDER BY d.slug ASC LIMIT 1`)
-      .get() as Record<string, unknown> | undefined;
-    if (!first) {
-      throw new Error('No domains exist in orc database');
-    }
-    return this.mapDomain(first);
+    return this.queryActiveOrFirstDomain() ?? this.ensureDefaultDomain();
   }
 
   setActiveDomain(slug: string): Domain {
@@ -1076,6 +1090,249 @@ export class SqliteStore {
     });
 
     return this.getDomainById(existing.id)!;
+  }
+
+  renameDomain(
+    oldSlug: string,
+    newSlug: string,
+    options: RenameDomainOptions = {},
+  ): RenameDomainResult {
+    const normalizedOld = oldSlug.trim().toLowerCase();
+    const normalizedNew = newSlug.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/u.test(normalizedNew)) {
+      throw new Error(
+        `Invalid domain slug '${newSlug}'. Use 1-32 lowercase letters, digits, '-' or '_'.`,
+      );
+    }
+
+    const existing = this.getDomainBySlug(normalizedOld);
+    if (!existing) {
+      throw new Error(`Domain '${oldSlug}' not found`);
+    }
+    if (normalizedNew === existing.slug) {
+      throw new Error(`Domain '${existing.slug}' already has slug '${normalizedNew}'`);
+    }
+    if (this.getDomainBySlug(normalizedNew)) {
+      throw new Error(`Domain '${normalizedNew}' already exists`);
+    }
+
+    const explicitName = options.name?.trim();
+    const nextName =
+      explicitName && explicitName.length > 0
+        ? explicitName
+        : existing.name.trim().toLowerCase() === existing.slug.toLowerCase()
+          ? normalizedNew
+          : existing.name;
+
+    const now = nowIso();
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db
+        .prepare('UPDATE domains SET slug = ?, name = ?, updated_at = ? WHERE id = ?')
+        .run(normalizedNew, nextName, now, existing.id);
+
+      this.db
+        .prepare('DELETE FROM local_domain_overrides WHERE domain_slug = ?')
+        .run(normalizedNew);
+      const overrideRes = this.db
+        .prepare(
+          'UPDATE local_domain_overrides SET domain_slug = ?, updated_at = ? WHERE domain_slug = ?',
+        )
+        .run(normalizedNew, now, existing.slug);
+      if (Number(overrideRes.changes) === 0) {
+        this.db
+          .prepare(`
+            INSERT INTO local_domain_overrides (domain_slug, default_cwd, is_active, updated_at)
+            VALUES (?, ?, ?, ?)
+          `)
+          .run(normalizedNew, existing.defaultCwd ?? null, existing.isActive ? 1 : 0, now);
+      }
+
+      this.db
+        .prepare('UPDATE sync_entity_versions SET domain_slug = ? WHERE domain_slug = ?')
+        .run(normalizedNew, existing.slug);
+      this.db
+        .prepare("DELETE FROM sync_entity_versions WHERE entity_type = 'domain' AND entity_id = ?")
+        .run(normalizedNew);
+      this.db
+        .prepare(
+          "UPDATE sync_entity_versions SET entity_id = ?, domain_slug = ? WHERE entity_type = 'domain' AND entity_id = ?",
+        )
+        .run(normalizedNew, normalizedNew, existing.slug);
+
+      this.db
+        .prepare('UPDATE sync_conflicts SET domain_slug = ? WHERE domain_slug = ?')
+        .run(normalizedNew, existing.slug);
+      this.db
+        .prepare(
+          "UPDATE sync_conflicts SET entity_id = ?, domain_slug = ? WHERE entity_type = 'domain' AND entity_id = ?",
+        )
+        .run(normalizedNew, normalizedNew, existing.slug);
+
+      this.renameDomainSlugInSettings(existing.slug, normalizedNew, now);
+
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+
+    const updated = this.getDomainById(existing.id)!;
+    return {
+      oldSlug: existing.slug,
+      newSlug: updated.slug,
+      domain: updated,
+    };
+  }
+
+  private renameDomainSlugInSettings(oldSlug: string, newSlug: string, now: string): void {
+    const replaceSlugList = (
+      raw: unknown,
+    ): { readonly changed: boolean; readonly next: unknown } => {
+      if (!Array.isArray(raw)) return { changed: false, next: raw };
+      let changed = false;
+      const seen = new Set<string>();
+      const out: unknown[] = [];
+      for (const item of raw) {
+        if (typeof item === 'string') {
+          const lower = item.trim().toLowerCase();
+          const replaced = lower === oldSlug ? newSlug : item;
+          if (lower === oldSlug) changed = true;
+          const dedupKey = replaced.trim().toLowerCase();
+          if (seen.has(dedupKey)) {
+            changed = true;
+            continue;
+          }
+          seen.add(dedupKey);
+          out.push(replaced);
+        } else {
+          out.push(item);
+        }
+      }
+      return { changed, next: out };
+    };
+
+    const replaceSlugMapKeys = (
+      raw: unknown,
+    ): { readonly changed: boolean; readonly next: unknown } => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { changed: false, next: raw };
+      }
+      const rec = raw as Record<string, unknown>;
+      let changed = false;
+      const out: Record<string, unknown> = {};
+      const hasNewKey = Object.keys(rec).some((k) => k.trim().toLowerCase() === newSlug);
+      for (const [k, v] of Object.entries(rec)) {
+        if (k.trim().toLowerCase() === oldSlug) {
+          changed = true;
+          if (!hasNewKey && !Object.prototype.hasOwnProperty.call(out, newSlug)) {
+            out[newSlug] = v;
+          }
+        } else {
+          out[k] = v;
+        }
+      }
+      return { changed, next: out };
+    };
+
+    const updateArrayFieldDomains = (
+      settingKey: string,
+      arrayFields: readonly string[],
+      alsoDomainSpaces = false,
+    ): void => {
+      const row = this.db
+        .prepare('SELECT value_json FROM settings WHERE key = ?')
+        .get(settingKey) as { value_json: string } | undefined;
+      if (!row) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.value_json);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      const doc = { ...(parsed as Record<string, unknown>) };
+      let docChanged = false;
+      for (const field of arrayFields) {
+        const arr = doc[field];
+        if (!Array.isArray(arr)) continue;
+        let arrChanged = false;
+        const nextArr = arr.map((entry) => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+          const item = { ...(entry as Record<string, unknown>) };
+          let itemChanged = false;
+          if ('domains' in item) {
+            const res = replaceSlugList(item['domains']);
+            if (res.changed) {
+              item['domains'] = res.next;
+              itemChanged = true;
+            }
+          }
+          if (alsoDomainSpaces && 'domainSpaces' in item) {
+            const res = replaceSlugMapKeys(item['domainSpaces']);
+            if (res.changed) {
+              item['domainSpaces'] = res.next;
+              itemChanged = true;
+            }
+          }
+          if (itemChanged) arrChanged = true;
+          return itemChanged ? item : entry;
+        });
+        if (arrChanged) {
+          doc[field] = nextArr;
+          docChanged = true;
+        }
+      }
+      if (docChanged) {
+        this.db
+          .prepare('UPDATE settings SET value_json = ?, updated_at = ? WHERE key = ?')
+          .run(JSON.stringify(doc), now, settingKey);
+      }
+    };
+
+    updateArrayFieldDomains('knowledge_registry', ['sources'], true);
+    updateArrayFieldDomains('agent_presets', ['presets']);
+    updateArrayFieldDomains('lifecycle_hooks', ['hooks']);
+    updateArrayFieldDomains('skill_policies', ['policies']);
+    updateArrayFieldDomains('external_mcp_servers', ['servers', 'profiles']);
+
+    const syncRow = this.db
+      .prepare('SELECT value_json FROM settings WHERE key = ?')
+      .get('sync_config') as { value_json: string } | undefined;
+    if (syncRow) {
+      try {
+        const parsed = JSON.parse(syncRow.value_json);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const doc = { ...(parsed as Record<string, unknown>) };
+          let changed = false;
+          if ('includeDomains' in doc) {
+            const res = replaceSlugList(doc['includeDomains']);
+            if (res.changed) {
+              doc['includeDomains'] = res.next;
+              changed = true;
+            }
+          }
+          if ('excludeDomains' in doc) {
+            const res = replaceSlugList(doc['excludeDomains']);
+            if (res.changed) {
+              doc['excludeDomains'] = res.next;
+              changed = true;
+            }
+          }
+          if (changed) {
+            this.db
+              .prepare('UPDATE settings SET value_json = ?, updated_at = ? WHERE key = ?')
+              .run(JSON.stringify(doc), now, 'sync_config');
+          }
+        }
+      } catch {
+        // Ignore malformed JSON in sync_config
+      }
+    }
   }
 
   deleteDomain(slug: string, options: DeleteDomainOptions = {}): DeleteDomainResult {

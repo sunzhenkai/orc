@@ -404,6 +404,7 @@ describe('Slice 3–4: WorkSession role tools, role-tagged SessionTasks, TUI @co
       'set',
       'fixer',
       'native:anthropic@claude-sonnet-4',
+      '-y',
       '--json',
     ])) as { id: string; effectiveLabel: string };
     expect(setJson.id).toBe('fixer');

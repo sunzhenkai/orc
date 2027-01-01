@@ -787,6 +787,7 @@ describe('S167 M1: async credential helpers & SecretStore', () => {
           '60000',
           '--negative-ttl-ms',
           '15000',
+          '-y',
           '--json',
           '--',
           helperScript,
@@ -825,6 +826,7 @@ describe('S167 M1: async credential helpers & SecretStore', () => {
           '--arg',
           '{payload}',
           '--disabled',
+          '-y',
           '--json',
         ],
         makeApp,
@@ -851,6 +853,7 @@ describe('S167 M1: async credential helpers & SecretStore', () => {
           process.execPath,
           '--args-json',
           JSON.stringify([helperScript, '--raw', '{payload}']),
+          '-y',
           '--json',
         ],
         makeApp,
@@ -900,6 +903,7 @@ describe('S167 M1: async credential helpers & SecretStore', () => {
           'echo',
           '--timeout-ms',
           '100',
+          '-y',
           '--json',
         ],
         makeApp,
@@ -970,7 +974,7 @@ describe('S167 M1: async credential helpers & SecretStore', () => {
 
     // 9. Remove helper
     const rmRes = await captureCliOutput(() =>
-      runCliEntrypoint(['node', 'orc', 'secret', 'helper', 'remove', 'kms', '--json'], makeApp),
+      runCliEntrypoint(['node', 'orc', 'secret', 'helper', 'remove', 'kms', '-y', '--json'], makeApp),
     );
     expect(rmRes.exitCode).toBeUndefined();
     expect(JSON.parse(rmRes.stdout)).toEqual({ scheme: 'kms', removed: true });

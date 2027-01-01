@@ -164,6 +164,7 @@ describe('S-135: Helper specialist role & $quick single-layer preset', () => {
         'native:openai@gpt-5-mini',
         '--effort',
         'low',
+        '-y',
         '--json',
       ]);
       const setJson = JSON.parse(stdout) as { id: string; effectiveLabel: string };

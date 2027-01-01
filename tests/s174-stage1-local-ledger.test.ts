@@ -1377,6 +1377,7 @@ describe('ADR 0024 Stage 1 — Local Ledger, Bindings, Resolver & Service', () =
       'sandbox',
       '--entity',
       'service.catalog',
+      '-y',
       '--json',
     ]);
     expect(setRes.exitCode).toBe(0);
@@ -1460,6 +1461,7 @@ describe('ADR 0024 Stage 1 — Local Ledger, Bindings, Resolver & Service', () =
       'remove',
       '--domain',
       'sandbox',
+      '-y',
       '--json',
     ]);
     expect(rmRes.exitCode).toBe(0);

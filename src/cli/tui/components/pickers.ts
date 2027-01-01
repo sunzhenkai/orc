@@ -245,8 +245,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     if (this.filtered.length === 0) {
       lines.push(fitWidth(palette.subtle(t('tui.picker.noMatches')), innerWidth));
     } else {
-      const needsCounter = this.filtered.length > listBudget;
-      const maxVisible = Math.max(1, needsCounter ? listBudget - 1 : listBudget);
+      const maxVisible = listBudget;
       const start = Math.max(
         0,
         Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filtered.length - maxVisible),
@@ -272,15 +271,6 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
         const desc = item.description ? ` ${palette.subtle(sanitizeInlineText(item.description))}` : '';
         const row = `${prefix}${checkPrefix}${groupBadge} ${label}${badge}${desc}`;
         lines.push(active ? palette.selectedRow(fitWidth(row, innerWidth)) : fitWidth(row, innerWidth));
-      }
-
-      if (this.filtered.length > maxVisible) {
-        lines.push(
-          fitWidth(
-            palette.subtle(`  (${this.selectedIndex + 1}/${this.filtered.length})`),
-            innerWidth,
-          ),
-        );
       }
     }
 

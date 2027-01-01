@@ -622,7 +622,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
           tier: 'side_effect',
           name: 'orc_update_config',
           description:
-            'Update orc configuration cleanly and notify the live orc process. Supports preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain (use/create/update), preset (use/save/remove), and role (set/reset/council).',
+            'Update orc configuration cleanly and notify the live orc process. Supports preferences, defaultHarness, activeProviderId, providerEnabled, acpDefaultAgentId, acpReadonlyOnly, acpTimeouts, reviewPreferences, domain (use/create/update/rename/delete), preset (use/save/remove), and role (set/reset/council).',
           parameters: {
             type: 'object',
             properties: {
@@ -665,7 +665,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               domain: {
                 type: 'object',
                 description:
-                  'Manage domains: { action: "use"|"create"|"update"|"delete", slug, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders?, envPassthrough?, policy?: DomainPolicy|null, reassignTo?, force? }',
+                  'Manage domains: { action: "use"|"create"|"update"|"rename"|"delete", slug, newSlug?, name?, description?, defaultCwd?, systemPrompt?, defaultBindingSpec?, allowedProviders?, envPassthrough?, policy?: DomainPolicy|null, reassignTo?, force? }',
               },
               preset: {
                 type: 'object',
@@ -1034,6 +1034,16 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     ...(validatedPolicy !== undefined ? { policy: validatedPolicy } : {}),
                   });
                   applied.push(`domain.update(${updated.slug})`);
+                } else if (action === 'rename') {
+                  const newSlug =
+                    typeof domainArg['newSlug'] === 'string' ? domainArg['newSlug'].trim() : '';
+                  if (!newSlug) throw new Error('domain rename requires newSlug.');
+                  const renamed = app.domains.rename(slug, newSlug, {
+                    ...(typeof domainArg['name'] === 'string' && domainArg['name'].trim()
+                      ? { name: domainArg['name'].trim() }
+                      : {}),
+                  });
+                  applied.push(`domain.rename(${renamed.oldSlug}->${renamed.newSlug})`);
                 } else if (action === 'delete') {
                   const deleted = app.domains.delete(slug, {
                     ...(typeof domainArg['reassignTo'] === 'string' &&
@@ -1045,7 +1055,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                   applied.push(`domain.delete(${deleted.deletedSlug})`);
                 } else {
                   throw new Error(
-                    `Invalid domain action '${action}'. Expected 'use', 'create', 'update', or 'delete'.`,
+                    `Invalid domain action '${action}'. Expected 'use', 'create', 'update', 'rename', or 'delete'.`,
                   );
                 }
               }
