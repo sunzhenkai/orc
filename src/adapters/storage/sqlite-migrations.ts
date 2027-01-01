@@ -1363,6 +1363,20 @@ export const MIGRATIONS: readonly {
     ],
     sql: '',
   },
+  {
+    version: 27,
+    ensureColumns: [
+      { table: 'sessions', column: 'orc_version', definition: 'TEXT' },
+      { table: 'sessions', column: 'orc_commit', definition: 'TEXT' },
+      { table: 'sessions', column: 'last_orc_version', definition: 'TEXT' },
+      { table: 'sessions', column: 'last_orc_commit', definition: 'TEXT' },
+      { table: 'work_sessions', column: 'orc_version', definition: 'TEXT' },
+      { table: 'work_sessions', column: 'orc_commit', definition: 'TEXT' },
+      { table: 'work_sessions', column: 'last_orc_version', definition: 'TEXT' },
+      { table: 'work_sessions', column: 'last_orc_commit', definition: 'TEXT' },
+    ],
+    sql: '',
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

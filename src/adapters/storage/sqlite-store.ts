@@ -163,6 +163,7 @@ import {
   type SyncWorkSessionPayload,
   type SyncWorkSessionSnapshotInput,
 } from '../../domain/sync.js';
+import { getOrcRuntimeVersion } from '../../app/orc-version.js';
 import { LATEST_MIGRATION_VERSION, MIGRATIONS } from './sqlite-migrations.js';
 
 function nowIso(): string {
@@ -1297,6 +1298,10 @@ export class SqliteStore {
     const sessionTaskId = asOptString(row['session_task_id']);
     const binding = parseJson<AgentBinding>(row['binding_json']);
     const acpSessionId = asOptString(row['acp_session_id']);
+    const orcVersion = asOptString(row['orc_version']);
+    const orcCommit = asOptString(row['orc_commit']);
+    const lastOrcVersion = asOptString(row['last_orc_version']);
+    const lastOrcCommit = asOptString(row['last_orc_commit']);
     return {
       id: asString(row['id']),
       domainId: asString(row['domain_id']),
@@ -1307,6 +1312,10 @@ export class SqliteStore {
       ...(binding !== undefined ? { binding } : {}),
       ...(acpSessionId !== undefined ? { acpSessionId } : {}),
       cwd: asString(row['cwd']),
+      ...(orcVersion !== undefined ? { orcVersion } : {}),
+      ...(orcCommit !== undefined ? { orcCommit } : {}),
+      ...(lastOrcVersion !== undefined ? { lastOrcVersion } : {}),
+      ...(lastOrcCommit !== undefined ? { lastOrcCommit } : {}),
       createdAt: asString(row['created_at']),
       updatedAt: asString(row['updated_at']),
     };
@@ -1320,14 +1329,36 @@ export class SqliteStore {
     readonly title: string;
     readonly binding?: AgentBinding;
     readonly cwd: string;
+    readonly orcVersion?: string;
+    readonly orcCommit?: string;
+    readonly lastOrcVersion?: string;
+    readonly lastOrcCommit?: string;
   }): Session {
     const id = newId('ses');
     const now = nowIso();
+    const hasExplicitCreatedVersion =
+      input.orcVersion !== undefined || input.orcCommit !== undefined;
+    const runtimeVersion = hasExplicitCreatedVersion ? undefined : getOrcRuntimeVersion();
+    const orcVersion = hasExplicitCreatedVersion
+      ? input.orcVersion?.trim() || null
+      : (runtimeVersion?.version ?? null);
+    const orcCommit = hasExplicitCreatedVersion
+      ? input.orcCommit?.trim() || null
+      : (runtimeVersion?.commit ?? null);
+    const hasExplicitLastVersion =
+      input.lastOrcVersion !== undefined || input.lastOrcCommit !== undefined;
+    const lastOrcVersion = hasExplicitLastVersion
+      ? input.lastOrcVersion?.trim() || null
+      : orcVersion;
+    const lastOrcCommit = hasExplicitLastVersion
+      ? input.lastOrcCommit?.trim() || null
+      : orcCommit;
     this.db
       .prepare(`
         INSERT INTO sessions (
-          id, domain_id, kind, work_session_id, session_task_id, title, binding_json, cwd, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, domain_id, kind, work_session_id, session_task_id, title, binding_json, cwd,
+          orc_version, orc_commit, last_orc_version, last_orc_commit, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -1338,6 +1369,10 @@ export class SqliteStore {
         input.title,
         input.binding ? JSON.stringify(input.binding) : null,
         input.cwd,
+        orcVersion,
+        orcCommit,
+        lastOrcVersion,
+        lastOrcCommit,
         now,
         now,
       );
@@ -1371,6 +1406,10 @@ export class SqliteStore {
       readonly binding?: AgentBinding | null;
       readonly acpSessionId?: string | null;
       readonly cwd?: string;
+      readonly orcVersion?: string | null;
+      readonly orcCommit?: string | null;
+      readonly lastOrcVersion?: string | null;
+      readonly lastOrcCommit?: string | null;
     },
   ): Session {
     const existing = this.getSession(id);
@@ -1404,13 +1443,51 @@ export class SqliteStore {
           ? patch.acpSessionId
           : (existing.acpSessionId ?? null);
     const nextCwd = patch.cwd ?? existing.cwd;
+    const nextOrcVersion =
+      patch.orcVersion === null
+        ? null
+        : patch.orcVersion !== undefined
+          ? patch.orcVersion
+          : (existing.orcVersion ?? null);
+    const nextOrcCommit =
+      patch.orcCommit === null
+        ? null
+        : patch.orcCommit !== undefined
+          ? patch.orcCommit
+          : (existing.orcCommit ?? null);
+    const nextLastOrcVersion =
+      patch.lastOrcVersion === null
+        ? null
+        : patch.lastOrcVersion !== undefined
+          ? patch.lastOrcVersion
+          : (existing.lastOrcVersion ?? null);
+    const nextLastOrcCommit =
+      patch.lastOrcCommit === null
+        ? null
+        : patch.lastOrcCommit !== undefined
+          ? patch.lastOrcCommit
+          : (existing.lastOrcCommit ?? null);
     this.db
       .prepare(`
         UPDATE sessions
-        SET title = ?, work_session_id = ?, session_task_id = ?, binding_json = ?, acp_session_id = ?, cwd = ?, updated_at = ?
+        SET title = ?, work_session_id = ?, session_task_id = ?, binding_json = ?, acp_session_id = ?, cwd = ?,
+            orc_version = ?, orc_commit = ?, last_orc_version = ?, last_orc_commit = ?, updated_at = ?
         WHERE id = ?
       `)
-      .run(nextTitle, nextWsId, nextTaskId, nextBinding, nextAcp, nextCwd, now, id);
+      .run(
+        nextTitle,
+        nextWsId,
+        nextTaskId,
+        nextBinding,
+        nextAcp,
+        nextCwd,
+        nextOrcVersion,
+        nextOrcCommit,
+        nextLastOrcVersion,
+        nextLastOrcCommit,
+        now,
+        id,
+      );
     return this.getSession(id)!;
   }
 
@@ -1497,6 +1574,10 @@ export class SqliteStore {
     const syncOriginDeviceId = asOptString(row['sync_origin_device_id']);
     const syncOriginDeviceName = asOptString(row['sync_origin_device_name']);
     const syncRemoteCode = asOptString(row['sync_remote_code']);
+    const orcVersion = asOptString(row['orc_version']);
+    const orcCommit = asOptString(row['orc_commit']);
+    const lastOrcVersion = asOptString(row['last_orc_version']);
+    const lastOrcCommit = asOptString(row['last_orc_commit']);
 
     return {
       id: asString(row['id']),
@@ -1522,6 +1603,10 @@ export class SqliteStore {
       ...(syncOriginDeviceId !== undefined ? { syncOriginDeviceId } : {}),
       ...(syncOriginDeviceName !== undefined ? { syncOriginDeviceName } : {}),
       ...(syncRemoteCode !== undefined ? { syncRemoteCode } : {}),
+      ...(orcVersion !== undefined ? { orcVersion } : {}),
+      ...(orcCommit !== undefined ? { orcCommit } : {}),
+      ...(lastOrcVersion !== undefined ? { lastOrcVersion } : {}),
+      ...(lastOrcCommit !== undefined ? { lastOrcCommit } : {}),
       createdAt: asString(row['created_at']),
       updatedAt: asString(row['updated_at']),
     };
@@ -1561,6 +1646,10 @@ export class SqliteStore {
     readonly roleFailoverState?: Readonly<Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>>>;
     readonly originSessionId?: string;
     readonly binding?: AgentBinding;
+    readonly orcVersion?: string;
+    readonly orcCommit?: string;
+    readonly lastOrcVersion?: string;
+    readonly lastOrcCommit?: string;
   }): WorkSession {
     const id = newId('wses');
     const code = this.nextWorkSessionCode();
@@ -1571,6 +1660,23 @@ export class SqliteStore {
     const normalizedRoleFailover = input.roleFailoverState
       ? normalizeStoredRoleFailoverState(input.roleFailoverState)
       : undefined;
+    const hasExplicitCreatedVersion =
+      input.orcVersion !== undefined || input.orcCommit !== undefined;
+    const runtimeVersion = hasExplicitCreatedVersion ? undefined : getOrcRuntimeVersion();
+    const orcVersion = hasExplicitCreatedVersion
+      ? input.orcVersion?.trim() || null
+      : (runtimeVersion?.version ?? null);
+    const orcCommit = hasExplicitCreatedVersion
+      ? input.orcCommit?.trim() || null
+      : (runtimeVersion?.commit ?? null);
+    const hasExplicitLastVersion =
+      input.lastOrcVersion !== undefined || input.lastOrcCommit !== undefined;
+    const lastOrcVersion = hasExplicitLastVersion
+      ? input.lastOrcVersion?.trim() || null
+      : orcVersion;
+    const lastOrcCommit = hasExplicitLastVersion
+      ? input.lastOrcCommit?.trim() || null
+      : orcCommit;
 
     const transcript = this.createSession({
       domainId: input.domainId,
@@ -1579,6 +1685,10 @@ export class SqliteStore {
       title: `[${code}] ${input.title}`,
       ...(input.binding ? { binding: input.binding } : {}),
       cwd: input.cwd,
+      ...(orcVersion !== null ? { orcVersion } : {}),
+      ...(orcCommit !== null ? { orcCommit } : {}),
+      ...(lastOrcVersion !== null ? { lastOrcVersion } : {}),
+      ...(lastOrcCommit !== null ? { lastOrcCommit } : {}),
     });
 
     this.db
@@ -1587,8 +1697,9 @@ export class SqliteStore {
           id, domain_id, code, title, goal, status, policy_json, workflow_steps_json, permission_mode,
           auto_created, route_reason, verification_summary,
           cwd, worktree_json, role_failover_json, origin_session_id, transcript_session_id, active_plan_version,
+          orc_version, orc_commit, last_orc_version, last_orc_commit,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -1609,6 +1720,10 @@ export class SqliteStore {
         normalizedRoleFailover ? JSON.stringify(normalizedRoleFailover) : null,
         input.originSessionId ?? null,
         transcript.id,
+        orcVersion,
+        orcCommit,
+        lastOrcVersion,
+        lastOrcCommit,
         now,
         now,
       );
@@ -1708,6 +1823,10 @@ export class SqliteStore {
       readonly roleFailoverState?: Readonly<Partial<Record<SingleBindingRoleId, RoleSessionFailoverState>>> | null;
       readonly activePlanVersion?: number | null;
       readonly archivedAt?: string | null;
+      readonly orcVersion?: string | null;
+      readonly orcCommit?: string | null;
+      readonly lastOrcVersion?: string | null;
+      readonly lastOrcCommit?: string | null;
     },
   ): WorkSession {
     const existing = this.getWorkSessionById(id);
@@ -1777,13 +1896,38 @@ export class SqliteStore {
           : existing.roleFailoverState && Object.keys(existing.roleFailoverState).length > 0
             ? JSON.stringify(existing.roleFailoverState)
             : null;
+    const nextOrcVersion =
+      patch.orcVersion === null
+        ? null
+        : patch.orcVersion !== undefined
+          ? patch.orcVersion
+          : (existing.orcVersion ?? null);
+    const nextOrcCommit =
+      patch.orcCommit === null
+        ? null
+        : patch.orcCommit !== undefined
+          ? patch.orcCommit
+          : (existing.orcCommit ?? null);
+    const nextLastOrcVersion =
+      patch.lastOrcVersion === null
+        ? null
+        : patch.lastOrcVersion !== undefined
+          ? patch.lastOrcVersion
+          : (existing.lastOrcVersion ?? null);
+    const nextLastOrcCommit =
+      patch.lastOrcCommit === null
+        ? null
+        : patch.lastOrcCommit !== undefined
+          ? patch.lastOrcCommit
+          : (existing.lastOrcCommit ?? null);
 
     this.db
       .prepare(`
         UPDATE work_sessions
         SET title = ?, goal = ?, status = ?, policy_json = ?, workflow_steps_json = ?, permission_mode = ?,
             route_reason = ?, verification_summary = ?, cwd = ?, worktree_json = ?,
-            knowledge_retrieval_json = ?, role_failover_json = ?, active_plan_version = ?, archived_at = ?, updated_at = ?
+            knowledge_retrieval_json = ?, role_failover_json = ?, active_plan_version = ?, archived_at = ?,
+            orc_version = ?, orc_commit = ?, last_orc_version = ?, last_orc_commit = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
@@ -1801,6 +1945,10 @@ export class SqliteStore {
         nextRoleFailoverJson,
         nextPlanVer,
         nextArchivedAt,
+        nextOrcVersion,
+        nextOrcCommit,
+        nextLastOrcVersion,
+        nextLastOrcCommit,
         now,
         id,
       );
@@ -6511,6 +6659,10 @@ export class SqliteStore {
       const syncOriginDeviceName =
         payload.originDeviceName?.trim() || existing?.syncOriginDeviceName || null;
       const syncRemoteCode = payload.code.trim().toUpperCase() || existing?.syncRemoteCode || null;
+      const orcVersion = payload.orcVersion?.trim() || existing?.orcVersion || null;
+      const orcCommit = payload.orcCommit?.trim() || existing?.orcCommit || null;
+      const lastOrcVersion = payload.lastOrcVersion?.trim() || existing?.lastOrcVersion || null;
+      const lastOrcCommit = payload.lastOrcCommit?.trim() || existing?.lastOrcCommit || null;
 
       if (existing) {
         this.db
@@ -6531,6 +6683,10 @@ export class SqliteStore {
                  sync_origin_device_id = ?,
                  sync_origin_device_name = ?,
                  sync_remote_code = ?,
+                 orc_version = ?,
+                 orc_commit = ?,
+                 last_orc_version = ?,
+                 last_orc_commit = ?,
                  updated_at = ?
              WHERE id = ?`,
           )
@@ -6550,6 +6706,10 @@ export class SqliteStore {
             syncOriginDeviceId,
             syncOriginDeviceName,
             syncRemoteCode,
+            orcVersion,
+            orcCommit,
+            lastOrcVersion,
+            lastOrcCommit,
             updatedAt,
             payload.id,
           );
@@ -6559,8 +6719,9 @@ export class SqliteStore {
           .prepare(
             `INSERT INTO sessions (
                id, domain_id, kind, work_session_id, session_task_id, title,
-               binding_json, acp_session_id, cwd, created_at, updated_at
-             ) VALUES (?, ?, 'work', ?, NULL, ?, NULL, NULL, ?, ?, ?)`,
+               binding_json, acp_session_id, cwd, orc_version, orc_commit, last_orc_version, last_orc_commit,
+               created_at, updated_at
+             ) VALUES (?, ?, 'work', ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             transcriptId,
@@ -6568,6 +6729,10 @@ export class SqliteStore {
             payload.id,
             `[${codeResolution.code}] ${payload.title}`,
             resolvedCwd,
+            orcVersion,
+            orcCommit,
+            lastOrcVersion,
+            lastOrcCommit,
             createdAt,
             updatedAt,
           );
@@ -6580,8 +6745,9 @@ export class SqliteStore {
                cwd, worktree_json, role_failover_json, origin_session_id, transcript_session_id,
                active_plan_version, archived_at, owner_pid, owner_token, heartbeat_at,
                sync_origin_device_id, sync_origin_device_name, sync_remote_code,
+               orc_version, orc_commit, last_orc_version, last_orc_commit,
                created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             payload.id,
@@ -6603,6 +6769,10 @@ export class SqliteStore {
             syncOriginDeviceId,
             syncOriginDeviceName,
             syncRemoteCode,
+            orcVersion,
+            orcCommit,
+            lastOrcVersion,
+            lastOrcCommit,
             createdAt,
             updatedAt,
           );

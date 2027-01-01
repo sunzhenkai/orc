@@ -832,6 +832,10 @@ export interface Session {
   readonly binding?: AgentBinding;
   readonly acpSessionId?: string;
   readonly cwd: string;
+  readonly orcVersion?: string;
+  readonly orcCommit?: string;
+  readonly lastOrcVersion?: string;
+  readonly lastOrcCommit?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -1051,6 +1055,10 @@ export interface WorkSession {
   readonly syncOriginDeviceId?: string;
   readonly syncOriginDeviceName?: string;
   readonly syncRemoteCode?: string;
+  readonly orcVersion?: string;
+  readonly orcCommit?: string;
+  readonly lastOrcVersion?: string;
+  readonly lastOrcCommit?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }

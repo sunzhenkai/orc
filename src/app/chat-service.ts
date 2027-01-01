@@ -74,6 +74,7 @@ import type { AgentService } from './agent-service.js';
 import type { CapabilityService } from './capability-service.js';
 import type { DecisionService } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
+import { getOrcRuntimeVersion } from './orc-version.js';
 import {
   buildMcpErrorDedupeKey,
   buildToolErrorDedupeKey,
@@ -557,7 +558,20 @@ export class ChatService {
     const targetCwd = this.domains.resolveCwd(domain, cwd);
     const mainSessions = this.store.listSessions(domain.id, 'main');
     const exact = mainSessions.find((session) => path.resolve(session.cwd) === targetCwd);
-    if (exact) return exact;
+    if (exact) {
+      const runtimeVersion = getOrcRuntimeVersion();
+      if (
+        (runtimeVersion.version !== undefined || runtimeVersion.commit !== undefined) &&
+        (runtimeVersion.version !== exact.lastOrcVersion ||
+          runtimeVersion.commit !== exact.lastOrcCommit)
+      ) {
+        return this.store.updateSession(exact.id, {
+          lastOrcVersion: runtimeVersion.version ?? null,
+          lastOrcCommit: runtimeVersion.commit ?? null,
+        });
+      }
+      return exact;
+    }
     return this.createMainSession({
       domainSlug: domain.slug,
       cwd: targetCwd,

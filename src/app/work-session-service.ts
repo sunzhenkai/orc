@@ -72,6 +72,7 @@ import {
 } from '../domain/types.js';
 import type { ChatService } from './chat-service.js';
 import type { DecisionService } from './decision-service.js';
+import { getOrcRuntimeVersion } from './orc-version.js';
 import type { DomainService } from './domain-service.js';
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
@@ -810,10 +811,33 @@ export class WorkSessionService {
         );
       }
 
+      const runtimeVersion = getOrcRuntimeVersion();
+      const hasRuntimeVersion =
+        runtimeVersion.version !== undefined || runtimeVersion.commit !== undefined;
+      const runtimeVersionChanged =
+        hasRuntimeVersion &&
+        (runtimeVersion.version !== ws.lastOrcVersion ||
+          runtimeVersion.commit !== ws.lastOrcCommit);
+      const lastVersionPatch = runtimeVersionChanged
+        ? {
+            lastOrcVersion: runtimeVersion.version ?? null,
+            lastOrcCommit: runtimeVersion.commit ?? null,
+          }
+        : {};
+
       if (ws.status === toStatus) {
-        const updated =
+        const nextVerificationSummary =
           verificationSummary && verificationSummary !== ws.verificationSummary
-            ? this.store.updateWorkSession(ws.id, { verificationSummary })
+            ? verificationSummary
+            : undefined;
+        const updated =
+          nextVerificationSummary !== undefined || runtimeVersionChanged
+            ? this.store.updateWorkSession(ws.id, {
+                ...(nextVerificationSummary !== undefined
+                  ? { verificationSummary: nextVerificationSummary }
+                  : {}),
+                ...lastVersionPatch,
+              })
             : ws;
         if (toStatus === 'done' || toStatus === 'cancelled') {
           this.store.supersedeDraftSessionPlans(ws.id);
@@ -830,6 +854,7 @@ export class WorkSessionService {
           : shouldClearStaleVerification
             ? { verificationSummary: null }
             : {}),
+        ...lastVersionPatch,
       });
       if (toStatus === 'done' || toStatus === 'cancelled') {
         this.store.supersedeDraftSessionPlans(ws.id);

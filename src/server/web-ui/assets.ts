@@ -3053,6 +3053,23 @@ export const WEB_UI_JS = `(() => {
     return el('section', { className: 'drawer-section' }, [head, content]);
   }
 
+  function formatOrcVersionLabel(version, commit) {
+    const v = typeof version === 'string' ? version.trim() : '';
+    const c = typeof commit === 'string' ? commit.trim() : '';
+    const vLabel = v ? (v.startsWith('v') ? v : 'v' + v) : '';
+    if (vLabel && c) return vLabel + ' (' + c + ')';
+    return vLabel || c || '';
+  }
+
+  function formatOrcVersionSummary(payload) {
+    if (!payload || typeof payload !== 'object') return '';
+    const created = formatOrcVersionLabel(payload.orcVersion, payload.orcCommit);
+    const last = formatOrcVersionLabel(payload.lastOrcVersion, payload.lastOrcCommit);
+    if (!created && !last) return '';
+    if (created && last && created !== last) return created + ' -> ' + last;
+    return created || last;
+  }
+
   function buildWorkSessionDrawerSections(entity, payload) {
     const sections = [];
     const metaEntries = [
@@ -3060,6 +3077,7 @@ export const WEB_UI_JS = `(() => {
       ['Status', payload.status, false],
       ['Domain', entity.domainSlug || payload.domainSlug, true],
       ['Version', 'v' + entity.version, true],
+      ['Orc Version', formatOrcVersionSummary(payload), true],
       ['Policy', extractPolicySummary(payload), true],
       ['Permission Mode', payload.permissionMode, true],
       ['Origin Device', payload.originDeviceName || deviceDisplayName(payload.originDeviceId || entity.updatedByDeviceId), false],
