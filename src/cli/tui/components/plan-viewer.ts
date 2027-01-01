@@ -125,12 +125,15 @@ export class PlanViewerComponent implements Component, HeightAwareOverlay {
     });
     const contentLines = md.render(innerWidth);
     // Overhead: top/bottom border (2) + tabBar (1) + divider (1) = 4
-    const maxViewport = Math.max(3, Math.min(20, maxTotalHeight - 4));
+    const maxViewport = Math.max(3, maxTotalHeight - 4);
     this.lastBodyHeight = maxViewport;
     const maxOffset = Math.max(0, contentLines.length - maxViewport);
     if (this.scrollOffset > maxOffset) this.scrollOffset = maxOffset;
 
     const slice = contentLines.slice(this.scrollOffset, this.scrollOffset + maxViewport);
+    while (slice.length < maxViewport) {
+      slice.push('');
+    }
     const scrollTag =
       contentLines.length > maxViewport
         ? palette.subtle(

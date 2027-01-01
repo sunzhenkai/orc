@@ -223,7 +223,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     const maxTotalHeight = this.maxHeightProvider ? Math.max(7, Math.floor(this.maxHeightProvider())) : 17;
     const noticeRows = this.multiSelectNotice ? 1 : 0;
     // Overhead: top/bottom border (2) + search prompt (1) + divider (1) + optional notice (0|1)
-    const listBudget = Math.max(1, Math.min(13, maxTotalHeight - 4 - noticeRows));
+    const listBudget = Math.max(1, maxTotalHeight - 4 - noticeRows);
     const lines: string[] = [];
 
     const searchPrompt = `${palette.chat('› ')}${
@@ -284,6 +284,11 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       }
     }
 
+    const targetInnerLines = 2 + noticeRows + listBudget;
+    while (lines.length < targetInnerLines) {
+      lines.push('');
+    }
+
     const rightTitle =
       this.multiSelect && this.selectedIds.size > 0
         ? palette.ok(t('tui.picker.selectedSummary', { count: this.selectedIds.size }))
@@ -293,6 +298,10 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
     const leftFooter = this.multiSelect
       ? `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))}  ${palette.muted('Tab/Space')} ${palette.subtle(t('tui.picker.multi'))}  ${palette.muted('Enter')} ${palette.subtle(this.selectedIds.size > 0 ? t('tui.picker.submitCount', { count: this.selectedIds.size }) : t('tui.picker.run'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.picker.close'))}`
       : `${palette.muted('↑↓')} ${palette.subtle(t('tui.picker.move'))}  ${palette.muted('Enter')} ${palette.subtle(t('tui.picker.select'))}  ${palette.muted('Esc')} ${palette.subtle(t('tui.picker.close'))}`;
+    const rightFooter =
+      this.filtered.length > 0
+        ? palette.subtle(`(${this.selectedIndex + 1}/${this.filtered.length})`)
+        : undefined;
 
     return renderPanel({
       width: safeWidth,
@@ -300,6 +309,7 @@ export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverl
       leftTitle: palette.bold(palette.chat(`◆ ${sanitizeInlineText(this.title)}`)),
       ...(rightTitle ? { rightTitle } : {}),
       leftFooter,
+      ...(rightFooter ? { rightFooter } : {}),
       borderFn: palette.chat,
       paddingX: padX,
       opaqueBg: true,

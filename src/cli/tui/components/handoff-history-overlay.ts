@@ -485,9 +485,12 @@ export class HandoffHistoryOverlayComponent implements Component, HeightAwareOve
         fitWidth(palette.muted(t('tui.history.emptyDesc')), innerWidth),
         '',
       ];
+      while (emptyLines.length < innerBudget) {
+        emptyLines.push('');
+      }
       return renderPanel({
         width: safeWidth,
-        lines: emptyLines,
+        lines: emptyLines.slice(0, innerBudget),
         leftTitle: `${palette.amberPill(t('tui.history.title'))} ${palette.bold(palette.task(this.data.sessionCode))} ${palette.muted(cleanTitle)}`,
         rightTitle: palette.muted(t('tui.history.emptyRightTitle')),
         leftFooter: palette.subtle(t('tui.history.emptyFooter')),
