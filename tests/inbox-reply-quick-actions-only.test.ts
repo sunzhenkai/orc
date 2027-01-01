@@ -143,8 +143,9 @@ describe('Inbox Reply-first view & quick-actions-only distillation', () => {
       expect(rendered).not.toContain(`[${t('tui.inbox.tabSummary')}]`);
       expect(rendered).toContain('双写事实源分裂');
       expect(rendered).toContain('PruneMissing');
-      expect(rendered).toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
-      expect(rendered).toContain('方案 A：收口到 Release');
+      // S41_RAW_REPLY already includes an explicit Choices (- [1]/- [2]/- [3]) list, so Reply view omits the duplicate Quick Actions section
+      expect(rendered).not.toContain(`▌ ${t('tui.inboxFmt.secQuickActions')}`);
+      expect(rendered).toContain('方案 A：收口到');
       expect(rendered).not.toContain(`▌ ${t('tui.inboxFmt.secDispositions')}`);
       expect(rendered).not.toContain(`▌ ${t('tui.inboxFmt.secNextStep')}`);
 

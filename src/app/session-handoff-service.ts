@@ -282,16 +282,69 @@ export function isPlaceholderQuickReplyAction(action: {
   return false;
 }
 
+const KEEP_LOCAL_COMPLETE_RE =
+  /(?:暂不推送|先不推送|不推送|保留本地|仅保留本地|仅结束等待|结束等待|暂不发布|不发布|keep\s+local|don'?t\s+push|do\s+not\s+push|no\s+push)/iu;
+const KEEP_LOCAL_STRIP_RE =
+  /(?:(?:暂不|先不|先别|不要|不用|无需|暂缓|暂时不做|不做|不清理|不删除|不提交|不推送|不发布)[^，,；;。！？!?\n]*|仅?保留(?:本地|工作区|现状|原样|分支)(?:提交|改动|代码|状态)?|仅?结束(?:等待|本轮|会话)|直接(?:验收)?完成|标记?(?:完成|已读)|keep\s+local(?:ly)?|don'?t\s+push|do\s+not\s+push|no\s+push)/giu;
+const GIT_PUSH_INTENT_RE = /(?:推送|push)/iu;
+const GIT_PUSH_NEGATED_RE = /(?:暂不推送|先不推送|不推送|不要推送|无需推送|don'?t\s+push|do\s+not\s+push|no\s+push)/iu;
+
+/**
+ * Returns true when an action occupies a contextual `$1/$2/$3` disposition slot
+ * (`reply`, `local_delivery`, or promoted contextual `complete`).
+ */
+export function isContextualQuickAction(action: SessionQuickAction): boolean {
+  return (
+    action.kind === 'reply' ||
+    action.kind === 'local_delivery' ||
+    Boolean(action.contextual)
+  );
+}
+
+/**
+ * Returns true when a contextual choice represents a pure keep-local / close-without-push
+ * action ("暂不推送 / 保留本地 / 不推送 / 仅结束等待") with no remaining actionable agent work,
+ * eligible for promotion to zero-LLM `kind: 'complete'` with `contextual: true`.
+ */
+export function isKeepLocalCompleteChoice(action: {
+  readonly label?: string;
+  readonly prompt?: string;
+  readonly description?: string;
+}): boolean {
+  const cleanLabel = cleanQuickActionLabelText(action.label ?? '');
+  const cleanPrompt = stripMarkdownNoise(
+    (action.prompt ?? '').replace(/^\s*(?:\[\d+\]|选\s*\d+\s*[:：]?)\s*/u, '').trim(),
+  );
+  if (!cleanLabel) return false;
+  const combined = `${cleanLabel} ${cleanPrompt}`.trim();
+  if (!KEEP_LOCAL_COMPLETE_RE.test(combined)) return false;
+  const remainingPrompt = cleanPrompt.replace(KEEP_LOCAL_STRIP_RE, ' ').trim();
+  const remainingLabel = cleanLabel.replace(KEEP_LOCAL_STRIP_RE, ' ').trim();
+  const inspectOrDiffRe = /(?:先看|展示|\bdiff\b|\bstatus\b)/iu;
+  if (
+    ACTIONABLE_VERB_RE.test(remainingPrompt) ||
+    ACTIONABLE_VERB_RE.test(remainingLabel) ||
+    inspectOrDiffRe.test(remainingPrompt) ||
+    inspectOrDiffRe.test(remainingLabel)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 interface SanitizedReplyCandidate {
+  readonly kind: 'reply' | 'local_delivery' | 'complete';
   readonly rawLabel: string;
   label: string;
   readonly rawPrompt: string;
-  readonly prompt: string;
+  readonly prompt?: string;
   readonly description?: string;
   readonly recommended?: boolean;
   readonly turnGrants?: readonly QuickActionTurnGrant[];
   readonly autoWrap?: boolean;
   readonly source?: SessionQuickActionSource;
+  readonly contextual?: boolean;
+  readonly directDelivery?: SessionQuickAction['directDelivery'];
 }
 
 function cleanQuickActionLabelText(raw: string): string {
@@ -377,16 +430,89 @@ function disambiguateContextualReplyLabels(
 function sanitizeContextualReplyActions(
   replies: readonly SessionQuickAction[],
   maxCount = MAX_CONTEXTUAL_REPLY_ACTIONS,
+  options?: { readonly promoteKeepLocalToComplete?: boolean },
 ): SessionQuickAction[] {
   const candidates: SanitizedReplyCandidate[] = [];
-  const seenPrompts = new Set<string>();
+  const seenKeys = new Set<string>();
+  const promoteKeepLocal = Boolean(options?.promoteKeepLocalToComplete);
+
   for (const item of replies) {
     if (candidates.length >= maxCount) break;
-    if (item.kind !== 'reply') continue;
-    const rawPrompt = (item.prompt ?? '').trim();
     const rawLabel = cleanQuickActionLabelText(item.label);
     const label = trimQuickActionLabel(rawLabel, QUICK_ACTION_LABEL_MAX_LEN);
-    if (!rawPrompt || !label) continue;
+    if (!label) continue;
+
+    if (item.kind === 'local_delivery') {
+      const repoKey = (item.directDelivery?.repoPaths ?? []).join(',');
+      const key = `local_delivery:${label.toLowerCase()}:${Boolean(item.autoWrap ?? item.directDelivery?.autoWrap)}:${repoKey}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const rawPrompt = (item.prompt ?? '').trim();
+      candidates.push({
+        kind: 'local_delivery',
+        rawLabel,
+        label,
+        rawPrompt,
+        ...(rawPrompt ? { prompt: clipText(rawPrompt, 360) } : {}),
+        ...(item.description?.trim() ? { description: clipText(item.description.trim(), 88) } : {}),
+        ...(item.recommended ? { recommended: true } : {}),
+        ...(item.turnGrants && item.turnGrants.length > 0 ? { turnGrants: item.turnGrants } : {}),
+        ...(item.autoWrap !== undefined ? { autoWrap: item.autoWrap } : {}),
+        ...(item.source ? { source: item.source } : {}),
+        contextual: true,
+        ...(item.directDelivery ? { directDelivery: item.directDelivery } : {}),
+      });
+      continue;
+    }
+
+    if (item.kind === 'complete' && item.contextual) {
+      const key = `complete:${label.toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      candidates.push({
+        kind: 'complete',
+        rawLabel,
+        label,
+        rawPrompt: '',
+        ...(item.description?.trim() ? { description: clipText(item.description.trim(), 88) } : {}),
+        ...(item.recommended ? { recommended: true } : {}),
+        ...(item.source ? { source: item.source } : {}),
+        contextual: true,
+      });
+      continue;
+    }
+
+    if (item.kind !== 'reply') continue;
+    const rawPrompt = (item.prompt ?? '').trim();
+    if (!rawPrompt) continue;
+
+    if (
+      promoteKeepLocal &&
+      isKeepLocalCompleteChoice({
+        label,
+        prompt: rawPrompt,
+        ...(item.description ? { description: item.description } : {}),
+      })
+    ) {
+      const key = `complete:${label.toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      candidates.push({
+        kind: 'complete',
+        rawLabel,
+        label,
+        rawPrompt: '',
+        description: clipText(
+          item.description?.trim() || '直接验收完成并结束等待，本地提交保留不推送（不唤醒 LLM）',
+          88,
+        ),
+        ...(item.recommended ? { recommended: true } : {}),
+        ...(item.source ? { source: item.source } : {}),
+        contextual: true,
+      });
+      continue;
+    }
+
     if (
       isPlaceholderQuickReplyAction({
         label,
@@ -396,10 +522,11 @@ function sanitizeContextualReplyActions(
     ) {
       continue;
     }
-    const key = rawPrompt.toLowerCase();
-    if (seenPrompts.has(key)) continue;
-    seenPrompts.add(key);
+    const key = `reply:${rawPrompt.toLowerCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
     candidates.push({
+      kind: 'reply',
       rawLabel,
       label,
       rawPrompt,
@@ -417,13 +544,15 @@ function sanitizeContextualReplyActions(
   return candidates.map((entry, idx) => ({
     id: String(idx + 1),
     label: entry.label,
-    kind: 'reply',
-    prompt: entry.prompt,
+    kind: entry.kind,
+    ...(entry.prompt !== undefined ? { prompt: entry.prompt } : {}),
     ...(entry.description ? { description: entry.description } : {}),
     ...(entry.recommended ? { recommended: true } : {}),
     ...(entry.turnGrants && entry.turnGrants.length > 0 ? { turnGrants: entry.turnGrants } : {}),
     ...(entry.autoWrap !== undefined ? { autoWrap: entry.autoWrap } : {}),
     ...(entry.source ? { source: entry.source } : {}),
+    ...(entry.contextual ? { contextual: true } : {}),
+    ...(entry.directDelivery ? { directDelivery: entry.directDelivery } : {}),
   }));
 }
 
@@ -438,6 +567,7 @@ function normalizeContextualReplyActions(
     readonly source?: SessionQuickActionSource;
   }[],
   defaultSource?: SessionQuickActionSource,
+  options?: { readonly promoteKeepLocalToComplete?: boolean },
 ): SessionQuickAction[] {
   const candidates: SessionQuickAction[] = [];
   for (const item of rawActions) {
@@ -457,14 +587,17 @@ function normalizeContextualReplyActions(
       ...(source ? { source } : {}),
     });
   }
-  return sanitizeContextualReplyActions(candidates, MAX_CONTEXTUAL_REPLY_ACTIONS);
+  return sanitizeContextualReplyActions(candidates, MAX_CONTEXTUAL_REPLY_ACTIONS, options);
 }
 
 /**
  * Extracts explicit structured quick actions from a fenced ```` ```orc-quick-actions ````
  * JSON block or `<!-- orc-quick-actions: [...] -->` comment. Preferred over free-text parsing.
  */
-export function extractStructuredQuickActionsBlock(rawText?: string): SessionQuickAction[] {
+export function extractStructuredQuickActionsBlock(
+  rawText?: string,
+  options?: { readonly promoteKeepLocalToComplete?: boolean },
+): SessionQuickAction[] {
   if (!rawText || !rawText.trim()) return [];
   const payloads: string[] = [];
   for (const re of [STRUCTURED_QUICK_ACTIONS_FENCE_RE, STRUCTURED_QUICK_ACTIONS_COMMENT_RE]) {
@@ -497,7 +630,7 @@ export function extractStructuredQuickActionsBlock(rawText?: string): SessionQui
           };
         })
         .filter((item) => item.label.trim() && item.prompt.trim());
-      const actions = normalizeContextualReplyActions(normalized, 'structured_block');
+      const actions = normalizeContextualReplyActions(normalized, 'structured_block', options);
       if (actions.length > 0) return actions;
     } catch {
       // Ignore malformed JSON blocks and continue
@@ -538,6 +671,7 @@ const GENERIC_DISPOSITION_TARGET_RE =
  */
 export function extractReplyQuickActionsFromDispositions(
   dispositions: readonly HandoffDispositionItem[],
+  options?: { readonly promoteKeepLocalToComplete?: boolean },
 ): SessionQuickAction[] {
   const validItems = dispositions.filter(
     (d) => d.action.trim().length > 0 && !isPlaceholderSummaryText(d.action),
@@ -593,7 +727,7 @@ export function extractReplyQuickActionsFromDispositions(
     };
   });
 
-  return sanitizeContextualReplyActions(actions, MAX_CONTEXTUAL_REPLY_ACTIONS);
+  return sanitizeContextualReplyActions(actions, MAX_CONTEXTUAL_REPLY_ACTIONS, options);
 }
 
 /**
@@ -629,7 +763,7 @@ export function classifyHandoffInterruptLevel(
     return 'L2';
   }
   const effectiveActions = resolveEffectiveQuickActions(handoff);
-  if (effectiveActions.some((a) => a.kind === 'reply')) {
+  if (effectiveActions.some((a) => a.kind === 'reply' || a.kind === 'local_delivery')) {
     return 'L2';
   }
   const deliveryCheckText = [
@@ -810,24 +944,68 @@ function mentionsPendingGitDelivery(text?: string): boolean {
 function mergeGitDeliveryQuickActions(
   existing: readonly SessionQuickAction[],
   gitDelivery?: GitDeliverySnapshot,
-  options?: { readonly allowAppendWithExistingReplies?: boolean },
+  options?: {
+    readonly allowAppendWithExistingReplies?: boolean;
+    readonly promoteKeepLocalToComplete?: boolean;
+  },
 ): SessionQuickAction[] {
   const sanitizedExisting = sanitizeContextualReplyActions(
     existing,
     MAX_CONTEXTUAL_REPLY_ACTIONS,
+    {
+      ...(options?.promoteKeepLocalToComplete ? { promoteKeepLocalToComplete: true } : {}),
+    },
   );
   if (!gitDelivery?.hasPendingDelivery) {
-    return sanitizedExisting;
-  }
-  // When business choices are already present on a non-done turn, never let Git delivery
-  // buttons hijack or pollute the decision slots.
-  if (sanitizedExisting.length > 0 && !options?.allowAppendWithExistingReplies) {
     return sanitizedExisting;
   }
   const deliveryActions = buildGitDeliveryQuickActions(gitDelivery);
   if (deliveryActions.length === 0) {
     return sanitizedExisting;
   }
+
+  const isGitDeliveryOrKeepLocal = (a: SessionQuickAction): boolean =>
+    a.source === 'git_delivery' ||
+    a.kind === 'local_delivery' ||
+    (a.kind === 'complete' && Boolean(a.contextual)) ||
+    GIT_DELIVERY_ACTION_RE.test(`${a.label} ${a.prompt ?? ''} ${a.description ?? ''}`) ||
+    isKeepLocalCompleteChoice(a);
+
+  const hasDirectDelivery = deliveryActions.some((a) => a.kind === 'local_delivery');
+  const existingAllDeliveryRelated =
+    sanitizedExisting.length > 0 && sanitizedExisting.every(isGitDeliveryOrKeepLocal);
+
+  // For clean unpushed repos where authoritative `local_delivery` actions exist,
+  // never let LLM distillation downgrade them to plain `kind: 'reply'` actions.
+  if (hasDirectDelivery && (sanitizedExisting.length === 0 || existingAllDeliveryRelated)) {
+    return sanitizeContextualReplyActions(deliveryActions, MAX_CONTEXTUAL_REPLY_ACTIONS);
+  }
+
+  // When non-delivery business choices are already present on a non-done turn, never let
+  // Git delivery buttons hijack or pollute the decision slots.
+  if (sanitizedExisting.length > 0 && !options?.allowAppendWithExistingReplies) {
+    // If existing actions are LLM-distilled git-delivery replies that dropped turnGrants,
+    // restore authoritative git_push grant on matching push actions.
+    if (
+      existingAllDeliveryRelated &&
+      deliveryActions.some((a) => a.turnGrants?.includes('git_push'))
+    ) {
+      return sanitizedExisting.map((a) => {
+        if (
+          a.kind === 'reply' &&
+          a.source === 'llm' &&
+          a.turnGrants === undefined &&
+          GIT_PUSH_INTENT_RE.test(`${a.label} ${a.prompt ?? ''}`) &&
+          !GIT_PUSH_NEGATED_RE.test(`${a.label} ${a.prompt ?? ''}`)
+        ) {
+          return { ...a, turnGrants: ['git_push'] as const };
+        }
+        return a;
+      });
+    }
+    return sanitizedExisting;
+  }
+
   const hasDeliveryAction = sanitizedExisting.some((a) =>
     GIT_DELIVERY_ACTION_RE.test(`${a.label} ${a.prompt ?? ''} ${a.description ?? ''}`),
   );
@@ -945,7 +1123,8 @@ export function buildQuickActionsForHandoff(args: {
   );
 
   if (args.outcome === 'done' || args.workSessionStatus === 'done') {
-    const hasRecReply = rawContextual.some((r) => r.recommended);
+    const doneContextual = rawContextual.filter((a) => a.kind !== 'complete');
+    const hasRecReply = doneContextual.some((r) => r.recommended);
     const postActions: SessionQuickAction[] =
       args.includeDonePostCompletionActions !== false
         ? [
@@ -958,13 +1137,13 @@ export function buildQuickActionsForHandoff(args: {
           ]
         : [];
     return [
-      ...rawContextual,
+      ...doneContextual,
       {
         id: 'ack',
         label: '标已读',
         kind: 'dismiss',
         description: '从待处置列表移除（会话已完成）',
-        ...(!hasRecReply && rawContextual.length === 0 ? { recommended: true } : {}),
+        ...(!hasRecReply && doneContextual.length === 0 ? { recommended: true } : {}),
       },
       {
         id: 'archive',
@@ -1066,8 +1245,6 @@ export function buildQuickActionsForHandoff(args: {
     isPurePlanApprovalEchoReply(rawContextual[0]!)
       ? []
       : rawContextual;
-  const hasRecReply = contextual.some((r) => r.recommended);
-  const canDirectApprovePlan = hasUnapprovedDraftPlan && contextual.length === 0;
   const isPlanApprovalPending =
     hasUnapprovedDraftPlan ||
     (args.workSessionStatus === 'waiting' &&
@@ -1075,6 +1252,11 @@ export function buildQuickActionsForHandoff(args: {
       !args.hasApprovedPlan);
   const omitCompleteAction =
     !canTransitionWorkSession(args.workSessionStatus, 'done') || isPlanApprovalPending;
+  const effectiveContextual = omitCompleteAction
+    ? contextual.filter((a) => a.kind !== 'complete')
+    : contextual;
+  const hasRecContextual = effectiveContextual.some((r) => r.recommended);
+  const canDirectApprovePlan = hasUnapprovedDraftPlan && effectiveContextual.length === 0;
 
   return [
     ...(canDirectApprovePlan
@@ -1088,7 +1270,7 @@ export function buildQuickActionsForHandoff(args: {
           },
         ]
       : []),
-    ...contextual,
+    ...effectiveContextual,
     ...(!omitCompleteAction
       ? [
           {
@@ -1096,7 +1278,7 @@ export function buildQuickActionsForHandoff(args: {
             label: '验收完成',
             kind: 'complete' as const,
             description: '确认验收并将工作会话标为 done',
-            ...(!hasRecReply && contextual.length === 0 && !args.isShapeAwaitingConfirm
+            ...(!hasRecContextual && effectiveContextual.length === 0 && !args.isShapeAwaitingConfirm
               ? { recommended: true }
               : {}),
           },
@@ -1111,7 +1293,10 @@ export function buildQuickActionsForHandoff(args: {
         : isPlanApprovalPending
           ? '切入工作会话审批 4 段方案（Ctrl+P / $approve）'
           : '切入工作会话查看全貌',
-      ...(!canDirectApprovePlan && !hasRecReply && contextual.length === 0 && isPlanApprovalPending
+      ...(!canDirectApprovePlan &&
+      !hasRecContextual &&
+      effectiveContextual.length === 0 &&
+      isPlanApprovalPending
         ? { recommended: true }
         : {}),
     },
@@ -1175,7 +1360,7 @@ export function resolveEffectiveQuickActions(
     });
 
   if (handoff.quickActions && handoff.quickActions.length > 0) {
-    const existingReplies = handoff.quickActions.filter((a) => a.kind === 'reply');
+    const existingReplies = handoff.quickActions.filter(isContextualQuickAction);
     const filteredReplies = sanitizeContextualReplyActions(
       existingReplies,
       MAX_CONTEXTUAL_REPLY_ACTIONS,
@@ -1183,6 +1368,7 @@ export function resolveEffectiveQuickActions(
     const effectiveReplies =
       hasPendingDraftPlan &&
       filteredReplies.length === 1 &&
+      filteredReplies[0]!.kind === 'reply' &&
       isPurePlanApprovalEchoReply(filteredReplies[0]!)
         ? []
         : filteredReplies;
@@ -1190,9 +1376,14 @@ export function resolveEffectiveQuickActions(
       effectiveReplies.length !== existingReplies.length ||
       effectiveReplies.some(
         (a, idx) =>
-          a.id !== existingReplies[idx]?.id || a.label !== existingReplies[idx]?.label,
+          a.id !== existingReplies[idx]?.id ||
+          a.label !== existingReplies[idx]?.label ||
+          a.kind !== existingReplies[idx]?.kind,
       );
     const isDone = handoff.outcome === 'done' || handoff.currentSessionStatus === 'done';
+    const hasAuthoritativeDirectDelivery = effectiveReplies.some(
+      (a) => a.kind === 'local_delivery' || Boolean(a.directDelivery),
+    );
     if (effectiveReplies.length === 0) {
       if (isDone || (!hasPendingDraftPlan && handoff.currentSessionStatus !== 'cancelled')) {
         const recoveredReplies = recoverFromStructuredOnly();
@@ -1202,6 +1393,7 @@ export function resolveEffectiveQuickActions(
       }
     } else if (
       !hasPendingDraftPlan &&
+      !hasAuthoritativeDirectDelivery &&
       handoff.currentSessionStatus !== 'cancelled' &&
       effectiveReplies.every((a) => a.source === 'git_delivery') &&
       handoff.structuredSummary?.dispositions?.length
@@ -1263,7 +1455,12 @@ export function resolveQuickActionToken(
   if (tok === 'approve' || tok === 'p' || tok === '批准') {
     return actions.find((a) => a.kind === 'approve_plan');
   }
-  if (tok === 'complete' || tok === 'd') return actions.find((a) => a.kind === 'complete');
+  if (tok === 'complete' || tok === 'd') {
+    return (
+      actions.find((a) => a.kind === 'complete' && !a.contextual) ??
+      actions.find((a) => a.kind === 'complete')
+    );
+  }
   if (tok === 'archive' || tok === 'a') return actions.find((a) => a.kind === 'archive');
   if (tok === 'resume' || tok === 'r') return actions.find((a) => a.kind === 'resume');
   if (tok === 'view' || tok === 'inspect' || tok === 'v') {
@@ -2589,24 +2786,40 @@ export class SessionHandoffService {
       input.directSummary,
       ...artifactList,
     ]);
-    const extractedReplies = (() => {
-      const fromReplyText = extractStructuredQuickActionsBlock(input.replyText);
-      if (fromReplyText.length > 0) return fromReplyText;
-      return extractStructuredQuickActionsBlock(input.directSummary);
-    })();
     const isDoneTurn = outcome === 'done' || session.status === 'done';
     const isShipPreset = session.policy.preset === 'ship';
     const isAwaitingDraftPlanApproval =
       session.status === 'waiting' &&
       confirmCtx.hasPendingDraftPlan &&
       !confirmCtx.hasApprovedPlan;
+    const isPlanGatePending =
+      isAwaitingDraftPlanApproval ||
+      (session.status === 'waiting' &&
+        session.policy.phaseGate === 'plan_approval' &&
+        !confirmCtx.hasApprovedPlan);
+    const canPromoteKeepLocal =
+      !isDoneTurn &&
+      canTransitionWorkSession(session.status, 'done') &&
+      !isPlanGatePending;
+    const extractedReplies = (() => {
+      const fromReplyText = extractStructuredQuickActionsBlock(input.replyText, {
+        promoteKeepLocalToComplete: canPromoteKeepLocal,
+      });
+      if (fromReplyText.length > 0) return fromReplyText;
+      return extractStructuredQuickActionsBlock(input.directSummary, {
+        promoteKeepLocalToComplete: canPromoteKeepLocal,
+      });
+    })();
     const allowGitDeliveryActions =
       (isDoneTurn || isShipPreset) && !isAwaitingDraftPlanApproval;
     const contextualReplies = allowGitDeliveryActions
       ? mergeGitDeliveryQuickActions(extractedReplies, input.gitDelivery, {
           allowAppendWithExistingReplies: isDoneTurn,
+          promoteKeepLocalToComplete: canPromoteKeepLocal,
         })
-      : sanitizeContextualReplyActions(extractedReplies, MAX_CONTEXTUAL_REPLY_ACTIONS);
+      : sanitizeContextualReplyActions(extractedReplies, MAX_CONTEXTUAL_REPLY_ACTIONS, {
+          promoteKeepLocalToComplete: canPromoteKeepLocal,
+        });
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
       outcome,
@@ -2621,7 +2834,7 @@ export class SessionHandoffService {
     });
     const followUpHint = defaultFollowUpHint(session, outcome, {
       ...confirmCtx,
-      hasContextualReplies: quickActions.some((a) => a.kind === 'reply'),
+      hasContextualReplies: quickActions.some(isContextualQuickAction),
     });
 
     if (outcome === 'failed') {
@@ -3194,30 +3407,48 @@ export class SessionHandoffService {
     }
     const outputs = baseOutputs.length > 0 ? baseOutputs : undefined;
 
-    const llmReplies = parsed.quickActions
-      ? normalizeContextualReplyActions(parsed.quickActions, 'llm')
-      : [];
-    const rawContextualReplies =
-      llmReplies.length > 0
-        ? llmReplies
-        : (() => {
-            const fromStructuredBlock = extractStructuredQuickActionsBlock(rawReply);
-            if (fromStructuredBlock.length > 0) return fromStructuredBlock;
-            return extractReplyQuickActionsFromDispositions(cleanDispositions);
-          })();
     const isDoneTurn = outcome === 'done' || session.status === 'done';
     const isShipPreset = session.policy.preset === 'ship';
     const isAwaitingDraftPlanApproval =
       session.status === 'waiting' &&
       confirmCtx.hasPendingDraftPlan &&
       !confirmCtx.hasApprovedPlan;
+    const isPlanGatePending =
+      isAwaitingDraftPlanApproval ||
+      (session.status === 'waiting' &&
+        session.policy.phaseGate === 'plan_approval' &&
+        !confirmCtx.hasApprovedPlan);
+    const canPromoteKeepLocal =
+      !isDoneTurn &&
+      canTransitionWorkSession(session.status, 'done') &&
+      !isPlanGatePending;
+    const llmReplies = parsed.quickActions
+      ? normalizeContextualReplyActions(parsed.quickActions, 'llm', {
+          promoteKeepLocalToComplete: canPromoteKeepLocal,
+        })
+      : [];
+    const rawContextualReplies =
+      llmReplies.length > 0
+        ? llmReplies
+        : (() => {
+            const fromStructuredBlock = extractStructuredQuickActionsBlock(rawReply, {
+              promoteKeepLocalToComplete: canPromoteKeepLocal,
+            });
+            if (fromStructuredBlock.length > 0) return fromStructuredBlock;
+            return extractReplyQuickActionsFromDispositions(cleanDispositions, {
+              promoteKeepLocalToComplete: canPromoteKeepLocal,
+            });
+          })();
     const allowGitDeliveryActions =
       (isDoneTurn || isShipPreset) && !isAwaitingDraftPlanApproval;
     const contextualReplies = allowGitDeliveryActions
       ? mergeGitDeliveryQuickActions(rawContextualReplies, input.gitDelivery, {
           allowAppendWithExistingReplies: isDoneTurn,
+          promoteKeepLocalToComplete: canPromoteKeepLocal,
         })
-      : sanitizeContextualReplyActions(rawContextualReplies, MAX_CONTEXTUAL_REPLY_ACTIONS);
+      : sanitizeContextualReplyActions(rawContextualReplies, MAX_CONTEXTUAL_REPLY_ACTIONS, {
+          promoteKeepLocalToComplete: canPromoteKeepLocal,
+        });
     const quickActions = buildQuickActionsForHandoff({
       workSessionStatus: session.status,
       outcome,
@@ -3456,12 +3687,19 @@ export class SessionHandoffService {
       (a) => a.kind === 'approve_plan',
     );
     const hasAuthoritativeStructuredReplies = heuristic.quickActions.some(
-      (a) => a.kind === 'reply' && a.source === 'structured_block',
+      (a) => isContextualQuickAction(a) && a.source === 'structured_block',
     );
-    // Preserve authoritative plan-approval and explicit orc-quick-actions replies consistently
-    // across fast-grace (<50ms) and async (>50ms) paths.
+    const hasAuthoritativeGitDelivery = heuristic.quickActions.some(
+      (a) =>
+        a.source === 'git_delivery' &&
+        (a.kind === 'local_delivery' || Boolean(a.directDelivery)),
+    );
+    // Preserve authoritative plan-approval, explicit orc-quick-actions replies, and
+    // authoritative git_delivery direct-exec metadata consistently across fast-grace and async paths.
     const initialQuickActions =
-      hasAuthoritativeApprovePlan || hasAuthoritativeStructuredReplies
+      hasAuthoritativeApprovePlan ||
+      hasAuthoritativeStructuredReplies ||
+      hasAuthoritativeGitDelivery
         ? heuristic.quickActions
         : initialChosen.quickActions;
     const created = this.store.createSessionHandoff({
@@ -3557,7 +3795,12 @@ export class SessionHandoffService {
             liveConfirmCtx.hasPendingDraftPlan &&
             !liveConfirmCtx.hasApprovedPlan);
         const liveHasStructuredBlockReplies = liveQuickActions.some(
-          (a) => a.kind === 'reply' && a.source === 'structured_block',
+          (a) => isContextualQuickAction(a) && a.source === 'structured_block',
+        );
+        const liveHasAuthoritativeGitDelivery = liveQuickActions.some(
+          (a) =>
+            a.source === 'git_delivery' &&
+            (a.kind === 'local_delivery' || Boolean(a.directDelivery)),
         );
         const hasGroundedDispositions =
           extractReplyQuickActionsFromDispositions(
@@ -3569,10 +3812,11 @@ export class SessionHandoffService {
           /(?:\[\d\]|[①②③④⑤]|方案\s*[A-Za-z1-9一二三]|选项|二选一|三选一|请选择|请决定|请拍板|请确认|还是|或者|\?|\uff1f)/iu.test(
             rawText,
           );
-        const distilledReplies = distilled.quickActions.filter((a) => a.kind === 'reply');
+        const distilledReplies = distilled.quickActions.filter(isContextualQuickAction);
         const enrichedQuickActions =
           !liveHasAuthoritativeApprovePlan &&
           !liveHasStructuredBlockReplies &&
+          !liveHasAuthoritativeGitDelivery &&
           (hasGroundedDispositions || hasReplyChoiceSignal) &&
           distilledReplies.length > 0
             ? buildQuickActionsForHandoff({

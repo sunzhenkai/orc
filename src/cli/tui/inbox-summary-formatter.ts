@@ -1,5 +1,6 @@
 import { Markdown, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@mariozechner/pi-tui';
 import {
+  isContextualQuickAction,
   isGenericFollowUpBoilerplate,
   isPlaceholderSummaryText,
 } from '../../app/session-handoff-service.js';
@@ -694,6 +695,89 @@ function collectBulletItems(lines: readonly string[]): {
   return { bullets, nonBullets };
 }
 
+const EXPLICIT_CHOICE_HEADER_RE =
+  /^\s*(?:#{1,6}\s*|\*\*)?(?:Choices?|Options?|可选方案|可选操作|处置方案|处置选项|选项|请选择(?:下一步)?|请确认(?:下一步|推送方式)?)(?:\*\*)?\s*[：:]?\s*$/iu;
+const BRACKETED_CHOICE_ITEM_RE = /^\s*(?:[-*•]\s*)?(?:`?\[\d+\]`?|[①②③④⑤])\s+\S/u;
+const GENERIC_LIST_ITEM_RE = /^\s*(?:[-*•]|\d+[.)、])\s+\S/u;
+
+/**
+ * Returns true when `rawBody` already contains an explicit structured choice list
+ * (e.g., `Choices:` / `选项：` followed by items, or 2+ numbered `- [1]` / `- [2]` choice lines)
+ * outside fenced code blocks, so Reply view can omit the duplicate Quick Actions section.
+ */
+export function hasExplicitChoicesInReplyBody(rawBody: string): boolean {
+  if (!rawBody.trim()) return false;
+  const lines = rawBody.replace(/\r\n/gu, '\n').split('\n');
+  let inFence = false;
+  let bracketedChoiceCount = 0;
+  let sawChoiceHeader = false;
+  let itemsAfterChoiceHeader = 0;
+
+  for (const rawLine of lines) {
+    if (/^\s{0,3}(?:`{3,}|~{3,})/u.test(rawLine)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (BRACKETED_CHOICE_ITEM_RE.test(rawLine)) {
+      bracketedChoiceCount += 1;
+      if (bracketedChoiceCount >= 2) return true;
+      if (sawChoiceHeader) {
+        itemsAfterChoiceHeader += 1;
+        if (itemsAfterChoiceHeader >= 1) return true;
+      }
+      continue;
+    }
+
+    if (EXPLICIT_CHOICE_HEADER_RE.test(rawLine)) {
+      sawChoiceHeader = true;
+      itemsAfterChoiceHeader = 0;
+      continue;
+    }
+
+    if (sawChoiceHeader) {
+      if (GENERIC_LIST_ITEM_RE.test(rawLine)) {
+        itemsAfterChoiceHeader += 1;
+        if (itemsAfterChoiceHeader >= 2) return true;
+      } else if (/^#{1,6}\s+/u.test(trimmed)) {
+        sawChoiceHeader = false;
+        itemsAfterChoiceHeader = 0;
+      }
+    }
+  }
+  return false;
+}
+
+function isDirectExecQuickAction(action: SessionQuickAction): boolean {
+  return (
+    action.kind === 'local_delivery' ||
+    action.kind === 'approve_plan' ||
+    (action.kind === 'complete' && Boolean(action.contextual))
+  );
+}
+
+function formatContextualActionBadges(action: SessionQuickAction): string {
+  const tags: string[] = [];
+  if (isDirectExecQuickAction(action)) {
+    tags.push(palette.ok(`[${t('tui.inbox.badgeDirectExec')}]`));
+  } else if (action.kind === 'reply') {
+    tags.push(palette.info(`[${t('tui.inbox.badgeAgentReply')}]`));
+  }
+  if (action.turnGrants?.includes('git_push')) {
+    tags.push(palette.warn(`[${t('tui.inbox.badgeGrantGitPush')}]`));
+  }
+  if (action.turnGrants?.includes('github_issue')) {
+    tags.push(palette.warn(`[${t('tui.inbox.badgeGrantGithubIssue')}]`));
+  }
+  if (action.autoWrap || action.directDelivery?.autoWrap) {
+    tags.push(palette.task(`[${t('tui.inbox.badgeAutoWrap')}]`));
+  }
+  return tags.join(' ');
+}
+
 function renderContextualQuickActionsSection(
   replyActions: readonly SessionQuickAction[],
   width: number,
@@ -701,12 +785,13 @@ function renderContextualQuickActionsSection(
   if (replyActions.length === 0) return [];
   const out: string[] = [];
   const hint = replyActions.map((a) => `$${a.id}`).join('/');
+  const multiReplies = replyActions.filter((a) => a.kind === 'reply');
   const headerMeta =
-    replyActions.length >= 2
+    multiReplies.length >= 2
       ? t('tui.inboxFmt.secQuickActionsMultiHint', {
           hint,
-          first: replyActions[0]!.id,
-          second: replyActions[1]!.id,
+          first: multiReplies[0]!.id,
+          second: multiReplies[1]!.id,
         })
       : t('tui.inboxFmt.secQuickActionsHint', { hint });
   out.push(renderSectionHeader(t('tui.inboxFmt.secQuickActions'), palette.task, headerMeta));
@@ -716,9 +801,11 @@ function renderContextualQuickActionsSection(
     const label = palette.bold(palette.brightInk(action.label));
     const desc = action.description?.trim();
     const showDesc = Boolean(desc && desc !== action.label && !action.label.includes(desc));
-    const lineBody = showDesc
+    const badges = formatContextualActionBadges(action);
+    const coreBody = showDesc
       ? `${label} ${palette.subtle('—')} ${palette.ink(desc!)}`
       : label;
+    const lineBody = badges ? `${coreBody} ${badges}` : coreBody;
     out.push(...wrapPrefixedLines(`  ${token} ${star}`, '        ', lineBody, width));
   }
   return out;
@@ -818,7 +905,7 @@ export function renderInboxSummaryLines(options: {
 }): string[] {
   const width = Math.max(24, options.width);
   const mdTheme = options.markdownTheme ?? buildInboxMarkdownTheme();
-  const replyActions = (options.quickActions ?? []).filter((a) => a.kind === 'reply');
+  const replyActions = (options.quickActions ?? []).filter(isContextualQuickAction);
   const isExplicitlyDone = options.outcome === 'done' || options.workSessionStatus === 'done';
 
   // Direct structured summary path: render typed JSON fields directly without regex re-parsing Markdown
@@ -1387,7 +1474,7 @@ export function renderInboxReplyLines(options: {
 }): string[] {
   const width = Math.max(24, options.width);
   const mdTheme = options.markdownTheme ?? buildInboxMarkdownTheme();
-  const replyActions = (options.quickActions ?? []).filter((a) => a.kind === 'reply');
+  const replyActions = (options.quickActions ?? []).filter(isContextualQuickAction);
   const rawBody = (options.replyMarkdown.trim() || options.fallbackSummaryMarkdown?.trim() || '')
     .replace(/```orc-quick-actions\s*\n[\s\S]*?```/giu, '')
     .replace(/<!--\s*orc-quick-actions:\s*\[[\s\S]*?\]\s*-->/giu, '')
@@ -1427,7 +1514,7 @@ export function renderInboxReplyLines(options: {
     blocks.push(renderMarkdownBlock(rawBody, width, 0, mdTheme));
   }
 
-  if (replyActions.length > 0) {
+  if (replyActions.length > 0 && !hasExplicitChoicesInReplyBody(rawBody)) {
     blocks.push(renderContextualQuickActionsSection(replyActions, width));
   }
 

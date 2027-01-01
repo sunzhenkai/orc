@@ -589,9 +589,9 @@ describe('S-213: Inbox highlighted-item Enter & two-stage submit confirmation', 
       expect(bannerLine).toBeDefined();
       expect(bannerLine).toContain(CONFIRM_ANSI_PREFIX);
       expect(actionBarLine).toBeDefined();
-      expect(actionBarLine).toContain(`${CONFIRM_ANSI_PREFIX} ▸ 1:方案一 `);
+      expect(actionBarLine).toContain(`${CONFIRM_ANSI_PREFIX} 🤖 1:方案一 `);
       // Unselected sibling chip is NOT armed-highlighted
-      expect(actionBarLine).not.toContain(`${CONFIRM_ANSI_PREFIX} ▸ 2:方案二 `);
+      expect(actionBarLine).not.toContain(`${CONFIRM_ANSI_PREFIX} 🤖 2:方案二 `);
       expect(footerLine).toContain(CONFIRM_ANSI_PREFIX);
 
       // Esc cancels and clears all confirm highlights

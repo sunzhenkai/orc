@@ -5763,6 +5763,29 @@ export class SqliteStore {
         typeof rec['source'] === 'string' && validSources.has(rec['source'])
           ? (rec['source'] as SessionQuickActionSource)
           : undefined;
+      const contextual = rec['contextual'] === true;
+      const rawDirectDelivery = rec['directDelivery'];
+      let directDelivery: SessionQuickAction['directDelivery'];
+      if (rawDirectDelivery && typeof rawDirectDelivery === 'object' && !Array.isArray(rawDirectDelivery)) {
+        const dd = rawDirectDelivery as Record<string, unknown>;
+        const repoPaths = Array.isArray(dd['repoPaths'])
+          ? dd['repoPaths']
+              .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+              .map((p) => p.trim())
+          : undefined;
+        const parsedDd = {
+          ...(repoPaths && repoPaths.length > 0 ? { repoPaths } : {}),
+          ...(typeof dd['push'] === 'boolean' ? { push: dd['push'] } : {}),
+          ...(typeof dd['secretScan'] === 'boolean' ? { secretScan: dd['secretScan'] } : {}),
+          ...(typeof dd['completeSession'] === 'boolean'
+            ? { completeSession: dd['completeSession'] }
+            : {}),
+          ...(typeof dd['autoWrap'] === 'boolean' ? { autoWrap: dd['autoWrap'] } : {}),
+        };
+        if (Object.keys(parsedDd).length > 0) {
+          directDelivery = parsedDd;
+        }
+      }
       out.push({
         id,
         label,
@@ -5773,6 +5796,8 @@ export class SqliteStore {
         ...(rawGrants.length > 0 ? { turnGrants: rawGrants } : {}),
         ...(autoWrap !== undefined ? { autoWrap } : {}),
         ...(source !== undefined ? { source } : {}),
+        ...(contextual ? { contextual: true } : {}),
+        ...(directDelivery ? { directDelivery } : {}),
       });
     }
     return out;

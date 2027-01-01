@@ -16,6 +16,7 @@ import {
   composeQuickReplySubmission,
   formatHandoffOutcomeLabel,
   getQuickActionMultiSelectGroup,
+  isContextualQuickAction,
   isGenericFollowUpBoilerplate,
   isHandoffPlanApprovalPending,
   isHandoffShapeAwaitingConfirm,
@@ -133,6 +134,13 @@ export type TaskInboxAction =
   | { readonly type: 'close' }
   | { readonly type: 'digest_one'; readonly handoffId: string; readonly sessionCode: string }
   | { readonly type: 'digest_all' }
+  | {
+      readonly type: 'local_delivery';
+      readonly handoffId: string;
+      readonly sessionCode: string;
+      readonly action: SessionQuickAction;
+      readonly note?: string;
+    }
   | {
       readonly type: 'approve_plan';
       readonly handoffId: string;
@@ -296,11 +304,13 @@ function clampEditorBodyWindow(
 function actionIcon(action: SessionQuickAction): string {
   switch (action.kind) {
     case 'reply':
-      return action.recommended ? '★' : '▸';
+      return '🤖';
+    case 'local_delivery':
+      return '⚡';
     case 'approve_plan':
-      return '✔';
+      return '⚡';
     case 'complete':
-      return '✓';
+      return action.contextual ? '⚡' : '✓';
     case 'archive':
       return '↓';
     case 'resume':
@@ -323,11 +333,12 @@ function actionIcon(action: SessionQuickAction): string {
 function actionKeyHint(action: SessionQuickAction): string {
   switch (action.kind) {
     case 'reply':
+    case 'local_delivery':
       return action.id;
     case 'approve_plan':
       return 'p';
     case 'complete':
-      return 'd';
+      return action.contextual ? action.id : 'd';
     case 'archive':
       return 'a';
     case 'resume':
@@ -347,6 +358,28 @@ function actionKeyHint(action: SessionQuickAction): string {
   }
 }
 
+function formatActionPreviewBadges(actions: readonly SessionQuickAction[]): string {
+  if (actions.length === 0) return '';
+  const tags: string[] = [];
+  const first = actions[0]!;
+  const isDirectExec =
+    first.kind === 'local_delivery' ||
+    first.kind === 'approve_plan' ||
+    (first.kind === 'complete' && Boolean(first.contextual));
+  if (isDirectExec) {
+    tags.push(`[${t('tui.inbox.badgeDirectExec')}]`);
+  } else if (first.kind === 'reply') {
+    tags.push(`[${t('tui.inbox.badgeAgentReply')}]`);
+  }
+  const hasGitPush = actions.some((a) => a.turnGrants?.includes('git_push'));
+  const hasGithubIssue = actions.some((a) => a.turnGrants?.includes('github_issue'));
+  const hasAutoWrap = actions.some((a) => Boolean(a.autoWrap || a.directDelivery?.autoWrap));
+  if (hasGitPush) tags.push(`[${t('tui.inbox.badgeGrantGitPush')}]`);
+  if (hasGithubIssue) tags.push(`[${t('tui.inbox.badgeGrantGithubIssue')}]`);
+  if (hasAutoWrap) tags.push(`[${t('tui.inbox.badgeAutoWrap')}]`);
+  return tags.join(' ');
+}
+
 function formatActionChip(
   action: SessionQuickAction,
   selected: boolean,
@@ -358,7 +391,7 @@ function formatActionChip(
   const icon = checked ? '☑' : actionIcon(action);
   const rawLabel = sanitizeInlineText(action.label);
   const compactLabel =
-    action.kind === 'reply' && visibleWidth(rawLabel) > 18
+    isContextualQuickAction(action) && visibleWidth(rawLabel) > 18
       ? fitWidth(rawLabel, 18).trimEnd()
       : rawLabel;
   const text = `${icon} ${key}:${compactLabel}`;
@@ -374,7 +407,7 @@ function formatActionChip(
   if (action.kind === 'cancel') {
     return palette.subtle(`[`) + palette.err(text) + palette.subtle(`]`);
   }
-  if (action.kind === 'approve_plan') {
+  if (action.kind === 'approve_plan' || action.kind === 'local_delivery') {
     return palette.subtle(`[`) + palette.bold(palette.ok(text)) + palette.subtle(`]`);
   }
   if (action.kind === 'complete') {
@@ -800,6 +833,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         }
         break;
       }
+      case 'local_delivery':
+        if (!label) label = this.truncateSubmitPreview(action.action.label);
+        if (action.note) detail = this.truncateSubmitPreview(action.note, 48);
+        break;
       case 'approve_plan':
         if (!label) label = t('tui.inbox.submitLabelApprovePlan');
         if (action.note) detail = this.truncateSubmitPreview(action.note, 48);
@@ -1257,7 +1294,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const suggestions: SessionQuickAction[] = [];
     const systemActions: SessionQuickAction[] = [];
     for (const action of actions) {
-      if (getQuickActionMultiSelectGroup(action) !== undefined) {
+      if (getQuickActionMultiSelectGroup(action) !== undefined || isContextualQuickAction(action)) {
         suggestions.push(action);
       } else {
         systemActions.push(action);
@@ -1488,6 +1525,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   ): void {
     const group = getQuickActionMultiSelectGroup(action);
     if (!group) {
+      this.feedback = {
+        level: 'info',
+        message: t('tui.inbox.directExecNoMultiSelect'),
+      };
+      this.onChange();
       return;
     }
     if (this.selectedReplyIds.size > 0 && !this.selectedReplyIds.has(action.id)) {
@@ -1968,6 +2010,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         );
         return;
       }
+      case 'local_delivery':
+        this.emitOrConfirmAction(
+          selected,
+          {
+            type: 'local_delivery',
+            handoffId: selected.id,
+            sessionCode: selected.sessionCode,
+            action,
+            ...(trimmedNote ? { note: trimmedNote } : {}),
+          },
+          { label: action.label, ...baseArmed, onCommit: commitWithClear, ...restoreOpt },
+        );
+        return;
       case 'approve_plan':
         this.emitOrConfirmAction(
           selected,
@@ -3030,9 +3085,18 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
           (act) => actionKeyHint(act).toLowerCase() === lower,
         );
         if (sugIdx >= 0) {
-          this.selectedActionIdx = sugIdx;
-          this.actionTabVisited.add(this.selectedActionIdx);
-          this.toggleReplySelection(parts.suggestions[sugIdx]!, actions);
+          const sugAction = parts.suggestions[sugIdx]!;
+          if (getQuickActionMultiSelectGroup(sugAction) !== undefined) {
+            this.selectedActionIdx = sugIdx;
+            this.actionTabVisited.add(this.selectedActionIdx);
+            this.toggleReplySelection(sugAction, actions);
+          } else {
+            this.clearAllSelections();
+            this.selectedActionIdx = sugIdx;
+            this.actionTabVisited.add(this.selectedActionIdx);
+            this.feedback = undefined;
+            this.onChange();
+          }
           return;
         }
         const sysIdx = parts.systemActions.findIndex(
@@ -3322,10 +3386,10 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     const focusedSlot = this.resolveSlotAt(actions, this.selectedActionIdx);
     if (focusedSlot?.kind === 'system') {
       const desc = sanitizeInlineText(focusedSlot.action.description ?? focusedSlot.action.label);
+      const badges = formatActionPreviewBadges([focusedSlot.action]);
+      const body = t('tui.inbox.actionPreviewRun', { label: focusedSlot.action.label, preview: desc });
       return fitWidth(
-        palette.muted(
-          t('tui.inbox.actionPreviewRun', { label: focusedSlot.action.label, preview: desc }),
-        ),
+        palette.muted(badges ? `${badges} ${body}` : body),
         innerWidth,
       );
     }
@@ -3350,6 +3414,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         const rawPreview = sanitizeInlineText(
           composed?.prompt ?? pickedReplies.map((a) => a.label).join(' + '),
         );
+        const badges = formatActionPreviewBadges(pickedReplies);
         const label =
           pickedReplies.length === 1
             ? t('tui.inbox.actionPreviewSend', { preview: rawPreview })
@@ -3357,7 +3422,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
                 count: pickedReplies.length,
                 preview: rawPreview,
               });
-        return fitWidth(palette.info(label), innerWidth);
+        return fitWidth(palette.info(badges ? `${badges} ${label}` : label), innerWidth);
       }
       const pickedPost = actions.filter(
         (a) => isPostCompletionQuickAction(a) && this.selectedReplyIds.has(a.id),
@@ -3373,15 +3438,19 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
     if (focusedSlot?.kind === 'suggestion') {
       const action = focusedSlot.action;
+      const badges = formatActionPreviewBadges([action]);
       if (action.kind === 'reply') {
         const preview = sanitizeInlineText(action.prompt ?? action.label);
-        return fitWidth(palette.info(t('tui.inbox.actionPreviewSend', { preview })), innerWidth);
+        const body = t('tui.inbox.actionPreviewSend', { preview });
+        return fitWidth(palette.info(badges ? `${badges} ${body}` : body), innerWidth);
       }
       const desc = sanitizeInlineText(action.description ?? action.label);
-      return fitWidth(
-        palette.info(t('tui.inbox.actionPreviewRun', { label: action.label, preview: desc })),
-        innerWidth,
-      );
+      const body = t('tui.inbox.actionPreviewRun', { label: action.label, preview: desc });
+      const style =
+        action.kind === 'local_delivery' || action.kind === 'complete'
+          ? palette.ok
+          : palette.info;
+      return fitWidth(style(badges ? `${badges} ${body}` : body), innerWidth);
     }
 
     return fitWidth(palette.subtle(t('tui.inbox.actionPreviewSelectHint')), innerWidth);

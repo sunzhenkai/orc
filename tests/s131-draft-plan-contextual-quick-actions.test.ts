@@ -182,9 +182,8 @@ describe('S131: Suppress phantom approve_plan when draft plan has contextual opt
     );
     expect(overlay.getSelectedReplyIds()).toEqual(['1']);
     const rendered = stripAnsi(overlay.render(132).join('\n'));
-    expect(rendered).toContain('$1 ★ 按方案一全量落地 V2.1');
-    expect(rendered).toContain('[☑ 1:');
-    expect(rendered).toContain('[▸ 2:');
+    expect(rendered).toContain('[☑ 1:按方案一全量落地');
+    expect(rendered).toContain('[🤖 2:');
     expect(rendered).not.toContain('p:批准方案并执行');
 
     overlay.handleInput('\t');

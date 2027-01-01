@@ -14,6 +14,7 @@ import {
   resolveScopedWorkSessionPermissionMode,
 } from '../adapters/ipc/ipc-scope-policy.js';
 import { formatOrcAboutText } from '../app/about-service.js';
+import { executeLocalDeliveryAction } from '../app/local-delivery-executor.js';
 import { formatMutationScopeTag } from '../app/mutation-scope.js';
 import {
   formatDomainDetailLines,
@@ -3786,6 +3787,53 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                 process.stdout.write(
                   `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
                 );
+              } else if (
+                parsedQuickSpec.kind === 'single' &&
+                parsedQuickSpec.action.kind === 'local_delivery'
+              ) {
+                const res = await executeLocalDeliveryAction({
+                  sessionRef: target.id,
+                  action: parsedQuickSpec.action,
+                  handoffs: app.handoffs,
+                  workSessions: app.workSessions,
+                  ...(parsedQuickSpec.rest ? { note: parsedQuickSpec.rest } : {}),
+                  triggerAutoWrap: async (completed) => {
+                    const dispatched = app.postCompletion.dispatch({
+                      sessionRef: completed.id,
+                      actions: ['unified'],
+                      domainSlug: domain.slug,
+                      ...(parsedQuickSpec.rest ? { userNote: parsedQuickSpec.rest } : {}),
+                      originSessionId: mainSession.id,
+                      permissionMode,
+                      reasoningEffort,
+                      outputMode,
+                      processControl: buildReplProcessControl(),
+                      ...(bindingOverride ? { overrideBinding: bindingOverride } : {}),
+                      onAskPermission: () => onAskPermission,
+                    });
+                    const finished = await waitWorkSessionHandleWithStream(dispatched.handle);
+                    process.stdout.write(
+                      `${fmt.green(`Updated ${finished.session.code}`)} -> ${finished.session.status}\n\n`,
+                    );
+                  },
+                });
+                if (res.ok) {
+                  process.stdout.write(`${fmt.green(res.summary)}\n\n`);
+                } else {
+                  process.stdout.write(`${fmt.red(res.error ?? res.summary)}\n\n`);
+                }
+              } else if (
+                parsedQuickSpec.kind === 'single' &&
+                parsedQuickSpec.action.kind === 'complete'
+              ) {
+                const completed = app.handoffs.completeSessionFromMain(target.id, {
+                  ...(parsedQuickSpec.rest ? { verificationSummary: parsedQuickSpec.rest } : {}),
+                  actor: 'user',
+                });
+                const hint = app.postCompletion.getConfig().showDoneQuickActions
+                  ? `\n${fmt.dim(formatDonePostCompletionHint(completed.code))}`
+                  : '';
+                process.stdout.write(`${fmt.green(`Completed session ${completed.code}`)}${hint}\n\n`);
               } else if (
                 parsedQuickSpec.kind === 'single' &&
                 parsedQuickSpec.action.kind === 'reply'
