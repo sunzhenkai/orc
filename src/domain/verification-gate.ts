@@ -193,7 +193,7 @@ function isHelperDeliveryCandidate(task: SessionTask): boolean {
   return task.roleId === 'helper';
 }
 
-function isPostReviewCodeMutationTask(task: SessionTask): boolean {
+export function isPostReviewCodeMutationTask(task: SessionTask): boolean {
   if (task.taskKind === 'proposal') return false;
   if (isReviewerTask(task) || isDeliveryTask(task)) return false;
   if (task.roleId === 'explorer' || task.roleId === 'oracle') return false;
@@ -559,7 +559,10 @@ export function evaluateSessionVerificationGate(
       const reviewContentDigest = readContentDigestFromResult(reviewRow);
       let isStale = false;
       if (isWorktreeCleaned) {
-        const reviewTimeMs = Date.parse(reviewRow?.createdAt ?? f.updatedAt);
+        const reviewTask = taskById.get(f.reviewTaskId);
+        const reviewTimeMs = Date.parse(
+          reviewTask?.startedAt ?? reviewRow?.createdAt ?? f.updatedAt,
+        );
         if (Number.isFinite(reviewTimeMs)) {
           const postReviewMutatingTask = executableTasks.some((t) => {
             if (t.id === f.reviewTaskId || t.id === f.sourceTaskId) return false;
