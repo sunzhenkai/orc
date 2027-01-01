@@ -1,3 +1,12 @@
+import {
+  countPromptOverrides,
+  isEmptyPromptOverrideMap,
+  mergePromptOverrideMaps,
+  normalizePromptOverrideMap,
+  validatePromptOverrideMap,
+  type PromptOverrideMap,
+  type PromptOverrideMapPatch,
+} from './prompt-overrides.js';
 import type { PermissionMode } from './types.js';
 
 export const DOMAIN_DELIVERY_MODES = [
@@ -26,6 +35,7 @@ const ALLOWED_POLICY_KEYS = new Set([
   'review',
   'postCompletion',
   'guidelines',
+  'prompts',
 ]);
 const ALLOWED_DELIVERY_KEYS = new Set([
   'mode',
@@ -69,6 +79,7 @@ export interface DomainPolicy {
   readonly review?: DomainReviewPolicy;
   readonly postCompletion?: DomainPostCompletionPolicy;
   readonly guidelines?: string;
+  readonly prompts?: PromptOverrideMap;
 }
 
 export interface DomainDeliveryPolicyPatch {
@@ -102,6 +113,7 @@ export interface DomainPolicyPatch {
   readonly review?: DomainReviewPolicyPatch | null;
   readonly postCompletion?: DomainPostCompletionPolicyPatch | null;
   readonly guidelines?: string | null;
+  readonly prompts?: PromptOverrideMapPatch | null;
 }
 
 export interface GlobalDomainPolicyDefaults {
@@ -142,6 +154,7 @@ export interface EffectiveDomainPolicy {
     readonly requireTrackerUpdate: boolean;
   };
   readonly guidelines?: string;
+  readonly prompts?: PromptOverrideMap;
   readonly hasOverrides: boolean;
 }
 
@@ -308,7 +321,15 @@ export function isEmptyDomainPolicy(policy: DomainPolicy | undefined): boolean {
   const hasPostCompletion =
     policy.postCompletion !== undefined && Object.keys(policy.postCompletion).length > 0;
   const hasGuidelines = Boolean(policy.guidelines && policy.guidelines.trim().length > 0);
-  return !hasDelivery && !hasSafety && !hasReview && !hasPostCompletion && !hasGuidelines;
+  const hasPrompts = !isEmptyPromptOverrideMap(policy.prompts);
+  return (
+    !hasDelivery &&
+    !hasSafety &&
+    !hasReview &&
+    !hasPostCompletion &&
+    !hasGuidelines &&
+    !hasPrompts
+  );
 }
 
 /**
@@ -392,6 +413,7 @@ export function normalizeStoredDomainPolicy(raw: unknown): DomainPolicy | undefi
   const rawGuidelines =
     typeof raw['guidelines'] === 'string' ? raw['guidelines'].trim().slice(0, MAX_GUIDELINES_CHARS) : '';
   const guidelines = rawGuidelines || undefined;
+  const prompts = normalizePromptOverrideMap(raw['prompts']);
 
   const normalized: DomainPolicy = {
     ...(delivery ? { delivery } : {}),
@@ -399,6 +421,7 @@ export function normalizeStoredDomainPolicy(raw: unknown): DomainPolicy | undefi
     ...(review ? { review } : {}),
     ...(postCompletion ? { postCompletion } : {}),
     ...(guidelines ? { guidelines } : {}),
+    ...(prompts ? { prompts } : {}),
   };
 
   return isEmptyDomainPolicy(normalized) ? undefined : normalized;
@@ -625,12 +648,18 @@ export function validateDomainPolicy(raw: unknown): DomainPolicy | undefined {
     }
   }
 
+  const prompts =
+    raw['prompts'] !== undefined && raw['prompts'] !== null
+      ? validatePromptOverrideMap(raw['prompts'], 'prompts')
+      : undefined;
+
   const validated: DomainPolicy = {
     ...(delivery ? { delivery } : {}),
     ...(safety ? { safety } : {}),
     ...(review ? { review } : {}),
     ...(postCompletion ? { postCompletion } : {}),
     ...(guidelines ? { guidelines } : {}),
+    ...(prompts ? { prompts } : {}),
   };
 
   return isEmptyDomainPolicy(validated) ? undefined : validated;
@@ -696,6 +725,11 @@ export function mergeDomainPolicy(
     merged['guidelines'] = base.guidelines;
   }
 
+  const nextPrompts = mergePromptOverrideMaps(base?.prompts, patch.prompts, 'prompts');
+  if (nextPrompts) {
+    merged['prompts'] = nextPrompts;
+  }
+
   return validateDomainPolicy(merged);
 }
 
@@ -759,6 +793,7 @@ export function resolveEffectiveDomainPolicy(
     false;
 
   const guidelines = normalizedPolicy?.guidelines;
+  const prompts = normalizedPolicy?.prompts;
 
   return {
     delivery: {
@@ -784,6 +819,7 @@ export function resolveEffectiveDomainPolicy(
       requireTrackerUpdate: postCompletionRequireTrackerUpdate,
     },
     ...(guidelines ? { guidelines } : {}),
+    ...(prompts ? { prompts } : {}),
     hasOverrides: !isEmptyDomainPolicy(normalizedPolicy),
   };
 }
@@ -812,6 +848,8 @@ export function formatDomainPolicySummary(policy: DomainPolicy | undefined): str
   if (normalized.review?.engine) parts.push(`reviewEngine=${normalized.review.engine}`);
   if (normalized.postCompletion?.requireTrackerUpdate) parts.push('tracker=required');
   if (normalized.guidelines) parts.push('guidelines');
+  const promptCount = countPromptOverrides(normalized.prompts);
+  if (promptCount > 0) parts.push(`prompts=${promptCount}`);
   return parts.length > 0 ? parts.join(' · ') : '(inherit)';
 }
 

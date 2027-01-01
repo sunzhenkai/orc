@@ -42,6 +42,7 @@ import {
 const UI_PREFERENCES_KEY = 'ui_preferences';
 import { classifyRoleFailoverError } from './decision-service.js';
 import type { DomainService } from './domain-service.js';
+import type { PromptService } from './prompt-service.js';
 import type { RuntimeErrorLogger } from './issue-log-service.js';
 import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
 import {
@@ -176,6 +177,7 @@ export interface DelegationServiceOptions {
   readonly approvalStore?: SessionApprovalStore;
   readonly issueLog?: RuntimeErrorLogger;
   readonly workSessions?: WorkSessionService;
+  readonly prompts?: PromptService;
 }
 
 export class DelegationService {
@@ -186,6 +188,7 @@ export class DelegationService {
   private readonly staleLeaseTtlMs: number;
   private readonly approvalStore?: SessionApprovalStore;
   private readonly issueLog?: RuntimeErrorLogger;
+  private readonly prompts?: PromptService;
   private workSessions?: WorkSessionService;
 
   constructor(
@@ -207,6 +210,9 @@ export class DelegationService {
     }
     if (options.workSessions) {
       this.workSessions = options.workSessions;
+    }
+    if (options.prompts) {
+      this.prompts = options.prompts;
     }
     // Safely reclaim only dead-PID / expired / unowned delegations without disturbing live sibling processes
     this.store.recoverStaleRoleDelegations({
@@ -516,8 +522,12 @@ export class DelegationService {
           );
           const effectiveOutputMode = options.outputMode ?? this.resolveDefaultOutputMode();
           const outputModePrompt = buildOutputModeSystemPrompt(effectiveOutputMode);
+          const domainGuidelinesBlock = domain.policy?.guidelines?.trim()
+            ? `## Domain Guidelines\n${domain.policy.guidelines.trim()}`
+            : undefined;
           const systemPrompt = [
             domain.systemPrompt,
+            domainGuidelinesBlock,
             prepared.workspaceSystemPrompt,
             resolved.roleSystemPrompt,
             options.extraSystemPrompt,
@@ -795,10 +805,41 @@ export class DelegationService {
               { context: 'council_seat' },
             );
 
+            const councilReadonlyTail =
+              '## Mandatory Safety Guardrail\n- **Strict Read-Only**: Never edit workspace files or execute mutating commands.';
+            const resolvedSeatCorePrompt = this.prompts
+              ? (() => {
+                  const afterRole = this.roles.buildRoleSystemPrompt('council', { domain });
+                  const afterScenario = this.prompts.resolvePrompt({
+                    target: 'scenario:council',
+                    domain,
+                    basePrompt: afterRole,
+                  });
+                  const afterSeat = this.prompts.resolvePrompt({
+                    target: 'council:seat',
+                    domain,
+                    basePrompt: afterScenario.prompt,
+                  });
+                  const replaced =
+                    afterScenario.globalOverride?.mode === 'replace' ||
+                    afterScenario.domainOverride?.mode === 'replace' ||
+                    afterSeat.globalOverride?.mode === 'replace' ||
+                    afterSeat.domainOverride?.mode === 'replace';
+                  return replaced
+                    ? `${afterSeat.prompt}\n\n${councilReadonlyTail}`
+                    : afterSeat.prompt;
+                })()
+              : BUILT_IN_ROLE_SPECS.council.systemPrompt;
+
+            const domainGuidelinesBlock = domain.policy?.guidelines?.trim()
+              ? `## Domain Guidelines\n${domain.policy.guidelines.trim()}`
+              : undefined;
+
             const seatSystemPrompt = [
               domain.systemPrompt,
+              domainGuidelinesBlock,
               runtimeCtx?.systemPrompt,
-              BUILT_IN_ROLE_SPECS.council.systemPrompt,
+              resolvedSeatCorePrompt,
               seatFocusBlock,
               seatOutputModePrompt,
             ]
@@ -1050,9 +1091,37 @@ export class DelegationService {
           options.outputMode ?? this.resolveDefaultOutputMode(),
           { context: 'council_master' },
         );
+        const councilMasterReadonlyTail =
+          '## Mandatory Safety Guardrail\n- **Strict Read-Only**: Never edit workspace files or execute mutating commands.';
+        const resolvedMasterCorePrompt = this.prompts
+          ? (() => {
+              const afterScenario = this.prompts.resolvePrompt({
+                target: 'scenario:council',
+                domain,
+                basePrompt: plan.masterSystemPrompt,
+              });
+              const afterMaster = this.prompts.resolvePrompt({
+                target: 'council:master',
+                domain,
+                basePrompt: afterScenario.prompt,
+              });
+              const replaced =
+                afterScenario.globalOverride?.mode === 'replace' ||
+                afterScenario.domainOverride?.mode === 'replace' ||
+                afterMaster.globalOverride?.mode === 'replace' ||
+                afterMaster.domainOverride?.mode === 'replace';
+              return replaced
+                ? `${afterMaster.prompt}\n\n${councilMasterReadonlyTail}`
+                : afterMaster.prompt;
+            })()
+          : plan.masterSystemPrompt;
+        const domainGuidelinesBlock = domain.policy?.guidelines?.trim()
+          ? `## Domain Guidelines\n${domain.policy.guidelines.trim()}`
+          : undefined;
         const masterSystemPrompt = [
           domain.systemPrompt,
-          plan.masterSystemPrompt,
+          domainGuidelinesBlock,
+          resolvedMasterCorePrompt,
           masterOutputModePrompt,
         ]
           .filter((s): s is string => Boolean(s && s.trim()))

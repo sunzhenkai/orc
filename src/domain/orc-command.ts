@@ -13,6 +13,7 @@ export const ORC_CONFIG_SECTIONS = [
   'roles',
   'decision',
   'domains',
+  'prompts',
   'review',
   'knowledge',
   'wrap',
@@ -476,6 +477,7 @@ export function isReadOnlyOrcSlashCommand(raw: string): boolean {
 
 export const MAIN_ALLOWED_CONTROL_PLUGINS: ReadonlySet<string> = new Set([
   'orc_update_config',
+  'orc_prompt',
   'orc_init_workspace',
   'orc_exec_command',
   'orc_record_issue',
@@ -492,6 +494,10 @@ export function isReadOnlyOrcPluginInvocation(
   }
   if (lower.endsWith('orc_init_workspace')) {
     return args?.['dryRun'] === true;
+  }
+  if (lower.endsWith('orc_prompt')) {
+    const action = typeof args?.['action'] === 'string' ? args['action'].trim().toLowerCase() : '';
+    return action === 'prompt_list' || action === 'prompt_get' || action === 'list' || action === 'get';
   }
   if (lower.endsWith('orc_github_issue')) {
     const action = typeof args?.['action'] === 'string' ? args['action'].trim().toLowerCase() : '';

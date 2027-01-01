@@ -45,6 +45,7 @@ import type { ReplOptions } from './repl.js';
 
 const DEFAULT_LEDGER_CONTRACT = 'ledger/v1';
 const DEFAULT_LEDGER_HISTORY_LIMIT = 50;
+const DEFAULT_PROMPT_OVERRIDE_MODE = 'append';
 
 export type CliAppFactory = () => OrcApp | Promise<OrcApp>;
 
@@ -126,6 +127,9 @@ const loadOrcCommand = () => (orcCommandModulePromise ??= import('../domain/orc-
 let kbWrapCommandsModulePromise: Promise<typeof import('./kb-wrap-commands.js')> | undefined;
 const loadKbWrapCommands = () => (kbWrapCommandsModulePromise ??= import('./kb-wrap-commands.js'));
 
+let promptCommandsModulePromise: Promise<typeof import('./prompt-commands.js')> | undefined;
+const loadPromptCommands = () => (promptCommandsModulePromise ??= import('./prompt-commands.js'));
+
 let outputModeModulePromise: Promise<typeof import('../domain/output-mode.js')> | undefined;
 const loadOutputMode = () => (outputModeModulePromise ??= import('../domain/output-mode.js'));
 
@@ -164,6 +168,7 @@ export async function preloadCliModules(): Promise<void> {
     loadReviewDomain(),
     loadOrcCommand(),
     loadKbWrapCommands(),
+    loadPromptCommands(),
     loadOutputMode(),
     loadRoles(),
     loadUsageCommand(),
@@ -752,6 +757,73 @@ export function buildCli(appFactory?: CliAppFactory): Command {
       `Invalid value '${raw}' for ${flagName}. Expected true/false (or on/off/clear).`,
     );
   };
+
+  const promptCmd = program
+    .command('prompt')
+    .description('Manage global and per-domain custom prompt overrides');
+
+  promptCmd
+    .command('list')
+    .description('List global, domain, or effective custom prompt overrides')
+    .option('--domain <ref>', 'Resolve domain by id, slug, or name')
+    .option('--effective', 'Show effective merged overrides (global + domain)')
+    .option('--json', 'Output JSON')
+    .action(async (opts: { domain?: string; effective?: boolean; json?: boolean }) => {
+      const { runPromptListCommand } = await loadPromptCommands();
+      await runPromptListCommand(withApp, opts);
+    });
+
+  promptCmd
+    .command('get <target>')
+    .description(
+      'Inspect a custom prompt override (scenario:<id> | role:<id> | council:seat | council:master | plan)',
+    )
+    .option('--domain <ref>', 'Resolve domain by id, slug, or name')
+    .option('--effective', 'Show effective merged override (global + domain)')
+    .option('--json', 'Output JSON')
+    .action(
+      async (
+        target: string,
+        opts: { domain?: string; effective?: boolean; json?: boolean },
+      ) => {
+        const { runPromptGetCommand } = await loadPromptCommands();
+        await runPromptGetCommand(withApp, target, opts);
+      },
+    );
+
+  promptCmd
+    .command('set <target>')
+    .description('Set a global or per-domain custom prompt override')
+    .option('--content <text>', 'Prompt override text')
+    .option('--file <path>', 'Read prompt override text from a UTF-8 file')
+    .option('--mode <mode>', 'Override mode: append | prepend | replace', DEFAULT_PROMPT_OVERRIDE_MODE)
+    .option('--domain <ref>', 'Resolve domain by id, slug, or name')
+    .option('--json', 'Output JSON')
+    .action(
+      async (
+        target: string,
+        opts: {
+          content?: string;
+          file?: string;
+          mode?: string;
+          domain?: string;
+          json?: boolean;
+        },
+      ) => {
+        const { runPromptSetCommand } = await loadPromptCommands();
+        await runPromptSetCommand(withApp, target, opts);
+      },
+    );
+
+  promptCmd
+    .command('unset <target>')
+    .description('Remove a global or per-domain custom prompt override')
+    .option('--domain <ref>', 'Resolve domain by id, slug, or name')
+    .option('--json', 'Output JSON')
+    .action(async (target: string, opts: { domain?: string; json?: boolean }) => {
+      const { runPromptUnsetCommand } = await loadPromptCommands();
+      await runPromptUnsetCommand(withApp, target, opts);
+    });
 
   const domainCmd = program.command('domain').description(t('cli.cmd.domain'));
 

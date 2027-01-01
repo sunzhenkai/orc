@@ -47,6 +47,7 @@ import {
 } from '../domain/roles.js';
 import type { RuntimeErrorLogger } from './issue-log-service.js';
 import { executeBridgeWithPermissionRecovery } from './permission-recovery.js';
+import type { PromptService } from './prompt-service.js';
 import {
   formatBinding,
   type AgentBinding,
@@ -135,6 +136,7 @@ export interface RunReviewOptions {
 export interface ReviewServiceOptions {
   readonly orcHome?: string;
   readonly issueLog?: RuntimeErrorLogger;
+  readonly prompts?: PromptService;
 }
 
 function isoDateLocal(): string {
@@ -161,9 +163,22 @@ function slugifyRepoDirName(repoName: string): string {
   return cleaned || 'repo';
 }
 
+const ACP_REVIEW_SAFETY_TAIL = [
+  'Strict review safety guardrails:',
+  '- Perform a read-only code review only. NEVER edit files, NEVER run git checkout/stash/reset/commit/push, and NEVER post remote PR/MR comments.',
+  '- When reporting findings, include file path, line numbers, severity/priority (P0-P3), concrete trigger conditions, and evidence.',
+].join('\n');
+
+const BUILTIN_REVIEW_SAFETY_TAIL = [
+  'Strict read-only & output format contract (MANDATORY):',
+  '- Strict read-only boundary: NEVER modify files, NEVER run git checkout/stash/reset/commit/push, and NEVER fabricate file contents or line numbers.',
+  '- ALWAYS end with ONE valid fenced ```json code block matching: {"status":"complete","message":"...","comments":[{"path":"...","start_line":10,"end_line":15,"priority":"P0|P1|P2|P3","category":"bug|security|performance|maintainability|style|test|docs","title":"...","content":"...","evidence":{"level":"reproduced|traced|unconfirmed","detail":"..."}}],"warnings":["[verified] ... (required when comments is empty)"]}.',
+].join('\n');
+
 export class ReviewService {
   private readonly orcHome: string | undefined;
   private readonly issueLog: RuntimeErrorLogger | undefined;
+  private readonly prompts: PromptService | undefined;
   private readonly activeReviews = new Map<string, ActiveReviewEntry>();
 
   constructor(
@@ -176,6 +191,7 @@ export class ReviewService {
   ) {
     this.orcHome = options?.orcHome;
     this.issueLog = options?.issueLog;
+    this.prompts = options?.prompts;
   }
 
   listActiveReviews(filter?: {
@@ -379,9 +395,11 @@ export class ReviewService {
   ): {
     readonly resolved: ResolvedExecutionConfig;
     readonly effectiveReasoningEffort?: ReasoningEffort;
+    readonly effectiveRoleId: RoleId;
   } {
     let overrideBinding: AgentBinding | undefined;
     let roleReasoningEffort: ReasoningEffort | undefined;
+    let effectiveRoleId: RoleId = 'reviewer';
 
     if (options.agentSpec?.trim()) {
       const spec = options.agentSpec.trim();
@@ -399,6 +417,7 @@ export class ReviewService {
           ? rawRoleCandidate
           : undefined);
       if (roleRef) {
+        effectiveRoleId = roleRef;
         const roleExec = this.roles.resolveRoleExecution(roleRef, {
           domain,
           callerPermissionMode: 'readonly',
@@ -431,6 +450,9 @@ export class ReviewService {
           });
         },
       });
+      if (scenarioExec.roleId !== 'council') {
+        effectiveRoleId = scenarioExec.roleId;
+      }
       if (!scenarioExec.inherited) {
         overrideBinding = {
           ...scenarioExec.binding,
@@ -478,6 +500,7 @@ export class ReviewService {
         },
       },
       ...(effectiveReasoningEffort ? { effectiveReasoningEffort } : {}),
+      effectiveRoleId,
     };
   }
 
@@ -621,7 +644,10 @@ export class ReviewService {
 
     const prefs = this.getPreferences();
     const engine: ReviewEngine = options.engine ?? prefs.defaultEngine ?? 'builtin';
-    const { resolved, effectiveReasoningEffort } = this.resolveTargetExecution(domain, options);
+    const { resolved, effectiveReasoningEffort, effectiveRoleId } = this.resolveTargetExecution(
+      domain,
+      options,
+    );
     const curActiveReview = this.activeReviews.get(activeReviewId);
     if (curActiveReview) {
       this.activeReviews.set(activeReviewId, {
@@ -730,6 +756,14 @@ export class ReviewService {
           extraWarnings.push(resolution.note);
         }
 
+        const acpReviewSystemPrompt = this.composeReviewSystemPrompt({
+          domain,
+          roleId: effectiveRoleId,
+          basePrompt: buildAcpNativeReviewSystemPrompt(preview),
+          ...(options.contextNote ? { contextNote: options.contextNote } : {}),
+          safetyTail: ACP_REVIEW_SAFETY_TAIL,
+        });
+
         options.onProgress?.(`Running ACP native ${resolution.commandName} via ${acpAgentId}…`);
         const response = await executeBridgeWithPermissionRecovery(
           this.bridge,
@@ -737,7 +771,7 @@ export class ReviewService {
             sessionId,
             cwd: preview.gitRoot,
             input: resolution.invocation,
-            systemPrompt: buildAcpNativeReviewSystemPrompt(preview, options.contextNote),
+            systemPrompt: acpReviewSystemPrompt,
             binding: resolved.binding,
             settings: resolved.settings,
             ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
@@ -763,9 +797,18 @@ export class ReviewService {
         const extraTools = useReadonlyGitTools
           ? createReadonlyReviewTools(preview.gitRoot, preview)
           : undefined;
-        const { systemPrompt, userPrompt } = buildBuiltinReviewPrompts(snapshot, {
-          ...(options.contextNote ? { contextNote: options.contextNote } : {}),
-          hasReadonlyGitTools: useReadonlyGitTools,
+        const { systemPrompt: baseReviewSystemPrompt, userPrompt } = buildBuiltinReviewPrompts(
+          snapshot,
+          {
+            ...(options.contextNote ? { contextNote: options.contextNote } : {}),
+            hasReadonlyGitTools: useReadonlyGitTools,
+          },
+        );
+        const systemPrompt = this.composeReviewSystemPrompt({
+          domain,
+          roleId: effectiveRoleId,
+          basePrompt: baseReviewSystemPrompt,
+          safetyTail: BUILTIN_REVIEW_SAFETY_TAIL,
         });
 
         if (snapshot.diffTruncated) {
@@ -885,5 +928,67 @@ export class ReviewService {
       this.activeReviews.delete(activeReviewId);
       options.onStateChanged?.();
     }
+  }
+
+  /**
+   * Composes the final review system prompt by keeping domain context (`domain.systemPrompt`,
+   * `domain.policy.guidelines`, and ACP `contextNote`) outside the replaceable base prompt,
+   * applying the effective role's overrides (Global/legacy + Domain) and `scenario:review`
+   * overrides (Global + Domain), and always preserving readonly & output format guardrails
+   * (`safetyTail`) even when `mode === 'replace'`.
+   */
+  private composeReviewSystemPrompt(input: {
+    readonly domain: Domain;
+    readonly roleId: RoleId;
+    readonly basePrompt: string;
+    readonly contextNote?: string;
+    readonly safetyTail: string;
+  }): string {
+    const contextPrefixParts = [
+      input.domain.systemPrompt?.trim(),
+      input.domain.policy?.guidelines?.trim()
+        ? `## Domain Guidelines\n${input.domain.policy.guidelines.trim()}`
+        : undefined,
+      input.contextNote?.trim()
+        ? `## Review Focus / Business Context\n${input.contextNote.trim()}`
+        : undefined,
+    ].filter((s): s is string => Boolean(s));
+
+    const legacyRoleOverride = isSingleBindingRoleId(input.roleId)
+      ? this.roles.getConfig().roles[input.roleId]?.systemPromptOverride?.trim()
+      : undefined;
+
+    if (!this.prompts) {
+      const body = legacyRoleOverride
+        ? `${input.basePrompt}\n\n## Custom Role Guidance\n${legacyRoleOverride}`
+        : input.basePrompt;
+      return [...contextPrefixParts, body].join('\n\n');
+    }
+
+    const afterRole = this.prompts.resolvePrompt({
+      target: `role:${input.roleId}`,
+      domain: input.domain,
+      basePrompt: input.basePrompt,
+      heading: '## Custom Role Guidance',
+      ...(legacyRoleOverride ? { legacyRoleOverride } : {}),
+    });
+
+    const afterReviewScenario = this.prompts.resolvePrompt({
+      target: 'scenario:review',
+      domain: input.domain,
+      basePrompt: afterRole.prompt,
+    });
+
+    const usedReplace =
+      afterRole.globalOverride?.mode === 'replace' ||
+      afterRole.domainOverride?.mode === 'replace' ||
+      afterReviewScenario.globalOverride?.mode === 'replace' ||
+      afterReviewScenario.domainOverride?.mode === 'replace';
+
+    const composedBody = usedReplace
+      ? `${afterReviewScenario.prompt}\n\n${input.safetyTail}`
+      : afterReviewScenario.prompt;
+
+    return [...contextPrefixParts, composedBody].join('\n\n');
   }
 }

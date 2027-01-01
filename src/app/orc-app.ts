@@ -103,6 +103,7 @@ import { LifecycleHookService } from './lifecycle-hook-service.js';
 import { MainSessionRunner } from './main-session-runner.js';
 import { NotificationService } from './notification-service.js';
 import { PostCompletionService } from './post-completion-service.js';
+import { PromptService } from './prompt-service.js';
 import { ReviewService } from './review-service.js';
 import { RoleService } from './role-service.js';
 import { SessionHandoffService } from './session-handoff-service.js';
@@ -159,6 +160,7 @@ export class OrcApp {
   readonly githubIssueClient: GithubIssueClient;
   readonly turnHooks: ActiveTurnHookRegistry;
   readonly domains: DomainService;
+  readonly prompts: PromptService;
   readonly agents: AgentService;
   readonly roles: RoleService;
   readonly decisions: DecisionService;
@@ -220,6 +222,7 @@ export class OrcApp {
     this.githubIssueClient = options.githubIssueClient ?? new GithubIssueClient();
     this.turnHooks = new ActiveTurnHookRegistry();
     this.domains = new DomainService(this.store);
+    this.prompts = new PromptService(this.store, this.domains);
     this.mcpClients = new McpClientManager({
       getConfig: () => this.getExternalMcpConfig(),
       secrets: this.secrets,
@@ -260,7 +263,7 @@ export class OrcApp {
       ...(options.homeDir ? { homeDir: options.homeDir } : {}),
       getSkillPolicies: () => this.getSkillPoliciesConfig(),
     });
-    this.roles = new RoleService(this.store, this.agents);
+    this.roles = new RoleService(this.store, this.agents, { prompts: this.prompts });
     this.decisions = new DecisionService(
       this.store,
       this.domains,
@@ -268,6 +271,7 @@ export class OrcApp {
       this.bridge,
       {
         roles: this.roles,
+        prompts: this.prompts,
         ...(options.decisionTimeoutMs !== undefined
           ? { defaultTimeoutMs: options.decisionTimeoutMs }
           : {}),
@@ -304,6 +308,7 @@ export class OrcApp {
         staleLeaseTtlMs: this.staleLeaseTtlMs,
         approvalStore: this.permissionApprovals,
         issueLog: this.issueLog,
+        prompts: this.prompts,
       },
     );
     this.plugins = new AgentPluginRegistry(options.env ? { env: options.env } : undefined);
@@ -320,14 +325,13 @@ export class OrcApp {
       this.issueLog,
       this.permissionApprovals,
       this.turnDangerGrants,
-      options.env || options.shortTaskPreflightTimeoutMs !== undefined
-        ? {
-            ...(options.env ? { env: options.env } : {}),
-            ...(options.shortTaskPreflightTimeoutMs !== undefined
-              ? { preflightTimeoutMs: options.shortTaskPreflightTimeoutMs }
-              : {}),
-          }
-        : undefined,
+      {
+        prompts: this.prompts,
+        ...(options.env ? { env: options.env } : {}),
+        ...(options.shortTaskPreflightTimeoutMs !== undefined
+          ? { preflightTimeoutMs: options.shortTaskPreflightTimeoutMs }
+          : {}),
+      },
     );
     this.chat.setMcpClients(this.mcpClients);
     this.chat.setLifecycleHooks(this.lifecycleHooks);
@@ -338,6 +342,7 @@ export class OrcApp {
       this.chat,
       this.bridge,
       this.decisions,
+      this.prompts,
     );
     this.delegations.setWorkSessions(this.workSessions);
     this.worktrees = new WorktreeService(
@@ -355,6 +360,7 @@ export class OrcApp {
       {
         ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
         issueLog: this.issueLog,
+        prompts: this.prompts,
       },
     );
     this.sessionTasks = new SessionTaskService(
@@ -408,6 +414,7 @@ export class OrcApp {
       {
         decisions: this.decisions,
         roles: this.roles,
+        prompts: this.prompts,
         efficiencyFlags: this.efficiencyFlags,
         ...(options.handoffDistillTimeoutMs !== undefined
           ? { distillTimeoutMs: options.handoffDistillTimeoutMs }
@@ -425,6 +432,7 @@ export class OrcApp {
       this.bridge,
       {
         roles: this.roles,
+        prompts: this.prompts,
         ...(options.userMessageSummaryTimeoutMs !== undefined
           ? { timeoutMs: options.userMessageSummaryTimeoutMs }
           : {}),
@@ -439,6 +447,7 @@ export class OrcApp {
       {
         decisions: this.decisions,
         roles: this.roles,
+        prompts: this.prompts,
         ...(options.healthInspectTimeoutMs !== undefined
           ? { inspectTimeoutMs: options.healthInspectTimeoutMs }
           : {}),
@@ -508,6 +517,7 @@ export class OrcApp {
       issueLog: this.issueLog,
       bridge: this.bridge,
       roles: this.roles,
+      prompts: this.prompts,
       ...(resolvedOrcHome ? { orcHome: resolvedOrcHome } : {}),
     });
     const mergedUsageAdapterDeps: UsageAdapterDeps | undefined =
