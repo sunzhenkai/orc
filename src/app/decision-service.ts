@@ -865,12 +865,37 @@ interface DangerGuardCacheEntry {
   readonly expiresAt: number;
 }
 
-export function normalizeDangerGuardCacheKey(toolName: string, commandText: string): string {
+export interface DangerGuardCacheScope {
+  readonly domainSlug?: string;
+  readonly mode?: string;
+  readonly minConfidence?: string;
+  readonly bindingKey?: string;
+  readonly safeHttpGetHosts?: readonly string[];
+}
+
+export function normalizeDangerGuardCacheKey(
+  toolName: string,
+  commandText: string,
+  scope?: DangerGuardCacheScope,
+): string {
   const normalizedTool = toolName.trim().toLowerCase();
   const normalizedCmd = commandText.trim().replace(/\s+/gu, ' ');
+  const parts: string[] = [normalizedTool, normalizedCmd];
+  if (scope) {
+    const hostsPart = scope.safeHttpGetHosts
+      ? [...scope.safeHttpGetHosts].map((h) => h.trim().toLowerCase()).sort().join(',')
+      : '';
+    parts.push(
+      scope.domainSlug?.trim().toLowerCase() ?? '',
+      scope.mode?.trim().toLowerCase() ?? '',
+      scope.minConfidence?.trim().toLowerCase() ?? '',
+      scope.bindingKey?.trim() ?? '',
+      hostsPart,
+    );
+  }
   return crypto
     .createHash('sha256')
-    .update(`${normalizedTool}\0${normalizedCmd}`, 'utf8')
+    .update(parts.join('\0'), 'utf8')
     .digest('hex');
 }
 
@@ -1137,6 +1162,57 @@ export class DecisionService {
     return normalizeDecisionConfig(raw);
   }
 
+  private resolveDomainForContext(
+    ctx?: Pick<DecisionExecutionContext, 'domainId' | 'domainSlug'>,
+  ): Domain {
+    if (ctx?.domainId) {
+      const byId = this.store.getDomainById(ctx.domainId);
+      if (byId) return byId;
+    }
+    return this.domains.resolve(ctx?.domainSlug);
+  }
+
+  getEffectiveConfig(domainOrSlug?: Domain | string): DecisionConfig {
+    const base = this.getConfig();
+    let domain: Domain | undefined;
+    if (typeof domainOrSlug === 'object' && domainOrSlug !== null) {
+      domain = domainOrSlug;
+    } else if (typeof domainOrSlug === 'string' && domainOrSlug.trim()) {
+      domain = this.domains.get(domainOrSlug) ?? this.domains.resolve(domainOrSlug);
+    } else {
+      domain = this.domains.getActive();
+    }
+    const override = domain?.policy?.decision;
+    if (!override) return base;
+
+    const mergedBinding = override.binding ?? base.binding;
+    const rawMode = override.mode ?? base.mode;
+    const mode: DecisionMode = rawMode === 'dedicated' && !mergedBinding ? 'auto' : rawMode;
+    const mergedScenarioTimeouts: Partial<Record<DecisionScenario, number>> = {
+      ...(base.scenarioTimeouts ?? {}),
+      ...(override.scenarioTimeouts ?? {}),
+    };
+
+    return normalizeDecisionConfig({
+      ...base,
+      ...(override.enabled !== undefined ? { enabled: override.enabled } : {}),
+      mode,
+      ...(mergedBinding ? { binding: mergedBinding } : {}),
+      ...(override.reasoningEffort !== undefined
+        ? { reasoningEffort: override.reasoningEffort }
+        : {}),
+      ...(override.timeoutMs !== undefined ? { timeoutMs: override.timeoutMs } : {}),
+      ...(override.minConfidence !== undefined ? { minConfidence: override.minConfidence } : {}),
+      ...(override.auditEnabled !== undefined ? { auditEnabled: override.auditEnabled } : {}),
+      scenarios: {
+        ...base.scenarios,
+        ...(override.scenarios ?? {}),
+      },
+      safeHttpGetHosts: override.safeHttpGetHosts ?? base.safeHttpGetHosts ?? [],
+      scenarioTimeouts: mergedScenarioTimeouts,
+    });
+  }
+
   updateConfig(
     patch: Omit<DecisionConfigPatch, 'safeHttpGetHosts' | 'scenarioTimeouts'> & {
       readonly safeHttpGetHosts?: readonly string[] | null;
@@ -1298,7 +1374,7 @@ export class DecisionService {
     readonly unavailableReason?: string;
     readonly warning?: string;
   } {
-    const config = configOverride ?? this.getConfig();
+    const config = configOverride ?? this.getEffectiveConfig(domain);
 
     const tryDedicated = (
       binding: AgentBinding,
@@ -1334,14 +1410,14 @@ export class DecisionService {
       let warning: string | undefined;
       let scenarioView: ReturnType<RoleService['getScenarioView']>;
       try {
-        scenarioView = this.roles.getScenarioView(scenario);
+        scenarioView = this.roles.getScenarioView(scenario, domain);
         warning = scenarioView.warning;
       } catch {
         return {};
       }
       const roleId = scenarioView.effectiveRole;
       const roleProfile =
-        roleId !== 'council' ? this.roles.getRoleProfile(roleId) : undefined;
+        roleId !== 'council' ? this.roles.getRoleProfile(roleId, domain) : undefined;
       const isDirectScenarioTarget =
         (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) ||
         scenarioView.targetKind === 'binding';
@@ -1474,7 +1550,20 @@ export class DecisionService {
       }
     };
 
+    const hasDomainDecisionBinding = Boolean(
+      domain.policy?.decision?.binding && !domain.policy?.roles?.decider?.binding,
+    );
+
     if (config.mode === 'dedicated') {
+      if (hasDomainDecisionBinding && config.binding) {
+        const domainTarget = tryDedicated(config.binding);
+        if (domainTarget) {
+          return { target: domainTarget };
+        }
+        return {
+          unavailableReason: `dedicated_binding_unavailable:${formatBinding(config.binding)}`,
+        };
+      }
       const fromRoles = tryRoleService();
       if (fromRoles.target) {
         return {
@@ -1507,7 +1596,7 @@ export class DecisionService {
     if (config.mode === 'inherit') {
       if (this.roles) {
         try {
-          const scenarioView = this.roles.getScenarioView(scenario);
+          const scenarioView = this.roles.getScenarioView(scenario, domain);
           if (scenarioView.overridden) {
             const fromRoles = tryRoleService();
             if (fromRoles.target) {
@@ -1537,7 +1626,13 @@ export class DecisionService {
       return target ? { target } : { unavailableReason: 'inherited_agent_unavailable' };
     }
 
-    // mode === 'auto': RoleService scenario/decider -> explicit binding -> active fast LLM provider -> inherited default agent
+    // mode === 'auto': domain decision binding -> RoleService scenario/decider -> explicit binding -> active fast LLM provider -> inherited default agent
+    if (hasDomainDecisionBinding && config.binding) {
+      const domainDedicated = tryDedicated(config.binding);
+      if (domainDedicated) {
+        return { target: domainDedicated };
+      }
+    }
     const fromRoles = tryRoleService();
     if (fromRoles.target) {
       return {
@@ -1570,8 +1665,8 @@ export class DecisionService {
     domainSlug?: string,
     scenario: LlmScenarioId = 'main_route',
   ): EffectiveDecisionStatus {
-    const config = this.getConfig();
     const domain = this.domains.resolve(domainSlug);
+    const config = this.getEffectiveConfig(domain);
     if (!config.enabled) {
       return {
         config,
@@ -1732,7 +1827,8 @@ export class DecisionService {
     ctx: DecisionExecutionContext = {},
   ): Promise<DecisionOutcome<TOutput>> {
     const startedAt = Date.now();
-    const config = this.getConfig();
+    const domain = this.resolveDomainForContext(ctx);
+    const config = this.getEffectiveConfig(domain);
 
     const finish = (payload: {
       readonly result: TOutput;
@@ -1800,9 +1896,6 @@ export class DecisionService {
     }
 
     // 3. Target resolution (RoleService / Decision LLM vs Inherited Default Agent)
-    const domain =
-      (ctx.domainId ? this.store.getDomainById(ctx.domainId) : undefined) ??
-      this.domains.resolve(ctx.domainSlug);
     const {
       target,
       fallbackTargets,
@@ -2449,10 +2542,8 @@ export class DecisionService {
     ctx: DecisionExecutionContext = {},
   ): Promise<DecisionOutcome<DefaultWorkSessionLaunchDecision>> {
     const trimmed = input.userInput.trim();
-    const config = this.getConfig();
-    const domain =
-      (ctx.domainId ? this.store.getDomainById(ctx.domainId) : undefined) ??
-      this.domains.resolve(ctx.domainSlug);
+    const domain = this.resolveDomainForContext(ctx);
+    const config = this.getEffectiveConfig(domain);
 
     const buildFastResult = (
       result: DefaultWorkSessionLaunchDecision,
@@ -2820,7 +2911,19 @@ export class DecisionService {
     input: DangerGuardDecisionInput,
     ctx: DecisionExecutionContext = {},
   ): Promise<DecisionOutcome<DangerGuardDecision>> {
-    const safeHttpGetHosts = this.getConfig().safeHttpGetHosts;
+    const domain = this.resolveDomainForContext(ctx);
+    const effectiveConfig = this.getEffectiveConfig(domain);
+    const safeHttpGetHosts = effectiveConfig.safeHttpGetHosts;
+    const bindingKey = effectiveConfig.binding
+      ? `${effectiveConfig.binding.harnessKind}:${effectiveConfig.binding.acpAgentId ?? effectiveConfig.binding.providerId ?? ''}:${effectiveConfig.binding.model ?? ''}:${effectiveConfig.binding.reasoningEffort ?? ''}`
+      : '';
+    const cacheScope: DangerGuardCacheScope = {
+      ...(domain?.slug ? { domainSlug: domain.slug } : {}),
+      mode: effectiveConfig.mode,
+      minConfidence: effectiveConfig.minConfidence,
+      bindingKey,
+      ...(safeHttpGetHosts ? { safeHttpGetHosts } : {}),
+    };
     const resolveCmd = (inp: DangerGuardDecisionInput): string | undefined =>
       inp.commandText?.trim() ||
       extractShellCommandFromRequest(inp.request) ||
@@ -2929,7 +3032,7 @@ export class DecisionService {
 
         // 4. Bounded LRU cache hit for previously audited grey-zone command (tighten-only:
         //    dangerous=true hits still propagate to caller to trigger interactive user confirmation).
-        const cacheKey = normalizeDangerGuardCacheKey(inp.request.toolName, cmd);
+        const cacheKey = normalizeDangerGuardCacheKey(inp.request.toolName, cmd, cacheScope);
         const cached = this.getCachedDangerGuard(cacheKey);
         if (cached) {
           return {
@@ -3028,7 +3131,7 @@ export class DecisionService {
       outcome.confidence !== 'low' &&
       isGreyZoneShellCommand(cmd)
     ) {
-      const cacheKey = normalizeDangerGuardCacheKey(input.request.toolName, cmd);
+      const cacheKey = normalizeDangerGuardCacheKey(input.request.toolName, cmd, cacheScope);
       this.setCachedDangerGuard(cacheKey, {
         result: outcome.result,
         confidence: outcome.confidence,

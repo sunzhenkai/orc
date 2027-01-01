@@ -12,6 +12,7 @@ import type { LanguagePreference, Locale } from '../../../domain/i18n.js';
 import type { ReviewEngine } from '../../../domain/review.js';
 import type {
   DeliveryMode,
+  DomainDeliveryMode,
   MainReasoningEffort,
   OutputMode,
   PermissionMode,
@@ -70,7 +71,7 @@ export interface SettingsOverlayData {
   readonly outputMode: OutputMode;
   readonly permissionMode: PermissionMode;
   readonly dangerGuard: boolean;
-  readonly deliveryMode: DeliveryMode;
+  readonly deliveryMode: DeliveryMode | DomainDeliveryMode;
   readonly injectWorkspaceContext: boolean;
   readonly autoWorktree: boolean;
   readonly worktreeEnvOverride?: boolean;

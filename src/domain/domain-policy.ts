@@ -1,4 +1,69 @@
-import type { PermissionMode } from './types.js';
+import {
+  normalizeReasoningEffort,
+  parseReasoningEffortStrict,
+} from './agent-presets.js';
+import {
+  clampDecisionTimeoutMs,
+  DECISION_SCENARIOS,
+  DECISION_TIMEOUT_MAX_MS,
+  DECISION_TIMEOUT_MIN_MS,
+  isDecisionConfidence,
+  isDecisionMode,
+  normalizeDecisionConfig,
+  normalizeSafeHttpGetHosts,
+  normalizeScenarioTimeouts,
+  parseDecisionConfidenceStrict,
+  parseDecisionModeStrict,
+  type DecisionConfidence,
+  type DecisionConfig,
+  type DecisionMode,
+  type DecisionScenario,
+} from './decision.js';
+import {
+  parseLanguagePreference,
+  requireLanguagePreference,
+  type LanguagePreference,
+} from './i18n.js';
+import {
+  KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS_MAX,
+  KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS_MIN,
+  KNOWLEDGE_RETRIEVAL_MAX_HITS_MAX,
+  KNOWLEDGE_RETRIEVAL_MAX_HITS_MIN,
+  KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS_MAX,
+  KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS_MIN,
+  KNOWLEDGE_RETRIEVAL_TIMEOUT_MAX_MS,
+  KNOWLEDGE_RETRIEVAL_TIMEOUT_MIN_MS,
+  normalizeKnowledgeRetrievalConfig,
+  type KnowledgeRetrievalConfig,
+} from './knowledge-retrieval.js';
+import { parseOutputMode, requireOutputMode, type OutputMode } from './output-mode.js';
+import {
+  getRoleBindingIdentity,
+  sanitizeRoleBinding,
+  SINGLE_BINDING_ROLE_IDS,
+  type SingleBindingRoleId,
+} from './roles.js';
+import {
+  clampMainOffloadElapsedMs,
+  clampMainOffloadSteps,
+  isMainReasoningEffort,
+  MAIN_OFFLOAD_ELAPSED_MAX_MS,
+  MAIN_OFFLOAD_ELAPSED_MIN_MS,
+  MAIN_OFFLOAD_STEP_MAX,
+  MAIN_OFFLOAD_STEP_MIN,
+  MAX_SAFE_READONLY_SCRIPTS,
+  normalizeSafeReadonlyScripts,
+  parseMainReasoningEffortStrict,
+  type AgentBinding,
+  type MainReasoningEffort,
+  type PermissionMode,
+  type ReasoningEffort,
+} from './types.js';
+import {
+  normalizeSessionStyle,
+  parseSessionStyleStrict,
+  type SessionStyle,
+} from './work-session-state-machine.js';
 
 export const DOMAIN_DELIVERY_MODES = [
   'confirm_all',
@@ -18,6 +83,9 @@ const DOMAIN_PERMISSION_MODES = ['readonly', 'ask', 'auto'] as const;
 const MAX_RELEASE_STAGES = 32;
 const MAX_STAGE_NAME_CHARS = 64;
 const MAX_GUIDELINES_CHARS = 4_000;
+const MAX_ROLE_FALLBACKS = 16;
+const MAX_ROLE_SYSTEM_PROMPT_CHARS = 8_000;
+const MAX_SAFE_HTTP_GET_HOSTS = 128;
 const REVIEW_ENGINE_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,63}$/u;
 
 const ALLOWED_POLICY_KEYS = new Set([
@@ -26,6 +94,10 @@ const ALLOWED_POLICY_KEYS = new Set([
   'review',
   'postCompletion',
   'guidelines',
+  'session',
+  'roles',
+  'decision',
+  'knowledgeRetrieval',
 ]);
 const ALLOWED_DELIVERY_KEYS = new Set([
   'mode',
@@ -34,9 +106,58 @@ const ALLOWED_DELIVERY_KEYS = new Set([
   'releaseStages',
   'approvalRequiredStages',
 ]);
-const ALLOWED_SAFETY_KEYS = new Set(['permissionMode', 'dangerGuard', 'useWorktree']);
+const ALLOWED_SAFETY_KEYS = new Set([
+  'permissionMode',
+  'dangerGuard',
+  'useWorktree',
+  'safeReadonlyScripts',
+]);
 const ALLOWED_REVIEW_KEYS = new Set(['requiredBeforeDelivery', 'engine', 'saveByDefault']);
 const ALLOWED_POST_COMPLETION_KEYS = new Set(['enabled', 'requireTrackerUpdate']);
+const ALLOWED_SESSION_KEYS = new Set([
+  'mainBinding',
+  'mainReasoningEffort',
+  'reasoningEffort',
+  'defaultSessionStyle',
+  'outputMode',
+  'language',
+  'injectWorkspaceContext',
+  'mainOffloadMaxReadonlySteps',
+  'mainOffloadMaxElapsedMs',
+]);
+const ALLOWED_ROLE_OVERRIDE_KEYS = new Set(['binding', 'fallbacks', 'systemPromptOverride']);
+const ALLOWED_SINGLE_BINDING_ROLE_KEYS = new Set<string>(SINGLE_BINDING_ROLE_IDS);
+const ALLOWED_AGENT_BINDING_KEYS = new Set([
+  'harnessKind',
+  'providerId',
+  'acpAgentId',
+  'model',
+  'permissionMode',
+  'reasoningEffort',
+]);
+const ALLOWED_DECISION_KEYS = new Set([
+  'enabled',
+  'mode',
+  'binding',
+  'reasoningEffort',
+  'timeoutMs',
+  'minConfidence',
+  'auditEnabled',
+  'scenarios',
+  'safeHttpGetHosts',
+  'scenarioTimeouts',
+]);
+const ALLOWED_DECISION_SCENARIO_KEYS = new Set<string>(DECISION_SCENARIOS);
+const ALLOWED_KNOWLEDGE_RETRIEVAL_KEYS = new Set([
+  'enabled',
+  'timeoutMs',
+  'maxWrapupHits',
+  'maxKbHits',
+  'maxContextChars',
+  'maxWorkerBriefChars',
+  'useDecisionQuery',
+  'includeQuickExternalKb',
+]);
 
 export interface DomainDeliveryPolicy {
   readonly mode?: DomainDeliveryMode;
@@ -50,6 +171,7 @@ export interface DomainSafetyPolicy {
   readonly permissionMode?: PermissionMode;
   readonly dangerGuard?: DomainDangerGuardMode;
   readonly useWorktree?: boolean;
+  readonly safeReadonlyScripts?: readonly string[];
 }
 
 export interface DomainReviewPolicy {
@@ -63,12 +185,60 @@ export interface DomainPostCompletionPolicy {
   readonly requireTrackerUpdate?: boolean;
 }
 
+export interface DomainSessionPolicy {
+  readonly mainBinding?: AgentBinding;
+  readonly mainReasoningEffort?: MainReasoningEffort;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly defaultSessionStyle?: SessionStyle;
+  readonly outputMode?: OutputMode;
+  readonly language?: LanguagePreference;
+  readonly injectWorkspaceContext?: boolean;
+  readonly mainOffloadMaxReadonlySteps?: number;
+  readonly mainOffloadMaxElapsedMs?: number;
+}
+
+export interface DomainRoleOverride {
+  readonly binding?: AgentBinding;
+  readonly fallbacks?: readonly AgentBinding[];
+  readonly systemPromptOverride?: string;
+}
+
+export type DomainRolesPolicy = Readonly<Partial<Record<SingleBindingRoleId, DomainRoleOverride>>>;
+
+export interface DomainDecisionPolicy {
+  readonly enabled?: boolean;
+  readonly mode?: DecisionMode;
+  readonly binding?: AgentBinding;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly timeoutMs?: number;
+  readonly minConfidence?: DecisionConfidence;
+  readonly auditEnabled?: boolean;
+  readonly scenarios?: Readonly<Partial<Record<DecisionScenario, boolean>>>;
+  readonly safeHttpGetHosts?: readonly string[];
+  readonly scenarioTimeouts?: Readonly<Partial<Record<DecisionScenario, number>>>;
+}
+
+export interface DomainKnowledgeRetrievalPolicy {
+  readonly enabled?: boolean;
+  readonly timeoutMs?: number;
+  readonly maxWrapupHits?: number;
+  readonly maxKbHits?: number;
+  readonly maxContextChars?: number;
+  readonly maxWorkerBriefChars?: number;
+  readonly useDecisionQuery?: boolean;
+  readonly includeQuickExternalKb?: boolean;
+}
+
 export interface DomainPolicy {
   readonly delivery?: DomainDeliveryPolicy;
   readonly safety?: DomainSafetyPolicy;
   readonly review?: DomainReviewPolicy;
   readonly postCompletion?: DomainPostCompletionPolicy;
   readonly guidelines?: string;
+  readonly session?: DomainSessionPolicy;
+  readonly roles?: DomainRolesPolicy;
+  readonly decision?: DomainDecisionPolicy;
+  readonly knowledgeRetrieval?: DomainKnowledgeRetrievalPolicy;
 }
 
 export interface DomainDeliveryPolicyPatch {
@@ -83,6 +253,7 @@ export interface DomainSafetyPolicyPatch {
   readonly permissionMode?: PermissionMode | null;
   readonly dangerGuard?: DomainDangerGuardMode | boolean | null;
   readonly useWorktree?: boolean | null;
+  readonly safeReadonlyScripts?: readonly string[] | null;
 }
 
 export interface DomainReviewPolicyPatch {
@@ -96,12 +267,62 @@ export interface DomainPostCompletionPolicyPatch {
   readonly requireTrackerUpdate?: boolean | null;
 }
 
+export interface DomainSessionPolicyPatch {
+  readonly mainBinding?: AgentBinding | null;
+  readonly mainReasoningEffort?: MainReasoningEffort | null;
+  readonly reasoningEffort?: ReasoningEffort | null;
+  readonly defaultSessionStyle?: SessionStyle | null;
+  readonly outputMode?: OutputMode | null;
+  readonly language?: LanguagePreference | null;
+  readonly injectWorkspaceContext?: boolean | null;
+  readonly mainOffloadMaxReadonlySteps?: number | null;
+  readonly mainOffloadMaxElapsedMs?: number | null;
+}
+
+export interface DomainRoleOverridePatch {
+  readonly binding?: AgentBinding | null;
+  readonly fallbacks?: readonly AgentBinding[] | null;
+  readonly systemPromptOverride?: string | null;
+}
+
+export type DomainRolesPolicyPatch = Readonly<
+  Partial<Record<SingleBindingRoleId, DomainRoleOverridePatch | null>>
+>;
+
+export interface DomainDecisionPolicyPatch {
+  readonly enabled?: boolean | null;
+  readonly mode?: DecisionMode | null;
+  readonly binding?: AgentBinding | null;
+  readonly reasoningEffort?: ReasoningEffort | null;
+  readonly timeoutMs?: number | null;
+  readonly minConfidence?: DecisionConfidence | null;
+  readonly auditEnabled?: boolean | null;
+  readonly scenarios?: Readonly<Partial<Record<DecisionScenario, boolean | null>>> | null;
+  readonly safeHttpGetHosts?: readonly string[] | null;
+  readonly scenarioTimeouts?: Readonly<Partial<Record<DecisionScenario, number | null>>> | null;
+}
+
+export interface DomainKnowledgeRetrievalPolicyPatch {
+  readonly enabled?: boolean | null;
+  readonly timeoutMs?: number | null;
+  readonly maxWrapupHits?: number | null;
+  readonly maxKbHits?: number | null;
+  readonly maxContextChars?: number | null;
+  readonly maxWorkerBriefChars?: number | null;
+  readonly useDecisionQuery?: boolean | null;
+  readonly includeQuickExternalKb?: boolean | null;
+}
+
 export interface DomainPolicyPatch {
   readonly delivery?: DomainDeliveryPolicyPatch | null;
   readonly safety?: DomainSafetyPolicyPatch | null;
   readonly review?: DomainReviewPolicyPatch | null;
   readonly postCompletion?: DomainPostCompletionPolicyPatch | null;
   readonly guidelines?: string | null;
+  readonly session?: DomainSessionPolicyPatch | null;
+  readonly roles?: DomainRolesPolicyPatch | null;
+  readonly decision?: DomainDecisionPolicyPatch | null;
+  readonly knowledgeRetrieval?: DomainKnowledgeRetrievalPolicyPatch | null;
 }
 
 export interface GlobalDomainPolicyDefaults {
@@ -111,11 +332,16 @@ export interface GlobalDomainPolicyDefaults {
   readonly permissionMode?: PermissionMode;
   readonly dangerGuard?: boolean;
   readonly useWorktree?: boolean;
+  readonly safeReadonlyScripts?: readonly string[];
   readonly reviewEngine?: string;
   readonly reviewRequiredBeforeDelivery?: boolean;
   readonly reviewSaveByDefault?: boolean;
   readonly postCompletionEnabled?: boolean;
   readonly postCompletionRequireTrackerUpdate?: boolean;
+  readonly session?: DomainSessionPolicy;
+  readonly roles?: DomainRolesPolicy;
+  readonly decision?: Partial<DecisionConfig>;
+  readonly knowledgeRetrieval?: Partial<KnowledgeRetrievalConfig>;
 }
 
 export interface EffectiveDomainPolicy {
@@ -131,6 +357,7 @@ export interface EffectiveDomainPolicy {
     readonly dangerGuard: boolean;
     readonly dangerGuardMode: DomainDangerGuardMode;
     readonly useWorktree: boolean;
+    readonly safeReadonlyScripts?: readonly string[];
   };
   readonly review: {
     readonly requiredBeforeDelivery: boolean;
@@ -141,6 +368,20 @@ export interface EffectiveDomainPolicy {
     readonly enabled: boolean;
     readonly requireTrackerUpdate: boolean;
   };
+  readonly session: {
+    readonly mainBinding?: AgentBinding;
+    readonly mainReasoningEffort: MainReasoningEffort;
+    readonly reasoningEffort: ReasoningEffort;
+    readonly defaultSessionStyle: SessionStyle;
+    readonly outputMode: OutputMode;
+    readonly language: LanguagePreference;
+    readonly injectWorkspaceContext: boolean;
+    readonly mainOffloadMaxReadonlySteps: number;
+    readonly mainOffloadMaxElapsedMs: number;
+  };
+  readonly roles: DomainRolesPolicy;
+  readonly decision: DecisionConfig;
+  readonly knowledgeRetrieval: KnowledgeRetrievalConfig;
   readonly guidelines?: string;
   readonly hasOverrides: boolean;
 }
@@ -300,6 +541,140 @@ function assertAllowedKeys(
   }
 }
 
+function validateBoundedIntStrict(
+  raw: unknown,
+  fieldPath: string,
+  min: number,
+  max: number,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+    throw new Error(`Invalid '${fieldPath}': expected an integer between ${min} and ${max}.`);
+  }
+  if (raw < min || raw > max) {
+    throw new Error(
+      `Invalid '${fieldPath}': ${raw} is out of range [${min}, ${max}].`,
+    );
+  }
+  return raw;
+}
+
+function clampBoundedIntLenient(raw: unknown, min: number, max: number): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  return Math.max(min, Math.min(max, Math.floor(raw)));
+}
+
+function validateAgentBindingStrict(raw: unknown, fieldPath: string): AgentBinding {
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Invalid '${fieldPath}': expected an agent binding object.`);
+  }
+  assertAllowedKeys(raw, ALLOWED_AGENT_BINDING_KEYS, fieldPath);
+
+  const harnessKind = raw['harnessKind'];
+  if (harnessKind !== 'native' && harnessKind !== 'pi' && harnessKind !== 'acp') {
+    throw new Error(
+      `Invalid '${fieldPath}.harnessKind': expected 'native', 'pi', or 'acp'.`,
+    );
+  }
+
+  let providerId: string | undefined;
+  if (raw['providerId'] !== undefined) {
+    if (typeof raw['providerId'] !== 'string' || !raw['providerId'].trim()) {
+      throw new Error(`Invalid '${fieldPath}.providerId': expected a non-empty string.`);
+    }
+    providerId = raw['providerId'].trim();
+  }
+
+  let acpAgentId: string | undefined;
+  if (raw['acpAgentId'] !== undefined) {
+    if (typeof raw['acpAgentId'] !== 'string' || !raw['acpAgentId'].trim()) {
+      throw new Error(`Invalid '${fieldPath}.acpAgentId': expected a non-empty string.`);
+    }
+    acpAgentId = raw['acpAgentId'].trim();
+  }
+
+  if (harnessKind === 'acp' && !acpAgentId) {
+    throw new Error(`Invalid '${fieldPath}': ACP binding requires 'acpAgentId'.`);
+  }
+
+  let model: string | undefined;
+  if (raw['model'] !== undefined) {
+    if (typeof raw['model'] !== 'string' || !raw['model'].trim()) {
+      throw new Error(`Invalid '${fieldPath}.model': expected a non-empty string.`);
+    }
+    model = raw['model'].trim();
+  }
+
+  let permissionMode: PermissionMode | undefined;
+  if (raw['permissionMode'] !== undefined) {
+    if (typeof raw['permissionMode'] !== 'string') {
+      throw new Error(`Invalid '${fieldPath}.permissionMode': expected a string.`);
+    }
+    const parsedPerm = parsePermissionModeValue(raw['permissionMode']);
+    if (!parsedPerm) {
+      throw new Error(
+        `Invalid '${fieldPath}.permissionMode' '${raw['permissionMode']}'. Expected one of: ${DOMAIN_PERMISSION_MODES.join(', ')}.`,
+      );
+    }
+    permissionMode = parsedPerm;
+  }
+
+  let reasoningEffort: ReasoningEffort | undefined;
+  if (raw['reasoningEffort'] !== undefined) {
+    if (typeof raw['reasoningEffort'] !== 'string') {
+      throw new Error(`Invalid '${fieldPath}.reasoningEffort': expected a string.`);
+    }
+    reasoningEffort = parseReasoningEffortStrict(raw['reasoningEffort']);
+  }
+
+  return {
+    harnessKind,
+    ...(providerId ? { providerId } : {}),
+    ...(acpAgentId ? { acpAgentId } : {}),
+    ...(model ? { model } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  };
+}
+
+function validateSafeReadonlyScriptsStrict(raw: unknown, fieldPath: string): readonly string[] {
+  if (!Array.isArray(raw)) {
+    throw new Error(`Invalid '${fieldPath}': expected an array of script names or paths.`);
+  }
+  if (raw.length > MAX_SAFE_READONLY_SCRIPTS) {
+    throw new Error(
+      `Invalid '${fieldPath}': too many entries (${raw.length}, max ${MAX_SAFE_READONLY_SCRIPTS}).`,
+    );
+  }
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error(`Invalid '${fieldPath}': every entry must be a non-empty string.`);
+    }
+  }
+  return normalizeSafeReadonlyScripts(raw);
+}
+
+function validateSafeHttpGetHostsStrict(raw: unknown, fieldPath: string): readonly string[] {
+  if (!Array.isArray(raw)) {
+    throw new Error(`Invalid '${fieldPath}': expected an array of hostnames.`);
+  }
+  if (raw.length > MAX_SAFE_HTTP_GET_HOSTS) {
+    throw new Error(
+      `Invalid '${fieldPath}': too many entries (${raw.length}, max ${MAX_SAFE_HTTP_GET_HOSTS}).`,
+    );
+  }
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new Error(`Invalid '${fieldPath}': every host must be a non-empty string.`);
+    }
+    if (normalizeSafeHttpGetHosts([item]).length === 0) {
+      throw new Error(
+        `Invalid '${fieldPath}': malformed hostname '${item}'. Expected a bare hostname or '*.domain' pattern without scheme, path, or port.`,
+      );
+    }
+  }
+  return normalizeSafeHttpGetHosts(raw);
+}
+
 export function isEmptyDomainPolicy(policy: DomainPolicy | undefined): boolean {
   if (!policy) return true;
   const hasDelivery = policy.delivery !== undefined && Object.keys(policy.delivery).length > 0;
@@ -308,7 +683,23 @@ export function isEmptyDomainPolicy(policy: DomainPolicy | undefined): boolean {
   const hasPostCompletion =
     policy.postCompletion !== undefined && Object.keys(policy.postCompletion).length > 0;
   const hasGuidelines = Boolean(policy.guidelines && policy.guidelines.trim().length > 0);
-  return !hasDelivery && !hasSafety && !hasReview && !hasPostCompletion && !hasGuidelines;
+  const hasSession = policy.session !== undefined && Object.keys(policy.session).length > 0;
+  const hasRoles = policy.roles !== undefined && Object.keys(policy.roles).length > 0;
+  const hasDecision = policy.decision !== undefined && Object.keys(policy.decision).length > 0;
+  const hasKnowledgeRetrieval =
+    policy.knowledgeRetrieval !== undefined &&
+    Object.keys(policy.knowledgeRetrieval).length > 0;
+  return (
+    !hasDelivery &&
+    !hasSafety &&
+    !hasReview &&
+    !hasPostCompletion &&
+    !hasGuidelines &&
+    !hasSession &&
+    !hasRoles &&
+    !hasDecision &&
+    !hasKnowledgeRetrieval
+  );
 }
 
 /**
@@ -345,10 +736,14 @@ export function normalizeStoredDomainPolicy(raw: unknown): DomainPolicy | undefi
     const permissionMode = parsePermissionModeValue(s['permissionMode']);
     const dangerGuard = parseDomainDangerGuardMode(s['dangerGuard']);
     const useWorktree = typeof s['useWorktree'] === 'boolean' ? s['useWorktree'] : undefined;
+    const safeReadonlyScripts = Array.isArray(s['safeReadonlyScripts'])
+      ? normalizeSafeReadonlyScripts(s['safeReadonlyScripts'])
+      : undefined;
     const nextSafety: DomainSafetyPolicy = {
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       ...(dangerGuard !== undefined ? { dangerGuard } : {}),
       ...(useWorktree !== undefined ? { useWorktree } : {}),
+      ...(safeReadonlyScripts !== undefined ? { safeReadonlyScripts } : {}),
     };
     if (Object.keys(nextSafety).length > 0) {
       safety = nextSafety;
@@ -393,12 +788,210 @@ export function normalizeStoredDomainPolicy(raw: unknown): DomainPolicy | undefi
     typeof raw['guidelines'] === 'string' ? raw['guidelines'].trim().slice(0, MAX_GUIDELINES_CHARS) : '';
   const guidelines = rawGuidelines || undefined;
 
+  let session: DomainSessionPolicy | undefined;
+  if (isPlainRecord(raw['session'])) {
+    const s = raw['session'];
+    const mainBinding = sanitizeRoleBinding(s['mainBinding']);
+    const rawMainEffort =
+      typeof s['mainReasoningEffort'] === 'string'
+        ? s['mainReasoningEffort'].trim().toLowerCase()
+        : undefined;
+    const mainReasoningEffort: MainReasoningEffort | undefined =
+      rawMainEffort && isMainReasoningEffort(rawMainEffort) ? rawMainEffort : undefined;
+    const reasoningEffort = normalizeReasoningEffort(s['reasoningEffort']);
+    const defaultSessionStyle = normalizeSessionStyle(s['defaultSessionStyle']);
+    const outputMode =
+      typeof s['outputMode'] === 'string' ? parseOutputMode(s['outputMode']) : undefined;
+    const language = parseLanguagePreference(s['language']);
+    const injectWorkspaceContext =
+      typeof s['injectWorkspaceContext'] === 'boolean' ? s['injectWorkspaceContext'] : undefined;
+    const mainOffloadMaxReadonlySteps =
+      typeof s['mainOffloadMaxReadonlySteps'] === 'number' &&
+      Number.isFinite(s['mainOffloadMaxReadonlySteps'])
+        ? clampMainOffloadSteps(s['mainOffloadMaxReadonlySteps'])
+        : undefined;
+    const mainOffloadMaxElapsedMs =
+      typeof s['mainOffloadMaxElapsedMs'] === 'number' &&
+      Number.isFinite(s['mainOffloadMaxElapsedMs'])
+        ? clampMainOffloadElapsedMs(s['mainOffloadMaxElapsedMs'])
+        : undefined;
+    const nextSession: DomainSessionPolicy = {
+      ...(mainBinding ? { mainBinding } : {}),
+      ...(mainReasoningEffort !== undefined ? { mainReasoningEffort } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(defaultSessionStyle !== undefined ? { defaultSessionStyle } : {}),
+      ...(outputMode !== undefined ? { outputMode } : {}),
+      ...(language !== undefined ? { language } : {}),
+      ...(injectWorkspaceContext !== undefined ? { injectWorkspaceContext } : {}),
+      ...(mainOffloadMaxReadonlySteps !== undefined ? { mainOffloadMaxReadonlySteps } : {}),
+      ...(mainOffloadMaxElapsedMs !== undefined ? { mainOffloadMaxElapsedMs } : {}),
+    };
+    if (Object.keys(nextSession).length > 0) {
+      session = nextSession;
+    }
+  }
+
+  let roles: DomainRolesPolicy | undefined;
+  if (isPlainRecord(raw['roles'])) {
+    const rawRoles = raw['roles'];
+    const nextRoles: Partial<Record<SingleBindingRoleId, DomainRoleOverride>> = {};
+    for (const roleId of SINGLE_BINDING_ROLE_IDS) {
+      const entry = rawRoles[roleId];
+      if (!isPlainRecord(entry)) continue;
+      const binding = sanitizeRoleBinding(entry['binding']);
+      let fallbacks: readonly AgentBinding[] | undefined;
+      if (Array.isArray(entry['fallbacks'])) {
+        const seen = new Set<string>();
+        if (binding) seen.add(getRoleBindingIdentity(binding));
+        const list: AgentBinding[] = [];
+        for (const rawFb of entry['fallbacks']) {
+          const fb = sanitizeRoleBinding(rawFb);
+          if (!fb) continue;
+          const id = getRoleBindingIdentity(fb);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          list.push(fb);
+          if (list.length >= MAX_ROLE_FALLBACKS) break;
+        }
+        fallbacks = list;
+      }
+      const rawPrompt =
+        typeof entry['systemPromptOverride'] === 'string'
+          ? entry['systemPromptOverride'].trim().slice(0, MAX_ROLE_SYSTEM_PROMPT_CHARS)
+          : '';
+      const systemPromptOverride = rawPrompt || undefined;
+      const nextOverride: DomainRoleOverride = {
+        ...(binding ? { binding } : {}),
+        ...(fallbacks !== undefined ? { fallbacks } : {}),
+        ...(systemPromptOverride ? { systemPromptOverride } : {}),
+      };
+      if (Object.keys(nextOverride).length > 0) {
+        nextRoles[roleId] = nextOverride;
+      }
+    }
+    if (Object.keys(nextRoles).length > 0) {
+      roles = nextRoles;
+    }
+  }
+
+  let decision: DomainDecisionPolicy | undefined;
+  if (isPlainRecord(raw['decision'])) {
+    const d = raw['decision'];
+    const enabled = typeof d['enabled'] === 'boolean' ? d['enabled'] : undefined;
+    const rawMode = typeof d['mode'] === 'string' ? d['mode'].trim().toLowerCase() : undefined;
+    const mode: DecisionMode | undefined = rawMode && isDecisionMode(rawMode) ? rawMode : undefined;
+    const binding = sanitizeRoleBinding(d['binding']);
+    const reasoningEffort = normalizeReasoningEffort(d['reasoningEffort']);
+    const timeoutMs =
+      typeof d['timeoutMs'] === 'number' && Number.isFinite(d['timeoutMs'])
+        ? clampDecisionTimeoutMs(d['timeoutMs'])
+        : undefined;
+    const rawMinConf =
+      typeof d['minConfidence'] === 'string' ? d['minConfidence'].trim().toLowerCase() : undefined;
+    const minConfidence: DecisionConfidence | undefined =
+      rawMinConf && isDecisionConfidence(rawMinConf) ? rawMinConf : undefined;
+    const auditEnabled = typeof d['auditEnabled'] === 'boolean' ? d['auditEnabled'] : undefined;
+
+    let scenarios: Partial<Record<DecisionScenario, boolean>> | undefined;
+    if (isPlainRecord(d['scenarios'])) {
+      const nextScenarios: Partial<Record<DecisionScenario, boolean>> = {};
+      for (const scenario of DECISION_SCENARIOS) {
+        if (typeof d['scenarios'][scenario] === 'boolean') {
+          nextScenarios[scenario] = d['scenarios'][scenario] as boolean;
+        }
+      }
+      if (Object.keys(nextScenarios).length > 0) {
+        scenarios = nextScenarios;
+      }
+    }
+
+    const safeHttpGetHosts = Array.isArray(d['safeHttpGetHosts'])
+      ? normalizeSafeHttpGetHosts(d['safeHttpGetHosts'])
+      : undefined;
+
+    let scenarioTimeouts: Partial<Record<DecisionScenario, number>> | undefined;
+    if (isPlainRecord(d['scenarioTimeouts'])) {
+      const normalizedTimeouts = normalizeScenarioTimeouts(d['scenarioTimeouts']);
+      if (Object.keys(normalizedTimeouts).length > 0) {
+        scenarioTimeouts = normalizedTimeouts;
+      }
+    }
+
+    const nextDecision: DomainDecisionPolicy = {
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(mode !== undefined ? { mode } : {}),
+      ...(binding ? { binding } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(minConfidence !== undefined ? { minConfidence } : {}),
+      ...(auditEnabled !== undefined ? { auditEnabled } : {}),
+      ...(scenarios ? { scenarios } : {}),
+      ...(safeHttpGetHosts !== undefined ? { safeHttpGetHosts } : {}),
+      ...(scenarioTimeouts ? { scenarioTimeouts } : {}),
+    };
+    if (Object.keys(nextDecision).length > 0) {
+      decision = nextDecision;
+    }
+  }
+
+  let knowledgeRetrieval: DomainKnowledgeRetrievalPolicy | undefined;
+  if (isPlainRecord(raw['knowledgeRetrieval'])) {
+    const k = raw['knowledgeRetrieval'];
+    const enabled = typeof k['enabled'] === 'boolean' ? k['enabled'] : undefined;
+    const timeoutMs = clampBoundedIntLenient(
+      k['timeoutMs'],
+      KNOWLEDGE_RETRIEVAL_TIMEOUT_MIN_MS,
+      KNOWLEDGE_RETRIEVAL_TIMEOUT_MAX_MS,
+    );
+    const maxWrapupHits = clampBoundedIntLenient(
+      k['maxWrapupHits'],
+      KNOWLEDGE_RETRIEVAL_MAX_HITS_MIN,
+      KNOWLEDGE_RETRIEVAL_MAX_HITS_MAX,
+    );
+    const maxKbHits = clampBoundedIntLenient(
+      k['maxKbHits'],
+      KNOWLEDGE_RETRIEVAL_MAX_HITS_MIN,
+      KNOWLEDGE_RETRIEVAL_MAX_HITS_MAX,
+    );
+    const maxContextChars = clampBoundedIntLenient(
+      k['maxContextChars'],
+      KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS_MIN,
+      KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS_MAX,
+    );
+    const maxWorkerBriefChars = clampBoundedIntLenient(
+      k['maxWorkerBriefChars'],
+      KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS_MIN,
+      KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS_MAX,
+    );
+    const useDecisionQuery =
+      typeof k['useDecisionQuery'] === 'boolean' ? k['useDecisionQuery'] : undefined;
+    const includeQuickExternalKb =
+      typeof k['includeQuickExternalKb'] === 'boolean' ? k['includeQuickExternalKb'] : undefined;
+    const nextKr: DomainKnowledgeRetrievalPolicy = {
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(maxWrapupHits !== undefined ? { maxWrapupHits } : {}),
+      ...(maxKbHits !== undefined ? { maxKbHits } : {}),
+      ...(maxContextChars !== undefined ? { maxContextChars } : {}),
+      ...(maxWorkerBriefChars !== undefined ? { maxWorkerBriefChars } : {}),
+      ...(useDecisionQuery !== undefined ? { useDecisionQuery } : {}),
+      ...(includeQuickExternalKb !== undefined ? { includeQuickExternalKb } : {}),
+    };
+    if (Object.keys(nextKr).length > 0) {
+      knowledgeRetrieval = nextKr;
+    }
+  }
+
   const normalized: DomainPolicy = {
     ...(delivery ? { delivery } : {}),
     ...(safety ? { safety } : {}),
     ...(review ? { review } : {}),
     ...(postCompletion ? { postCompletion } : {}),
     ...(guidelines ? { guidelines } : {}),
+    ...(session ? { session } : {}),
+    ...(roles ? { roles } : {}),
+    ...(decision ? { decision } : {}),
+    ...(knowledgeRetrieval ? { knowledgeRetrieval } : {}),
   };
 
   return isEmptyDomainPolicy(normalized) ? undefined : normalized;
@@ -518,10 +1111,16 @@ export function validateDomainPolicy(raw: unknown): DomainPolicy | undefined {
       useWorktree = s['useWorktree'];
     }
 
+    const safeReadonlyScripts =
+      s['safeReadonlyScripts'] !== undefined
+        ? validateSafeReadonlyScriptsStrict(s['safeReadonlyScripts'], 'safety.safeReadonlyScripts')
+        : undefined;
+
     const nextSafety: DomainSafetyPolicy = {
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       ...(dangerGuard !== undefined ? { dangerGuard } : {}),
       ...(useWorktree !== undefined ? { useWorktree } : {}),
+      ...(safeReadonlyScripts !== undefined ? { safeReadonlyScripts } : {}),
     };
     if (Object.keys(nextSafety).length > 0) {
       safety = nextSafety;
@@ -625,12 +1224,425 @@ export function validateDomainPolicy(raw: unknown): DomainPolicy | undefined {
     }
   }
 
+  let session: DomainSessionPolicy | undefined;
+  if (raw['session'] !== undefined && raw['session'] !== null) {
+    if (!isPlainRecord(raw['session'])) {
+      throw new Error("Invalid 'session' policy: expected an object.");
+    }
+    const s = raw['session'];
+    assertAllowedKeys(s, ALLOWED_SESSION_KEYS, 'session');
+
+    const mainBinding =
+      s['mainBinding'] !== undefined
+        ? validateAgentBindingStrict(s['mainBinding'], 'session.mainBinding')
+        : undefined;
+
+    let mainReasoningEffort: MainReasoningEffort | undefined;
+    if (s['mainReasoningEffort'] !== undefined) {
+      if (typeof s['mainReasoningEffort'] !== 'string') {
+        throw new Error("Invalid 'session.mainReasoningEffort': expected a string.");
+      }
+      mainReasoningEffort = parseMainReasoningEffortStrict(s['mainReasoningEffort']);
+    }
+
+    let reasoningEffort: ReasoningEffort | undefined;
+    if (s['reasoningEffort'] !== undefined) {
+      if (typeof s['reasoningEffort'] !== 'string') {
+        throw new Error("Invalid 'session.reasoningEffort': expected a string.");
+      }
+      reasoningEffort = parseReasoningEffortStrict(s['reasoningEffort']);
+    }
+
+    let defaultSessionStyle: SessionStyle | undefined;
+    if (s['defaultSessionStyle'] !== undefined) {
+      if (typeof s['defaultSessionStyle'] !== 'string') {
+        throw new Error("Invalid 'session.defaultSessionStyle': expected a string.");
+      }
+      defaultSessionStyle = parseSessionStyleStrict(s['defaultSessionStyle']);
+    }
+
+    let outputMode: OutputMode | undefined;
+    if (s['outputMode'] !== undefined) {
+      if (typeof s['outputMode'] !== 'string') {
+        throw new Error("Invalid 'session.outputMode': expected a string.");
+      }
+      outputMode = requireOutputMode(s['outputMode']);
+    }
+
+    let language: LanguagePreference | undefined;
+    if (s['language'] !== undefined) {
+      if (typeof s['language'] !== 'string') {
+        throw new Error("Invalid 'session.language': expected a string.");
+      }
+      language = requireLanguagePreference(s['language']);
+    }
+
+    let injectWorkspaceContext: boolean | undefined;
+    if (s['injectWorkspaceContext'] !== undefined) {
+      if (typeof s['injectWorkspaceContext'] !== 'boolean') {
+        throw new Error("Invalid 'session.injectWorkspaceContext': expected a boolean.");
+      }
+      injectWorkspaceContext = s['injectWorkspaceContext'];
+    }
+
+    const mainOffloadMaxReadonlySteps =
+      s['mainOffloadMaxReadonlySteps'] !== undefined
+        ? validateBoundedIntStrict(
+            s['mainOffloadMaxReadonlySteps'],
+            'session.mainOffloadMaxReadonlySteps',
+            MAIN_OFFLOAD_STEP_MIN,
+            MAIN_OFFLOAD_STEP_MAX,
+          )
+        : undefined;
+
+    const mainOffloadMaxElapsedMs =
+      s['mainOffloadMaxElapsedMs'] !== undefined
+        ? validateBoundedIntStrict(
+            s['mainOffloadMaxElapsedMs'],
+            'session.mainOffloadMaxElapsedMs',
+            MAIN_OFFLOAD_ELAPSED_MIN_MS,
+            MAIN_OFFLOAD_ELAPSED_MAX_MS,
+          )
+        : undefined;
+
+    const nextSession: DomainSessionPolicy = {
+      ...(mainBinding ? { mainBinding } : {}),
+      ...(mainReasoningEffort !== undefined ? { mainReasoningEffort } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(defaultSessionStyle !== undefined ? { defaultSessionStyle } : {}),
+      ...(outputMode !== undefined ? { outputMode } : {}),
+      ...(language !== undefined ? { language } : {}),
+      ...(injectWorkspaceContext !== undefined ? { injectWorkspaceContext } : {}),
+      ...(mainOffloadMaxReadonlySteps !== undefined ? { mainOffloadMaxReadonlySteps } : {}),
+      ...(mainOffloadMaxElapsedMs !== undefined ? { mainOffloadMaxElapsedMs } : {}),
+    };
+    if (Object.keys(nextSession).length > 0) {
+      session = nextSession;
+    }
+  }
+
+  let roles: DomainRolesPolicy | undefined;
+  if (raw['roles'] !== undefined && raw['roles'] !== null) {
+    if (!isPlainRecord(raw['roles'])) {
+      throw new Error("Invalid 'roles' policy: expected an object keyed by role ID.");
+    }
+    const r = raw['roles'];
+    assertAllowedKeys(r, ALLOWED_SINGLE_BINDING_ROLE_KEYS, 'roles');
+    const nextRoles: Partial<Record<SingleBindingRoleId, DomainRoleOverride>> = {};
+
+    for (const roleId of SINGLE_BINDING_ROLE_IDS) {
+      const entry = r[roleId];
+      if (entry === undefined || entry === null) continue;
+      if (!isPlainRecord(entry)) {
+        throw new Error(`Invalid 'roles.${roleId}': expected an object.`);
+      }
+      assertAllowedKeys(entry, ALLOWED_ROLE_OVERRIDE_KEYS, `roles.${roleId}`);
+
+      const binding =
+        entry['binding'] !== undefined
+          ? validateAgentBindingStrict(entry['binding'], `roles.${roleId}.binding`)
+          : undefined;
+
+      let fallbacks: readonly AgentBinding[] | undefined;
+      if (entry['fallbacks'] !== undefined) {
+        if (!Array.isArray(entry['fallbacks'])) {
+          throw new Error(`Invalid 'roles.${roleId}.fallbacks': expected an array of bindings.`);
+        }
+        if (entry['fallbacks'].length > MAX_ROLE_FALLBACKS) {
+          throw new Error(
+            `Invalid 'roles.${roleId}.fallbacks': too many fallbacks (${entry['fallbacks'].length}, max ${MAX_ROLE_FALLBACKS}).`,
+          );
+        }
+        const seen = new Set<string>();
+        if (binding) seen.add(getRoleBindingIdentity(binding));
+        const deduped: AgentBinding[] = [];
+        for (let i = 0; i < entry['fallbacks'].length; i += 1) {
+          const fb = validateAgentBindingStrict(
+            entry['fallbacks'][i],
+            `roles.${roleId}.fallbacks[${i}]`,
+          );
+          const id = getRoleBindingIdentity(fb);
+          if (!seen.has(id)) {
+            seen.add(id);
+            deduped.push(fb);
+          }
+        }
+        fallbacks = deduped;
+      }
+
+      let systemPromptOverride: string | undefined;
+      if (entry['systemPromptOverride'] !== undefined) {
+        if (typeof entry['systemPromptOverride'] !== 'string') {
+          throw new Error(
+            `Invalid 'roles.${roleId}.systemPromptOverride': expected a string.`,
+          );
+        }
+        const trimmed = entry['systemPromptOverride'].trim();
+        if (trimmed.length > MAX_ROLE_SYSTEM_PROMPT_CHARS) {
+          throw new Error(
+            `Invalid 'roles.${roleId}.systemPromptOverride': exceeds maximum length of ${MAX_ROLE_SYSTEM_PROMPT_CHARS} characters.`,
+          );
+        }
+        if (trimmed) {
+          systemPromptOverride = trimmed;
+        }
+      }
+
+      const nextOverride: DomainRoleOverride = {
+        ...(binding ? { binding } : {}),
+        ...(fallbacks !== undefined ? { fallbacks } : {}),
+        ...(systemPromptOverride ? { systemPromptOverride } : {}),
+      };
+      if (Object.keys(nextOverride).length > 0) {
+        nextRoles[roleId] = nextOverride;
+      }
+    }
+
+    if (Object.keys(nextRoles).length > 0) {
+      roles = nextRoles;
+    }
+  }
+
+  let decision: DomainDecisionPolicy | undefined;
+  if (raw['decision'] !== undefined && raw['decision'] !== null) {
+    if (!isPlainRecord(raw['decision'])) {
+      throw new Error("Invalid 'decision' policy: expected an object.");
+    }
+    const d = raw['decision'];
+    assertAllowedKeys(d, ALLOWED_DECISION_KEYS, 'decision');
+
+    let enabled: boolean | undefined;
+    if (d['enabled'] !== undefined) {
+      if (typeof d['enabled'] !== 'boolean') {
+        throw new Error("Invalid 'decision.enabled': expected a boolean.");
+      }
+      enabled = d['enabled'];
+    }
+
+    let mode: DecisionMode | undefined;
+    if (d['mode'] !== undefined) {
+      if (typeof d['mode'] !== 'string') {
+        throw new Error("Invalid 'decision.mode': expected a string.");
+      }
+      mode = parseDecisionModeStrict(d['mode']);
+    }
+
+    const binding =
+      d['binding'] !== undefined
+        ? validateAgentBindingStrict(d['binding'], 'decision.binding')
+        : undefined;
+
+    let reasoningEffort: ReasoningEffort | undefined;
+    if (d['reasoningEffort'] !== undefined) {
+      if (typeof d['reasoningEffort'] !== 'string') {
+        throw new Error("Invalid 'decision.reasoningEffort': expected a string.");
+      }
+      reasoningEffort = parseReasoningEffortStrict(d['reasoningEffort']);
+    }
+
+    const timeoutMs =
+      d['timeoutMs'] !== undefined
+        ? validateBoundedIntStrict(
+            d['timeoutMs'],
+            'decision.timeoutMs',
+            DECISION_TIMEOUT_MIN_MS,
+            DECISION_TIMEOUT_MAX_MS,
+          )
+        : undefined;
+
+    let minConfidence: DecisionConfidence | undefined;
+    if (d['minConfidence'] !== undefined) {
+      if (typeof d['minConfidence'] !== 'string') {
+        throw new Error("Invalid 'decision.minConfidence': expected a string.");
+      }
+      minConfidence = parseDecisionConfidenceStrict(d['minConfidence']);
+    }
+
+    let auditEnabled: boolean | undefined;
+    if (d['auditEnabled'] !== undefined) {
+      if (typeof d['auditEnabled'] !== 'boolean') {
+        throw new Error("Invalid 'decision.auditEnabled': expected a boolean.");
+      }
+      auditEnabled = d['auditEnabled'];
+    }
+
+    let scenarios: Partial<Record<DecisionScenario, boolean>> | undefined;
+    if (d['scenarios'] !== undefined) {
+      if (!isPlainRecord(d['scenarios'])) {
+        throw new Error("Invalid 'decision.scenarios': expected an object.");
+      }
+      assertAllowedKeys(d['scenarios'], ALLOWED_DECISION_SCENARIO_KEYS, 'decision.scenarios');
+      const nextScenarios: Partial<Record<DecisionScenario, boolean>> = {};
+      for (const scenario of DECISION_SCENARIOS) {
+        const val = d['scenarios'][scenario];
+        if (val === undefined) continue;
+        if (typeof val !== 'boolean') {
+          throw new Error(`Invalid 'decision.scenarios.${scenario}': expected a boolean.`);
+        }
+        nextScenarios[scenario] = val;
+      }
+      if (Object.keys(nextScenarios).length > 0) {
+        scenarios = nextScenarios;
+      }
+    }
+
+    const safeHttpGetHosts =
+      d['safeHttpGetHosts'] !== undefined
+        ? validateSafeHttpGetHostsStrict(d['safeHttpGetHosts'], 'decision.safeHttpGetHosts')
+        : undefined;
+
+    let scenarioTimeouts: Partial<Record<DecisionScenario, number>> | undefined;
+    if (d['scenarioTimeouts'] !== undefined) {
+      if (!isPlainRecord(d['scenarioTimeouts'])) {
+        throw new Error("Invalid 'decision.scenarioTimeouts': expected an object.");
+      }
+      assertAllowedKeys(
+        d['scenarioTimeouts'],
+        ALLOWED_DECISION_SCENARIO_KEYS,
+        'decision.scenarioTimeouts',
+      );
+      const nextTimeouts: Partial<Record<DecisionScenario, number>> = {};
+      for (const scenario of DECISION_SCENARIOS) {
+        const val = d['scenarioTimeouts'][scenario];
+        if (val === undefined) continue;
+        nextTimeouts[scenario] = validateBoundedIntStrict(
+          val,
+          `decision.scenarioTimeouts.${scenario}`,
+          DECISION_TIMEOUT_MIN_MS,
+          DECISION_TIMEOUT_MAX_MS,
+        );
+      }
+      if (Object.keys(nextTimeouts).length > 0) {
+        scenarioTimeouts = nextTimeouts;
+      }
+    }
+
+    const nextDecision: DomainDecisionPolicy = {
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(mode !== undefined ? { mode } : {}),
+      ...(binding ? { binding } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(minConfidence !== undefined ? { minConfidence } : {}),
+      ...(auditEnabled !== undefined ? { auditEnabled } : {}),
+      ...(scenarios ? { scenarios } : {}),
+      ...(safeHttpGetHosts !== undefined ? { safeHttpGetHosts } : {}),
+      ...(scenarioTimeouts ? { scenarioTimeouts } : {}),
+    };
+    if (Object.keys(nextDecision).length > 0) {
+      decision = nextDecision;
+    }
+  }
+
+  let knowledgeRetrieval: DomainKnowledgeRetrievalPolicy | undefined;
+  if (raw['knowledgeRetrieval'] !== undefined && raw['knowledgeRetrieval'] !== null) {
+    if (!isPlainRecord(raw['knowledgeRetrieval'])) {
+      throw new Error("Invalid 'knowledgeRetrieval' policy: expected an object.");
+    }
+    const k = raw['knowledgeRetrieval'];
+    assertAllowedKeys(k, ALLOWED_KNOWLEDGE_RETRIEVAL_KEYS, 'knowledgeRetrieval');
+
+    let enabled: boolean | undefined;
+    if (k['enabled'] !== undefined) {
+      if (typeof k['enabled'] !== 'boolean') {
+        throw new Error("Invalid 'knowledgeRetrieval.enabled': expected a boolean.");
+      }
+      enabled = k['enabled'];
+    }
+
+    const timeoutMs =
+      k['timeoutMs'] !== undefined
+        ? validateBoundedIntStrict(
+            k['timeoutMs'],
+            'knowledgeRetrieval.timeoutMs',
+            KNOWLEDGE_RETRIEVAL_TIMEOUT_MIN_MS,
+            KNOWLEDGE_RETRIEVAL_TIMEOUT_MAX_MS,
+          )
+        : undefined;
+
+    const maxWrapupHits =
+      k['maxWrapupHits'] !== undefined
+        ? validateBoundedIntStrict(
+            k['maxWrapupHits'],
+            'knowledgeRetrieval.maxWrapupHits',
+            KNOWLEDGE_RETRIEVAL_MAX_HITS_MIN,
+            KNOWLEDGE_RETRIEVAL_MAX_HITS_MAX,
+          )
+        : undefined;
+
+    const maxKbHits =
+      k['maxKbHits'] !== undefined
+        ? validateBoundedIntStrict(
+            k['maxKbHits'],
+            'knowledgeRetrieval.maxKbHits',
+            KNOWLEDGE_RETRIEVAL_MAX_HITS_MIN,
+            KNOWLEDGE_RETRIEVAL_MAX_HITS_MAX,
+          )
+        : undefined;
+
+    const maxContextChars =
+      k['maxContextChars'] !== undefined
+        ? validateBoundedIntStrict(
+            k['maxContextChars'],
+            'knowledgeRetrieval.maxContextChars',
+            KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS_MIN,
+            KNOWLEDGE_RETRIEVAL_MAX_CONTEXT_CHARS_MAX,
+          )
+        : undefined;
+
+    const maxWorkerBriefChars =
+      k['maxWorkerBriefChars'] !== undefined
+        ? validateBoundedIntStrict(
+            k['maxWorkerBriefChars'],
+            'knowledgeRetrieval.maxWorkerBriefChars',
+            KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS_MIN,
+            KNOWLEDGE_RETRIEVAL_MAX_WORKER_BRIEF_CHARS_MAX,
+          )
+        : undefined;
+
+    let useDecisionQuery: boolean | undefined;
+    if (k['useDecisionQuery'] !== undefined) {
+      if (typeof k['useDecisionQuery'] !== 'boolean') {
+        throw new Error("Invalid 'knowledgeRetrieval.useDecisionQuery': expected a boolean.");
+      }
+      useDecisionQuery = k['useDecisionQuery'];
+    }
+
+    let includeQuickExternalKb: boolean | undefined;
+    if (k['includeQuickExternalKb'] !== undefined) {
+      if (typeof k['includeQuickExternalKb'] !== 'boolean') {
+        throw new Error(
+          "Invalid 'knowledgeRetrieval.includeQuickExternalKb': expected a boolean.",
+        );
+      }
+      includeQuickExternalKb = k['includeQuickExternalKb'];
+    }
+
+    const nextKr: DomainKnowledgeRetrievalPolicy = {
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(maxWrapupHits !== undefined ? { maxWrapupHits } : {}),
+      ...(maxKbHits !== undefined ? { maxKbHits } : {}),
+      ...(maxContextChars !== undefined ? { maxContextChars } : {}),
+      ...(maxWorkerBriefChars !== undefined ? { maxWorkerBriefChars } : {}),
+      ...(useDecisionQuery !== undefined ? { useDecisionQuery } : {}),
+      ...(includeQuickExternalKb !== undefined ? { includeQuickExternalKb } : {}),
+    };
+    if (Object.keys(nextKr).length > 0) {
+      knowledgeRetrieval = nextKr;
+    }
+  }
+
   const validated: DomainPolicy = {
     ...(delivery ? { delivery } : {}),
     ...(safety ? { safety } : {}),
     ...(review ? { review } : {}),
     ...(postCompletion ? { postCompletion } : {}),
     ...(guidelines ? { guidelines } : {}),
+    ...(session ? { session } : {}),
+    ...(roles ? { roles } : {}),
+    ...(decision ? { decision } : {}),
+    ...(knowledgeRetrieval ? { knowledgeRetrieval } : {}),
   };
 
   return isEmptyDomainPolicy(validated) ? undefined : validated;
@@ -696,6 +1708,86 @@ export function mergeDomainPolicy(
     merged['guidelines'] = base.guidelines;
   }
 
+  const nextSession = mergeSection(
+    base?.session as Record<string, unknown> | undefined,
+    patch.session as Record<string, unknown> | null | undefined,
+  );
+  if (nextSession) merged['session'] = nextSession;
+
+  if (patch.roles === null) {
+    // cleared
+  } else if (patch.roles === undefined) {
+    if (base?.roles && Object.keys(base.roles).length > 0) {
+      merged['roles'] = { ...base.roles };
+    }
+  } else {
+    const nextRoles: Record<string, unknown> = { ...(base?.roles ?? {}) };
+    for (const [roleId, rolePatch] of Object.entries(patch.roles)) {
+      if (rolePatch === null) {
+        delete nextRoles[roleId];
+      } else if (rolePatch !== undefined) {
+        const mergedRole = mergeSection(
+          (base?.roles as Record<string, Record<string, unknown>> | undefined)?.[roleId],
+          rolePatch as Record<string, unknown>,
+        );
+        if (mergedRole) {
+          nextRoles[roleId] = mergedRole;
+        } else {
+          delete nextRoles[roleId];
+        }
+      }
+    }
+    if (Object.keys(nextRoles).length > 0) {
+      merged['roles'] = nextRoles;
+    }
+  }
+
+  if (patch.decision === null) {
+    // cleared
+  } else if (patch.decision === undefined) {
+    if (base?.decision && Object.keys(base.decision).length > 0) {
+      merged['decision'] = { ...base.decision };
+    }
+  } else {
+    const nextDecision: Record<string, unknown> = { ...(base?.decision ?? {}) };
+    for (const [key, val] of Object.entries(patch.decision)) {
+      if (key === 'scenarios') {
+        const mergedScenarios = mergeSection(
+          base?.decision?.scenarios as Record<string, unknown> | undefined,
+          val as Record<string, unknown> | null | undefined,
+        );
+        if (mergedScenarios) {
+          nextDecision['scenarios'] = mergedScenarios;
+        } else {
+          delete nextDecision['scenarios'];
+        }
+      } else if (key === 'scenarioTimeouts') {
+        const mergedTimeouts = mergeSection(
+          base?.decision?.scenarioTimeouts as Record<string, unknown> | undefined,
+          val as Record<string, unknown> | null | undefined,
+        );
+        if (mergedTimeouts) {
+          nextDecision['scenarioTimeouts'] = mergedTimeouts;
+        } else {
+          delete nextDecision['scenarioTimeouts'];
+        }
+      } else if (val === null) {
+        delete nextDecision[key];
+      } else if (val !== undefined) {
+        nextDecision[key] = val;
+      }
+    }
+    if (Object.keys(nextDecision).length > 0) {
+      merged['decision'] = nextDecision;
+    }
+  }
+
+  const nextKnowledgeRetrieval = mergeSection(
+    base?.knowledgeRetrieval as Record<string, unknown> | undefined,
+    patch.knowledgeRetrieval as Record<string, unknown> | null | undefined,
+  );
+  if (nextKnowledgeRetrieval) merged['knowledgeRetrieval'] = nextKnowledgeRetrieval;
+
   return validateDomainPolicy(merged);
 }
 
@@ -742,6 +1834,13 @@ export function resolveEffectiveDomainPolicy(
   const useWorktree: boolean =
     normalizedPolicy?.safety?.useWorktree ?? globalDefaults?.useWorktree ?? true;
 
+  const effectiveSafeReadonlyScripts: readonly string[] | undefined =
+    normalizedPolicy?.safety?.safeReadonlyScripts !== undefined
+      ? normalizedPolicy.safety.safeReadonlyScripts
+      : globalDefaults?.safeReadonlyScripts !== undefined
+        ? normalizeSafeReadonlyScripts(globalDefaults.safeReadonlyScripts)
+        : undefined;
+
   const reviewRequiredBeforeDelivery: boolean =
     normalizedPolicy?.review?.requiredBeforeDelivery ??
     globalDefaults?.reviewRequiredBeforeDelivery ??
@@ -758,6 +1857,102 @@ export function resolveEffectiveDomainPolicy(
     globalDefaults?.postCompletionRequireTrackerUpdate ??
     false;
 
+  const sessionMainBinding =
+    normalizedPolicy?.session?.mainBinding ?? globalDefaults?.session?.mainBinding;
+  const effectiveSession: EffectiveDomainPolicy['session'] = {
+    ...(sessionMainBinding ? { mainBinding: sessionMainBinding } : {}),
+    mainReasoningEffort:
+      normalizedPolicy?.session?.mainReasoningEffort ??
+      globalDefaults?.session?.mainReasoningEffort ??
+      'low',
+    reasoningEffort:
+      normalizedPolicy?.session?.reasoningEffort ??
+      globalDefaults?.session?.reasoningEffort ??
+      'medium',
+    defaultSessionStyle:
+      normalizedPolicy?.session?.defaultSessionStyle ??
+      globalDefaults?.session?.defaultSessionStyle ??
+      'sage',
+    outputMode:
+      normalizedPolicy?.session?.outputMode ?? globalDefaults?.session?.outputMode ?? 'standard',
+    language:
+      normalizedPolicy?.session?.language ?? globalDefaults?.session?.language ?? 'auto',
+    injectWorkspaceContext:
+      normalizedPolicy?.session?.injectWorkspaceContext ??
+      globalDefaults?.session?.injectWorkspaceContext ??
+      true,
+    mainOffloadMaxReadonlySteps:
+      normalizedPolicy?.session?.mainOffloadMaxReadonlySteps ??
+      globalDefaults?.session?.mainOffloadMaxReadonlySteps ??
+      5,
+    mainOffloadMaxElapsedMs:
+      normalizedPolicy?.session?.mainOffloadMaxElapsedMs ??
+      globalDefaults?.session?.mainOffloadMaxElapsedMs ??
+      25_000,
+  };
+
+  const effectiveRoles: Partial<Record<SingleBindingRoleId, DomainRoleOverride>> = {};
+  for (const roleId of SINGLE_BINDING_ROLE_IDS) {
+    const globalRole = globalDefaults?.roles?.[roleId];
+    const domainRole = normalizedPolicy?.roles?.[roleId];
+    if (!globalRole && !domainRole) continue;
+    const binding = domainRole?.binding ?? globalRole?.binding;
+    const fallbacks = domainRole?.fallbacks ?? globalRole?.fallbacks;
+    const systemPromptOverride =
+      domainRole?.systemPromptOverride ?? globalRole?.systemPromptOverride;
+    const mergedRole: DomainRoleOverride = {
+      ...(binding ? { binding } : {}),
+      ...(fallbacks !== undefined ? { fallbacks } : {}),
+      ...(systemPromptOverride ? { systemPromptOverride } : {}),
+    };
+    if (Object.keys(mergedRole).length > 0) {
+      effectiveRoles[roleId] = mergedRole;
+    }
+  }
+
+  const baseDecision = normalizeDecisionConfig(globalDefaults?.decision);
+  const domainDecision = normalizedPolicy?.decision;
+  const effectiveDecisionBinding = domainDecision?.binding ?? baseDecision.binding;
+  const rawEffectiveDecisionMode = domainDecision?.mode ?? baseDecision.mode;
+  const effectiveDecisionMode: DecisionMode =
+    rawEffectiveDecisionMode === 'dedicated' && !effectiveDecisionBinding
+      ? 'auto'
+      : rawEffectiveDecisionMode;
+  const mergedScenarioTimeouts: Partial<Record<DecisionScenario, number>> = {
+    ...(baseDecision.scenarioTimeouts ?? {}),
+    ...(domainDecision?.scenarioTimeouts ?? {}),
+  };
+  const effectiveDecision: DecisionConfig = {
+    enabled: domainDecision?.enabled ?? baseDecision.enabled,
+    mode: effectiveDecisionMode,
+    ...(effectiveDecisionBinding ? { binding: effectiveDecisionBinding } : {}),
+    reasoningEffort: domainDecision?.reasoningEffort ?? baseDecision.reasoningEffort,
+    timeoutMs: domainDecision?.timeoutMs ?? baseDecision.timeoutMs,
+    minConfidence: domainDecision?.minConfidence ?? baseDecision.minConfidence,
+    auditEnabled: domainDecision?.auditEnabled ?? baseDecision.auditEnabled,
+    scenarios: {
+      ...baseDecision.scenarios,
+      ...(domainDecision?.scenarios ?? {}),
+    },
+    safeHttpGetHosts: domainDecision?.safeHttpGetHosts ?? baseDecision.safeHttpGetHosts ?? [],
+    ...(Object.keys(mergedScenarioTimeouts).length > 0
+      ? { scenarioTimeouts: mergedScenarioTimeouts }
+      : {}),
+  };
+
+  const baseKr = normalizeKnowledgeRetrievalConfig(globalDefaults?.knowledgeRetrieval);
+  const domainKr = normalizedPolicy?.knowledgeRetrieval;
+  const effectiveKnowledgeRetrieval: KnowledgeRetrievalConfig = {
+    enabled: domainKr?.enabled ?? baseKr.enabled,
+    timeoutMs: domainKr?.timeoutMs ?? baseKr.timeoutMs,
+    maxWrapupHits: domainKr?.maxWrapupHits ?? baseKr.maxWrapupHits,
+    maxKbHits: domainKr?.maxKbHits ?? baseKr.maxKbHits,
+    maxContextChars: domainKr?.maxContextChars ?? baseKr.maxContextChars,
+    maxWorkerBriefChars: domainKr?.maxWorkerBriefChars ?? baseKr.maxWorkerBriefChars,
+    useDecisionQuery: domainKr?.useDecisionQuery ?? baseKr.useDecisionQuery,
+    includeQuickExternalKb: domainKr?.includeQuickExternalKb ?? baseKr.includeQuickExternalKb,
+  };
+
   const guidelines = normalizedPolicy?.guidelines;
 
   return {
@@ -773,6 +1968,9 @@ export function resolveEffectiveDomainPolicy(
       dangerGuard,
       dangerGuardMode,
       useWorktree,
+      ...(effectiveSafeReadonlyScripts !== undefined
+        ? { safeReadonlyScripts: effectiveSafeReadonlyScripts }
+        : {}),
     },
     review: {
       requiredBeforeDelivery: reviewRequiredBeforeDelivery,
@@ -783,6 +1981,10 @@ export function resolveEffectiveDomainPolicy(
       enabled: postCompletionEnabled,
       requireTrackerUpdate: postCompletionRequireTrackerUpdate,
     },
+    session: effectiveSession,
+    roles: effectiveRoles,
+    decision: effectiveDecision,
+    knowledgeRetrieval: effectiveKnowledgeRetrieval,
     ...(guidelines ? { guidelines } : {}),
     hasOverrides: !isEmptyDomainPolicy(normalizedPolicy),
   };
@@ -808,9 +2010,48 @@ export function formatDomainPolicySummary(policy: DomainPolicy | undefined): str
   if (normalized.safety?.useWorktree !== undefined) {
     parts.push(`worktree=${normalized.safety.useWorktree ? 'on' : 'off'}`);
   }
+  if (normalized.safety?.safeReadonlyScripts !== undefined) {
+    parts.push(`safeScripts=${normalized.safety.safeReadonlyScripts.length}`);
+  }
   if (normalized.review?.requiredBeforeDelivery) parts.push('review=required');
   if (normalized.review?.engine) parts.push(`reviewEngine=${normalized.review.engine}`);
   if (normalized.postCompletion?.requireTrackerUpdate) parts.push('tracker=required');
+  if (normalized.session) {
+    if (normalized.session.mainBinding) parts.push('mainBinding');
+    if (normalized.session.outputMode) parts.push(`output=${normalized.session.outputMode}`);
+    if (normalized.session.language) parts.push(`lang=${normalized.session.language}`);
+    if (normalized.session.defaultSessionStyle) {
+      parts.push(`style=${normalized.session.defaultSessionStyle}`);
+    }
+    if (normalized.session.reasoningEffort) {
+      parts.push(`effort=${normalized.session.reasoningEffort}`);
+    }
+    if (normalized.session.mainReasoningEffort) {
+      parts.push(`mainEffort=${normalized.session.mainReasoningEffort}`);
+    }
+    if (normalized.session.injectWorkspaceContext !== undefined) {
+      parts.push(`wsCtx=${normalized.session.injectWorkspaceContext ? 'on' : 'off'}`);
+    }
+    if (
+      normalized.session.mainOffloadMaxReadonlySteps !== undefined ||
+      normalized.session.mainOffloadMaxElapsedMs !== undefined
+    ) {
+      parts.push('offload');
+    }
+  }
+  if (normalized.roles && Object.keys(normalized.roles).length > 0) {
+    parts.push(`roles=${Object.keys(normalized.roles).length}`);
+  }
+  if (normalized.decision) {
+    parts.push(
+      `decision=${normalized.decision.enabled === false ? 'off' : (normalized.decision.mode ?? 'custom')}`,
+    );
+  }
+  if (normalized.knowledgeRetrieval) {
+    parts.push(
+      `kbRetrieval=${normalized.knowledgeRetrieval.enabled === false ? 'off' : 'custom'}`,
+    );
+  }
   if (normalized.guidelines) parts.push('guidelines');
   return parts.length > 0 ? parts.join(' · ') : '(inherit)';
 }

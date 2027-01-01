@@ -806,7 +806,7 @@ export class ChatService {
         return failoverState.activeBinding;
       }
     }
-    return this.roles.getRoleBinding(effectiveRoleId);
+    return this.roles.getRoleBinding(effectiveRoleId, domain);
   }
 
   private resolveMainChatRoleBinding(domain: Domain): AgentBinding | undefined {
@@ -831,7 +831,7 @@ export class ChatService {
         : isDirectBinding
           ? scenarioView.directBinding?.reasoningEffort
           : scenarioExec.roleId !== 'council'
-            ? this.roles.getRoleBinding(scenarioExec.roleId)?.reasoningEffort
+            ? this.roles.getRoleBinding(scenarioExec.roleId, domain)?.reasoningEffort
             : undefined;
       const preserveReadonly =
         isReadOnlyRole(scenarioExec.roleId) ||
@@ -893,12 +893,18 @@ export class ChatService {
     return { eligible: true, isAcp: true };
   }
 
-  private resolveDefaultContextInjection(): boolean {
+  private resolveDefaultContextInjection(domain?: Domain): boolean {
+    if (domain?.policy?.session?.injectWorkspaceContext !== undefined) {
+      return domain.policy.session.injectWorkspaceContext;
+    }
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return raw?.injectWorkspaceContext ?? DEFAULT_UI_PREFERENCES.injectWorkspaceContext;
   }
 
-  private resolveDefaultOutputMode(): OutputMode {
+  private resolveDefaultOutputMode(domain?: Domain): OutputMode {
+    if (domain?.policy?.session?.outputMode !== undefined) {
+      return normalizeOutputMode(domain.policy.session.outputMode);
+    }
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
     return normalizeOutputMode(raw?.outputMode);
   }
@@ -1018,7 +1024,7 @@ export class ChatService {
     });
     const persistedUserText = options.displayInput ?? options.input;
     const injectWorkspaceContext =
-      options.injectWorkspaceContext ?? this.resolveDefaultContextInjection();
+      options.injectWorkspaceContext ?? this.resolveDefaultContextInjection(domain);
 
     const effectiveCwd =
       workSession?.worktree?.status === 'active' ? workSession.cwd : session.cwd;
@@ -1158,7 +1164,7 @@ export class ChatService {
 
     const effectiveOutputMode: OutputMode = options.disableOutputMode
       ? 'standard'
-      : (options.outputMode ?? this.resolveDefaultOutputMode());
+      : (options.outputMode ?? this.resolveDefaultOutputMode(domain));
     const resolvedSessionCode = options.sessionCode ?? workSession?.code;
 
     const effectiveActiveMcpProfiles = [
@@ -1278,7 +1284,9 @@ export class ChatService {
       resolved.binding.harnessKind !== 'acp' ||
       Boolean(options.mcpServers && options.mcpServers.length > 0);
     const helperRoleSystemPrompt =
-      isQuickWorkSession && this.roles ? this.roles.buildRoleSystemPrompt('helper') : undefined;
+      isQuickWorkSession && this.roles
+        ? this.roles.buildRoleSystemPrompt('helper', domain)
+        : undefined;
     const normalizedWorkspaceSystemPrompt = this.isStablePromptPrefixEnabled()
       ? normalizeWorktreeContextFileHeaders(
           workspaceSystemPrompt,
@@ -1608,7 +1616,14 @@ export class ChatService {
           : {}),
         ...(options.extraEnvOverrides ? { extraEnvOverrides: options.extraEnvOverrides } : {}),
         ...(readonlyAllowedRoots.length > 0 ? { readonlyAllowedRoots } : {}),
-        safeReadonlyScripts: () => this.store.getUiPreferences().safeReadonlyScripts ?? [],
+        safeReadonlyScripts: () => {
+          const latestDomain = this.store.getDomainById(domain.id) ?? domain;
+          return (
+            latestDomain.policy?.safety?.safeReadonlyScripts ??
+            this.store.getUiPreferences().safeReadonlyScripts ??
+            []
+          );
+        },
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         ...(domain.envPassthrough ? { extraEnvPassthrough: domain.envPassthrough } : {}),
         ...(options.signal ? { signal: options.signal } : {}),

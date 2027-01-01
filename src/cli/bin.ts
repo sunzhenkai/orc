@@ -25,11 +25,16 @@ import type { ReviewEngine, ReviewScopeMode } from '../domain/review.js';
 import type { CouncilSeat, SpecialistRoleId } from '../domain/roles.js';
 import type {
   AgentBinding,
+  DomainDecisionPolicyPatch,
   DomainDeliveryPolicyPatch,
+  DomainKnowledgeRetrievalPolicyPatch,
   DomainPolicy,
   DomainPolicyPatch,
   DomainReviewPolicyPatch,
+  DomainRoleOverridePatch,
+  DomainRolesPolicyPatch,
   DomainSafetyPolicyPatch,
+  DomainSessionPolicyPatch,
   OutputMode,
   PermissionMode,
   ProviderKind,
@@ -188,9 +193,11 @@ function resolveCliBinding(
   permissionMode?: PermissionMode,
 ): AgentBinding | undefined {
   if (opts.agent) {
+    const domain = app.domains.resolve(opts.domain);
     return app.agents.resolveBindingOrPresetSpec(opts.agent, {
       ...(opts.model ? { model: opts.model } : {}),
       ...(permissionMode ? { permissionMode } : {}),
+      domain,
     }).binding;
   }
   if (opts.model) {
@@ -681,9 +688,10 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           return;
         }
 
-        const permissionMode = explicitPermission ?? app.getUiPreferences().permissionMode;
-
         const domain = app.domains.resolve(opts.domain);
+        const effectivePolicy = app.domains.resolveEffectivePolicy(domain);
+        app.syncActiveLocale(language, domain);
+        const permissionMode = explicitPermission ?? effectivePolicy.safety.permissionMode;
         const session = opts.session
           ? app.chat.getSession(opts.session)
           : app.chat.getOrCreateMainSession(domain, opts.cwd);
@@ -937,22 +945,81 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     .option('--permission-mode <mode>', 'Permission mode: readonly | ask | auto (empty to clear)')
     .option('--danger-guard <mode>', 'Danger guard: strict | standard | off (empty to clear)')
     .option('--use-worktree <on|off|clear>', 'Auto Git worktree isolation (on|off|clear)')
+    .option(
+      '--safe-readonly-scripts <csv>',
+      'Comma-separated readonly script names/paths allowed in this domain (empty/clear to inherit)',
+    )
     .option('--review-required <on|off|clear>', 'Require code review before delivery (on|off|clear)')
     .option('--review-engine <engine>', 'Preferred review engine (e.g. builtin, acp; empty to clear)')
+    .option('--main-binding <spec>', 'Main session agent binding (<native|pi|acp>:<id>[@model]; empty/clear to inherit)')
+    .option('--main-effort <level>', 'Main reasoning effort: off|minimal|low|medium|high|xhigh|max|inherit (empty/clear to inherit)')
+    .option('--effort <level>', 'Default reasoning effort: off|minimal|low|medium|high|xhigh|max (empty/clear to inherit)')
+    .option('--session-style <style>', 'Default WorkSession style: sage | orchestrator (empty/clear to inherit)')
+    .option('--output-mode <mode>', 'Default output mode: standard | minimal (empty/clear to inherit)')
+    .option('--language <lang>', 'Preferred language: auto | zh-CN | en-US (empty/clear to inherit)')
+    .option('--inject-workspace-context <on|off|clear>', 'Inject workspace context (on|off|clear)')
+    .option('--main-offload-steps <n>', 'Main readonly offload step threshold (integer or clear)')
+    .option('--main-offload-ms <ms>', 'Main readonly offload elapsed ms threshold (integer or clear)')
+    .option(
+      '--role-override <roleId=spec>',
+      'Override role binding for this domain (repeatable, e.g. fixer=native:openai@gpt-5)',
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option(
+      '--clear-role-override <roleId>',
+      'Clear per-domain override for a role (repeatable)',
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option('--decision-enabled <on|off|clear>', 'Enable/disable decision engine (on|off|clear)')
+    .option('--decision-mode <mode>', 'Decision mode: auto | dedicated | inherit (empty/clear to inherit)')
+    .option('--decision-binding <spec>', 'Dedicated decision agent binding (empty/clear to inherit)')
+    .option('--decision-min-confidence <level>', 'Decision min confidence: low | medium | high (empty/clear to inherit)')
+    .option('--kr-enabled <on|off|clear>', 'Enable/disable knowledge retrieval (on|off|clear)')
+    .option('--kr-timeout-ms <ms>', 'Knowledge retrieval timeout in ms (integer or clear)')
+    .option('--kr-max-wrapup-hits <n>', 'Max wrap-up hits for knowledge retrieval (integer or clear)')
+    .option('--kr-max-kb-hits <n>', 'Max external KB hits for knowledge retrieval (integer or clear)')
     .option('--guidelines <text>', 'Domain-specific behavioral guidelines (empty to clear)')
     .option('--json', 'Output JSON')
     .action(async (slug: string, opts) => {
-      const {
-        mergeDomainPolicy,
-        parseBindingSpec,
-        parseDomainDangerGuardModeStrict,
-        parseDomainDeliveryModeStrict,
-        parseDomainMergeStrategyStrict,
-        parsePermissionModeStrict,
-        validateDomainPolicy,
-      } = await loadDomainTypes();
+      const [
+        {
+          isSingleBindingRoleId,
+          mergeDomainPolicy,
+          parseBindingSpec,
+          parseDecisionConfidenceStrict,
+          parseDecisionModeStrict,
+          parseDomainDangerGuardModeStrict,
+          parseDomainDeliveryModeStrict,
+          parseDomainMergeStrategyStrict,
+          parseMainReasoningEffortStrict,
+          parsePermissionModeStrict,
+          parseReasoningEffortStrict,
+          parseSessionStyleStrict,
+          validateDomainPolicy,
+        },
+        { requireOutputMode },
+        { parseRoleOverrideArg },
+      ] = await Promise.all([
+        loadDomainTypes(),
+        import('../domain/output-mode.js'),
+        import('./domain-config-command.js'),
+      ]);
       await withApp(async (app) => {
         const existing = app.domains.resolve(slug);
+        const isClearVal = (raw: string): boolean => {
+          const lower = raw.trim().toLowerCase();
+          return lower === '' || lower === 'clear' || lower === 'null' || lower === 'reset';
+        };
+        const parseIntFlag = (raw: string, flagName: string): number | null => {
+          if (isClearVal(raw)) return null;
+          const n = Number(raw.trim());
+          if (!Number.isFinite(n) || !Number.isInteger(n)) {
+            throw new Error(`Invalid value '${raw}' for ${flagName}. Expected an integer or 'clear'.`);
+          }
+          return n;
+        };
 
         let policyTouched = false;
         let policyBase: DomainPolicy | undefined = existing.policy;
@@ -1013,6 +1080,10 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             '--use-worktree',
           );
         }
+        if (opts.safeReadonlyScripts !== undefined) {
+          const raw = String(opts.safeReadonlyScripts).trim();
+          safetyPatch['safeReadonlyScripts'] = isClearVal(raw) ? null : parseCsvList(raw);
+        }
 
         const reviewPatch: Record<string, unknown> = {};
         if (opts.reviewRequired !== undefined) {
@@ -1026,10 +1097,116 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           reviewPatch['engine'] = raw || null;
         }
 
+        const sessionPatch: Record<string, unknown> = {};
+        if (opts.mainBinding !== undefined) {
+          const raw = String(opts.mainBinding).trim();
+          sessionPatch['mainBinding'] = isClearVal(raw) ? null : parseBindingSpec(raw);
+        }
+        if (opts.mainEffort !== undefined) {
+          const raw = String(opts.mainEffort).trim();
+          sessionPatch['mainReasoningEffort'] = isClearVal(raw)
+            ? null
+            : parseMainReasoningEffortStrict(raw);
+        }
+        if (opts.effort !== undefined) {
+          const raw = String(opts.effort).trim();
+          sessionPatch['reasoningEffort'] = isClearVal(raw) ? null : parseReasoningEffortStrict(raw);
+        }
+        if (opts.sessionStyle !== undefined) {
+          const raw = String(opts.sessionStyle).trim();
+          sessionPatch['defaultSessionStyle'] = isClearVal(raw)
+            ? null
+            : parseSessionStyleStrict(raw);
+        }
+        if (opts.outputMode !== undefined) {
+          const raw = String(opts.outputMode).trim();
+          sessionPatch['outputMode'] = isClearVal(raw) ? null : requireOutputMode(raw);
+        }
+        if (opts.language !== undefined) {
+          const raw = String(opts.language).trim();
+          sessionPatch['language'] = isClearVal(raw) ? null : requireLanguagePreference(raw);
+        }
+        if (opts.injectWorkspaceContext !== undefined) {
+          sessionPatch['injectWorkspaceContext'] = parseTriStateBoolFlag(
+            String(opts.injectWorkspaceContext),
+            '--inject-workspace-context',
+          );
+        }
+        if (opts.mainOffloadSteps !== undefined) {
+          sessionPatch['mainOffloadMaxReadonlySteps'] = parseIntFlag(
+            String(opts.mainOffloadSteps),
+            '--main-offload-steps',
+          );
+        }
+        if (opts.mainOffloadMs !== undefined) {
+          sessionPatch['mainOffloadMaxElapsedMs'] = parseIntFlag(
+            String(opts.mainOffloadMs),
+            '--main-offload-ms',
+          );
+        }
+
+        const rolesPatch: Record<string, DomainRoleOverridePatch | null> = {};
+        for (const rawOverride of (opts.roleOverride as string[] | undefined) ?? []) {
+          const { roleId, spec } = parseRoleOverrideArg(String(rawOverride));
+          rolesPatch[roleId] = isClearVal(spec) ? null : { binding: parseBindingSpec(spec) };
+        }
+        for (const rawClearRole of (opts.clearRoleOverride as string[] | undefined) ?? []) {
+          const roleId = String(rawClearRole).trim().toLowerCase();
+          if (!isSingleBindingRoleId(roleId)) {
+            throw new Error(
+              `Unknown or non-single-binding role '${rawClearRole}' for --clear-role-override.`,
+            );
+          }
+          rolesPatch[roleId] = null;
+        }
+
+        const decisionPatch: Record<string, unknown> = {};
+        if (opts.decisionEnabled !== undefined) {
+          decisionPatch['enabled'] = parseTriStateBoolFlag(
+            String(opts.decisionEnabled),
+            '--decision-enabled',
+          );
+        }
+        if (opts.decisionMode !== undefined) {
+          const raw = String(opts.decisionMode).trim();
+          decisionPatch['mode'] = isClearVal(raw) ? null : parseDecisionModeStrict(raw);
+        }
+        if (opts.decisionBinding !== undefined) {
+          const raw = String(opts.decisionBinding).trim();
+          decisionPatch['binding'] = isClearVal(raw) ? null : parseBindingSpec(raw);
+        }
+        if (opts.decisionMinConfidence !== undefined) {
+          const raw = String(opts.decisionMinConfidence).trim();
+          decisionPatch['minConfidence'] = isClearVal(raw)
+            ? null
+            : parseDecisionConfidenceStrict(raw);
+        }
+
+        const krPatch: Record<string, unknown> = {};
+        if (opts.krEnabled !== undefined) {
+          krPatch['enabled'] = parseTriStateBoolFlag(String(opts.krEnabled), '--kr-enabled');
+        }
+        if (opts.krTimeoutMs !== undefined) {
+          krPatch['timeoutMs'] = parseIntFlag(String(opts.krTimeoutMs), '--kr-timeout-ms');
+        }
+        if (opts.krMaxWrapupHits !== undefined) {
+          krPatch['maxWrapupHits'] = parseIntFlag(
+            String(opts.krMaxWrapupHits),
+            '--kr-max-wrapup-hits',
+          );
+        }
+        if (opts.krMaxKbHits !== undefined) {
+          krPatch['maxKbHits'] = parseIntFlag(String(opts.krMaxKbHits), '--kr-max-kb-hits');
+        }
+
         const hasFlagPatch =
           Object.keys(deliveryPatch).length > 0 ||
           Object.keys(safetyPatch).length > 0 ||
           Object.keys(reviewPatch).length > 0 ||
+          Object.keys(sessionPatch).length > 0 ||
+          Object.keys(rolesPatch).length > 0 ||
+          Object.keys(decisionPatch).length > 0 ||
+          Object.keys(krPatch).length > 0 ||
           opts.guidelines !== undefined;
 
         let nextPolicy: DomainPolicy | null | undefined;
@@ -1044,6 +1221,18 @@ export function buildCli(appFactory?: CliAppFactory): Command {
               : {}),
             ...(Object.keys(reviewPatch).length > 0
               ? { review: reviewPatch as DomainReviewPolicyPatch }
+              : {}),
+            ...(Object.keys(sessionPatch).length > 0
+              ? { session: sessionPatch as DomainSessionPolicyPatch }
+              : {}),
+            ...(Object.keys(rolesPatch).length > 0
+              ? { roles: rolesPatch as DomainRolesPolicyPatch }
+              : {}),
+            ...(Object.keys(decisionPatch).length > 0
+              ? { decision: decisionPatch as DomainDecisionPolicyPatch }
+              : {}),
+            ...(Object.keys(krPatch).length > 0
+              ? { knowledgeRetrieval: krPatch as DomainKnowledgeRetrievalPolicyPatch }
               : {}),
             ...(opts.guidelines !== undefined
               ? { guidelines: String(opts.guidelines).trim() || null }
@@ -1882,29 +2071,43 @@ export function buildCli(appFactory?: CliAppFactory): Command {
   presetCmd
     .command('list')
     .description('List saved agent+model+effort presets in Shift+Tab cycle order')
+    .option('-d, --domain <slug>', 'Filter presets allowed in the specified domain')
     .option('--json', 'Output JSON')
     .action(async (opts) => {
       const { renderTable } = await loadRender();
       const { formatAgentPresetSpec } = await loadDomainTypes();
       await withApp(async (app) => {
         const config = app.agents.getAgentPresetsConfig();
+        const filterDomainSlug = opts.domain
+          ? app.domains.resolve(String(opts.domain)).slug
+          : undefined;
+        const presets = filterDomainSlug
+          ? app.agents.listAgentPresets({ domainSlug: filterDomainSlug })
+          : config.presets;
         if (opts.json) {
-          printJson(config);
+          printJson(
+            filterDomainSlug ? { ...config, presets, domainSlug: filterDomainSlug } : config,
+          );
           return;
         }
-        if (config.presets.length === 0) {
+        if (presets.length === 0) {
           process.stdout.write(
-            `${fmt.dim('(No presets configured — add one via `orc preset add <id> <spec> --effort <off|minimal|low|medium|high|xhigh|max>`)')}\n`,
+            `${fmt.dim(
+              filterDomainSlug
+                ? `(No presets available for domain '${filterDomainSlug}')`
+                : '(No presets configured — add one via `orc preset add <id> <spec> --effort <off|minimal|low|medium|high|xhigh|max>`)',
+            )}\n`,
           );
           return;
         }
         process.stdout.write(
           `${renderTable(
-            ['#', 'Preset', 'Binding + Effort', 'Label', 'Description'],
-            config.presets.map((p, idx) => [
+            ['#', 'Preset', 'Binding + Effort', 'Domains', 'Label', 'Description'],
+            presets.map((p, idx) => [
               String(idx + 1),
               `${p.id === config.activePresetId ? '* ' : '  '}${p.id}`,
               formatAgentPresetSpec(p),
+              p.domains && p.domains.length > 0 ? p.domains.join(', ') : '* (all)',
               p.label ?? '-',
               p.description ?? '-',
             ]),
@@ -1920,6 +2123,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
     .option('-e, --effort <level>', 'Reasoning effort: off | minimal | low | medium | high | xhigh | max', 'medium')
     .option('--label <text>', 'Optional display label')
     .option('--desc <text>', 'Optional description')
+    .option('--domains <csv>', 'Comma-separated domain slugs allowed to use this preset (empty to allow all)')
     .option('-d, --domain <slug>', 'Domain context for validation')
     .option('--activate', 'Immediately activate this preset')
     .option('--json', 'Output JSON')
@@ -1931,13 +2135,34 @@ export function buildCli(appFactory?: CliAppFactory): Command {
         const binding = parseBindingSpec(spec, {
           ...(opts.model ? { model: String(opts.model) } : {}),
         });
+        const domainsOpt =
+          opts.domains !== undefined
+            ? (() => {
+                const raw = String(opts.domains).trim();
+                if (!raw || raw.toLowerCase() === 'all' || raw.toLowerCase() === 'clear') {
+                  return null;
+                }
+                return parseCsvList(raw);
+              })()
+            : undefined;
+        const effectiveDomains =
+          domainsOpt === null
+            ? undefined
+            : domainsOpt !== undefined
+              ? domainsOpt
+              : app.agents.getAgentPreset(id)?.domains;
+        const allowedInValidationDomain =
+          !effectiveDomains ||
+          effectiveDomains.length === 0 ||
+          effectiveDomains.some((d) => d.toLowerCase() === domain.slug.toLowerCase());
         const saved = app.agents.saveAgentPreset({
           id,
           ...(opts.label ? { label: String(opts.label) } : {}),
           binding,
           reasoningEffort: effort,
           ...(opts.desc ? { description: String(opts.desc) } : {}),
-          domain,
+          ...(domainsOpt !== undefined ? { domains: domainsOpt } : {}),
+          ...(allowedInValidationDomain ? { domain } : {}),
         });
         if (opts.activate) {
           app.agents.activateAgentPreset(saved.id, { domain });
@@ -1950,8 +2175,10 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           printJson(saved);
           return;
         }
+        const scopeTag =
+          saved.domains && saved.domains.length > 0 ? ` [domains: ${saved.domains.join(', ')}]` : '';
         process.stdout.write(
-          `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}\n`,
+          `${fmt.green(`Saved preset '${saved.id}'`)} -> ${formatAgentPresetSpec(saved)}${scopeTag}\n`,
         );
       });
     });
@@ -2031,7 +2258,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
       await withApp(async (app) => {
         const domain = app.domains.resolve(opts.domain);
         const mainSession = app.chat.getOrCreateMainSession(domain);
-        const prefs = app.getUiPreferences();
+        const effectivePolicy = app.domains.resolveEffectivePolicy(domain);
         const mainScenario = app.roles.getScenarioView('main_chat', domain);
         const effectiveMainBinding =
           mainScenario.targetKind === 'preset' && !mainScenario.presetMissing
@@ -2041,13 +2268,13 @@ export function buildCli(appFactory?: CliAppFactory): Command {
                   : undefined;
                 return preset
                   ? { ...preset.binding, reasoningEffort: preset.reasoningEffort }
-                  : (app.roles.getRoleBinding('main') ?? prefs.mainBinding);
+                  : (app.roles.getRoleBinding('main', domain) ?? effectivePolicy.session.mainBinding);
               })()
             : mainScenario.targetKind === 'binding' && mainScenario.directBinding
               ? mainScenario.directBinding
               : (mainScenario.effectiveRole !== 'council'
-                  ? app.roles.getRoleBinding(mainScenario.effectiveRole)
-                  : undefined) ?? prefs.mainBinding;
+                  ? app.roles.getRoleBinding(mainScenario.effectiveRole, domain)
+                  : undefined) ?? effectivePolicy.session.mainBinding;
         const mainTargetDisplay =
           mainScenario.targetKind === 'preset'
             ? `preset:${mainScenario.presetId}${mainScenario.presetMissing ? ' (MISSING)' : ''} (${mainScenario.bindingLabel})`
@@ -2062,8 +2289,8 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           printJson({
             domain: domain.slug,
             mainSession,
-            mainReasoningEffort: prefs.mainReasoningEffort,
-            defaultSessionStyle: prefs.defaultSessionStyle,
+            mainReasoningEffort: effectivePolicy.session.mainReasoningEffort,
+            defaultSessionStyle: effectivePolicy.session.defaultSessionStyle,
             mainBinding: effectiveMainBinding ?? null,
             mainScenario: {
               targetKind: mainScenario.targetKind,
@@ -2074,18 +2301,18 @@ export function buildCli(appFactory?: CliAppFactory): Command {
                 : {}),
               bindingLabel: mainScenario.bindingLabel,
             },
-            mainOffloadMaxReadonlySteps: prefs.mainOffloadMaxReadonlySteps,
-            mainOffloadMaxElapsedMs: prefs.mainOffloadMaxElapsedMs,
+            mainOffloadMaxReadonlySteps: effectivePolicy.session.mainOffloadMaxReadonlySteps,
+            mainOffloadMaxElapsedMs: effectivePolicy.session.mainOffloadMaxElapsedMs,
           });
           return;
         }
         process.stdout.write(
           `${fmt.bold('Main Session')} id=${mainSession.id} domain=${domain.slug} cwd=${mainSession.cwd}\n` +
             `  workspace: readonly (auto-offloads writes & long work to WorkSession)\n` +
-            `  think: ${prefs.mainReasoningEffort}\n` +
-            `  default session style: ${prefs.defaultSessionStyle}\n` +
+            `  think: ${effectivePolicy.session.mainReasoningEffort}\n` +
+            `  default session style: ${effectivePolicy.session.defaultSessionStyle}\n` +
             `  agent: ${mainTargetDisplay}\n` +
-            `  budgets: maxReadonlySteps=${prefs.mainOffloadMaxReadonlySteps}, maxElapsedMs=${prefs.mainOffloadMaxElapsedMs}\n`,
+            `  budgets: maxReadonlySteps=${effectivePolicy.session.mainOffloadMaxReadonlySteps}, maxElapsedMs=${effectivePolicy.session.mainOffloadMaxElapsedMs}\n`,
         );
       });
     });
@@ -3553,10 +3780,12 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           }
           roleId = rawRole;
         }
+        const wsDomain = app.store.getDomainById(ws.domainId) ?? app.domains.getActive();
         const binding = opts.agent
           ? app.agents.resolveBindingOrPresetSpec(String(opts.agent), {
               ...(opts.model ? { model: String(opts.model) } : {}),
               ...(permissionMode ? { permissionMode } : {}),
+              domain: wsDomain,
             }).binding
           : undefined;
         const dependsOn = opts.depends
@@ -3693,6 +3922,8 @@ export function buildCli(appFactory?: CliAppFactory): Command {
       const { parseRoleAssignReference } = await loadRoles();
       const { formatBinding, parseReasoningEffortStrict } = await loadDomainTypes();
       await withApp(async (app) => {
+        const ws = app.workSessions.getWorkSession(sessionRef);
+        const wsDomain = app.store.getDomainById(ws.domainId) ?? app.domains.getActive();
         const parsedRole = parseRoleAssignReference(agentSpec);
         const effort = opts.effort ? parseReasoningEffortStrict(String(opts.effort)) : undefined;
         const updated = parsedRole
@@ -3706,6 +3937,7 @@ export function buildCli(appFactory?: CliAppFactory): Command {
                     ...(opts.model ? { model: opts.model } : {}),
                     ...(opts.permission ? { permissionMode: opts.permission as PermissionMode } : {}),
                     ...(effort ? { reasoningEffort: effort } : {}),
+                    domain: wsDomain,
                   }).binding,
               ...(agentSpec.toLowerCase() === 'inherit' ? [{ roleId: null }] : []),
             );

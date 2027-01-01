@@ -25,6 +25,7 @@ import {
   type SingleBindingRoleId,
 } from '../domain/roles.js';
 import {
+  isAgentPresetAllowedInDomain,
   parsePresetReference,
   toAgentPresetBinding,
   type AgentPreset,
@@ -254,12 +255,58 @@ export class RoleService {
     return normalized;
   }
 
-  getRoleBinding(roleId: SingleBindingRoleId): AgentBinding | undefined {
-    return this.getConfig().roles[roleId]?.binding;
+  private resolveEffectiveRoleProfile(
+    roleId: SingleBindingRoleId,
+    domain?: Domain,
+    config?: RoleProfilesConfig,
+  ): RoleBindingProfile | undefined {
+    const baseProfile = (config ?? this.getConfig()).roles[roleId];
+    const domainOverride = domain?.policy?.roles?.[roleId];
+
+    let domainSessionMainBinding: AgentBinding | undefined;
+    if (roleId === 'main' && !domainOverride?.binding && domain?.policy?.session?.mainBinding) {
+      const rawMainBinding = domain.policy.session.mainBinding;
+      const rawMainEffort = domain.policy.session.mainReasoningEffort;
+      const sessionEffort =
+        rawMainBinding.reasoningEffort ??
+        (rawMainEffort && rawMainEffort !== 'inherit' && isReasoningEffort(rawMainEffort)
+          ? rawMainEffort
+          : undefined);
+      domainSessionMainBinding = {
+        ...rawMainBinding,
+        ...(sessionEffort ? { reasoningEffort: sessionEffort } : {}),
+      };
+    }
+
+    if (!domainOverride && !domainSessionMainBinding) {
+      return baseProfile;
+    }
+
+    const binding =
+      domainOverride?.binding ?? domainSessionMainBinding ?? baseProfile?.binding;
+    const fallbacks =
+      domainOverride?.fallbacks !== undefined
+        ? domainOverride.fallbacks
+        : baseProfile?.fallbacks;
+    const systemPromptOverride =
+      domainOverride?.systemPromptOverride ?? baseProfile?.systemPromptOverride;
+
+    if (!binding && (!fallbacks || fallbacks.length === 0) && !systemPromptOverride) {
+      return undefined;
+    }
+    return {
+      ...(binding ? { binding } : {}),
+      ...(fallbacks && fallbacks.length > 0 ? { fallbacks } : {}),
+      ...(systemPromptOverride ? { systemPromptOverride } : {}),
+    };
   }
 
-  getRoleProfile(roleId: SingleBindingRoleId): RoleBindingProfile | undefined {
-    return this.getConfig().roles[roleId];
+  getRoleBinding(roleId: SingleBindingRoleId, domain?: Domain): AgentBinding | undefined {
+    return this.resolveEffectiveRoleProfile(roleId, domain)?.binding;
+  }
+
+  getRoleProfile(roleId: SingleBindingRoleId, domain?: Domain): RoleBindingProfile | undefined {
+    return this.resolveEffectiveRoleProfile(roleId, domain);
   }
 
   getCanonicalRoleBindingIdentity(binding: AgentBinding, domain?: Domain): string {
@@ -324,7 +371,7 @@ export class RoleService {
   getRoleCandidateBindings(roleId: RoleId, domain?: Domain): readonly AgentBinding[] {
     const config = this.getConfig();
     if (roleId === 'council') {
-      const masterChoice = this.resolveMasterBindingWithSource(config);
+      const masterChoice = this.resolveMasterBindingWithSource(config, undefined, domain);
       if (masterChoice.binding) {
         return [masterChoice.binding];
       }
@@ -338,7 +385,7 @@ export class RoleService {
       }
     }
 
-    const profile = config.roles[roleId];
+    const profile = this.resolveEffectiveRoleProfile(roleId, domain, config);
     if (profile?.binding) {
       return this.deduplicateCandidateList(getRoleProfileCandidates(profile), domain);
     }
@@ -385,17 +432,24 @@ export class RoleService {
   private resolveMasterBindingWithSource(
     config: RoleProfilesConfig,
     override?: AgentBinding,
+    domain?: Domain,
   ): {
     readonly binding?: AgentBinding;
     readonly source: 'override' | 'council' | 'oracle' | 'orchestrator' | 'domain';
   } {
     if (override) return { binding: override, source: 'override' };
     if (config.council.master) return { binding: config.council.master, source: 'council' };
-    if (config.roles.oracle?.binding) {
-      return { binding: config.roles.oracle.binding, source: 'oracle' };
+    const oracleBinding = this.resolveEffectiveRoleProfile('oracle', domain, config)?.binding;
+    if (oracleBinding) {
+      return { binding: oracleBinding, source: 'oracle' };
     }
-    if (config.roles.orchestrator?.binding) {
-      return { binding: config.roles.orchestrator.binding, source: 'orchestrator' };
+    const orchestratorBinding = this.resolveEffectiveRoleProfile(
+      'orchestrator',
+      domain,
+      config,
+    )?.binding;
+    if (orchestratorBinding) {
+      return { binding: orchestratorBinding, source: 'orchestrator' };
     }
     return { source: 'domain' };
   }
@@ -408,7 +462,7 @@ export class RoleService {
       const activePreset = config.council.activePreset;
       const seats = config.council.presets[activePreset] ?? [];
       const enabledSeatCount = seats.filter((s) => s.enabled !== false).length;
-      const masterChoice = this.resolveMasterBindingWithSource(config);
+      const masterChoice = this.resolveMasterBindingWithSource(config, undefined, domain);
       let effectiveMasterLabel: string;
       if (masterChoice.binding) {
         effectiveMasterLabel =
@@ -444,7 +498,7 @@ export class RoleService {
       };
     }
 
-    const profile = config.roles[roleId];
+    const profile = this.resolveEffectiveRoleProfile(roleId, domain, config);
     const configuredBinding = profile?.binding;
     const configuredFallbacks = profile?.fallbacks ?? [];
     const candidateBindings = this.getRoleCandidateBindings(roleId, domain);
@@ -1033,10 +1087,10 @@ export class RoleService {
       }));
   }
 
-  buildRoleSystemPrompt(roleId: RoleId): string {
+  buildRoleSystemPrompt(roleId: RoleId, domain?: Domain): string {
     const spec = BUILT_IN_ROLE_SPECS[roleId];
     const override = isSingleBindingRoleId(roleId)
-      ? this.getConfig().roles[roleId]?.systemPromptOverride
+      ? this.resolveEffectiveRoleProfile(roleId, domain)?.systemPromptOverride
       : undefined;
     return override ? `${spec.systemPrompt}\n\n## Custom Role Guidance\n${override}` : spec.systemPrompt;
   }
@@ -1055,7 +1109,7 @@ export class RoleService {
     const spec = BUILT_IN_ROLE_SPECS[roleId];
     const config = this.getConfig();
     const roleBinding = isSingleBindingRoleId(roleId)
-      ? config.roles[roleId]?.binding
+      ? this.resolveEffectiveRoleProfile(roleId, options.domain, config)?.binding
       : config.council.master;
     const chosenBinding =
       options.overrideBinding ??
@@ -1097,7 +1151,7 @@ export class RoleService {
       spec,
       effectivePermissionMode,
       effectiveReasoningEffort,
-      roleSystemPrompt: this.buildRoleSystemPrompt(roleId),
+      roleSystemPrompt: this.buildRoleSystemPrompt(roleId, options.domain),
       inherited: !options.overrideBinding && !options.preferredBinding && !roleBinding,
     };
   }
@@ -1185,7 +1239,11 @@ export class RoleService {
       );
     }
 
-    const masterChoice = this.resolveMasterBindingWithSource(config, options.masterOverride);
+    const masterChoice = this.resolveMasterBindingWithSource(
+      config,
+      options.masterOverride,
+      options.domain,
+    );
     let resolvedMaster: ResolvedExecutionConfig;
     let masterEffort: ReasoningEffort;
     let masterInheritedFrom = masterChoice.source !== 'override' ? masterChoice.source : undefined;
@@ -1489,6 +1547,27 @@ export class RoleService {
     const spec = BUILT_IN_SCENARIO_SPECS[scenarioId];
     const evaluated = this.evaluateScenarioTarget(scenarioId);
 
+    const presetDisallowedInDomain = Boolean(
+      domain &&
+        evaluated.targetKind === 'preset' &&
+        evaluated.preset &&
+        !isAgentPresetAllowedInDomain(evaluated.preset, domain.slug),
+    );
+    if (presetDisallowedInDomain) {
+      const bindingLabel = this.getRoleView(evaluated.effectiveRole, domain).effectiveLabel;
+      return {
+        id: scenarioId,
+        spec,
+        defaultRole: spec.defaultRole,
+        effectiveRole: evaluated.effectiveRole,
+        targetKind: 'default',
+        bindingLabel,
+        overridden: false,
+        readonlyRequired: spec.readonlyRequired,
+        allowOverride: spec.allowOverride,
+      };
+    }
+
     let bindingLabel: string;
     if (evaluated.targetKind === 'preset' && evaluated.preset) {
       bindingLabel = formatBinding(toAgentPresetBinding(evaluated.preset));
@@ -1640,12 +1719,21 @@ export class RoleService {
     let scenarioPreferredBinding: AgentBinding | undefined;
     let directCandidates: readonly AgentBinding[] | undefined;
     let activeOverridden = evaluated.overridden;
+    let presetUnavailable = evaluated.presetMissing;
 
     if (evaluated.targetKind === 'preset') {
       if (evaluated.preset) {
-        const presetBinding = toAgentPresetBinding(evaluated.preset);
-        scenarioPreferredBinding = presetBinding;
-        directCandidates = [presetBinding];
+        if (!isAgentPresetAllowedInDomain(evaluated.preset, options.domain.slug)) {
+          options.onWarning?.(
+            `Scenario '${scenarioId}' preset '${evaluated.preset.id}' is not allowed in domain '${options.domain.slug}'; falling back to role '${evaluated.effectiveRole}'.`,
+          );
+          activeOverridden = false;
+          presetUnavailable = true;
+        } else {
+          const presetBinding = toAgentPresetBinding(evaluated.preset);
+          scenarioPreferredBinding = presetBinding;
+          directCandidates = [presetBinding];
+        }
       } else {
         // Missing preset gracefully falls back to defaultRole execution.
         activeOverridden = false;
@@ -1682,7 +1770,7 @@ export class RoleService {
       targetKind: evaluated.targetKind,
       ...(evaluated.targetOverride ? { targetOverride: evaluated.targetOverride } : {}),
       ...(evaluated.presetId ? { presetId: evaluated.presetId } : {}),
-      ...(evaluated.presetMissing !== undefined ? { presetMissing: evaluated.presetMissing } : {}),
+      ...(presetUnavailable !== undefined ? { presetMissing: presetUnavailable } : {}),
       overridden: activeOverridden,
       candidateBindings,
       ...(evaluated.warning ? { warning: evaluated.warning } : {}),

@@ -1397,10 +1397,13 @@ export class WorkSessionRunner {
     return session.policy.preset === 'quick' ? 'work_session_quick' : 'work_session';
   }
 
-  private isDirectLayer2ScenarioTarget(session: WorkSession): boolean {
+  private isDirectLayer2ScenarioTarget(session: WorkSession, domain?: Domain): boolean {
     if (!this.roles) return false;
     try {
-      const scenarioView = this.roles.getScenarioView(this.resolveLayer2ScenarioId(session));
+      const scenarioView = this.roles.getScenarioView(
+        this.resolveLayer2ScenarioId(session),
+        domain,
+      );
       return (
         (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) ||
         scenarioView.targetKind === 'binding'
@@ -1452,7 +1455,10 @@ export class WorkSessionRunner {
         // Fall through to role/failover resolution.
       }
     }
-    return session.roleFailoverState?.[roleId]?.activeBinding ?? this.roles.getRoleBinding(roleId);
+    return (
+      session.roleFailoverState?.[roleId]?.activeBinding ??
+      this.roles.getRoleBinding(roleId, domain)
+    );
   }
 
   private resolveLayer2RoleId(session: WorkSession): Exclude<RoleId, 'council'> {
@@ -1472,10 +1478,11 @@ export class WorkSessionRunner {
   private resolveTaskCallerReasoningEffort(
     task: SessionTask,
     reasoningEffort?: ReasoningEffort,
+    domain?: Domain,
   ): ReasoningEffort | undefined {
     if (!reasoningEffort) return undefined;
     if (task.binding?.reasoningEffort) return undefined;
-    if (task.roleId && this.roles?.getRoleBinding(task.roleId)?.reasoningEffort) {
+    if (task.roleId && this.roles?.getRoleBinding(task.roleId, domain)?.reasoningEffort) {
       return undefined;
     }
     return reasoningEffort;
@@ -1801,7 +1808,7 @@ export class WorkSessionRunner {
                 !run.controller.signal.aborted &&
                 this.roles &&
                 turnDomain &&
-                !this.isDirectLayer2ScenarioTarget(currentSession)
+                !this.isDirectLayer2ScenarioTarget(currentSession, turnDomain)
                   ? classifyRoleFailoverError(turnErr)
                   : undefined;
               if (failoverReason && this.roles && turnDomain) {
@@ -2766,6 +2773,7 @@ export class WorkSessionRunner {
         const effectiveSingleTaskEffort = this.resolveTaskCallerReasoningEffort(
           task,
           options.reasoningEffort,
+          this.store.getDomainById(session.domainId),
         );
         const res = await this.sessionTasks.runTask(session.id, task.id, {
           ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),

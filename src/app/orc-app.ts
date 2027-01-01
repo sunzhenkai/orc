@@ -53,6 +53,7 @@ import {
   type CredentialHelperInput,
   type CredentialHelpersConfig,
   type CredentialHelperTestResult,
+  type Domain,
   type UiPreferences,
 } from '../domain/types.js';
 import {
@@ -150,6 +151,7 @@ export class OrcApp {
   readonly staleLeaseTtlMs: number;
   readonly efficiencyFlags: EfficiencyFlags;
   private readonly runtimeEnv: Readonly<Record<string, string | undefined>> | undefined;
+  private readonly cliLanguageOverride: string | undefined;
   readonly store: SqliteStore;
   readonly secrets: SecretStore;
   readonly mcpClients: McpClientManager;
@@ -191,6 +193,7 @@ export class OrcApp {
     this.instanceToken = `inst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.staleLeaseTtlMs = options.staleLeaseTtlMs ?? LEASE_STALE_TTL_MS;
     this.runtimeEnv = options.env;
+    this.cliLanguageOverride = options.language;
     this.efficiencyFlags = resolveEfficiencyFlags({
       env: options.env ?? process.env,
       ...(options.efficiencyFlags ? { overrides: options.efficiencyFlags } : {}),
@@ -278,6 +281,10 @@ export class OrcApp {
       this.knowledge,
       this.decisions,
       {
+        getDomainKnowledgeRetrievalPolicy: (domainSlug) => {
+          const domain = domainSlug ? this.domains.get(domainSlug) : this.domains.getActive();
+          return domain?.policy?.knowledgeRetrieval;
+        },
         getKnowledgeBindingSummary: (domainSlug) =>
           this.capabilities.getKnowledgeBinding(domainSlug),
         ...(options.env ? { env: options.env } : {}),
@@ -652,6 +659,11 @@ export class OrcApp {
       }
     });
     this.syncActiveLocale(options.language);
+    this.domains.subscribe(() => {
+      if (!this.closed) {
+        this.syncActiveLocale(this.cliLanguageOverride);
+      }
+    });
 
     if (options.recoverOnStart) {
       this.recoverStaleRuns();
@@ -796,16 +808,28 @@ export class OrcApp {
     };
   }
 
-  getLocaleInfo(cliLang?: string): ResolvedLocaleInfo {
+  getLocaleInfo(cliLang?: string, domainOrSlug?: Domain | string): ResolvedLocaleInfo {
     const prefs = this.getUiPreferences();
+    let domainLanguage: LanguagePreference | undefined;
+    try {
+      const domain =
+        typeof domainOrSlug === 'object' && domainOrSlug !== null
+          ? domainOrSlug
+          : domainOrSlug !== undefined
+            ? this.domains.get(domainOrSlug)
+            : this.domains.getActive();
+      domainLanguage = domain?.policy?.session?.language;
+    } catch {
+      // Non-fatal fallback to global preference
+    }
     return resolveEffectiveLocale({
       ...(cliLang !== undefined ? { cliLang } : {}),
-      preference: prefs.language,
+      preference: domainLanguage ?? prefs.language,
     });
   }
 
-  syncActiveLocale(cliLang?: string): ResolvedLocaleInfo {
-    const info = this.getLocaleInfo(cliLang);
+  syncActiveLocale(cliLang?: string, domainOrSlug?: Domain | string): ResolvedLocaleInfo {
+    const info = this.getLocaleInfo(cliLang, domainOrSlug);
     setActiveLocale(info.locale);
     return info;
   }
@@ -873,7 +897,7 @@ export class OrcApp {
       }
     }
     if (patch.language !== undefined) {
-      this.syncActiveLocale();
+      this.syncActiveLocale(this.cliLanguageOverride);
     }
     return next;
   }

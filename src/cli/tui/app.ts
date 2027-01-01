@@ -97,6 +97,7 @@ import {
   formatDomainDetailLines,
   parseDomainDeleteSlashArgs,
 } from '../../app/domain-service.js';
+import { executeDomainConfigSlashCommand } from '../domain-config-command.js';
 import {
   formatDomainWorktreesReport,
   formatSessionWorktreeLine,
@@ -203,6 +204,7 @@ import {
   formatWorkSessionPresetBadge,
   getWorkSessionLaunchPreset,
   hasExplicitPresetLaunchTitle,
+  isAgentPresetAllowedInDomain,
   isAutoWrapRequestedFromReply,
   isWorkSessionWorkspaceWriteGated,
   parseBindingSpec,
@@ -753,19 +755,6 @@ export class OrcTuiController {
 
     const prefs = app.getUiPreferences();
     const harnixSettings = app.agents.getHarnixSettings();
-    this.permissionMode = options.permissionMode ?? prefs.permissionMode;
-    this.reasoningEffort = options.binding?.reasoningEffort ?? prefs.reasoningEffort;
-    this.mainReasoningEffort = prefs.mainReasoningEffort;
-    this.defaultSessionStyle = prefs.defaultSessionStyle;
-    this.outputMode = options.outputMode ?? prefs.outputMode;
-    this.app.syncActiveLocale(options.language);
-    this.llmHarnessKind =
-      prefs.llmHarnessKind ?? (harnixSettings.defaultKind === 'pi' ? 'pi' : 'native');
-    this.injectWorkspaceContext = prefs.injectWorkspaceContext;
-    this.expandDetails = options.showThinking ? true : prefs.expandDetails;
-    this.lastBoardTab = prefs.lastBoardTab ?? 'sessions';
-    this.showTaskSidebar = prefs.showSessionSidebar;
-
     this.domain = app.domains.resolve(options.domainSlug);
     const initialRef = options.workSessionRef ?? options.sessionId;
     if (initialRef) {
@@ -787,6 +776,21 @@ export class OrcTuiController {
       }
     }
 
+    const initialEffectivePolicy = app.domains.resolveEffectivePolicy(this.domain);
+    this.permissionMode = options.permissionMode ?? initialEffectivePolicy.safety.permissionMode;
+    this.reasoningEffort =
+      options.binding?.reasoningEffort ?? initialEffectivePolicy.session.reasoningEffort;
+    this.mainReasoningEffort = initialEffectivePolicy.session.mainReasoningEffort;
+    this.defaultSessionStyle = initialEffectivePolicy.session.defaultSessionStyle;
+    this.outputMode = options.outputMode ?? initialEffectivePolicy.session.outputMode;
+    this.app.syncActiveLocale(options.language, this.domain);
+    this.llmHarnessKind =
+      prefs.llmHarnessKind ?? (harnixSettings.defaultKind === 'pi' ? 'pi' : 'native');
+    this.injectWorkspaceContext = initialEffectivePolicy.session.injectWorkspaceContext;
+    this.expandDetails = options.showThinking ? true : prefs.expandDetails;
+    this.lastBoardTab = prefs.lastBoardTab ?? 'sessions';
+    this.showTaskSidebar = prefs.showSessionSidebar;
+
     this.mainSession = app.chat.getOrCreateMainSession(this.domain, options.cwd);
     if (options.sessionId && !this.activeWorkSession) {
       const explicitMain = app.store.getSession(options.sessionId);
@@ -804,7 +808,9 @@ export class OrcTuiController {
     this.bindingOverrideFromPreset = false;
     if (!options.binding) {
       const savedPreset = app.agents.getEffectiveActivePreset(harnixSettings);
-      if (savedPreset && savedPreset.reasoningEffort === this.reasoningEffort) {
+      if (savedPreset && !isAgentPresetAllowedInDomain(savedPreset, this.domain.slug)) {
+        app.agents.setActiveAgentPresetId(null);
+      } else if (savedPreset && savedPreset.reasoningEffort === this.reasoningEffort) {
         try {
           app.agents.validatePresetUsable(savedPreset, this.domain);
           this.bindingOverride = toAgentPresetBinding(savedPreset, {
@@ -1523,8 +1529,10 @@ export class OrcTuiController {
             const mainScenarioRole = mainScenarioView.effectiveRole;
             sessionDefaultBinding =
               (mainScenarioRole !== 'council'
-                ? this.app.roles.getRoleBinding(mainScenarioRole)
-                : undefined) ?? prefs.mainBinding;
+                ? this.app.roles.getRoleBinding(mainScenarioRole, this.domain)
+                : undefined) ??
+              this.app.domains.resolveEffectivePolicy(this.domain).session.mainBinding ??
+              prefs.mainBinding;
           }
         } else if (!activeSession.binding) {
           const isQuick = this.activeWorkSession.policy.preset === 'quick';
@@ -1542,7 +1550,8 @@ export class OrcTuiController {
           } else if (wsScenarioView.effectiveRole !== 'council') {
             sessionDefaultBinding =
               this.activeWorkSession.roleFailoverState?.[wsScenarioView.effectiveRole]
-                ?.activeBinding ?? this.app.roles.getRoleBinding(wsScenarioView.effectiveRole);
+                ?.activeBinding ??
+              this.app.roles.getRoleBinding(wsScenarioView.effectiveRole, this.domain);
           }
         }
       }
@@ -4557,7 +4566,7 @@ export class OrcTuiController {
   private resolveActivePreset(
     activeInfoOverride?: ReturnType<OrcTuiController['resolveActiveBindingInfo']>,
   ): AgentPreset | undefined {
-    const presets = this.app.agents.listAgentPresets();
+    const presets = this.app.agents.listAgentPresets({ domainSlug: this.domain.slug });
     if (presets.length === 0) return undefined;
     const activeInfo = activeInfoOverride ?? this.resolveActiveBindingInfo();
     return findMatchingAgentPreset(
@@ -4621,11 +4630,14 @@ export class OrcTuiController {
   }
 
   private cycleAgentPreset(): void {
-    const presets = this.app.agents.listAgentPresets();
+    const allPresets = this.app.agents.listAgentPresets();
+    const presets = this.app.agents.listAgentPresets({ domainSlug: this.domain.slug });
     if (presets.length === 0) {
       this.feed.addNotice(
         'info',
-        'No agent+model+effort presets configured yet.',
+        allPresets.length === 0
+          ? 'No agent+model+effort presets configured yet.'
+          : `No agent+model+effort presets available for domain '${this.domain.slug}'.`,
         'Save current config with $preset save <name>, or add one via $preset add <name> <harness:id[@model]> --effort <off|minimal|low|medium|high|xhigh|max>.',
         { dedupKey: 'hint:preset-cycle', transient: true },
       );
@@ -8739,21 +8751,67 @@ export class OrcTuiController {
     };
   }
 
+  private applyEffectiveDomainPolicy(targetDomain: Domain = this.domain): void {
+    const effectivePolicy = this.app.domains.resolveEffectivePolicy(targetDomain);
+    if (effectivePolicy.safety.permissionMode !== this.permissionMode) {
+      this.app.permissionApprovals.clear();
+    }
+    this.permissionMode = effectivePolicy.safety.permissionMode;
+    this.reasoningEffort = effectivePolicy.session.reasoningEffort;
+    this.mainReasoningEffort = effectivePolicy.session.mainReasoningEffort;
+    this.defaultSessionStyle = effectivePolicy.session.defaultSessionStyle;
+    this.outputMode = effectivePolicy.session.outputMode;
+    this.injectWorkspaceContext = effectivePolicy.session.injectWorkspaceContext;
+    if (this.bindingOverride) {
+      this.bindingOverride = {
+        ...this.bindingOverride,
+        permissionMode: this.permissionMode,
+      };
+    }
+    this.app.syncActiveLocale(this.options.language, targetDomain);
+  }
+
+  private clearIncompatiblePresetForDomain(targetDomain: Domain = this.domain): void {
+    const activePreset = this.activePresetId
+      ? this.app.agents.getAgentPreset(this.activePresetId)
+      : undefined;
+    if (
+      this.bindingOverrideFromPreset &&
+      (!activePreset || !isAgentPresetAllowedInDomain(activePreset, targetDomain.slug))
+    ) {
+      this.bindingOverride = undefined;
+      this.bindingOverrideFromPreset = false;
+      this.activePresetId = undefined;
+    }
+    const storedActiveId = this.app.agents.getActiveAgentPresetId();
+    if (storedActiveId) {
+      const storedPreset = this.app.agents.getAgentPreset(storedActiveId);
+      if (!storedPreset || !isAgentPresetAllowedInDomain(storedPreset, targetDomain.slug)) {
+        try {
+          this.app.agents.setActiveAgentPresetId(null);
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+    this.syncActivePresetState();
+  }
+
   private syncRuntimeStateFromApp(): void {
     const prefs = this.app.getUiPreferences();
-    this.permissionMode = prefs.permissionMode;
-    this.reasoningEffort = prefs.reasoningEffort;
-    this.mainReasoningEffort = prefs.mainReasoningEffort;
-    this.defaultSessionStyle = prefs.defaultSessionStyle;
-    this.outputMode = prefs.outputMode;
-    this.injectWorkspaceContext = prefs.injectWorkspaceContext;
+    const latestActiveDomain = this.app.domains.getActive();
+    const domainChanged = latestActiveDomain.id !== this.domain.id;
+    if (domainChanged) {
+      this.domain = latestActiveDomain;
+      this.mainSession = this.app.chat.getOrCreateMainSession(this.domain, this.options.cwd);
+      this.clearIncompatiblePresetForDomain(this.domain);
+    }
+    this.applyEffectiveDomainPolicy(this.domain);
     this.expandDetails = prefs.expandDetails;
     this.feed.setExpandDetails(this.expandDetails);
     this.showTaskSidebar = prefs.showSessionSidebar;
-    const latestActiveDomain = this.app.domains.getActive();
-    if (latestActiveDomain.id !== this.domain.id) {
-      this.domain = latestActiveDomain;
-      this.mainSession = this.app.chat.getOrCreateMainSession(this.domain, this.options.cwd);
+    if (!domainChanged) {
+      this.syncActivePresetState();
     }
     this.refreshUi();
     void this.refreshWorkspaceAndDiagnostics();
@@ -9530,7 +9588,8 @@ export class OrcTuiController {
     }
 
     const binding = parsed.agentSpec
-      ? this.app.agents.resolveBindingOrPresetSpec(parsed.agentSpec).binding
+      ? this.app.agents.resolveBindingOrPresetSpec(parsed.agentSpec, { domain: this.domain })
+          .binding
       : undefined;
 
     const created = this.app.sessionTasks.addExecutableTask(this.activeWorkSession.id, {
@@ -9960,6 +10019,8 @@ export class OrcTuiController {
         this.activeWorkSession = undefined;
         this.attachedTask = undefined;
         this.mainSession = this.app.chat.getOrCreateMainSession(this.domain, this.options.cwd);
+        this.clearIncompatiblePresetForDomain(this.domain);
+        this.applyEffectiveDomainPolicy(this.domain);
         this.loadActiveSessionHistory();
         void this.refreshWorkspaceAndDiagnostics();
       } else if (target.kind === 'work_session') {
@@ -10023,7 +10084,7 @@ export class OrcTuiController {
     const activeProvider = this.app.agents.getActiveProvider();
     const activeInfo = this.resolveActiveBindingInfo();
     const activePreset = this.resolveActivePreset();
-    const savedPresets = this.app.agents.listAgentPresets();
+    const savedPresets = this.app.agents.listAgentPresetsForDomain(this.domain.slug);
     const targetTask =
       targetSubtaskKey && this.activeWorkSession
         ? this.app.store.getSessionTaskByKey('work_session', this.activeWorkSession.id, targetSubtaskKey)
@@ -10220,6 +10281,7 @@ export class OrcTuiController {
           throw new Error(`Agent preset '${presetId}' not found.`);
         }
         if (targetSubtaskKey && this.activeWorkSession) {
+          this.app.agents.validatePresetUsable(preset, this.domain);
           const updated = this.app.sessionTasks.assignTaskWorker(
             this.activeWorkSession.id,
             targetSubtaskKey,
@@ -10557,14 +10619,20 @@ export class OrcTuiController {
   }
 
   private openPresetPicker(options?: { readonly onReturn?: () => void }): void {
-    const presets = this.app.agents.listAgentPresets();
+    const presets = this.app.agents.listAgentPresets({ domainSlug: this.domain.slug });
     const activePreset = this.resolveActivePreset();
     const items: PickerItem<string>[] = [
       ...presets.map((p, idx) => ({
         id: `preset:${p.id}`,
         group: `#${idx + 1}`,
         label: p.label ? `${p.id} (${p.label})` : p.id,
-        description: [formatAgentPresetSpec(p), p.description].filter(Boolean).join(' · '),
+        description: [
+          formatAgentPresetSpec(p),
+          p.domains && p.domains.length > 0 ? `[domains: ${p.domains.join(', ')}]` : undefined,
+          p.description,
+        ]
+          .filter(Boolean)
+          .join(' · '),
         ...(activePreset?.id === p.id ? { badge: 'active' } : {}),
         value: `preset:${p.id}`,
       })),
@@ -10633,10 +10701,10 @@ export class OrcTuiController {
       this.feed.addNotice(
         'info',
         'Usage: $preset',
-        '  $preset list | ls\n' +
+        '  $preset list | ls [--all]\n' +
           '  $preset use <name>  (or $preset <name>)\n' +
-          '  $preset save <name> [--label "..."] [--desc "..."]\n' +
-          '  $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|minimal|low|medium|high|xhigh|max>] [--label "..."]\n' +
+          '  $preset save <name> [--label "..."] [--desc "..."] [--domains <csv>]\n' +
+          '  $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|minimal|low|medium|high|xhigh|max>] [--label "..."] [--domains <csv>]\n' +
           '  $preset remove <name> | move <name> <position> | next',
       );
       this.refreshUi();
@@ -10644,24 +10712,31 @@ export class OrcTuiController {
     }
 
     if (sub === 'list' || sub === 'ls') {
-      const presets = this.app.agents.listAgentPresets();
+      const showAll = tokens.includes('--all') || tokens.includes('-a');
+      const presets = showAll
+        ? this.app.agents.listAgentPresets()
+        : this.app.agents.listAgentPresets({ domainSlug: this.domain.slug });
       const activePreset = this.resolveActivePreset();
       if (presets.length === 0) {
         this.feed.addNotice(
           'info',
-          'Agent + Model + Effort Presets (0)',
-          'No presets saved yet.\n  $preset save <name> [--label "..."]\n  $preset add <name> <native|pi|acp>:<id>[@model] --effort <off|minimal|low|medium|high|xhigh|max>',
+          `Agent + Model + Effort Presets (0${showAll ? '' : ` · domain:${this.domain.slug}`})`,
+          showAll
+            ? 'No presets saved yet.\n  $preset save <name> [--label "..."]\n  $preset add <name> <native|pi|acp>:<id>[@model] --effort <off|minimal|low|medium|high|xhigh|max>'
+            : `No presets available for domain '${this.domain.slug}'.\n  Run '$preset list --all' to view all domains or add one with '$preset add'.`,
         );
       } else {
         const lines = presets.map((p, idx) => {
           const mark = activePreset?.id === p.id ? '★' : ' ';
           const labelPart = p.label ? ` (${p.label})` : '';
+          const domainPart =
+            p.domains && p.domains.length > 0 ? ` [domains: ${p.domains.join(', ')}]` : '';
           const descPart = p.description ? ` — ${p.description}` : '';
-          return `${mark} ${idx + 1}. ${p.id.padEnd(16)} ${formatAgentPresetSpec(p)}${labelPart}${descPart}`;
+          return `${mark} ${idx + 1}. ${p.id.padEnd(16)} ${formatAgentPresetSpec(p)}${domainPart}${labelPart}${descPart}`;
         });
         this.feed.addNotice(
           'info',
-          `Agent + Model + Effort Presets (${presets.length} · Shift+Tab cycles)`,
+          `Agent + Model + Effort Presets (${presets.length} · ${showAll ? 'all domains' : `domain:${this.domain.slug}`} · Shift+Tab cycles)`,
           lines.join('\n'),
         );
       }
@@ -10698,12 +10773,20 @@ export class OrcTuiController {
       }
       let label: string | undefined;
       let description: string | undefined;
+      let domainsOpt: readonly string[] | null | undefined;
       for (let i = 2; i < tokens.length; i += 1) {
         if (tokens[i] === '--label' && tokens[i + 1]) {
           label = tokens[i + 1];
           i += 1;
         } else if ((tokens[i] === '--desc' || tokens[i] === '--description') && tokens[i + 1]) {
           description = tokens[i + 1];
+          i += 1;
+        } else if (tokens[i] === '--domains' && tokens[i + 1] !== undefined) {
+          const raw = tokens[i + 1]!.trim();
+          domainsOpt =
+            !raw || raw.toLowerCase() === 'all' || raw.toLowerCase() === 'clear'
+              ? null
+              : raw.split(',').map((d) => d.trim()).filter(Boolean);
           i += 1;
         }
       }
@@ -10725,21 +10808,37 @@ export class OrcTuiController {
               ...(activeInfo.providerId ? { providerId: activeInfo.providerId } : {}),
               ...(activeInfo.model ? { model: activeInfo.model } : {}),
             };
+      const effectiveDomains =
+        domainsOpt === null
+          ? undefined
+          : domainsOpt !== undefined
+            ? domainsOpt
+            : this.app.agents.getAgentPreset(id)?.domains;
+      const allowedInCurrentDomain =
+        !effectiveDomains ||
+        effectiveDomains.length === 0 ||
+        effectiveDomains.some((d) => d.toLowerCase() === this.domain.slug.toLowerCase());
       const saved = this.app.agents.saveAgentPreset({
         id,
         ...(label ? { label } : {}),
         binding,
         reasoningEffort: this.reasoningEffort,
         ...(description ? { description } : {}),
-        domain: this.domain,
-        activate: true,
+        ...(domainsOpt !== undefined ? { domains: domainsOpt } : {}),
+        ...(allowedInCurrentDomain ? { domain: this.domain, activate: true } : {}),
       });
-      this.bindingOverride = toAgentPresetBinding(saved, { permissionMode: this.permissionMode });
-      this.bindingOverrideFromPreset = true;
-      this.activePresetId = saved.id;
+      if (allowedInCurrentDomain) {
+        this.bindingOverride = toAgentPresetBinding(saved, { permissionMode: this.permissionMode });
+        this.bindingOverrideFromPreset = true;
+        this.activePresetId = saved.id;
+      } else {
+        this.syncActivePresetState();
+      }
+      const scopeTag =
+        saved.domains && saved.domains.length > 0 ? ` [domains: ${saved.domains.join(', ')}]` : '';
       this.feed.addNotice(
         'ok',
-        `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}`,
+        `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}${scopeTag}`,
         'Use Shift+Tab to cycle presets, or pick it in $agent and $role.',
       );
       this.refreshUi();
@@ -10752,7 +10851,7 @@ export class OrcTuiController {
       if (!id || !spec) {
         this.feed.addNotice(
           'warn',
-          'Usage: $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|minimal|low|medium|high|xhigh|max>] [--label "..."] [--desc "..."]',
+          'Usage: $preset add <name> <native|pi|acp>:<id>[@model] [--effort <off|minimal|low|medium|high|xhigh|max>] [--label "..."] [--desc "..."] [--domains <csv>]',
         );
         this.refreshUi();
         return;
@@ -10761,6 +10860,7 @@ export class OrcTuiController {
       let modelOverride: string | undefined;
       let label: string | undefined;
       let description: string | undefined;
+      let domainsOpt: readonly string[] | null | undefined;
       for (let i = 3; i < tokens.length; i += 1) {
         if ((tokens[i] === '--effort' || tokens[i] === '-e') && tokens[i + 1]) {
           effort = parseReasoningEffortStrict(tokens[i + 1]!);
@@ -10774,19 +10874,42 @@ export class OrcTuiController {
         } else if ((tokens[i] === '--desc' || tokens[i] === '--description') && tokens[i + 1]) {
           description = tokens[i + 1];
           i += 1;
+        } else if (tokens[i] === '--domains' && tokens[i + 1] !== undefined) {
+          const raw = tokens[i + 1]!.trim();
+          domainsOpt =
+            !raw || raw.toLowerCase() === 'all' || raw.toLowerCase() === 'clear'
+              ? null
+              : raw.split(',').map((d) => d.trim()).filter(Boolean);
+          i += 1;
         }
       }
       const parsed = parseBindingSpec(spec, { ...(modelOverride ? { model: modelOverride } : {}) });
+      const effectiveDomains =
+        domainsOpt === null
+          ? undefined
+          : domainsOpt !== undefined
+            ? domainsOpt
+            : this.app.agents.getAgentPreset(id)?.domains;
+      const allowedInCurrentDomain =
+        !effectiveDomains ||
+        effectiveDomains.length === 0 ||
+        effectiveDomains.some((d) => d.toLowerCase() === this.domain.slug.toLowerCase());
       const saved = this.app.agents.saveAgentPreset({
         id,
         ...(label ? { label } : {}),
         binding: parsed,
         reasoningEffort: effort,
         ...(description ? { description } : {}),
-        domain: this.domain,
+        ...(domainsOpt !== undefined ? { domains: domainsOpt } : {}),
+        ...(allowedInCurrentDomain ? { domain: this.domain } : {}),
       });
       this.syncActivePresetState();
-      this.feed.addNotice('ok', `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}`);
+      const scopeTag =
+        saved.domains && saved.domains.length > 0 ? ` [domains: ${saved.domains.join(', ')}]` : '';
+      this.feed.addNotice(
+        'ok',
+        `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}${scopeTag}`,
+      );
       this.refreshUi();
       return;
     }
@@ -11855,7 +11978,7 @@ export class OrcTuiController {
     if (mainScenario.targetKind === 'role') {
       return `@${mainScenario.effectiveRole} (${mainScenario.bindingLabel})`;
     }
-    const effective = this.app.roles.getRoleBinding('main') ?? legacyMainBinding;
+    const effective = this.app.roles.getRoleBinding('main', this.domain) ?? legacyMainBinding;
     return effective ? formatBinding(effective) : undefined;
   }
 
@@ -15014,8 +15137,8 @@ export class OrcTuiController {
       readonly loading?: boolean;
     },
   ): SettingsOverlayData {
-    const prefs = this.app.getUiPreferences();
-    const localeInfo = this.app.getLocaleInfo(this.options.language);
+    const effectivePolicy = this.app.domains.resolveEffectivePolicy(this.domain);
+    const localeInfo = this.app.getLocaleInfo(this.options.language, this.domain);
     const cliLangPref =
       this.options.language !== undefined
         ? parseLanguagePreference(this.options.language)
@@ -15038,13 +15161,18 @@ export class OrcTuiController {
     const scenarioOverrideCount = scenarios.filter((s) => s.overridden).length;
     const scenarioMissingCount = scenarios.filter((s) => s.presetMissing).length;
     const mainScenario = this.app.roles.getScenarioView('main_chat', this.domain);
-    const mainBindingLabel = this.formatMainChatTargetLabel(mainScenario, prefs.mainBinding);
+    const mainBindingLabel = this.formatMainChatTargetLabel(
+      mainScenario,
+      effectivePolicy.session.mainBinding,
+    );
     const presetCount = this.app.agents.listAgentPresets().length;
     const activePreset = this.resolveActivePreset();
     const activeProvider = this.app.agents.getActiveProvider()?.id;
     const providerCount = this.app.agents.listProviders().length;
     const reviewPrefs = this.app.review.getPreferences();
     const decisionCfg = this.app.decisions.getEffectiveStatus(this.domain.slug).config;
+    const effectiveDeciderBinding =
+      this.app.roles.getRoleBinding('decider', this.domain) ?? decisionCfg.binding;
     const wrapCfg = this.app.postCompletion.getConfig();
     const wrapHookCount = Object.keys(wrapCfg.hooks ?? {}).length;
     const kbCfg = this.app.knowledge.getRegistryConfig();
@@ -15056,19 +15184,19 @@ export class OrcTuiController {
     return {
       domainSlug: this.domain.slug,
       locale: localeInfo.locale,
-      languagePreference: prefs.language,
+      languagePreference: effectivePolicy.session.language,
       ...(languageOverrideSource ? { languageOverrideSource } : {}),
       outputMode: this.outputMode,
       permissionMode: this.permissionMode,
-      dangerGuard: prefs.dangerGuard,
-      deliveryMode: prefs.deliveryMode,
+      dangerGuard: effectivePolicy.safety.dangerGuard,
+      deliveryMode: effectivePolicy.delivery.mode,
       injectWorkspaceContext: this.injectWorkspaceContext,
       autoWorktree: wtPrefEnabled,
       ...(wtEnvOverride !== undefined ? { worktreeEnvOverride: wtEnvOverride } : {}),
       ...(wtDomainOverride !== undefined ? { worktreeDomainOverride: wtDomainOverride } : {}),
       ...(mainBindingLabel ? { mainBindingLabel } : {}),
-      mainReasoningEffort: prefs.mainReasoningEffort,
-      defaultSessionStyle: prefs.defaultSessionStyle,
+      mainReasoningEffort: effectivePolicy.session.mainReasoningEffort,
+      defaultSessionStyle: effectivePolicy.session.defaultSessionStyle,
       roleTotalCount: roles.length,
       roleCustomCount,
       roleFallbackCount,
@@ -15083,11 +15211,9 @@ export class OrcTuiController {
       reviewSaveByDefault: reviewPrefs.saveByDefault ?? false,
       decisionEnabled: decisionCfg.enabled,
       decisionMode: decisionCfg.mode,
-      ...(this.app.roles.getRoleBinding('decider') ?? decisionCfg.binding
+      ...(effectiveDeciderBinding
         ? {
-            decisionBindingLabel: formatBinding(
-              (this.app.roles.getRoleBinding('decider') ?? decisionCfg.binding)!,
-            ),
+            decisionBindingLabel: formatBinding(effectiveDeciderBinding),
           }
         : {}),
       wrapShowDoneQuickActions: wrapCfg.showDoneQuickActions,
@@ -17671,6 +17797,15 @@ export class OrcTuiController {
             const name = parts.slice(2).join(' ') || slug;
             const created = this.app.domains.create({ slug, name });
             this.feed.addNotice('ok', `Created domain '${created.slug}' (${created.name})`);
+          } else if (sub === 'config' || sub === 'policy') {
+            const subArgs = rest.slice(parts[0]!.length).trim();
+            const res = executeDomainConfigSlashCommand(this.app, subArgs, this.domain.slug);
+            if (res.kind === 'updated' && res.domain && res.domain.slug === this.domain.slug) {
+              this.domain = res.domain;
+              this.applyEffectiveDomainPolicy(this.domain);
+              void this.refreshWorkspaceAndDiagnostics();
+            }
+            this.feed.addNotice(res.kind === 'updated' ? 'ok' : 'info', res.title, res.body);
           } else if (sub === 'delete' || sub === 'rm' || sub === 'remove') {
             const parsed = parseDomainDeleteSlashArgs(parts.slice(1));
             if (!parsed.slug) {
@@ -18781,7 +18916,7 @@ export class OrcTuiController {
           const nextBinding =
             spec.toLowerCase() === 'inherit'
               ? null
-              : this.app.agents.resolveBindingOrPresetSpec(spec).binding;
+              : this.app.agents.resolveBindingOrPresetSpec(spec, { domain: this.domain }).binding;
           const updated = this.app.sessionTasks.assignTaskWorker(
             this.activeWorkSession.id,
             key,

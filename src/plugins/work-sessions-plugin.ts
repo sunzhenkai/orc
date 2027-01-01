@@ -618,7 +618,10 @@ function buildWorkSessionPromptLegacy(app: OrcApp, ctx: AgentPluginContext): str
       trustedKnowledgeSnap &&
       (trustedKnowledgeSnap.wrapupHits.length > 0 || trustedKnowledgeSnap.kbHits.length > 0)
     ) {
-      const quickBudget = Math.min(app.knowledgeRetrieval.getConfig().maxContextChars, 900);
+      const quickBudget = Math.min(
+        app.knowledgeRetrieval.getConfig(domain?.slug ?? ctx.domainSlug).maxContextChars,
+        900,
+      );
       const retrievalBlock = formatKnowledgeRetrievalContextBlock(
         trustedKnowledgeSnap,
         quickBudget,
@@ -735,7 +738,9 @@ function buildWorkSessionPromptLegacy(app: OrcApp, ctx: AgentPluginContext): str
       trustedKnowledgeSnap &&
       (trustedKnowledgeSnap.wrapupHits.length > 0 || trustedKnowledgeSnap.kbHits.length > 0)
     ) {
-      const maxContextChars = app.knowledgeRetrieval.getConfig().maxContextChars;
+      const maxContextChars = app.knowledgeRetrieval.getConfig(
+        domain?.slug ?? ctx.domainSlug,
+      ).maxContextChars;
       const retrievalBlock = formatKnowledgeRetrievalContextBlock(
         trustedKnowledgeSnap,
         maxContextChars,
@@ -864,7 +869,10 @@ function buildWorkSessionPromptParts(
       trustedKnowledgeSnap &&
       (trustedKnowledgeSnap.wrapupHits.length > 0 || trustedKnowledgeSnap.kbHits.length > 0)
     ) {
-      const quickBudget = Math.min(app.knowledgeRetrieval.getConfig().maxContextChars, 900);
+      const quickBudget = Math.min(
+        app.knowledgeRetrieval.getConfig(domain?.slug ?? ctx.domainSlug).maxContextChars,
+        900,
+      );
       const retrievalBlock = formatKnowledgeRetrievalContextBlock(
         trustedKnowledgeSnap,
         quickBudget,
@@ -1036,7 +1044,9 @@ function buildWorkSessionPromptParts(
       trustedKnowledgeSnap &&
       (trustedKnowledgeSnap.wrapupHits.length > 0 || trustedKnowledgeSnap.kbHits.length > 0)
     ) {
-      const configuredMax = app.knowledgeRetrieval.getConfig().maxContextChars;
+      const configuredMax = app.knowledgeRetrieval.getConfig(
+        domain?.slug ?? ctx.domainSlug,
+      ).maxContextChars;
       const maxContextChars = contextBudget ? Math.min(configuredMax, 900) : configuredMax;
       const retrievalBlock = formatKnowledgeRetrievalContextBlock(
         trustedKnowledgeSnap,

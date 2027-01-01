@@ -210,7 +210,7 @@ export function buildSageContextParts(
 
   let maxContextChars = DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG.maxContextChars;
   try {
-    maxContextChars = app.knowledgeRetrieval.getConfig().maxContextChars;
+    maxContextChars = app.knowledgeRetrieval.getConfig(ctx.domainSlug).maxContextChars;
   } catch {
     // Non-fatal
   }
@@ -401,7 +401,7 @@ export function buildSageContextBrief(
 
   let maxContextChars = DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG.maxContextChars;
   try {
-    maxContextChars = app.knowledgeRetrieval.getConfig().maxContextChars;
+    maxContextChars = app.knowledgeRetrieval.getConfig(ctx.domainSlug).maxContextChars;
   } catch {
     // Non-fatal
   }

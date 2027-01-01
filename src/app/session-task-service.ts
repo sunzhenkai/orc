@@ -7681,7 +7681,7 @@ export class SessionTaskService {
       (snap.wrapupHits.length > 0 || snap.kbHits.length > 0)
     ) {
       const configuredWorkerBriefChars =
-        this.knowledgeRetrieval?.getConfig().maxWorkerBriefChars ??
+        this.knowledgeRetrieval?.getConfig(sessionDomainSlug).maxWorkerBriefChars ??
         DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG.maxWorkerBriefChars;
       const maxWorkerBriefChars = contextBudgetEnabled
         ? Math.min(configuredWorkerBriefChars, WORKER_BRIEF_KNOWLEDGE_MAX_CHARS_BUDGETED)

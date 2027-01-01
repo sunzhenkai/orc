@@ -6,6 +6,7 @@ import type {
 } from '../adapters/harnix/bridge.js';
 import type { SqliteStore } from '../adapters/storage/sqlite-store.js';
 import { extractRawOrcPrompt } from '../domain/orc-command.js';
+import { normalizeOutputMode } from '../domain/output-mode.js';
 import { isReadOnlyRole } from '../domain/roles.js';
 import {
   clampMainOffloadElapsedMs,
@@ -15,6 +16,7 @@ import {
   isAbortError,
   isMainReasoningEffort,
   type AgentBinding,
+  type Domain,
   type MainReasoningEffort,
   type OutputMode,
   type PermissionMode,
@@ -282,25 +284,31 @@ export class MainSessionRunner {
     }
   }
 
-  private readMainPrefs(): {
+  private readMainPrefs(domain?: Domain): {
     readonly mainReasoningEffort: MainReasoningEffort;
     readonly mainBinding?: AgentBinding;
     readonly fullReasoningEffort: ReasoningEffort;
     readonly maxReadonlySteps: number;
     readonly maxElapsedMs: number;
+    readonly outputMode: OutputMode;
+    readonly injectWorkspaceContext: boolean;
   } {
     const raw = this.store.getSetting<Partial<UiPreferences>>(UI_PREFERENCES_KEY);
-    let mainBinding = raw?.mainBinding;
+    const sessionPolicy = domain?.policy?.session;
+    let mainBinding = sessionPolicy?.mainBinding ?? raw?.mainBinding;
     if (this.roles) {
       try {
-        const scenarioView = this.roles.getScenarioView('main_chat');
+        const scenarioView = this.roles.getScenarioView('main_chat', domain);
         const isDirect =
           (scenarioView.targetKind === 'preset' && !scenarioView.presetMissing) ||
           scenarioView.targetKind === 'binding';
         if (isDirect) {
-          const domain = this.store.getActiveDomain() ?? this.store.listDomains()[0];
-          if (domain) {
-            const scenarioExec = this.roles.resolveScenarioExecution('main_chat', { domain });
+          const targetDomain =
+            domain ?? this.store.getActiveDomain() ?? this.store.listDomains()[0];
+          if (targetDomain) {
+            const scenarioExec = this.roles.resolveScenarioExecution('main_chat', {
+              domain: targetDomain,
+            });
             const { permissionMode: _ignoredPerm, ...rest } = scenarioExec.binding;
             mainBinding = rest;
           } else if (scenarioView.directBinding) {
@@ -309,7 +317,7 @@ export class MainSessionRunner {
         } else {
           const roleId = scenarioView.effectiveRole;
           const roleBinding =
-            roleId !== 'council' ? this.roles.getRoleBinding(roleId) : undefined;
+            roleId !== 'council' ? this.roles.getRoleBinding(roleId, domain) : undefined;
           if (roleBinding) {
             mainBinding = roleBinding;
           }
@@ -318,20 +326,29 @@ export class MainSessionRunner {
         // Preserve legacy ui_preferences.mainBinding fallback on unexpected errors.
       }
     }
+    const rawMainEffort = sessionPolicy?.mainReasoningEffort ?? raw?.mainReasoningEffort;
     return {
-      mainReasoningEffort: isMainReasoningEffort(raw?.mainReasoningEffort)
-        ? raw.mainReasoningEffort
+      mainReasoningEffort: isMainReasoningEffort(rawMainEffort)
+        ? rawMainEffort
         : DEFAULT_UI_PREFERENCES.mainReasoningEffort,
       ...(mainBinding ? { mainBinding } : {}),
-      fullReasoningEffort: raw?.reasoningEffort ?? DEFAULT_UI_PREFERENCES.reasoningEffort,
+      fullReasoningEffort:
+        sessionPolicy?.reasoningEffort ??
+        raw?.reasoningEffort ??
+        DEFAULT_UI_PREFERENCES.reasoningEffort,
       maxReadonlySteps: clampMainOffloadSteps(
-        raw?.mainOffloadMaxReadonlySteps,
+        sessionPolicy?.mainOffloadMaxReadonlySteps ?? raw?.mainOffloadMaxReadonlySteps,
         DEFAULT_UI_PREFERENCES.mainOffloadMaxReadonlySteps,
       ),
       maxElapsedMs: clampMainOffloadElapsedMs(
-        raw?.mainOffloadMaxElapsedMs,
+        sessionPolicy?.mainOffloadMaxElapsedMs ?? raw?.mainOffloadMaxElapsedMs,
         DEFAULT_UI_PREFERENCES.mainOffloadMaxElapsedMs,
       ),
+      outputMode: normalizeOutputMode(sessionPolicy?.outputMode ?? raw?.outputMode),
+      injectWorkspaceContext:
+        sessionPolicy?.injectWorkspaceContext ??
+        raw?.injectWorkspaceContext ??
+        DEFAULT_UI_PREFERENCES.injectWorkspaceContext,
     };
   }
 
@@ -443,8 +460,8 @@ export class MainSessionRunner {
     session: Session,
     options: DispatchMainTurnOptions,
   ): Promise<MainTurnFinishedEvent> {
-    const prefs = this.readMainPrefs();
     const domain = this.store.getDomainById(domainId)!;
+    const prefs = this.readMainPrefs(domain);
     let effectiveBinding: AgentBinding | undefined = options.overrideBinding;
     let effectiveReasoningEffort: ReasoningEffort | undefined = options.reasoningEffort;
     let forceReadonly = options.overrideBinding?.permissionMode === 'readonly';
@@ -670,7 +687,7 @@ export class MainSessionRunner {
             ...(chosenRequireWorktree ? { requireWorktree: true } : {}),
             ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
             reasoningEffort: prefs.fullReasoningEffort,
-            ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+            outputMode: options.outputMode ?? prefs.outputMode,
             ...(options.processControl ? { processControl: options.processControl } : {}),
             ...(options.buildWorkSessionMcpBridge
               ? { buildMcpBridge: options.buildWorkSessionMcpBridge }
@@ -815,7 +832,7 @@ export class MainSessionRunner {
             (routeOutcome.result.action === 'dispatch_existing' &&
               routeOutcome.result.targetSessionCode))
         ) {
-          const prefs = this.readMainPrefs();
+          const prefs = this.readMainPrefs(this.store.getDomainById(domainId));
           if (!options.skipUserMessagePersist) {
             this.store.appendMessage({
               sessionId: session.id,
@@ -855,7 +872,7 @@ export class MainSessionRunner {
             originSessionId: session.id,
             ...(options.permissionMode ? { permissionMode: options.permissionMode } : {}),
             reasoningEffort: prefs.fullReasoningEffort,
-            ...(options.outputMode ? { outputMode: options.outputMode } : {}),
+            outputMode: options.outputMode ?? prefs.outputMode,
             ...(options.processControl ? { processControl: options.processControl } : {}),
             ...(options.buildWorkSessionMcpBridge
               ? { buildMcpBridge: options.buildWorkSessionMcpBridge }
@@ -896,6 +913,7 @@ export class MainSessionRunner {
       }
 
       if (!run.offloadTriggered) {
+        const mainPrefs = this.readMainPrefs(this.store.getDomainById(domainId));
         const effectivePermissionMode: PermissionMode | undefined = forceReadonly
           ? 'readonly'
           : options.permissionMode;
@@ -908,10 +926,9 @@ export class MainSessionRunner {
           ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
           ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
           ...(options.explicitReasoningEffort ? { explicitReasoningEffort: true } : {}),
-          ...(options.outputMode ? { outputMode: options.outputMode } : {}),
-          ...(options.injectWorkspaceContext !== undefined
-            ? { injectWorkspaceContext: options.injectWorkspaceContext }
-            : {}),
+          outputMode: options.outputMode ?? mainPrefs.outputMode,
+          injectWorkspaceContext:
+            options.injectWorkspaceContext ?? mainPrefs.injectWorkspaceContext,
           ...(options.systemPromptOverride
             ? { systemPromptOverride: options.systemPromptOverride }
             : {}),

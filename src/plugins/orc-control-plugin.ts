@@ -218,6 +218,7 @@ export async function buildOrcConfigSnapshot(
         binding: p.binding,
         reasoningEffort: p.reasoningEffort,
         description: p.description,
+        domains: p.domains ?? null,
       })),
     };
   }
@@ -244,7 +245,7 @@ export async function buildOrcConfigSnapshot(
     const domain = app.domains.getActive();
     const status = app.decisions.getEffectiveStatus(domain.slug);
     const effectiveDeciderBinding =
-      app.roles.getRoleBinding('decider') ?? status.config.binding;
+      app.roles.getRoleBinding('decider', domain) ?? status.config.binding;
     out['decision'] = {
       enabled: status.config.enabled,
       mode: status.config.mode,
@@ -598,7 +599,7 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
               preset: {
                 type: 'object',
                 description:
-                  'Manage agent presets: { action: "use"|"save"|"remove", id, spec?, reasoningEffort?, label?, description?, activate? }',
+                  'Manage agent presets: { action: "use"|"save"|"remove", id, spec?, reasoningEffort?, label?, description?, domains?: string[]|null, activate? }',
               },
               role: {
                 type: 'object',
@@ -980,6 +981,36 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                       ? presetArg['reasoningEffort']
                       : app.getUiPreferences().reasoningEffort,
                   );
+                  const rawDomains = presetArg['domains'];
+                  let presetDomains: readonly string[] | null | undefined;
+                  if (rawDomains === null) {
+                    presetDomains = null;
+                  } else if (Array.isArray(rawDomains)) {
+                    const list = rawDomains
+                      .map((item) => (typeof item === 'string' ? item.trim().toLowerCase() : ''))
+                      .filter(Boolean);
+                    presetDomains = list.length > 0 ? list : null;
+                  } else if (typeof rawDomains === 'string') {
+                    const list = rawDomains
+                      .split(',')
+                      .map((item) => item.trim().toLowerCase())
+                      .filter(Boolean);
+                    presetDomains = list.length > 0 ? list : null;
+                  }
+                  const effectiveDomains =
+                    presetDomains === null
+                      ? undefined
+                      : presetDomains !== undefined
+                        ? presetDomains
+                        : app.agents.getAgentPreset(id)?.domains;
+                  const allowedInActiveDomain =
+                    !effectiveDomains ||
+                    effectiveDomains.length === 0 ||
+                    effectiveDomains.some(
+                      (d) => d.toLowerCase() === activeDomain.slug.toLowerCase(),
+                    );
+                  const activate =
+                    typeof presetArg['activate'] === 'boolean' ? presetArg['activate'] : undefined;
                   const saved = app.agents.saveAgentPreset({
                     id,
                     binding,
@@ -988,10 +1019,9 @@ export function createOrcControlPlugin(app?: OrcApp): AgentPlugin {
                     ...(typeof presetArg['description'] === 'string'
                       ? { description: presetArg['description'] }
                       : {}),
-                    ...(typeof presetArg['activate'] === 'boolean'
-                      ? { activate: presetArg['activate'] }
-                      : {}),
-                    domain: activeDomain,
+                    ...(presetDomains !== undefined ? { domains: presetDomains } : {}),
+                    ...(activate !== undefined ? { activate } : {}),
+                    ...(allowedInActiveDomain || activate ? { domain: activeDomain } : {}),
                   });
                   applied.push(`preset.save(${saved.id})`);
                 } else if (action === 'remove') {
