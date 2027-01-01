@@ -639,13 +639,17 @@ describe('s49: Three-surface command parity, active preset resolution, CLI contr
       });
       const runPromise = ctrl.run();
 
-      // Non-blocking multi-session: pressing Ctrl+K while Main ($orc) is running opens the style switcher without blocking!
+      // Non-blocking multi-session: Ctrl+K/B/G/L are removed, while Ctrl+N Inbox opens without blocking Main ($orc)
       const fgTurn = ctrl.handleSubmit('$orc HOLD_FG');
       await fgStarted.promise;
-      term.sendInput('\x0b'); // Ctrl+K opens style switcher overlay
-      expect(ctrl.tui.hasOverlay()).toBe(true);
-      term.sendInput('\x1b'); // Esc closes style switcher overlay cleanly
-      expect(ctrl.tui.hasOverlay()).toBe(false);
+      for (const seq of ['\x0b', '\x02', '\x07', '\x0c']) {
+        term.sendInput(seq);
+        expect(ctrl.tui.hasOverlay()).toBe(false);
+      }
+      term.sendInput('\x0e'); // Ctrl+N opens Inbox overlay without blocking Main
+      expect(ctrl.isInboxOverlayOpen()).toBe(true);
+      term.sendInput('\x1b'); // Esc closes Inbox overlay cleanly
+      expect(ctrl.isInboxOverlayOpen()).toBe(false);
       fgHold.resolve('fg done');
       await fgTurn;
       await waitFor(() => !ctrl.isMainRunning());

@@ -277,14 +277,14 @@ describe('Slice 2 & 3: Mission Deck TUI layout, overlays, shortcuts & dual-track
       const tasks = app.sessionTasks.listTasks(sessions[0]!.code);
       expect(tasks[0]?.status).toBe('done');
 
-      // 7. Ctrl+K Style Switcher opens & Esc closes cleanly
-      term.sendInput('\x0b');
-      expect(ctrl.tui.hasOverlay()).toBe(true);
-      term.sendInput('\x1b');
-      expect(ctrl.tui.hasOverlay()).toBe(false);
+      // 7. Removed global shortcuts (Ctrl+K / Ctrl+B / Ctrl+G / Ctrl+L) do not open overlays
+      for (const seq of ['\x0b', '\x02', '\x07', '\x0c']) {
+        term.sendInput(seq);
+        expect(ctrl.tui.hasOverlay()).toBe(false);
+      }
 
-      // 8. Ctrl+L opens Agent & Model Picker, and Enter (\r) submits normally without opening picker
-      term.sendInput('\x0c');
+      // 8. $model opens Model Picker, Esc closes cleanly, and Enter (\r) submits normally without opening picker
+      await ctrl.handleSubmit('$model');
       expect(ctrl.tui.hasOverlay()).toBe(true);
       term.sendInput('\x1b');
       expect(ctrl.tui.hasOverlay()).toBe(false);

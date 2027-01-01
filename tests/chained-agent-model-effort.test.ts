@@ -324,7 +324,7 @@ describe('Chained Agent -> Model -> Effort interactive selection', () => {
     }
   });
 
-  it('chains interactive Agent Picker (Ctrl+G / $agent) and Subtask Assign ($assign) into Model -> Effort pickers', async () => {
+  it('chains interactive Agent Picker ($agent) and Subtask Assign ($assign) into Model -> Effort pickers', async () => {
     const dir = await makeTempDir('orc-agent-subtask-chain-');
     const app = createOrcApp({
       dbPath: path.join(dir, 'orc.db'),

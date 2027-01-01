@@ -4404,50 +4404,6 @@ export class OrcTuiController {
         return { consume: true };
       }
 
-      if (matchesKey(data, 'ctrl+k')) {
-        if (!repeated) {
-          if (this.busy) {
-            this.notifyBusyShortcutBlocked('Ctrl+K (session style switcher)');
-          } else {
-            this.openStyleSwitcher();
-          }
-        }
-        return { consume: true };
-      }
-
-      if (matchesKey(data, 'ctrl+b')) {
-        if (!repeated) {
-          if (this.busy) {
-            this.notifyBusyShortcutBlocked('Ctrl+B (Mission Board)');
-          } else {
-            this.openBoardOverlay();
-          }
-        }
-        return { consume: true };
-      }
-
-      if (matchesKey(data, 'ctrl+g')) {
-        if (!repeated) {
-          if (this.busy) {
-            this.notifyBusyShortcutBlocked('Ctrl+G (agent picker)');
-          } else {
-            void this.openAgentPicker();
-          }
-        }
-        return { consume: true };
-      }
-
-      if (matchesKey(data, 'ctrl+l')) {
-        if (!repeated) {
-          if (this.busy) {
-            this.notifyBusyShortcutBlocked('Ctrl+L (model picker)');
-          } else {
-            void this.openModelPicker();
-          }
-        }
-        return { consume: true };
-      }
-
       if (matchesKey(data, 'ctrl+p')) {
         if (!repeated) {
           if (this.busy) {
@@ -8826,7 +8782,7 @@ export class OrcTuiController {
     const currentLabel =
       this.defaultSessionStyle === 'sage' ? t('tui.switch.sageLabel') : 'Orchestrator';
     const modal = new FuzzyPickerModal<SessionStyle>(
-      'Switch Default Session Style (Ctrl+K)',
+      'Switch Default Session Style',
       items,
       (picked) => {
         this.closeOverlay();
@@ -9622,7 +9578,7 @@ export class OrcTuiController {
         res.session,
         'ok',
         `Paused ${res.session.code}${res.hadRunningJob ? ' (background run stopped)' : ''} (checkpoint v${chk?.version ?? 1} saved)`,
-        reason ? `Reason: ${reason}` : 'Resume anytime via $session resume or Ctrl+B Board.',
+        reason ? `Reason: ${reason}` : 'Resume anytime via $session resume or $board.',
       );
       this.syncWorkingIndicators();
       this.refreshUi();
@@ -9809,7 +9765,7 @@ export class OrcTuiController {
         restored,
         'ok',
         `Unarchived ${restored.code}: ${restored.title}`,
-        'Restored to active sessions list (press Ctrl+R or Ctrl+B → 1.Sessions).',
+        'Restored to active sessions list (press Ctrl+R or $board → 1.Sessions).',
       );
       this.refreshUi();
       return restored;
@@ -10046,7 +10002,7 @@ export class OrcTuiController {
   }
 
   /**
-   * Dedicated Agent selector (Ctrl+G / $agent): cleanly separated from Model selection.
+   * Dedicated Agent selector ($agent): cleanly separated from Model selection.
    * Lists built-in harnesses (native / pi) + configured & auto-discovered local ACP agents
    * with one-click sync and connect.
    */
@@ -10425,7 +10381,7 @@ export class OrcTuiController {
                 this.feed.addNotice(
                   'ok',
                   `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
-                  'Press Ctrl+L to choose another model from this provider.',
+                  'Run $model to choose another model from this provider.',
                   { dedupKey: 'pref:agent' },
                 );
                 this.refreshUi();
@@ -10436,7 +10392,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'ok',
             `Switched agent → ${kind} (${activeProv.id}@${activeProv.defaultModel})`,
-            'Press Ctrl+L to choose another model from this provider.',
+            'Run $model to choose another model from this provider.',
             { dedupKey: 'pref:agent' },
           );
         } else {
@@ -10525,7 +10481,7 @@ export class OrcTuiController {
               this.feed.addNotice(
                 'ok',
                 `${verb} (default model · kept think:${keptEffort})`,
-                `Press Ctrl+L to pick models supported by ${id}.`,
+                `Run $model to pick models supported by ${id}.`,
                 { dedupKey: 'pref:agent' },
               );
               this.refreshUi();
@@ -10538,14 +10494,14 @@ export class OrcTuiController {
           this.feed.addNotice(
             'ok',
             `Synced & connected ACP agent → acp:${id}${discName ? ` (${discName})` : ''}`,
-            `Press Ctrl+L to pick models supported by ${id} (permission: ${this.permissionMode}).`,
+            `Run $model to pick models supported by ${id} (permission: ${this.permissionMode}).`,
             { dedupKey: 'pref:agent' },
           );
         } else {
           this.feed.addNotice(
             'ok',
             `Connected ACP agent → acp:${id}`,
-            `Press Ctrl+L to pick models supported by ${id}.`,
+            `Run $model to pick models supported by ${id}.`,
             { dedupKey: 'pref:agent' },
           );
         }
@@ -10784,7 +10740,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'ok',
         `Saved preset '${saved.id}' → ${formatAgentPresetSpec(saved)}`,
-        'Use Shift+Tab to cycle presets, or pick it in Ctrl+G ($agent) and $role.',
+        'Use Shift+Tab to cycle presets, or pick it in $agent and $role.',
       );
       this.refreshUi();
       return;
@@ -10948,7 +10904,7 @@ export class OrcTuiController {
         this.feed.addNotice(
           'warn',
           `Could not load models for acp:${acpId}`,
-          `${err instanceof Error ? err.message : String(err)}\nYou can still specify a model directly via $model <modelId>, or switch agent with Ctrl+G.`,
+          `${err instanceof Error ? err.message : String(err)}\nYou can still specify a model directly via $model <modelId>, or switch agent with $agent.`,
         );
         this.refreshUi();
         if (options.fallbackEffortOnLoadError) {
@@ -11116,7 +11072,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'warn',
         'No LLM providers configured for built-in harness.',
-        'Run $provider to add from models.dev or senv, or press Ctrl+G to connect a local ACP agent.',
+        'Run $provider to add from models.dev or senv, or run $agent to connect a local ACP agent.',
       );
       this.refreshUi();
       return;
@@ -11247,7 +11203,7 @@ export class OrcTuiController {
   }
 
   /**
-   * Dedicated Model selector (Ctrl+L / $model): strictly lists models for the
+   * Dedicated Model selector ($model): strictly lists models for the
    * currently active agent (either active Provider models for native/pi, or
    * probed models advertised by the active ACP agent).
    */
@@ -11414,7 +11370,7 @@ export class OrcTuiController {
       this.feed.addNotice(
         'ok',
         `Active provider → ${prov.id} (${prov.defaultModel}, ${prov.models.length} models)`,
-        'Press Ctrl+L to pick models from this provider.',
+        'Run $model to pick models from this provider.',
       );
       void this.refreshWorkspaceAndDiagnostics();
     } catch (err) {
@@ -11482,7 +11438,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'ok',
             `Added & activated '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
-            `${envNote}\nPress Ctrl+L to choose a model from ${added.id}.`,
+            `${envNote}\nRun $model to choose a model from ${added.id}.`,
           );
           void this.refreshWorkspaceAndDiagnostics();
         } catch (err) {
@@ -11532,7 +11488,7 @@ export class OrcTuiController {
         id: '__all__',
         group: 'ALL',
         label: `Import all ${profiles.length} senv providers`,
-        description: 'Sync all profiles (active provider stays focused in Ctrl+L)',
+        description: 'Sync all profiles (active provider stays focused in $model)',
         value: '__all__',
       },
     ];
@@ -13141,7 +13097,7 @@ export class OrcTuiController {
     if (!this.activeWorkSession) {
       this.feed.addNotice(
         'warn',
-        'No active work session selected. Use Ctrl+B Board or $session use <code>.',
+        'No active work session selected. Use $board or $session use <code>.',
       );
       this.refreshUi();
       return;
@@ -13233,7 +13189,7 @@ export class OrcTuiController {
     onPick: (taskKey: string) => void,
   ): void {
     if (!this.activeWorkSession) {
-      this.feed.addNotice('warn', 'Select a work session first ($session or Ctrl+B Board).');
+      this.feed.addNotice('warn', 'Select a work session first ($session or $board).');
       this.refreshUi();
       return;
     }
@@ -13543,7 +13499,7 @@ export class OrcTuiController {
           this.feed.addNotice(
             'warn',
             'Usage: @orchestrator <prompt>',
-            'Dispatches a single WorkSession in orchestrator style. To change the global default style, use $main style orchestrator or Ctrl+K.',
+            'Dispatches a single WorkSession in orchestrator style. To change the global default style, use $main style orchestrator.',
           );
           this.refreshUi();
           return;
@@ -16531,7 +16487,7 @@ export class OrcTuiController {
             grouped.set(groupLabel, list);
           }
           const bodyLines: string[] = [
-            'Shortcuts: Ctrl+J offload Main to bg · Ctrl+N inbox · Ctrl+X return Main · Ctrl+T toggle sidebar · Ctrl+R focus sessions · Ctrl+K style · Ctrl+B board · Ctrl+G agent · Ctrl+L model · Ctrl+P plan · Ctrl+Y history · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
+            'Shortcuts: Ctrl+J offload Main to bg · Ctrl+N inbox · Ctrl+X return Main · Ctrl+T toggle sidebar · Ctrl+R focus sessions · Ctrl+P plan · Ctrl+Y history · Ctrl+O expand · Shift+Tab preset · Esc cancel · $ cmd · / skill · @role/path · !cmd / !!cmd shell',
             '',
           ];
           for (const [group, entries] of grouped) {
@@ -17354,7 +17310,7 @@ export class OrcTuiController {
               this.feed.addNotice(
                 'ok',
                 `Added & activated '${added.id}' (${added.models.length} models, default ${added.defaultModel})`,
-                added.apiKeyEnv ? `Key env: ${added.apiKeyEnv}. Press Ctrl+L to pick a model.` : undefined,
+                added.apiKeyEnv ? `Key env: ${added.apiKeyEnv}. Run $model to pick a model.` : undefined,
               );
             } finally {
               this.setBusy(false);
@@ -17399,7 +17355,7 @@ export class OrcTuiController {
               this.feed.addNotice(
                 'ok',
                 `Imported ${res.synced.length} provider(s) from senv${active ? ` · active → ${active.id}` : ''}`,
-                `${body}\n\nPress Ctrl+L to pick from ${active?.id ?? 'active provider'} (${active?.models.length ?? 0} models).`,
+                `${body}\n\nRun $model to pick from ${active?.id ?? 'active provider'} (${active?.models.length ?? 0} models).`,
               );
             } finally {
               this.setBusy(false);
@@ -17540,7 +17496,7 @@ export class OrcTuiController {
             this.feed.addNotice(
               'info',
               'Usage: $agent',
-              '  $agent                           Open agent picker (Ctrl+G)\n' +
+              '  $agent                           Open agent picker\n' +
                 '  $agent list | discover | probe [native|pi|acp]\n' +
                 '  $agent <native|pi|preset:<id>|<harness:id[@model]>|<acpAgentId>>',
             );
@@ -17648,7 +17604,7 @@ export class OrcTuiController {
             await this.applyAgentSelection(`connect:${rest}`, discMap);
           } else {
             throw new Error(
-              `Unknown agent '${rest}'. Use $agent (Ctrl+G) to browse native, pi, and local ACP agents.`,
+              `Unknown agent '${rest}'. Use $agent to browse native, pi, and local ACP agents.`,
             );
           }
           return;
@@ -18236,7 +18192,7 @@ export class OrcTuiController {
             this.feed.addNotice(
               'warn',
               '为防误删，仅支持在归档页面删除工作会话',
-              '请先执行 $session archive [编号] 归档，再通过 $board archive 或 $session archives（Ctrl+B → 3.Archive）在归档页按 x 确认删除。',
+              '请先执行 $session archive [编号] 归档，再通过 $board archive 或 $session archives 在归档页按 x 确认删除。',
             );
             this.refreshUi();
             return;

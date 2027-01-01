@@ -230,7 +230,7 @@ describe('s197 Mission Board trackpad & mouse wheel scrolling', () => {
       expect(visibleWidth(line)).toBeLessThanOrEqual(104);
     }
     const initialPlain = stripAnsi(initialLines.join('\n'));
-    expect(initialPlain).toContain('1-10/24 · Ctrl+B');
+    expect(initialPlain).toContain('1-10/24 · $board');
     expect(initialPlain).toContain('Active Session 1');
     expect(initialPlain).not.toContain('Active Session 15');
     expect(board.getSelectedIndex()).toBe(0);
@@ -247,7 +247,7 @@ describe('s197 Mission Board trackpad & mouse wheel scrolling', () => {
     expect(board.getSelectedIndex()).toBe(0);
 
     const scrolledPlain = stripAnsi(board.render(104).join('\n'));
-    expect(scrolledPlain).toContain('4-13/24 · Ctrl+B');
+    expect(scrolledPlain).toContain('4-13/24 · $board');
     expect(scrolledPlain).toContain('Active Session 4');
     expect(scrolledPlain).toContain('Active Session 13');
     expect(scrolledPlain).not.toContain('Active Session 1 ');
@@ -275,7 +275,7 @@ describe('s197 Mission Board trackpad & mouse wheel scrolling', () => {
     expect(board.getScrollOffset()).toBe(14);
     expect(changeCount).toBe(changesAtBottom);
     const bottomPlain = stripAnsi(board.render(104).join('\n'));
-    expect(bottomPlain).toContain('15-24/24 · Ctrl+B');
+    expect(bottomPlain).toContain('15-24/24 · $board');
     expect(bottomPlain).toContain('Active Session 24');
 
     // Very first wheel-up after inertial bottom burst scrolls immediately (no accumulated debt)
@@ -368,8 +368,8 @@ describe('s197 Mission Board trackpad & mouse wheel scrolling', () => {
     board.updateData(small);
     expect(board.getScrollOffset()).toBe(0);
     const smallPlain = stripAnsi(board.render(100).join('\n'));
-    expect(smallPlain).not.toContain('/5 · Ctrl+B');
-    expect(smallPlain).toContain('Ctrl+B');
+    expect(smallPlain).not.toContain('/5 · $board');
+    expect(smallPlain).toContain('$board');
 
     // Armed archive confirmation is NOT dismissed by horizontal wheel, clicks, releases, motion, or key-release
     board.handleInput('a');
@@ -464,8 +464,10 @@ describe('s197 Mission Board trackpad & mouse wheel scrolling', () => {
       expect(ctrl.workspaceLayout.getScrollOffset()).toBe(0);
       const sidebarStartBefore = ctrl.taskSidebar.getWindowStart();
 
-      // Open Mission Board via Ctrl+B
+      // Open Mission Board via $board (Ctrl+B shortcut is removed)
       term.sendInput('\x02');
+      expect(ctrl.getBoardOverlay()).toBeUndefined();
+      await ctrl.handleSubmit('$board');
       const board = ctrl.getBoardOverlay();
       expect(board).toBeDefined();
       expect(board!.getActiveTab()).toBe('sessions');

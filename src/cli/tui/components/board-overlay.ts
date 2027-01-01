@@ -240,7 +240,7 @@ function flattenTaskTree(
 }
 
 /**
- * Interactive 3-tab Mission Board overlay (`Ctrl+B` / `$board`):
+ * Interactive 3-tab Mission Board overlay (`$board`):
  * - Tab 1: Sessions (active WorkSessions lifecycle, checkpoints, resume/pause/archive/plan)
  * - Tab 2: Tasks & Workers (unified SessionTasks hierarchy + active Worker/Delegation bindings)
  * - Tab 3: Archive (archived WorkSessions grouped by date with sole TUI delete confirmation gate)
@@ -550,7 +550,7 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
       return;
     }
 
-    if (matchesKey(data, 'escape') || data === 'q' || matchesKey(data, 'ctrl+b')) {
+    if (matchesKey(data, 'escape') || data === 'q') {
       if (isKeyRepeat(data)) return;
       this.onAction({ type: 'close' });
       return;
@@ -1056,8 +1056,8 @@ export class BoardOverlayComponent implements Component, HeightAwareOverlay {
           : `1-3/Tab tab · s sort(${this.archiveSortOrder}) · Enter inspect · u unarchive · r resume · d delete · Esc close`;
 
     const rightTitle = scrollRange
-      ? palette.subtle(`${scrollRange.start}-${scrollRange.end}/${scrollRange.total} · Ctrl+B`)
-      : palette.subtle('Ctrl+B');
+      ? palette.subtle(`${scrollRange.start}-${scrollRange.end}/${scrollRange.total} · $board`)
+      : palette.subtle('$board');
 
     return renderPanel({
       width: safeWidth,

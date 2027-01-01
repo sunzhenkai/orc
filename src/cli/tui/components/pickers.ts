@@ -27,8 +27,8 @@ export interface PickerMultiSelectConfig<T = string> {
 }
 
 /**
- * Reusable interactive fuzzy-search overlay modal used by Ctrl+K Mode Switcher,
- * Ctrl+G Agent Picker, Ctrl+L Model Picker, and zero-argument $domain, $task, $session, $assign, $do.
+ * Reusable interactive fuzzy-search overlay modal used by Style Switcher,
+ * $agent Agent Picker, $model Model Picker, and zero-argument $domain, $task, $session, $assign, $do.
  */
 export class FuzzyPickerModal<T = string> implements Component, HeightAwareOverlay {
   private query = '';

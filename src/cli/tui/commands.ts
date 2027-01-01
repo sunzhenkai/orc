@@ -532,7 +532,7 @@ export function extractCommandArgumentContext(
  */
 export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   // Layer 1 Main & Boards
-  { name: 'board', group: 'Mode', argumentHint: '[sessions|tasks|archive]', description: 'Open interactive Sessions / Tasks & Workers / Archive board (Ctrl+B)' },
+  { name: 'board', group: 'Mode', argumentHint: '[sessions|tasks|archive]', description: 'Open interactive Sessions / Tasks & Workers / Archive board' },
   { name: 'sidebar', group: 'Mode', argumentHint: '[show|hide|toggle|focus|search|clear]', description: 'Show, hide, focus, or search the right Sessions Sidebar (Ctrl+T / Ctrl+R / /)' },
 
   // Workspace, Layer 2 Sessions & Layer 3 Tasks
@@ -547,8 +547,8 @@ export const ORC_SLASH_COMMANDS: readonly OrcCommandMeta[] = [
   { name: 'back', group: 'Workspace', description: 'Exit task-worker takeover or return to single-active Main session (Ctrl+X)' },
 
   // Agent & Runtime
-  { name: 'agent', group: 'Agent', argumentHint: '[<preset>|native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent or preset, list harnesses, discover ACP or probe health (Ctrl+G)' },
-  { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent (Ctrl+L)' },
+  { name: 'agent', group: 'Agent', argumentHint: '[<preset>|native|pi|<acpId>|list|discover|probe]', description: 'Switch active agent or preset, list harnesses, discover ACP or probe health' },
+  { name: 'model', group: 'Agent', argumentHint: '[all|refresh|<modelId>]', description: 'Select model & reasoning effort for the active agent' },
   { name: 'preset', group: 'Agent', argumentHint: '[list|use <id>|save <id>|add <id> <spec> [--effort <level>]|remove <id>|move <id> <pos>|next]', description: 'Manage or cycle agent+model+effort presets (Shift+Tab)' },
   { name: 'role', group: 'Agent', argumentHint: '[list|set <role> <preset|spec|inherit>|reset <role|all>|council ...]', description: 'Inspect or configure the 8 specialist roles & Council seats (presets or harness+model)' },
   { name: 'usage', group: 'Agent', argumentHint: '[all|agents|providers|local|<id>] [--all] [--used] [--refresh]', description: 'Inspect provider & ACP agent quota/usage and local token stats' },
@@ -1736,7 +1736,7 @@ export class OrcAutocompleteProvider implements AutocompleteProvider {
         ...(!inboxCode
           ? [{ value: 'archive', label: 'archive', description: archiveDesc, autoSubmitOnConfirm: true }]
           : []),
-        { value: 'archives', label: 'archives', description: 'Open Session Archive page (Ctrl+B → 3.Archive)', autoSubmitOnConfirm: true },
+        { value: 'archives', label: 'archives', description: 'Open Session Archive page ($board archive)', autoSubmitOnConfirm: true },
         { value: 'unarchive ', label: 'unarchive', description: 'Restore an archived work session back to active list' },
         { value: 'resume', label: 'resume', description: 'Resume active or archived work session from breakpoint', autoSubmitOnConfirm: true },
         { value: 'pause', label: 'pause', description: 'Pause active or specified work session and save checkpoint', autoSubmitOnConfirm: true },

@@ -74,14 +74,14 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, '').replace(/\x1b_[^\x07]*\x07/gu, '');
 }
 
-describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, live SessionTasks strip & 3-tab Mission Board', () => {
-  it('Ctrl+K style switcher only lists Sage / Orchestrator (without Board or seeded entities), validates $main style, and remembers defaultSessionStyle across restarts', async () => {
+describe('Slice 4: $main style switcher, command/picker convergence, live SessionTasks strip & 3-tab Mission Board', () => {
+  it('removes Ctrl+K global shortcut while style switcher only lists Sage / Orchestrator, validates $main style, and remembers defaultSessionStyle across restarts', async () => {
     const dir = await makeTempDir('orc-mode-switch-');
     const dbPath = path.join(dir, 'orc.db');
 
     const app1 = createOrcApp({ dbPath, homeDir: dir, bridge: new FakeBridge() });
     try {
-      // Seed main session & work session that must NOT flood Ctrl+K style switcher
+      // Seed main session & work session that must NOT flood style switcher
       app1.chat.createMainSession({ domainSlug: 'default', title: 'commit & push' });
       const seededWs = app1.workSessions.createWorkSession({
         domainSlug: 'default',
@@ -106,7 +106,12 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       }) as typeof ctrl.tui.showOverlay;
 
       ctrl.tui.start();
+      // Ctrl+K global shortcut is removed and must not open the style switcher overlay
       term.sendInput('\x0b'); // Ctrl+K
+      expect(capturedModal).toBeUndefined();
+      expect(ctrl.tui.hasOverlay()).toBe(false);
+
+      (ctrl as unknown as { openStyleSwitcher(): void }).openStyleSwitcher();
       expect(capturedModal).toBeDefined();
       const switcherText = stripAnsi(capturedModal!.render(96).join('\n'));
       expect(switcherText).toContain('Switch Default Session Style');
@@ -382,8 +387,10 @@ describe('Slice 4: $main style / Ctrl+K switcher, command/picker convergence, li
       expect(liveRender).toContain('Audit commands');
       expect(liveRender).toContain('Inspect $model');
 
-      // 2. Open Board via Ctrl+B (\x02) -> inspect all 3 tabs across narrow (84) & wide (124) widths
+      // 2. Ctrl+B no longer opens Board; open via $board -> inspect all 3 tabs across narrow (84) & wide (124) widths
       term.sendInput('\x02');
+      expect(capturedBoard).toBeUndefined();
+      await ctrl.handleSubmit('$board');
       expect(capturedBoard).toBeDefined();
       expect(capturedBoard!.getActiveTab()).toBe('sessions');
 
