@@ -487,6 +487,13 @@ interface LinksPanelHitZone {
   readonly maxCol: number;
 }
 
+interface ComposerHitZone {
+  readonly minRow: number;
+  readonly maxRow: number;
+  readonly minCol: number;
+  readonly maxCol: number;
+}
+
 /**
  * Interactive Task Handoff Inbox overlay (`Ctrl+N` / `$inbox`):
  * - Always-visible full dialogue composer (`pi-tui` `Editor`) at the bottom, focused on open,
@@ -524,6 +531,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
   private tabHitZones: TabHitZone[] = [];
   private linkHitZones: LinkHitZone[] = [];
   private linksPanelHitZones: LinksPanelHitZone[] = [];
+  private composerHitZone: ComposerHitZone | undefined;
   private secondaryToggleRow: number | undefined;
   private mdCache: { readonly key: string; readonly component: Markdown } | undefined;
   private summaryLinesCache: { readonly key: string; readonly lines: readonly string[] } | undefined;
@@ -1148,6 +1156,18 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
         url: linkHit.url,
         label: linkHit.label,
       });
+      return true;
+    }
+
+    const composerHit = this.composerHitZone;
+    if (
+      composerHit &&
+      localRow >= composerHit.minRow &&
+      localRow <= composerHit.maxRow &&
+      localCol >= composerHit.minCol &&
+      localCol <= composerHit.maxCol
+    ) {
+      this.setFocusArea('composer');
       return true;
     }
 
@@ -2413,6 +2433,28 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     return { markdown, replyMarkdown, hasContext, activeMode };
   }
 
+  private forwardComposerEditorInput(data: string): void {
+    if (this.feedback && isPrintableChar(data)) {
+      this.feedback = undefined;
+    }
+
+    const textBefore = this.editor.getText();
+    handleOrcEditorInput(this.editor, data, {
+      skillNames: this.skillNames,
+      ...(this.autocompleteProvider ? { autocompleteProvider: this.autocompleteProvider } : {}),
+    });
+    const textAfter = this.editor.getText();
+    if (
+      !this.customInputSelected &&
+      textAfter !== textBefore &&
+      textAfter.length > 0 &&
+      this.selectedReplyIds.size > 0
+    ) {
+      this.selectedReplyIds.clear();
+    }
+    this.onChange();
+  }
+
   handleInput(data: string): void {
     if (isKeyRelease(data)) return;
 
@@ -2530,6 +2572,25 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     if (matchesKey(data, 'ctrl+l')) {
       if (!isKeyRepeat(data)) {
         this.toggleLinksPanel();
+      }
+      return;
+    }
+
+    // Always-on focus composer (`Ctrl+G`): closes links panel if open and preserves selections.
+    if (matchesKey(data, 'ctrl+g')) {
+      if (!isKeyRepeat(data)) {
+        if (this.linksPanelOpen) {
+          this.linksPanelOpen = false;
+          this.feedback = undefined;
+          if (this.focusArea !== 'composer') {
+            this.setFocusArea('composer');
+          } else {
+            this.syncEditorFocus();
+            this.onChange();
+          }
+        } else if (this.focusArea !== 'composer') {
+          this.setFocusArea('composer');
+        }
       }
       return;
     }
@@ -2686,6 +2747,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       }
       if (data === 'i' || data === 'I') {
         this.setFocusArea('composer');
+        return;
+      }
+      if (data === '/' || data === '$' || data === '@' || data === '!') {
+        this.setFocusArea('composer');
+        this.forwardComposerEditorInput(data);
         return;
       }
 
@@ -2930,25 +2996,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       return;
     }
 
-    if (this.feedback && isPrintableChar(data)) {
-      this.feedback = undefined;
-    }
-
-    const textBefore = this.editor.getText();
-    handleOrcEditorInput(this.editor, data, {
-      skillNames: this.skillNames,
-      ...(this.autocompleteProvider ? { autocompleteProvider: this.autocompleteProvider } : {}),
-    });
-    const textAfter = this.editor.getText();
-    if (
-      !this.customInputSelected &&
-      textAfter !== textBefore &&
-      textAfter.length > 0 &&
-      this.selectedReplyIds.size > 0
-    ) {
-      this.selectedReplyIds.clear();
-    }
-    this.onChange();
+    this.forwardComposerEditorInput(data);
   }
 
   private renderChipRow(
@@ -3309,6 +3357,11 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
 
     const count = this.data.handoffs.length;
     if (count === 0) {
+      this.tabHitZones = [];
+      this.linkHitZones = [];
+      this.linksPanelHitZones = [];
+      this.composerHitZone = undefined;
+      this.secondaryToggleRow = undefined;
       lines.push('');
       lines.push(palette.ink(t('tui.inbox.emptyTitle')));
       lines.push(palette.muted(t('tui.inbox.emptyDesc')));
@@ -3417,6 +3470,7 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
     this.tabHitZones = [];
     this.linkHitZones = [];
     this.linksPanelHitZones = [];
+    this.composerHitZone = undefined;
     this.secondaryToggleRow = undefined;
 
     // ---- Ctrl+L Links & Commands panel view ----
@@ -3745,6 +3799,16 @@ export class TaskInboxOverlayComponent implements Component, Focusable, HeightAw
       renderedBodyBlock.push('');
     }
     lines.push(...renderedBodyBlock);
+    const composerStartRow =
+      1 + lines.length + 1 + quickBarLines.length + (actionPreviewLine ? 1 : 0);
+    if (composerLines.length > 0 && composerStartRow <= innerBudget) {
+      this.composerHitZone = {
+        minRow: composerStartRow,
+        maxRow: Math.min(innerBudget, composerStartRow + composerLines.length - 1),
+        minCol: contentLeftCol,
+        maxCol: contentRightCol,
+      };
+    }
     lines.push(...bottomBlock);
 
     const summarizedCount = this.data.handoffs.filter((h) => Boolean(h.digestedSessionId)).length;
