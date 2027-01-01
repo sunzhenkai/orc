@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { extractMarkdownLinkTarget } from '../../domain/handoff-content.js';
 import type { RunEventRecord, SessionQuickAction } from '../../domain/types.js';
 import { findEnclosingGitRoot, formatDisplayPath } from '../workspace/workspace-inspector.js';
 
@@ -28,6 +29,8 @@ export interface GitRepoDeliveryStatus {
   readonly commonRepoRoot?: string;
   readonly dirtyCount: number;
   readonly untrackedCount: number;
+  /** Repo-relative normalized dirty/untracked paths from `git status --porcelain=v1 -z`. */
+  readonly dirtyPaths?: readonly string[];
   readonly aheadCount: number;
   readonly unmergedCount: number;
   readonly hasUpstream: boolean;
@@ -103,8 +106,10 @@ export function isFileMutatingToolName(rawName?: string): boolean {
 
 const TRAILING_ANNOTATION_STATUS_RE =
   /\s+\((?:updated|modified|added|created|deleted|removed|edited|changed|new|fixed|renamed|refactored|tested|verified|passed|clean|untracked|staged)\)$/iu;
-const MARKDOWN_LINK_RE = /^\[[^\]]+\]\(([^)]+)\)$/u;
+const LEADING_LIST_BULLET_RE = /^(?:[-*•]|\d+[.)、])\s+/u;
 const NON_WINDOWS_SCHEME_RE = /^([a-z][a-z0-9+.-]*):/iu;
+const EMBEDDED_URI_SCHEME_RE = /(?:^|[\s/\\])(?:https?|file|mailto|ftp|ssh|git|ws|wss):/iu;
+const FILE_EXTENSION_TAIL_RE = /\.[a-z0-9]{1,10}$/iu;
 
 function stripWrappingQuotes(value: string): string {
   let out = value.trim();
@@ -120,10 +125,49 @@ function stripWrappingQuotes(value: string): string {
   return out;
 }
 
+function hasUnbalancedPair(value: string, open: string, close: string): boolean {
+  let depth = 0;
+  for (const ch of value) {
+    if (ch === open) {
+      depth += 1;
+    } else if (ch === close) {
+      depth -= 1;
+      if (depth < 0) return true;
+    }
+  }
+  return depth !== 0;
+}
+
+function isMalformedPathCandidate(value: string): boolean {
+  if (!value) return true;
+  if (value.includes('](') || value.includes('://')) return true;
+  if (EMBEDDED_URI_SCHEME_RE.test(value)) return true;
+  if (
+    hasUnbalancedPair(value, '[', ']') ||
+    hasUnbalancedPair(value, '(', ')') ||
+    hasUnbalancedPair(value, '<', '>')
+  ) {
+    return true;
+  }
+  // Reject multi-word prose sentences with no path separator and no file extension
+  if (/\s/u.test(value) && !/[\\/]/u.test(value) && !FILE_EXTENSION_TAIL_RE.test(value)) {
+    return true;
+  }
+  return false;
+}
+
 function decodeFileUriPath(fileUri: string): string | undefined {
-  let rest = fileUri.slice('file://'.length);
-  if (rest.toLowerCase().startsWith('localhost/')) {
-    rest = rest.slice('localhost'.length);
+  const lower = fileUri.toLowerCase();
+  let rest: string;
+  if (lower.startsWith('file://')) {
+    rest = fileUri.slice('file://'.length);
+    if (rest.toLowerCase().startsWith('localhost/')) {
+      rest = rest.slice('localhost'.length);
+    }
+  } else if (lower.startsWith('file:/')) {
+    rest = fileUri.slice('file:'.length);
+  } else {
+    return undefined;
   }
   const withoutFrag = rest.split('#')[0]?.split('?')[0] ?? '';
   if (!withoutFrag) return undefined;
@@ -151,23 +195,30 @@ export function expandHomeAndResolve(rawPath: string, cwd: string): string | und
   cleaned = stripWrappingQuotes(cleaned);
   if (!cleaned) return undefined;
 
-  // Unwrap Markdown link `[label](target)` (e.g. `[mission-strip.ts](file:///abs/path#L10-L20)`)
-  const mdMatch = MARKDOWN_LINK_RE.exec(cleaned);
-  if (mdMatch?.[1]) {
-    cleaned = stripWrappingQuotes(mdMatch[1]);
+  // Unwrap Markdown link `[label](target)` (including leading bullets/prefixes and trailing prose)
+  const mdTarget = extractMarkdownLinkTarget(cleaned);
+  if (mdTarget) {
+    cleaned = stripWrappingQuotes(mdTarget);
+    if (!cleaned) return undefined;
+  } else {
+    cleaned = stripWrappingQuotes(cleaned.replace(LEADING_LIST_BULLET_RE, '').trim());
     if (!cleaned) return undefined;
   }
 
-  // Handle URI schemes (`file://...` -> local path; reject `http://`, `https://`, `mailto:`, etc.)
+  // Handle URI schemes (`file://...` / `file:/...` -> local path; reject `http://`, `https://`, etc.)
   const schemeMatch = NON_WINDOWS_SCHEME_RE.exec(cleaned);
   if (schemeMatch?.[1]) {
     const scheme = schemeMatch[1].toLowerCase();
     // Preserve Windows drive letters like `C:\foo` or `C:/foo`
     const isWindowsDrive = scheme.length === 1 && /^.[\\/]/u.test(cleaned.slice(1));
     if (!isWindowsDrive) {
-      if (scheme === 'file' && cleaned.toLowerCase().startsWith('file://')) {
-        const decoded = decodeFileUriPath(cleaned);
-        return decoded ? path.resolve(decoded) : undefined;
+      if (scheme === 'file') {
+        const lower = cleaned.toLowerCase();
+        if (lower.startsWith('file://') || lower.startsWith('file:/')) {
+          const decoded = decodeFileUriPath(cleaned);
+          if (!decoded || isMalformedPathCandidate(decoded)) return undefined;
+          return path.resolve(decoded);
+        }
       }
       return undefined;
     }
@@ -178,7 +229,7 @@ export function expandHomeAndResolve(rawPath: string, cwd: string): string | und
     .replace(/#L\d+(?:-L?\d+)?$/iu, '')
     .replace(/(?<=[^:/\\]):\d+(?::\d+)?(?:-\d+)?$/u, '')
     .trim();
-  if (!cleaned) return undefined;
+  if (!cleaned || isMalformedPathCandidate(cleaned)) return undefined;
 
   if (cleaned === '~') return os.homedir();
   if (cleaned.startsWith('~/') || cleaned.startsWith(`~${path.sep}`)) {
@@ -333,6 +384,118 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string | un
   }
 }
 
+async function runGitRaw(cwd: string, args: readonly string[]): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('git', [...args], {
+      cwd,
+      timeout: GIT_CMD_TIMEOUT_MS,
+      maxBuffer: 512 * 1024,
+    });
+    return stdout;
+  } catch {
+    return undefined;
+  }
+}
+
+const CONFLICT_STATUS_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+
+function normalizeRepoRelativePath(raw: string): string {
+  return raw.replace(/\\/gu, '/').replace(/^\.\/+/u, '').replace(/\/+$/u, '');
+}
+
+interface ParsedGitStatus {
+  readonly dirtyCount: number;
+  readonly untrackedCount: number;
+  readonly hasConflicts: boolean;
+  readonly dirtyPaths: readonly string[];
+  readonly deletedPaths: ReadonlySet<string>;
+  readonly copyOrigPaths: readonly string[];
+}
+
+function parseGitStatusPorcelainZ(raw: string | undefined): ParsedGitStatus {
+  let dirtyCount = 0;
+  let untrackedCount = 0;
+  let hasConflicts = false;
+  const dirtyPaths: string[] = [];
+  const dirtySeen = new Set<string>();
+  const deletedPaths = new Set<string>();
+  const copyOrigPaths: string[] = [];
+
+  const recordDirty = (filePath: string): void => {
+    const norm = normalizeRepoRelativePath(filePath);
+    if (!norm || dirtySeen.has(norm)) return;
+    dirtySeen.add(norm);
+    dirtyPaths.push(norm);
+  };
+
+  if (raw) {
+    const tokens = raw.split('\0');
+    for (let i = 0; i < tokens.length; i += 1) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const firstPath = entry.slice(3);
+      if (CONFLICT_STATUS_CODES.has(xy)) {
+        hasConflicts = true;
+      }
+      if (xy === '??') {
+        untrackedCount += 1;
+      } else {
+        dirtyCount += 1;
+      }
+      const normFirst = normalizeRepoRelativePath(firstPath);
+      recordDirty(normFirst);
+      if (xy[0] === 'D' || xy[1] === 'D') {
+        if (normFirst) deletedPaths.add(normFirst);
+      }
+      // In `-z` mode, rename/copy entries carry an extra NUL-terminated original path token.
+      if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+        const origPath = tokens[i + 1];
+        if (origPath) {
+          const normOrig = normalizeRepoRelativePath(origPath);
+          recordDirty(normOrig);
+          if (normOrig && (xy[0] === 'R' || xy[1] === 'R')) {
+            deletedPaths.add(normOrig);
+          } else if (normOrig) {
+            copyOrigPaths.push(normOrig);
+          }
+          i += 1;
+        }
+      }
+    }
+  }
+
+  return { dirtyCount, untrackedCount, hasConflicts, dirtyPaths, deletedPaths, copyOrigPaths };
+}
+
+function repoRelativePathsIntersect(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Checks whether a repository's parsed `dirtyPaths` intersect any path in `touchedInRepo`.
+ * Returns `undefined` when `dirtyPaths` was not populated (caller should fail closed).
+ */
+export function repoDirtyPathsIntersectTouched(
+  repo: Pick<GitRepoDeliveryStatus, 'dirtyPaths' | 'touchedInRepo'>,
+): boolean | undefined {
+  if (!repo.dirtyPaths) return undefined;
+  if (repo.dirtyPaths.length === 0) return false;
+  if (repo.touchedInRepo.length === 0) return false;
+  const touchedNorm = repo.touchedInRepo.map(normalizeRepoRelativePath).filter(Boolean);
+  if (touchedNorm.length === 0) return false;
+  for (const dirty of repo.dirtyPaths) {
+    const dirtyNorm = normalizeRepoRelativePath(dirty);
+    if (!dirtyNorm) continue;
+    for (const touched of touchedNorm) {
+      if (repoRelativePathsIntersect(touched, dirtyNorm)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 const WORKTREE_CONTAINER_SEGMENTS = new Set(['worktrees', '.worktrees']);
 
 async function resolveExistingDirForPath(targetPath: string): Promise<string | undefined> {
@@ -380,13 +543,14 @@ async function resolveDefaultBranch(repoRoot: string): Promise<string | undefine
 async function inspectSingleRepoDelivery(
   repoRoot: string,
   touchedInRepo: readonly string[],
+  cachedStatus?: ParsedGitStatus,
 ): Promise<GitRepoDeliveryStatus | undefined> {
   const [topLevel, gitDirRaw, gitCommonDirRaw, branchRaw, statusRaw, remotesRaw] = await Promise.all([
     runGit(repoRoot, ['rev-parse', '--show-toplevel']),
     runGit(repoRoot, ['rev-parse', '--git-dir']),
     runGit(repoRoot, ['rev-parse', '--git-common-dir']),
     runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    runGit(repoRoot, ['status', '--porcelain=v1']),
+    cachedStatus ? Promise.resolve(undefined) : runGitRaw(repoRoot, ['status', '--porcelain=v1', '-z']),
     runGit(repoRoot, ['remote']),
   ]);
 
@@ -401,21 +565,9 @@ async function inspectSingleRepoDelivery(
       : undefined;
   const branch = branchRaw || 'HEAD';
 
-  let dirtyCount = 0;
-  let untrackedCount = 0;
-  let hasConflicts = false;
-  const CONFLICT_STATUS_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
-  if (statusRaw) {
-    for (const rawLine of statusRaw.split(/\r?\n/u)) {
-      if (!rawLine || rawLine.length < 2) continue;
-      const xy = rawLine.slice(0, 2);
-      if (CONFLICT_STATUS_CODES.has(xy)) {
-        hasConflicts = true;
-      }
-      if (rawLine.startsWith('??')) untrackedCount += 1;
-      else dirtyCount += 1;
-    }
-  }
+  const parsedStatus = cachedStatus ?? parseGitStatusPorcelainZ(statusRaw);
+  const { dirtyCount, untrackedCount, dirtyPaths } = parsedStatus;
+  let { hasConflicts } = parsedStatus;
   if (!hasConflicts && gitDir) {
     for (const marker of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']) {
       try {
@@ -494,6 +646,7 @@ async function inspectSingleRepoDelivery(
     ...(commonRepoRoot ? { commonRepoRoot } : {}),
     dirtyCount,
     untrackedCount,
+    dirtyPaths,
     aheadCount,
     unmergedCount,
     hasUpstream,
@@ -531,22 +684,21 @@ export async function inspectGitDeliveryState(options: {
   /** Optional explicit Git repo/worktree roots (e.g. a task's bound worktree) to always inspect. */
   readonly extraRepoRoots?: readonly string[];
 }): Promise<GitDeliverySnapshot> {
-  const uniquePaths: string[] = [];
+  const candidatePaths: string[] = [];
   const seen = new Set<string>();
   for (const raw of options.touchedPaths) {
     const resolved = expandHomeAndResolve(raw, options.cwd);
     if (!resolved || seen.has(resolved)) continue;
     seen.add(resolved);
-    uniquePaths.push(resolved);
-    if (uniquePaths.length >= MAX_TOUCHED_PATHS) break;
+    candidatePaths.push(resolved);
+    if (candidatePaths.length >= MAX_TOUCHED_PATHS) break;
   }
 
-  const touchedDisplayPaths = uniquePaths.map((p) => formatDisplayPath(p));
   const extraRoots = (options.extraRepoRoots ?? [])
     .map((raw) => expandHomeAndResolve(raw, options.cwd))
     .filter((p): p is string => Boolean(p));
 
-  if (uniquePaths.length === 0 && extraRoots.length === 0) {
+  if (candidatePaths.length === 0 && extraRoots.length === 0) {
     return {
       touchedPaths: [],
       touchedDisplayPaths: [],
@@ -556,25 +708,84 @@ export async function inspectGitDeliveryState(options: {
     };
   }
 
+  const uniquePaths: string[] = [];
   const repoFilesMap = new Map<string, string[]>();
-  for (const absPath of uniquePaths) {
+  const statusCache = new Map<string, ParsedGitStatus>();
+  const getCachedStatus = async (canonicalRoot: string): Promise<ParsedGitStatus> => {
+    let cached = statusCache.get(canonicalRoot);
+    if (!cached) {
+      const raw = await runGitRaw(canonicalRoot, ['status', '--porcelain=v1', '-z']);
+      const parsed = parseGitStatusPorcelainZ(raw);
+      if (parsed.copyOrigPaths.length > 0) {
+        const deleted = new Set(parsed.deletedPaths);
+        for (const origRel of parsed.copyOrigPaths) {
+          try {
+            await fs.lstat(path.join(canonicalRoot, origRel));
+          } catch {
+            deleted.add(origRel);
+          }
+        }
+        cached = { ...parsed, deletedPaths: deleted };
+      } else {
+        cached = parsed;
+      }
+      statusCache.set(canonicalRoot, cached);
+    }
+    return cached;
+  };
+
+  for (const absPath of candidatePaths) {
+    let existsOnDisk = false;
+    try {
+      await fs.lstat(absPath);
+      existsOnDisk = true;
+    } catch {
+      existsOnDisk = false;
+    }
+
     const existingDir = await resolveExistingDirForPath(absPath);
     if (!existingDir) continue;
     const enclosing = await findEnclosingGitRoot(existingDir);
-    if (!enclosing) continue;
+    if (!enclosing) {
+      if (existsOnDisk) {
+        uniquePaths.push(absPath);
+      }
+      continue;
+    }
     const canonicalRoot = path.resolve(enclosing);
     if (crossesDeletedWorktreeContainer(canonicalRoot, existingDir, absPath)) {
       continue;
     }
+    const rel = path.relative(canonicalRoot, absPath);
+    const normRel = rel && !rel.startsWith('..') ? normalizeRepoRelativePath(rel) : '';
+    if (!existsOnDisk) {
+      // Keep genuinely deleted/renamed tracked files (uncommitted or already committed);
+      // discard hallucinated/nonexistent paths so they don't pollute touchedPaths.
+      if (!normRel) continue;
+      const status = await getCachedStatus(canonicalRoot);
+      const isUncommittedDeleted = status.deletedPaths.has(normRel);
+      if (!isUncommittedDeleted) {
+        const existingDirInsideRepo =
+          existingDir === canonicalRoot || existingDir.startsWith(`${canonicalRoot}${path.sep}`);
+        const committedHit = existingDirInsideRepo
+          ? await runGit(canonicalRoot, ['log', '-1', '--format=%H', '--', normRel])
+          : undefined;
+        if (!committedHit) {
+          continue;
+        }
+      }
+    }
+    uniquePaths.push(absPath);
     if (!repoFilesMap.has(canonicalRoot)) {
       if (repoFilesMap.size >= MAX_REPOS_TO_INSPECT) continue;
       repoFilesMap.set(canonicalRoot, []);
     }
-    const rel = path.relative(canonicalRoot, absPath);
-    if (rel && !rel.startsWith('..')) {
-      repoFilesMap.get(canonicalRoot)!.push(rel);
+    if (normRel) {
+      repoFilesMap.get(canonicalRoot)!.push(normRel);
     }
   }
+
+  const touchedDisplayPaths = uniquePaths.map((p) => formatDisplayPath(p));
 
   for (const rootCandidate of extraRoots) {
     try {
@@ -593,7 +804,11 @@ export async function inspectGitDeliveryState(options: {
 
   const repos: GitRepoDeliveryStatus[] = [];
   for (const [repoRoot, relFiles] of repoFilesMap.entries()) {
-    const inspected = await inspectSingleRepoDelivery(repoRoot, relFiles);
+    const inspected = await inspectSingleRepoDelivery(
+      repoRoot,
+      relFiles,
+      statusCache.get(repoRoot),
+    );
     if (inspected) repos.push(inspected);
   }
 

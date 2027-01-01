@@ -1225,6 +1225,19 @@ export interface ReviewFindingRecord {
   readonly updatedAt: string;
 }
 
+export type TaskPermissionDenialReason =
+  | 'user_denied'
+  | 'policy_denied'
+  | 'non_interactive';
+
+export interface TaskPermissionDenial {
+  readonly tool: string;
+  readonly command?: string;
+  readonly reason: TaskPermissionDenialReason;
+  readonly rawReason?: string;
+  readonly requestId?: string;
+}
+
 export interface SessionTask {
   readonly id: string;
   readonly scopeType: SessionTaskScopeType;
@@ -1251,6 +1264,7 @@ export interface SessionTask {
   readonly summary?: string;
   readonly artifacts: readonly string[];
   readonly error?: string;
+  readonly permissionDenials?: readonly TaskPermissionDenial[];
   readonly attempts: number;
   readonly startedAt?: string;
   readonly finishedAt?: string;

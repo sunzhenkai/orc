@@ -1356,6 +1356,13 @@ export const MIGRATIONS: readonly {
         ON work_sessions (sync_origin_device_id);
     `,
   },
+  {
+    version: 26,
+    ensureColumns: [
+      { table: 'session_tasks', column: 'permission_denials_json', definition: 'TEXT' },
+    ],
+    sql: '',
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

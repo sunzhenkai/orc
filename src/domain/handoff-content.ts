@@ -17,7 +17,59 @@ const LEADING_EN_NOISE_ARTIFACT_RE =
 const INLINE_NOISE_ARTIFACT_RE =
   /(?:(?:未修改|未改动|未变更|没有修改|没有改动)(?:任何)?(?:受跟踪|工作区|代码|本地|仓库)?(?:文件|代码)?|无(?:任何)?(?:受跟踪)?(?:文件|代码)(?:修改|改动|变更)|未产生(?:任何)?(?:文件|代码)(?:修改|改动|变更)|(?:只读|纯只读|仅只读)\s*(?:Explorer|Oracle|Reviewer|角色|调研|勘察|探索|分析|审查|排查|模式|任务)|(?:仅向|只在|仅在|仅写入)\s*\S*\.tmp\b|\bno\s+(?:tracked\s+|workspace\s+|code\s+|repo(?:sitory)?\s+)?files?\s+(?:were\s+)?(?:modified|changed|edited|touched|created|updated)\b|\bno\s+(?:file\s+|code\s+|tracked\s+)?(?:changes?|modifications?)\b|\bread[- ]?only\s+(?:role|exploration|research|analysis|review|inspection|audit|mode|task|check)\b|^\(?\s*read[- ]?only\s*\)?$)/iu;
 
-function unwrapArtifactToken(raw: string): string {
+const TRAILING_ARTIFACT_STATUS_RE =
+  /\s+\((?:updated|modified|added|created|deleted|removed|edited|changed|new|fixed|renamed|refactored|tested|verified|passed|clean|untracked|staged)\)$/iu;
+const LEADING_ARTIFACT_BULLET_RE = /^(?:[-*•]|\d+[.)、])\s+/u;
+const MARKDOWN_LINK_INLINE_RE =
+  /\[([^\]\n]+)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"]*")?\s*\)/u;
+
+function stripWrappingQuotesAndCode(raw: string): string {
+  let cleaned = raw.trim();
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('`') && cleaned.endsWith('`')) ||
+      (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+      (cleaned.startsWith('<') && cleaned.endsWith('>')))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+/**
+ * Extracts the target URL/path from a Markdown link `[label](target)` (including entries
+ * with leading bullets/prefixes, wrapping quotes/backticks, or trailing prose annotations).
+ * Returns `undefined` when the string does not contain a clean single Markdown link or is
+ * already a path-prefixed corrupted link such as `/repo/[a](file:/b)`.
+ */
+export function extractMarkdownLinkTarget(raw: string): string | undefined {
+  let cleaned = stripWrappingQuotesAndCode(raw);
+  if (!cleaned) return undefined;
+  cleaned = cleaned.replace(LEADING_ARTIFACT_BULLET_RE, '').trim();
+  cleaned = stripWrappingQuotesAndCode(cleaned);
+  if (!cleaned) return undefined;
+
+  const match = MARKDOWN_LINK_INLINE_RE.exec(cleaned);
+  if (!match) return undefined;
+  const target = (match[2] ?? match[3] ?? '').trim();
+  if (!target) return undefined;
+
+  const prefix = cleaned.slice(0, match.index);
+  const suffix = cleaned.slice(match.index + match[0].length);
+  // Reject path-prefixed corrupted strings like `/repo/[src/a.ts](file:/wt/src/a.ts)`
+  if (/[\\/]\s*$/u.test(prefix)) return undefined;
+  // Reject multi-link or leftover Markdown link fragments outside the matched link
+  const rest = `${prefix} ${suffix}`;
+  if (/\]\(/u.test(rest) || /https?:\/\/|file:\/\//iu.test(rest)) return undefined;
+
+  return stripWrappingQuotesAndCode(target);
+}
+
+function unwrapArtifactToken(
+  raw: string,
+  options?: { readonly unwrapMarkdownLinks?: boolean },
+): string {
   let cleaned = raw.trim();
   while (
     cleaned.length >= 2 &&
@@ -26,6 +78,17 @@ function unwrapArtifactToken(raw: string): string {
       (cleaned.startsWith("'") && cleaned.endsWith("'")))
   ) {
     cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (options?.unwrapMarkdownLinks !== false) {
+    const stripped = cleaned
+      .replace(/\s+(?:—|–)\s+.*$/u, '')
+      .replace(/\s*（[^）]*）$/u, '')
+      .replace(TRAILING_ARTIFACT_STATUS_RE, '')
+      .trim();
+    const mdTarget = extractMarkdownLinkTarget(stripped);
+    if (mdTarget) {
+      return mdTarget;
+    }
   }
   return cleaned;
 }
@@ -38,7 +101,7 @@ function unwrapArtifactToken(raw: string): string {
  */
 export function isNoiseArtifact(raw?: string): boolean {
   if (!raw) return true;
-  const cleaned = unwrapArtifactToken(raw);
+  const cleaned = unwrapArtifactToken(raw, { unwrapMarkdownLinks: true });
   if (!cleaned) return true;
 
   const withoutTrailingPunct = cleaned.replace(/[。.!！;；\s]+$/u, '').trim();
@@ -107,21 +170,27 @@ export function splitTopLevelArtifactList(rawLine: string): string[] {
 
 /**
  * Cleans, filters out read-only/placeholder noise, and deduplicates an artifact list while
- * preserving real file paths and URLs.
+ * preserving real file paths and URLs. Set `unwrapMarkdownLinks: true` to strip `[label](url)`
+ * wrappers to their link target (default `false` preserves Markdown file links for display).
  */
 export function sanitizeArtifacts(
   rawItems: readonly string[] | undefined,
-  options?: { readonly maxItems?: number; readonly maxItemLength?: number },
+  options?: {
+    readonly maxItems?: number;
+    readonly maxItemLength?: number;
+    readonly unwrapMarkdownLinks?: boolean;
+  },
 ): string[] {
   if (!rawItems || rawItems.length === 0) return [];
   const maxItems = options?.maxItems;
   const maxItemLength = options?.maxItemLength ?? 240;
+  const unwrapMarkdownLinks = options?.unwrapMarkdownLinks === true;
   const seen = new Set<string>();
   const out: string[] = [];
 
   for (const item of rawItems) {
     if (typeof item !== 'string') continue;
-    const cleaned = unwrapArtifactToken(item);
+    const cleaned = unwrapArtifactToken(item, { unwrapMarkdownLinks });
     if (!cleaned || cleaned.length > maxItemLength) continue;
     if (isNoiseArtifact(cleaned)) continue;
     if (seen.has(cleaned)) continue;

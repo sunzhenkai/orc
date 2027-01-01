@@ -99,6 +99,7 @@ import {
   type TaskAcceptanceResultKind,
   type TaskAcceptanceResultRecord,
   type TaskAcceptanceSpec,
+  type TaskPermissionDenial,
   type UiPreferences,
   type UpdateDomainInput,
   type UpsertSessionWrapupInput,
@@ -2088,6 +2089,9 @@ export class SqliteStore {
     const note = asOptString(row['note']);
     const summary = asOptString(row['summary']);
     const error = asOptString(row['error']);
+    const parsedDenials = parseJsonSafe<TaskPermissionDenial[]>(row['permission_denials_json']);
+    const permissionDenials =
+      Array.isArray(parsedDenials) && parsedDenials.length > 0 ? parsedDenials : undefined;
     const startedAt = asOptString(row['started_at']);
     const finishedAt = asOptString(row['finished_at']);
     const acceptanceSpec = parseJson<TaskAcceptanceSpec>(row['acceptance_spec_json']);
@@ -2118,6 +2122,7 @@ export class SqliteStore {
       ...(summary !== undefined ? { summary } : {}),
       artifacts: parseJson<string[]>(row['artifacts_json']) ?? [],
       ...(error !== undefined ? { error } : {}),
+      ...(permissionDenials !== undefined ? { permissionDenials } : {}),
       attempts: asNumber(row['attempts']),
       ...(startedAt !== undefined ? { startedAt } : {}),
       ...(finishedAt !== undefined ? { finishedAt } : {}),
@@ -2309,6 +2314,7 @@ export class SqliteStore {
       readonly summary?: string | null;
       readonly artifacts?: readonly string[];
       readonly error?: string | null;
+      readonly permissionDenials?: readonly TaskPermissionDenial[] | null;
       readonly attempts?: number;
       readonly startedAt?: string | null;
       readonly finishedAt?: string | null;
@@ -2372,6 +2378,16 @@ export class SqliteStore {
           : (existing.summary ?? null);
     const nextError =
       patch.error === null ? null : patch.error !== undefined ? patch.error : (existing.error ?? null);
+    const nextPermissionDenials =
+      patch.permissionDenials === null
+        ? null
+        : patch.permissionDenials !== undefined
+          ? patch.permissionDenials.length > 0
+            ? JSON.stringify(patch.permissionDenials)
+            : null
+          : existing.permissionDenials && existing.permissionDenials.length > 0
+            ? JSON.stringify(existing.permissionDenials)
+            : null;
     const nextStartedAt =
       patch.startedAt === null
         ? null
@@ -2399,7 +2415,7 @@ export class SqliteStore {
         SET key = ?, parent_id = ?, position = ?, step_id = ?, origin = ?, task_kind = ?, priority = ?, proposed_by_task_id = ?,
             title = ?, objective = ?, acceptance = ?, acceptance_spec_json = ?,
             depends_on_json = ?, role_id = ?, binding_json = ?, reuse_worker_from_task_key = ?, status = ?, worker_session_id = ?,
-            note = ?, summary = ?, artifacts_json = ?, error = ?, attempts = ?,
+            note = ?, summary = ?, artifacts_json = ?, error = ?, permission_denials_json = ?, attempts = ?,
             started_at = ?, finished_at = ?, updated_at = ?
         WHERE id = ?
       `)
@@ -2426,6 +2442,7 @@ export class SqliteStore {
         nextSummary,
         JSON.stringify(patch.artifacts ?? existing.artifacts),
         nextError,
+        nextPermissionDenials,
         patch.attempts ?? existing.attempts,
         nextStartedAt,
         nextFinishedAt,
@@ -6652,9 +6669,9 @@ export class SqliteStore {
            step_id, origin, task_kind, priority, proposed_by_task_id,
            title, objective, acceptance, acceptance_spec_json,
            depends_on_json, role_id, binding_json, reuse_worker_from_task_key,
-           status, worker_session_id, note, summary, artifacts_json, error,
+           status, worker_session_id, note, summary, artifacts_json, error, permission_denials_json,
            attempts, started_at, finished_at, created_at, updated_at
-         ) VALUES (?, 'work_session', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, 'work_session', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const insertedMappedIds = new Set<string>();
       for (const t of orderedTasks) {
@@ -6703,6 +6720,9 @@ export class SqliteStore {
           t.summary ?? null,
           JSON.stringify(Array.isArray(t.artifacts) ? t.artifacts : []),
           t.error ?? null,
+          Array.isArray(t.permissionDenials) && t.permissionDenials.length > 0
+            ? JSON.stringify(t.permissionDenials)
+            : null,
           typeof t.attempts === 'number' && Number.isFinite(t.attempts) ? Math.max(0, Math.floor(t.attempts)) : 0,
           t.startedAt ?? null,
           t.finishedAt ?? null,
@@ -7302,6 +7322,7 @@ export class SqliteStore {
     readonly summary?: string | null;
     readonly artifacts?: readonly string[];
     readonly error?: string | null;
+    readonly permissionDenials?: readonly TaskPermissionDenial[] | null;
     readonly finishedAt?: string | null;
     readonly acceptanceResults?: readonly {
       readonly resultKind: TaskAcceptanceResultKind;
@@ -7346,6 +7367,16 @@ export class SqliteStore {
           : input.error !== undefined
             ? input.error
             : (existing.error ?? null);
+      const nextPermissionDenials =
+        input.permissionDenials === null
+          ? null
+          : input.permissionDenials !== undefined
+            ? input.permissionDenials.length > 0
+              ? JSON.stringify(input.permissionDenials)
+              : null
+            : existing.permissionDenials && existing.permissionDenials.length > 0
+              ? JSON.stringify(existing.permissionDenials)
+              : null;
       const nextFinishedAt =
         input.finishedAt === null
           ? null
@@ -7359,6 +7390,7 @@ export class SqliteStore {
         nextSummary,
         nextArtifacts,
         nextError,
+        nextPermissionDenials,
         nextFinishedAt,
         now,
         input.taskId,
@@ -7372,7 +7404,7 @@ export class SqliteStore {
       const res = this.db
         .prepare(
           `UPDATE session_tasks
-           SET status = ?, summary = ?, artifacts_json = ?, error = ?, finished_at = ?, updated_at = ?
+           SET status = ?, summary = ?, artifacts_json = ?, error = ?, permission_denials_json = ?, finished_at = ?, updated_at = ?
            WHERE id = ? AND scope_id = ? AND attempts = ?${whereExtra}`,
         )
         .run(...params);

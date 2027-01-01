@@ -50,6 +50,7 @@ import {
 } from '../domain/delivery-preflight.js';
 import {
   buildRedactedPermissionRequestedPayload,
+  normalizeTaskPermissionDenials,
   redactPermissionSummary,
   type InteractivePermissionPromptMeta,
 } from '../domain/permission-policy.js';
@@ -162,6 +163,7 @@ import {
   type StoredMessage,
   type TaskAcceptanceResultKind,
   type TaskAcceptanceSpec,
+  type TaskPermissionDenial,
   type TokenUsageStats,
   type TurnDangerGrantStore,
   type WorkerEntry,
@@ -695,6 +697,7 @@ export interface TaskOutputResult {
   readonly status: SessionTaskStatus;
   readonly error?: string;
   readonly errorCategory?: WorkerOutcomeErrorCategory;
+  readonly permissionDenials?: readonly TaskPermissionDenial[];
   readonly missingItems?: readonly string[];
   readonly reviewVerdict?: ReviewVerdict;
   readonly blockingFindings?: readonly string[];
@@ -728,6 +731,7 @@ export interface TaskWaveTaskReport {
   readonly prematureProgressWarning?: string;
   readonly error?: string;
   readonly errorCategory?: WorkerOutcomeErrorCategory;
+  readonly permissionDenials?: readonly TaskPermissionDenial[];
   readonly missingItems?: readonly string[];
   readonly reviewVerdict?: ReviewVerdict;
   readonly blockingFindings?: readonly string[];
@@ -1897,6 +1901,9 @@ export class SessionTaskService {
       status: task.status,
       ...(task.error ? { error: task.error } : {}),
       ...(cachedOutcome?.errorCategory ? { errorCategory: cachedOutcome.errorCategory } : {}),
+      ...(task.permissionDenials && task.permissionDenials.length > 0
+        ? { permissionDenials: task.permissionDenials }
+        : {}),
       ...(cachedOutcome?.missingItems && cachedOutcome.missingItems.length > 0
         ? { missingItems: cachedOutcome.missingItems }
         : {}),
@@ -2058,6 +2065,7 @@ export class SessionTaskService {
         this.store.updateSessionTask(task.id, {
           status: 'pending',
           error: null,
+          permissionDenials: null,
           finishedAt: null,
           ...(task.roleId ? { binding: null } : {}),
         });
@@ -2076,6 +2084,7 @@ export class SessionTaskService {
         this.store.updateSessionTask(task.id, {
           status: 'pending',
           error: null,
+          permissionDenials: null,
           finishedAt: null,
           attempts: 0,
           ...(task.roleId ? { binding: null } : {}),
@@ -3359,6 +3368,9 @@ export class SessionTaskService {
               binding: item.binding ?? null,
               reuseWorkerFromTaskKey: item.reuseWorkerFromTaskKey ?? null,
               status: item.status,
+              ...(item.status === 'pending'
+                ? { error: null, permissionDenials: null, finishedAt: null }
+                : {}),
               note: item.note ?? null,
             });
             markFirstWrite();
@@ -3813,7 +3825,9 @@ export class SessionTaskService {
               }
             : {}),
           ...(status !== undefined ? { status } : {}),
-          ...(status === 'pending' ? { error: null, finishedAt: null } : {}),
+          ...(status === 'pending'
+            ? { error: null, permissionDenials: null, finishedAt: null }
+            : {}),
           ...(input.note !== undefined
             ? { note: input.note === null ? null : input.note.trim() }
             : {}),
@@ -8193,6 +8207,7 @@ export class SessionTaskService {
               status: 'in_progress',
               attempts: priorAttempts + 1,
               error: null,
+              permissionDenials: null,
               startedAt: new Date(checkStartedAtMs).toISOString(),
               finishedAt: null,
               ...(!found.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
@@ -8334,6 +8349,7 @@ export class SessionTaskService {
             nextStatus: 'done',
             summary,
             artifacts: [],
+            permissionDenials: null,
             finishedAt: new Date().toISOString(),
             acceptanceResults: [
               {
@@ -8576,6 +8592,7 @@ export class SessionTaskService {
             status: 'in_progress',
             attempts: priorAttempts + 1,
             error: null,
+            permissionDenials: null,
             startedAt: new Date(startedAtMs).toISOString(),
             finishedAt: null,
             ...(!task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
@@ -8702,6 +8719,81 @@ export class SessionTaskService {
     };
     options.signal?.addEventListener('abort', onSignalAbort, { once: true });
 
+    const observedDeniedPermissions: Array<{
+      readonly requestId?: string;
+      readonly toolName?: string;
+      readonly title?: string;
+      readonly commandSummary?: string;
+      readonly reason?: string;
+    }> = [];
+    const seenDeniedKeys = new Set<string>();
+    const observedDeniedIndexByReqKey = new Map<string, number>();
+    const askPromptDeniedReqKeys = new Set<string>();
+    const getDenialReasonPriority = (reason?: string): number => {
+      const trimmed = reason?.trim();
+      if (!trimmed) return 0;
+      const lower = trimmed.toLowerCase();
+      if (
+        lower.startsWith('user_denied') ||
+        lower === 'approval_wait_timeout' ||
+        lower === 'non_interactive_ask_denied' ||
+        /denied\s+by\s+user|user\s+denied/iu.test(lower)
+      ) {
+        return 3;
+      }
+      return 2;
+    };
+    const recordDeniedPermission = (
+      item: {
+        readonly requestId?: string;
+        readonly toolName?: string;
+        readonly title?: string;
+        readonly commandSummary?: string;
+        readonly reason?: string;
+      },
+      source: 'ask_prompt' | 'resolved' = 'resolved',
+    ): void => {
+      const reqKey = item.requestId?.trim() ? `req:${item.requestId.trim()}` : undefined;
+      const sigKey = `sig:${(item.toolName ?? '').toLowerCase()}|${(item.commandSummary ?? item.title ?? '').toLowerCase()}|${(item.reason ?? '').toLowerCase()}`;
+      if (reqKey && observedDeniedIndexByReqKey.has(reqKey)) {
+        const idx = observedDeniedIndexByReqKey.get(reqKey)!;
+        const prev = observedDeniedPermissions[idx]!;
+        const prevPriority = getDenialReasonPriority(prev.reason);
+        const nextPriority = getDenialReasonPriority(item.reason);
+        const prevIsAskProvisional = askPromptDeniedReqKeys.has(reqKey);
+        const shouldReplaceReason =
+          Boolean(item.reason?.trim()) &&
+          (nextPriority > prevPriority ||
+            (source === 'resolved' && prevIsAskProvisional && nextPriority >= prevPriority));
+        const merged = {
+          ...prev,
+          ...(item.toolName ? { toolName: item.toolName } : {}),
+          ...(item.title ? { title: item.title } : {}),
+          ...(item.commandSummary ? { commandSummary: item.commandSummary } : {}),
+          ...(shouldReplaceReason ? { reason: item.reason } : {}),
+        };
+        observedDeniedPermissions[idx] = merged;
+        if (source === 'resolved') {
+          askPromptDeniedReqKeys.delete(reqKey);
+        }
+        seenDeniedKeys.add(
+          `sig:${(merged.toolName ?? '').toLowerCase()}|${(merged.commandSummary ?? merged.title ?? '').toLowerCase()}|${(merged.reason ?? '').toLowerCase()}`,
+        );
+        return;
+      }
+      if ((reqKey && seenDeniedKeys.has(reqKey)) || seenDeniedKeys.has(sigKey)) return;
+      const nextIdx = observedDeniedPermissions.length;
+      if (reqKey) {
+        seenDeniedKeys.add(reqKey);
+        observedDeniedIndexByReqKey.set(reqKey, nextIdx);
+        if (source === 'ask_prompt') {
+          askPromptDeniedReqKeys.add(reqKey);
+        }
+      }
+      seenDeniedKeys.add(sigKey);
+      observedDeniedPermissions.push(item);
+    };
+
     try {
       this.emit({
         kind: 'task_started',
@@ -8724,28 +8816,6 @@ export class SessionTaskService {
       const effectiveOnAskPermission =
         this.defaultTaskAskPermissionProvider?.(session, started) ??
         options.callbacks?.onAskPermission;
-      const observedDeniedPermissions: Array<{
-        readonly requestId?: string;
-        readonly toolName?: string;
-        readonly title?: string;
-        readonly commandSummary?: string;
-        readonly reason?: string;
-      }> = [];
-      const seenDeniedKeys = new Set<string>();
-      const recordDeniedPermission = (item: {
-        readonly requestId?: string;
-        readonly toolName?: string;
-        readonly title?: string;
-        readonly commandSummary?: string;
-        readonly reason?: string;
-      }): void => {
-        const reqKey = item.requestId?.trim() ? `req:${item.requestId.trim()}` : undefined;
-        const sigKey = `sig:${(item.toolName ?? '').toLowerCase()}|${(item.commandSummary ?? item.title ?? '').toLowerCase()}|${(item.reason ?? '').toLowerCase()}`;
-        if ((reqKey && seenDeniedKeys.has(reqKey)) || seenDeniedKeys.has(sigKey)) return;
-        if (reqKey) seenDeniedKeys.add(reqKey);
-        seenDeniedKeys.add(sigKey);
-        observedDeniedPermissions.push(item);
-      };
       const isTaskReadOnlyForRecovery = Boolean(
         (effectiveRoleId && isReadOnlyRole(effectiveRoleId)) ||
           resolved.binding.permissionMode === 'readonly',
@@ -8775,6 +8845,8 @@ export class SessionTaskService {
         );
         observedDeniedPermissions.length = 0;
         seenDeniedKeys.clear();
+        observedDeniedIndexByReqKey.clear();
+        askPromptDeniedReqKeys.clear();
         for (const item of retained) {
           recordDeniedPermission(item);
         }
@@ -9017,13 +9089,22 @@ export class SessionTaskService {
                 try {
                   const decision = await effectiveOnAskPermission(req, kind, meta);
                   if (decision === 'deny') {
-                    recordDeniedPermission({
-                      requestId: req.requestId,
-                      toolName: req.toolName,
-                      ...(req.title ? { title: req.title } : {}),
-                      ...(commandSummary ? { commandSummary } : {}),
-                      ...(reason ? { reason } : { reason: 'Permission denied' }),
-                    });
+                    // Use canonical user_denied* reason instead of the UI prompt classification hint
+                    // so direct-mock callers without permission.resolved still fail closed, while
+                    // subsequent permission.resolved events can still refine this requestId in place.
+                    const askDeniedReason = danger
+                      ? `user_denied_dangerous:${danger.category}`
+                      : 'user_denied';
+                    recordDeniedPermission(
+                      {
+                        requestId: req.requestId,
+                        toolName: req.toolName,
+                        ...(req.title ? { title: req.title } : {}),
+                        ...(commandSummary ? { commandSummary } : {}),
+                        reason: askDeniedReason,
+                      },
+                      'ask_prompt',
+                    );
                   }
                   return decision;
                 } finally {
@@ -9077,6 +9158,7 @@ export class SessionTaskService {
             status: 'pending',
             attempts: priorAttempts,
             error: null,
+            permissionDenials: null,
             finishedAt: null,
           });
           this.emitTasksChanged('work_session', session.id);
@@ -9139,6 +9221,7 @@ export class SessionTaskService {
                 status: 'pending',
                 attempts: priorAttempts,
                 error: null,
+                permissionDenials: null,
                 finishedAt: null,
               });
               this.emitTasksChanged('work_session', session.id);
@@ -9150,6 +9233,15 @@ export class SessionTaskService {
           }
           observedRunUsages.push(contResult.usage);
           if (contResult.deniedPermissions && contResult.deniedPermissions.length > 0) {
+            for (const denied of contResult.deniedPermissions) {
+              recordDeniedPermission({
+                ...(denied.requestId ? { requestId: denied.requestId } : {}),
+                ...(denied.toolName ? { toolName: denied.toolName } : {}),
+                ...(denied.toolTitle ? { title: denied.toolTitle } : {}),
+                ...(denied.commandSummary ? { commandSummary: denied.commandSummary } : {}),
+                ...(denied.reason ? { reason: denied.reason } : {}),
+              });
+            }
             allDeniedPermissions.push(...contResult.deniedPermissions);
           }
           const contText = contResult.reply.content.trim();
@@ -9266,6 +9358,7 @@ export class SessionTaskService {
                 status: 'pending',
                 attempts: priorAttempts,
                 error: null,
+                permissionDenials: null,
                 finishedAt: null,
               });
               this.emitTasksChanged('work_session', session.id);
@@ -9277,6 +9370,15 @@ export class SessionTaskService {
           }
           observedRunUsages.push(contResult.usage);
           if (contResult.deniedPermissions && contResult.deniedPermissions.length > 0) {
+            for (const denied of contResult.deniedPermissions) {
+              recordDeniedPermission({
+                ...(denied.requestId ? { requestId: denied.requestId } : {}),
+                ...(denied.toolName ? { toolName: denied.toolName } : {}),
+                ...(denied.toolTitle ? { title: denied.toolTitle } : {}),
+                ...(denied.commandSummary ? { commandSummary: denied.commandSummary } : {}),
+                ...(denied.reason ? { reason: denied.reason } : {}),
+              });
+            }
             allDeniedPermissions.push(...contResult.deniedPermissions);
           }
           const contText = contResult.reply.content.trim();
@@ -9358,6 +9460,9 @@ export class SessionTaskService {
         });
         (failErr as { __p2PersistencePayload?: typeof failPayload }).__p2PersistencePayload =
           failPayload;
+        (
+          failErr as { __permissionDenials?: readonly TaskPermissionDenial[] | null }
+        ).__permissionDenials = normalizeTaskPermissionDenials(allDeniedPermissions) ?? null;
         throw failErr;
       }
 
@@ -9446,6 +9551,7 @@ export class SessionTaskService {
           ...(terminalSnap.ok ? { workspaceContentDigest: terminalSnap.contentDigest } : {}),
           standardCheckRows: standardCheckResultRows,
         });
+        const normalizedBlockedDenials = normalizeTaskPermissionDenials(allDeniedPermissions);
         const blockedTask = this.store.commitTaskAttemptTerminalInTx({
           workSessionId: session.id,
           taskId: started.id,
@@ -9454,6 +9560,7 @@ export class SessionTaskService {
           summary: summary || clipHeadTail(finalOutput, 240),
           artifacts,
           error: blockReason,
+          permissionDenials: normalizedBlockedDenials ?? null,
           finishedAt: new Date().toISOString(),
           acceptanceResults: blockedPayload.acceptanceResults,
           reviewFindings: blockedPayload.reviewFindings,
@@ -9509,6 +9616,7 @@ export class SessionTaskService {
         ...(terminalSnap.ok ? { workspaceContentDigest: terminalSnap.contentDigest } : {}),
         standardCheckRows: standardCheckResultRows,
       });
+      const normalizedDoneDenials = normalizeTaskPermissionDenials(allDeniedPermissions);
       const completed = this.store.commitTaskAttemptTerminalInTx({
         workSessionId: session.id,
         taskId: started.id,
@@ -9516,6 +9624,7 @@ export class SessionTaskService {
         nextStatus: 'done',
         summary,
         artifacts,
+        permissionDenials: normalizedDoneDenials ?? null,
         finishedAt: new Date().toISOString(),
         acceptanceResults: donePayload.acceptanceResults,
         reviewFindings: donePayload.reviewFindings,
@@ -9583,6 +9692,7 @@ export class SessionTaskService {
             status: 'pending',
             attempts: priorAttempts,
             error: null,
+            permissionDenials: null,
             finishedAt: null,
           });
           this.emitTasksChanged('work_session', session.id);
@@ -9733,6 +9843,15 @@ export class SessionTaskService {
               >;
             }
           )?.__p2PersistencePayload;
+          const attachedDenials = (
+            err as {
+              readonly __permissionDenials?: readonly TaskPermissionDenial[] | null;
+            }
+          )?.__permissionDenials;
+          const resolvedFailDenials =
+            attachedDenials !== undefined
+              ? attachedDenials
+              : (normalizeTaskPermissionDenials(observedDeniedPermissions) ?? null);
           const failSnap = captureWorkspaceSnapshotSync({ cwd: effectiveWorkspaceRoot });
           const failSnapToken = failSnap.ok
             ? failSnap.snapshotDigest
@@ -9768,6 +9887,7 @@ export class SessionTaskService {
             expectedAttempt: started.attempts,
             nextStatus: 'failed',
             error: message,
+            permissionDenials: resolvedFailDenials,
             finishedAt: new Date().toISOString(),
             acceptanceResults: attachedPayload?.acceptanceResults ?? fallbackResults,
             reviewFindings: attachedPayload?.reviewFindings ?? [],
@@ -10275,6 +10395,9 @@ export class SessionTaskService {
         ...(prematureProgressWarning ? { prematureProgressWarning } : {}),
         ...(fresh.error ? { error: fresh.error } : {}),
         ...(outcomeDecision?.errorCategory ? { errorCategory: outcomeDecision.errorCategory } : {}),
+        ...(fresh.permissionDenials && fresh.permissionDenials.length > 0
+          ? { permissionDenials: fresh.permissionDenials }
+          : {}),
         ...(outcomeDecision?.missingItems && outcomeDecision.missingItems.length > 0
           ? { missingItems: outcomeDecision.missingItems }
           : {}),
@@ -11238,6 +11361,7 @@ export class SessionTaskService {
             status: 'in_progress',
             attempts: priorAttempts + 1,
             error: null,
+            permissionDenials: null,
             startedAt: new Date().toISOString(),
             finishedAt: null,
             ...(!ensured.task.roleId && effectiveRoleId ? { roleId: effectiveRoleId } : {}),
@@ -11728,6 +11852,7 @@ export class SessionTaskService {
       if (errorCategory === 'permission_denied') {
         hasPermissionDenial = true;
       }
+      const permissionDenials = execItem?.permissionDenials ?? taskRow?.permissionDenials;
       const hasExternalSideEffect = outcomeMeta?.hasExternalSideEffect || undefined;
       const reviewVerdict = outcomeMeta?.reviewVerdict;
       const blockingFindings =
@@ -11756,6 +11881,7 @@ export class SessionTaskService {
         ...(artifacts.length > 0 ? { artifacts } : {}),
         ...(error ? { error } : {}),
         ...(errorCategory ? { errorCategory } : {}),
+        ...(permissionDenials && permissionDenials.length > 0 ? { permissionDenials } : {}),
         ...(hasExternalSideEffect ? { hasExternalSideEffect: true } : {}),
         ...(reviewVerdict ? { reviewVerdict } : {}),
         ...(blockingFindings ? { blockingFindings } : {}),
@@ -11976,6 +12102,9 @@ export class SessionTaskService {
           outputRef: `task_get_output({ taskRef: "${key}" })`,
           ...(error ? { error } : {}),
           ...(outcomeMeta?.errorCategory ? { errorCategory: outcomeMeta.errorCategory } : {}),
+          ...(task.permissionDenials && task.permissionDenials.length > 0
+            ? { permissionDenials: task.permissionDenials }
+            : {}),
           ...(outcomeMeta?.hasExternalSideEffect ? { hasExternalSideEffect: true } : {}),
           attempts: task.attempts,
           remainingRetries: failBudget.remainingRetries,
@@ -11999,6 +12128,9 @@ export class SessionTaskService {
             outputRef: `task_get_output({ taskRef: "${key}" })`,
             ...(error ? { error } : {}),
             ...(outcomeMeta?.errorCategory ? { errorCategory: outcomeMeta.errorCategory } : {}),
+            ...(task.permissionDenials && task.permissionDenials.length > 0
+              ? { permissionDenials: task.permissionDenials }
+              : {}),
             ...(outcomeMeta?.hasExternalSideEffect ? { hasExternalSideEffect: true } : {}),
             attempts: task.attempts,
             remainingRetries: blockBudget.remainingRetries,
@@ -12033,6 +12165,9 @@ export class SessionTaskService {
             ...(summary ? { summary } : {}),
             outputRef: `task_get_output({ taskRef: "${key}" })`,
             ...(artifacts.length > 0 ? { artifacts } : {}),
+            ...(task.permissionDenials && task.permissionDenials.length > 0
+              ? { permissionDenials: task.permissionDenials }
+              : {}),
             ...(reviewVerdict ? { reviewVerdict } : {}),
             ...(blockingFindings ? { blockingFindings } : {}),
           });
@@ -12226,6 +12361,7 @@ export class SessionTaskService {
             this.store.updateSessionTask(initialTask.id, {
               status: 'pending',
               error: null,
+              permissionDenials: null,
               finishedAt: null,
             });
             this.emitTasksChanged('work_session', currentSession.id);
@@ -12665,6 +12801,9 @@ export class SessionTaskService {
         ...(preflightWarnings ? { preflightWarnings } : {}),
         ...(errorText ? { error: errorText } : {}),
         ...(outcomeDecision?.errorCategory ? { errorCategory: outcomeDecision.errorCategory } : {}),
+        ...(fresh.permissionDenials && fresh.permissionDenials.length > 0
+          ? { permissionDenials: fresh.permissionDenials }
+          : {}),
         ...(outcomeDecision?.missingItems && outcomeDecision.missingItems.length > 0
           ? { missingItems: outcomeDecision.missingItems }
           : {}),
@@ -13071,6 +13210,7 @@ export class SessionTaskService {
     this.store.updateSessionTask(task.id, {
       status: 'pending',
       error: null,
+      permissionDenials: null,
       finishedAt: null,
       ...(shouldResetUserAttempts ? { attempts: 0 } : {}),
       ...(options?.newBinding !== undefined ? { binding: options.newBinding } : {}),
@@ -13361,6 +13501,7 @@ export class SessionTaskService {
     this.store.updateSessionTask(task.id, {
       status: 'pending',
       error: null,
+      permissionDenials: null,
       finishedAt: null,
       ...(shouldResetUserAttempts ? { attempts: 0 } : {}),
       ...(options?.newBinding !== undefined ? { binding: options.newBinding } : {}),
@@ -13428,6 +13569,7 @@ export class SessionTaskService {
       status: 'in_progress',
       attempts: task.attempts + 1,
       error: null,
+      permissionDenials: null,
       startedAt: new Date().toISOString(),
       finishedAt: null,
     });
@@ -13493,6 +13635,7 @@ export class SessionTaskService {
       summary: nextSummary,
       artifacts: started.artifacts,
       error: nextStatus === 'done' ? null : (decision.reason ?? 'Check-only verification did not pass.'),
+      permissionDenials: null,
       finishedAt: new Date().toISOString(),
       acceptanceResults: payload.acceptanceResults,
       reviewFindings: payload.reviewFindings,
@@ -14669,6 +14812,7 @@ export class SessionTaskService {
         status: 'done',
         ...(summary?.trim() ? { summary: summary.trim() } : {}),
         error: null,
+        permissionDenials: null,
         finishedAt: new Date().toISOString(),
       });
       const persistedTasks = this.store.listSessionTasks('work_session', session.id);

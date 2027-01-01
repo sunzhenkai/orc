@@ -693,7 +693,11 @@ export class OrcApp {
       const resetKeys: string[] = [];
       for (const task of tasks) {
         if (isTaskActivelyExecuting(task)) {
-          this.store.updateSessionTask(task.id, { status: 'pending', error: null });
+          this.store.updateSessionTask(task.id, {
+            status: 'pending',
+            error: null,
+            permissionDenials: null,
+          });
           resetKeys.push(task.key ?? task.id);
           recoveredTaskCount += 1;
         }

@@ -6,7 +6,7 @@ import {
   type ContinuousTaskApprovalSnapshot,
 } from '../domain/dag.js';
 import { isPendingWorkerProposal } from '../domain/session-task-tree.js';
-import type { SessionTask } from '../domain/types.js';
+import type { SessionTask, TaskPermissionDenial } from '../domain/types.js';
 import type {
   TaskConcurrencyProfile,
   TaskPendingApprovalInfo,
@@ -131,6 +131,7 @@ export interface CompactTaskCompletedDeltaItem {
   readonly artifacts?: readonly string[];
   readonly error?: string;
   readonly errorCategory?: string;
+  readonly permissionDenials?: readonly TaskPermissionDenial[];
   readonly hasExternalSideEffect?: boolean;
   readonly reviewVerdict?: 'PASS' | 'FAIL' | 'WARN';
   readonly blockingFindings?: readonly string[];

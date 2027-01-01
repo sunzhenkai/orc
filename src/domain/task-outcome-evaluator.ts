@@ -408,6 +408,118 @@ const GIT_PUSH_CMD_RE = /\bgit\s+(?:-[A-Za-z]\s+\S+\s+)*push\b/iu;
 const GIT_PUSH_REJECTION_RE =
   /(?:!\s*\[rejected\][^\n]*(?:non-fast-forward|fetch\s+first|stale\s+info|rejected)|error:\s*failed\s+to\s+push\s+some\s+refs\b|updates\s+were\s+rejected\s+because\s+the\s+(?:tip\s+of\s+your\s+current\s+branch\s+is\s+behind|remote\s+contains\s+work))/iu;
 
+const GIT_PUSH_SUCCESS_RE =
+  /(?:\bEverything up-to-date\b|^\s*(?:\+\s+)?(?:[0-9a-f]{7,40}\.{2,3}[0-9a-f]{7,40}|\*\s+\[new (?:branch|tag)\])\s+\S+\s*->\s*\S+)/imu;
+
+const GIT_PUSH_FATAL_RE =
+  /\b(?:fatal:\s*(?:could not read|repository\b[^\n]*not found|the remote end hung up|unable to access|authentication failed)|error:\s*failed to push|permission denied \(publickey\))/iu;
+
+const GIT_FETCH_HEADER_RE = /^\s*From\s+\S+/imu;
+const GIT_PUSH_HEADER_RE = /^\s*To\s+\S+/imu;
+
+const COMMAND_TOOL_NAMES = new Set([
+  'bash',
+  'sh',
+  'shell',
+  'zsh',
+  'run_command',
+  'run_shell',
+  'run_shell_command',
+  'execute_command',
+  'exec_command',
+  'shell_exec',
+  'exec',
+  'execute',
+  'terminal',
+  'cmd',
+  'powershell',
+]);
+
+const TRUNCATED_JSON_TEXT_FIELD_RE = /"(output|stdout|stderr|text)"\s*:\s*"/gu;
+
+function decodeTruncatedJsonString(encoded: string): string {
+  return encoded.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt]|$)/gu, (_m, esc: string) => {
+    switch (esc) {
+      case 'n':
+        return '\n';
+      case 'r':
+        return '\r';
+      case 't':
+        return '\t';
+      case 'b':
+        return '\b';
+      case 'f':
+        return '\f';
+      case '"':
+        return '"';
+      case '\\':
+        return '\\';
+      case '/':
+        return '/';
+      case '':
+        return '';
+      default:
+        if (esc.startsWith('u') && esc.length === 5) {
+          const code = Number.parseInt(esc.slice(1), 16);
+          return Number.isFinite(code) ? String.fromCharCode(code) : '';
+        }
+        return esc;
+    }
+  });
+}
+
+function extractTruncatedJsonTextFields(trimmed: string): string | undefined {
+  const parts: string[] = [];
+  TRUNCATED_JSON_TEXT_FIELD_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TRUNCATED_JSON_TEXT_FIELD_RE.exec(trimmed)) !== null) {
+    const start = TRUNCATED_JSON_TEXT_FIELD_RE.lastIndex;
+    let i = start;
+    let escaped = false;
+    while (i < trimmed.length) {
+      const ch = trimmed[i]!;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        break;
+      }
+      i += 1;
+    }
+    const decoded = decodeTruncatedJsonString(trimmed.slice(start, i));
+    if (decoded.length > 0 && !parts.includes(decoded)) {
+      parts.push(decoded);
+    }
+    TRUNCATED_JSON_TEXT_FIELD_RE.lastIndex = i + 1;
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
+function unwrapToolOutputText(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return raw;
+  if (trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return raw;
+      const rec = parsed as Record<string, unknown>;
+      const parts: string[] = [];
+      for (const key of ['output', 'stdout', 'stderr', 'text'] as const) {
+        const value = rec[key];
+        if (typeof value === 'string' && value.length > 0 && !parts.includes(value)) {
+          parts.push(value);
+        }
+      }
+      return parts.length > 0 ? parts.join('\n') : raw;
+    } catch {
+      // Fall through to truncated JSON extraction below.
+    }
+  }
+  return extractTruncatedJsonTextFields(trimmed) ?? raw;
+}
+
 /**
  * Determines whether a denied permission corresponds to a mutating, destructive,
  * remote/external, or privileged action (as opposed to a benign read-only shell restriction).
@@ -454,11 +566,15 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
     if (exec.started && !exec.completed) {
       hasActiveCommands = true;
     }
-    if (WRITE_TOOL_NAMES.has(exec.toolName.trim().toLowerCase())) {
+    const toolNameLower = exec.toolName.trim().toLowerCase();
+    if (WRITE_TOOL_NAMES.has(toolNameLower)) {
       hasAnyWriteTool = true;
     }
-    const cmdText = exec.command?.trim() || exec.title?.trim() || '';
-    if (cmdText) {
+    const rawCommand = exec.command?.trim() || '';
+    const hasExplicitCommand = rawCommand.length > 0;
+    const cmdText = rawCommand || exec.title?.trim() || '';
+    const isCommandTool = COMMAND_TOOL_NAMES.has(toolNameLower);
+    if (isCommandTool && cmdText) {
       const ext = detectExternalSideEffect({ command: cmdText });
       if (ext.hasSideEffect) {
         hasAnyWriteTool = true;
@@ -466,27 +582,39 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
         sideEffectReason = sideEffectReason ?? ext.reason;
       }
     }
-    const outText = exec.output ?? '';
+    const outText = unwrapToolOutputText(exec.output);
     const execFailed =
       exec.completed &&
       (exec.isError === true ||
         (exec.exitCode !== undefined && exec.exitCode !== null && exec.exitCode !== 0));
 
     // Track structured git push tool failure vs later successful push
-    if (GIT_PUSH_CMD_RE.test(cmdText) || GIT_PUSH_REJECTION_RE.test(outText)) {
-      const explicitRejection = GIT_PUSH_REJECTION_RE.test(outText);
+    const isPushCmd = isCommandTool && GIT_PUSH_CMD_RE.test(cmdText);
+    const isExplicitNonPushCmd = hasExplicitCommand && !isPushCmd;
+    const explicitRejection =
+      isCommandTool &&
+      !isExplicitNonPushCmd &&
+      (isPushCmd || (!hasExplicitCommand && execFailed)) &&
+      GIT_PUSH_REJECTION_RE.test(outText);
+    const hasPushFatal = GIT_PUSH_FATAL_RE.test(outText);
+    const isFetchOnlyOutput =
+      !isPushCmd &&
+      GIT_FETCH_HEADER_RE.test(outText) &&
+      !GIT_PUSH_HEADER_RE.test(outText) &&
+      !/\bEverything up-to-date\b/iu.test(outText);
+    const hasPushSuccessEvidence =
+      isCommandTool &&
+      !isExplicitNonPushCmd &&
+      !explicitRejection &&
+      !hasPushFatal &&
+      !isFetchOnlyOutput &&
+      GIT_PUSH_SUCCESS_RE.test(outText);
+    const isSuccessfulPushByOutput = exec.completed && !execFailed && hasPushSuccessEvidence;
+
+    if (isPushCmd || explicitRejection || isSuccessfulPushByOutput) {
       const isCompoundCmd = /(?:&&|\|\||;|\n)/u.test(cmdText);
-      const pushSucceededBeforeLaterFailure =
-        !explicitRejection &&
-        isCompoundCmd &&
-        (/\bEverything up-to-date\b/iu.test(outText) ||
-          /^\s*(?:[0-9a-f]{7,40}\.\.[0-9a-f]{7,40}|\*\s+\[new branch\])\s+\S+\s*->\s*\S+/imu.test(
-            outText,
-          )) &&
-        !/\b(?:fatal:\s*(?:could not read|repository\b[^\n]*not found|the remote end hung up|unable to access|authentication failed)|error:\s*failed to push|permission denied \(publickey\))/iu.test(
-          outText,
-        );
-      if (pushSucceededBeforeLaterFailure) {
+      const pushSucceededBeforeLaterFailure = isPushCmd && isCompoundCmd && hasPushSuccessEvidence;
+      if (pushSucceededBeforeLaterFailure || isSuccessfulPushByOutput) {
         unresolvedPushRejection = undefined;
       } else if (execFailed || explicitRejection) {
         hasExternalSideEffect = true;
@@ -494,7 +622,7 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
         unresolvedPushRejection =
           outText.trim().slice(0, 240) ||
           `Git push command failed (${cmdText || exec.toolName}).`;
-      } else if (exec.completed && !execFailed && GIT_PUSH_CMD_RE.test(cmdText)) {
+      } else if (exec.completed && !execFailed && isPushCmd) {
         unresolvedPushRejection = undefined;
       }
     }

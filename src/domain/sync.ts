@@ -21,6 +21,7 @@ import type {
   SessionWrapupRecord,
   StructuredHandoffSummary,
   TaskAcceptanceSpec,
+  TaskPermissionDenial,
   WorkSession,
 } from './types.js';
 import type { SpecialistRoleId } from './roles.js';
@@ -219,6 +220,7 @@ export interface SyncWorkSessionTaskPayload {
   readonly summary?: string;
   readonly artifacts: readonly string[];
   readonly error?: string;
+  readonly permissionDenials?: readonly TaskPermissionDenial[];
   readonly attempts: number;
   readonly startedAt?: string;
   readonly finishedAt?: string;
@@ -1217,6 +1219,9 @@ export function sanitizeWorkSessionForSync(
       ...(task.summary !== undefined ? { summary: task.summary } : {}),
       artifacts: [...task.artifacts],
       ...(task.error !== undefined ? { error: task.error } : {}),
+      ...(task.permissionDenials && task.permissionDenials.length > 0
+        ? { permissionDenials: task.permissionDenials.map((d) => ({ ...d })) }
+        : {}),
       attempts: task.attempts,
       ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
       ...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),

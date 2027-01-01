@@ -40,6 +40,8 @@ import type {
   PermissionMode,
   PluginToolTier,
   QuickActionTurnGrant,
+  TaskPermissionDenial,
+  TaskPermissionDenialReason,
   WorkSessionStatus,
 } from './types.js';
 
@@ -2133,6 +2135,75 @@ export function redactPermissionSummary(
   const compact = out.replace(/\s+/gu, ' ').trim();
   if (compact.length <= maxLen) return compact;
   return `${compact.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
+export interface RawDeniedPermissionLike {
+  readonly requestId?: string;
+  readonly toolName?: string;
+  readonly toolTitle?: string;
+  readonly title?: string;
+  readonly commandSummary?: string;
+  readonly reason?: string;
+}
+
+/**
+ * Normalizes a raw permission denial reason string into a coarse, stable category
+ * suitable for Layer 3 task metadata.
+ */
+export function normalizeTaskPermissionDenialReason(
+  rawReason?: string,
+): TaskPermissionDenialReason {
+  const lower = (rawReason ?? '').trim().toLowerCase();
+  if (
+    lower.startsWith('user_denied') ||
+    lower === 'approval_wait_timeout' ||
+    /denied\s+by\s+user|user\s+denied/iu.test(lower)
+  ) {
+    return 'user_denied';
+  }
+  if (lower === 'non_interactive_ask_denied') {
+    return 'non_interactive';
+  }
+  return 'policy_denied';
+}
+
+/**
+ * Converts raw denied permission records into deduplicated, redacted structured
+ * `TaskPermissionDenial` entries. Returns `undefined` when empty.
+ */
+export function normalizeTaskPermissionDenials(
+  items: readonly RawDeniedPermissionLike[] | undefined,
+): readonly TaskPermissionDenial[] | undefined {
+  if (!items || items.length === 0) return undefined;
+  const out: TaskPermissionDenial[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const rawTool = (item.toolName ?? '').trim();
+    const tool = rawTool ? redactPermissionSummary(rawTool, 120) : 'unknown';
+    const rawCmd = (item.commandSummary ?? item.toolTitle ?? item.title ?? '').trim();
+    const command = rawCmd
+      ? redactPermissionSummary(rawCmd, MAX_PERMISSION_SUMMARY_CHARS)
+      : undefined;
+    const rawReasonTrimmed = (item.reason ?? '').trim();
+    const rawReason = rawReasonTrimmed
+      ? redactPermissionSummary(rawReasonTrimmed, 240)
+      : undefined;
+    const reason = normalizeTaskPermissionDenialReason(rawReasonTrimmed);
+    const requestId = item.requestId?.trim() || undefined;
+    const reqKey = requestId ? `req:${requestId}` : undefined;
+    const sigKey = `sig:${tool.toLowerCase()}|${(command ?? '').toLowerCase()}|${reason}|${(rawReason ?? '').toLowerCase()}`;
+    if ((reqKey && seen.has(reqKey)) || seen.has(sigKey)) continue;
+    if (reqKey) seen.add(reqKey);
+    seen.add(sigKey);
+    out.push({
+      tool,
+      ...(command ? { command } : {}),
+      reason,
+      ...(rawReason ? { rawReason } : {}),
+      ...(requestId ? { requestId } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export interface RedactedPermissionRequestedPayload {

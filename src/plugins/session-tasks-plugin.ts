@@ -459,6 +459,9 @@ function formatSummaryTaskItem(
         }
       : {}),
     ...(blockedByFailure ? { blockedByFailure: true } : {}),
+    ...(t.permissionDenials && t.permissionDenials.length > 0
+      ? { permissionDenials: t.permissionDenials }
+      : {}),
     ...errorFields,
   };
 }

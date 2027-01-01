@@ -3,9 +3,12 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  expandHomeAndResolve,
   extractTouchedPathsFromRunEvents,
   extractTouchedPathsFromTools,
   inspectGitDeliveryState,
+  repoDirtyPathsIntersectTouched,
+  type GitRepoDeliveryStatus,
 } from '../adapters/git/git-delivery-inspector.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
@@ -1705,20 +1708,62 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   : undefined;
               const reason = typeof args['reason'] === 'string' ? args['reason'] : undefined;
 
+              const deliveryWarnings: string[] = [];
               if (!force && ctx.mode !== 'main') {
                 const liveTools = app.workSessionRunner.getLiveView(ws.id)?.stream.tools ?? [];
                 const toolPaths = extractTouchedPathsFromTools(liveTools, ws.cwd);
-                const runs = app.store.listRuns({ workSessionId: ws.id });
-                const latestRun = runs[runs.length - 1];
-                const eventPaths = latestRun
-                  ? extractTouchedPathsFromRunEvents(app.store.listRunEvents(latestRun.id), ws.cwd)
-                  : [];
-                const taskArtifacts = app.store
-                  .listSessionTasks('work_session', ws.id)
-                  .flatMap((t) => t.artifacts);
-                const mergedPaths = [...new Set([...toolPaths, ...eventPaths, ...taskArtifacts])];
+                const sessionRuns = app.store.listRuns({ workSessionId: ws.id, limit: 200 });
+                const sessionTasks = app.store.listSessionTasks('work_session', ws.id);
+                const seenRunIds = new Set<string>();
+                const eventPaths: string[] = [];
+                const collectPathsFromRun = (runId: string): void => {
+                  if (seenRunIds.has(runId)) return;
+                  seenRunIds.add(runId);
+                  eventPaths.push(
+                    ...extractTouchedPathsFromRunEvents(app.store.listRunEvents(runId), ws.cwd),
+                  );
+                };
+                for (const run of sessionRuns) {
+                  collectPathsFromRun(run.id);
+                }
+                for (const task of sessionTasks) {
+                  for (const run of app.store.listRuns({ sessionTaskId: task.id, limit: 30 })) {
+                    collectPathsFromRun(run.id);
+                  }
+                }
+                const taskArtifacts = sessionTasks.flatMap((t) => t.artifacts);
+                const remapCleanedWorktreePath = (raw: string): string => {
+                  if (
+                    ws.worktree?.status !== 'cleaned' ||
+                    !ws.worktree.worktreePath ||
+                    !ws.worktree.repoRoot
+                  ) {
+                    return raw;
+                  }
+                  const resolved = expandHomeAndResolve(raw, ws.cwd);
+                  if (!resolved) return raw;
+                  const wtRoot = path.resolve(ws.worktree.worktreePath);
+                  const repoRoot = path.resolve(ws.worktree.repoRoot);
+                  if (resolved === wtRoot) return repoRoot;
+                  if (resolved.startsWith(`${wtRoot}${path.sep}`)) {
+                    const rel = path.relative(wtRoot, resolved);
+                    if (rel && !rel.startsWith('..')) {
+                      return path.resolve(repoRoot, rel);
+                    }
+                  }
+                  return raw;
+                };
+                const mergedPaths = [
+                  ...new Set(
+                    [...toolPaths, ...eventPaths, ...taskArtifacts].map(remapCleanedWorktreePath),
+                  ),
+                ];
                 const extraRepoRoots =
-                  ws.worktree?.status === 'active' ? [ws.worktree.worktreePath] : undefined;
+                  ws.worktree?.status === 'active'
+                    ? [ws.worktree.worktreePath]
+                    : ws.worktree?.status === 'cleaned' && ws.worktree.repoRoot
+                      ? [ws.worktree.repoRoot]
+                      : undefined;
                 if (mergedPaths.length > 0 || (extraRepoRoots && extraRepoRoots.length > 0)) {
                   const gitDelivery = await inspectGitDeliveryState({
                     cwd: ws.cwd,
@@ -1732,32 +1777,66 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   const effectivePolicy = app.domains.resolveEffectivePolicy(wsDomain);
                   const deliveryMode = effectivePolicy.delivery.mode;
                   const protectDefaultBranch = effectivePolicy.delivery.protectDefaultBranch;
-                  const effectivePendingRepos = gitDelivery
-                    ? gitDelivery.repos.filter((r) => {
-                        if (
+                  const isUncommittedExempt = (r: GitRepoDeliveryStatus): boolean => {
+                    if (!r.pendingItems.includes('uncommitted_changes')) return false;
+                    // Never exempt uncommitted changes inside an active isolated worktree.
+                    if (r.isWorktree) return false;
+                    // Never exempt when the repo has active merge/rebase/cherry-pick conflicts.
+                    if (r.hasConflicts) return false;
+                    const dirtyIntersects = repoDirtyPathsIntersectTouched(r);
+                    if (
+                      ws.worktree?.status === 'cleaned' &&
+                      path.resolve(r.repoRoot) === path.resolve(ws.worktree.repoRoot) &&
+                      r.aheadCount === 0 &&
+                      r.unmergedCount === 0 &&
+                      (r.touchedInRepo.length === 0 || dirtyIntersects === false)
+                    ) {
+                      return true;
+                    }
+                    if (r.touchedInRepo.length > 0 && dirtyIntersects === false) {
+                      return true;
+                    }
+                    return false;
+                  };
+                  const evaluatedRepos = gitDelivery
+                    ? gitDelivery.repos.map((r) => {
+                        const baseItems =
                           deliveryMode === 'auto_local_confirm_remote' ||
                           deliveryMode === 'mr_required' ||
                           deliveryMode === 'auto_all'
-                        ) {
-                          return r.pendingItems.some(
-                            (item) => item !== 'unpushed_commits' || r.hasRemote,
+                            ? r.pendingItems.filter(
+                                (item) => item !== 'unpushed_commits' || r.hasRemote,
+                              )
+                            : r.pendingItems;
+                        const exempted = isUncommittedExempt(r);
+                        const effectiveItems = exempted
+                          ? baseItems.filter((item) => item !== 'uncommitted_changes')
+                          : baseItems;
+                        if (exempted) {
+                          deliveryWarnings.push(
+                            `Ignored unrelated uncommitted changes in ${r.repoName} (${r.displayRoot}): dirty=${r.dirtyCount}, untracked=${r.untrackedCount}.`,
                           );
                         }
-                        return r.pendingItems.length > 0;
+                        return { repo: r, effectiveItems };
                       })
                     : [];
-                  if (gitDelivery && effectivePendingRepos.length > 0) {
-                    const hasUnpushedWithRemote = effectivePendingRepos.some(
-                      (r) => r.hasRemote && r.pendingItems.includes('unpushed_commits'),
+                  const effectivePendingEntries = evaluatedRepos.filter(
+                    (entry) => entry.effectiveItems.length > 0,
+                  );
+                  const effectivePendingRepos = effectivePendingEntries.map((entry) => entry.repo);
+                  if (gitDelivery && effectivePendingEntries.length > 0) {
+                    const hasUnpushedWithRemote = effectivePendingEntries.some(
+                      ({ repo, effectiveItems }) =>
+                        repo.hasRemote && effectiveItems.includes('unpushed_commits'),
                     );
                     const hasLocalOnlyPending =
                       deliveryMode === 'auto_local_confirm_remote' &&
                       !protectDefaultBranch &&
                       !hasUnpushedWithRemote &&
-                      effectivePendingRepos.some(
-                        (r) =>
-                          r.pendingItems.includes('uncommitted_changes') ||
-                          r.pendingItems.includes('unmerged_branch'),
+                      effectivePendingEntries.some(
+                        ({ effectiveItems }) =>
+                          effectiveItems.includes('uncommitted_changes') ||
+                          effectiveItems.includes('unmerged_branch'),
                       );
                     const held =
                       ws.status === 'active'
@@ -1817,7 +1896,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                           status: held.status,
                           sessionCode: held.code,
                           deliverySummary: gitDelivery.summaryLine,
-                          pendingRepos: effectivePendingRepos.map((r) => ({
+                          pendingRepos: effectivePendingEntries.map(({ repo: r, effectiveItems }) => ({
                             repo: r.repoName,
                             path: r.displayRoot,
                             branch: r.branch,
@@ -1827,8 +1906,9 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                             untrackedCount: r.untrackedCount,
                             unmergedCount: r.unmergedCount,
                             aheadCount: r.aheadCount,
-                            pendingItems: r.pendingItems,
+                            pendingItems: effectiveItems,
                           })),
+                          ...(deliveryWarnings.length > 0 ? { deliveryWarnings } : {}),
                           gitDelivery,
                           guidance,
                           message:
@@ -1929,12 +2009,24 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                       status: completed.status,
                       changed: ['status'],
                       validation: { valid: true, gated: false },
+                      ...(deliveryWarnings.length > 0 ? { deliveryWarnings } : {}),
                       nextStep: `WorkSession ${completed.code} completed.`,
                     }),
                     isError: false,
                   };
                 }
-                return { content: JSON.stringify({ ok: true, ...completed }, null, 2), isError: false };
+                return {
+                  content: JSON.stringify(
+                    {
+                      ok: true,
+                      ...completed,
+                      ...(deliveryWarnings.length > 0 ? { deliveryWarnings } : {}),
+                    },
+                    null,
+                    2,
+                  ),
+                  isError: false,
+                };
               } catch (gateErr) {
                 if (gateErr instanceof VerificationGateError) {
                   const held =
