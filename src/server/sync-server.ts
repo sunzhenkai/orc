@@ -3,23 +3,45 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   DEFAULT_SYNC_CHANGES_LIMIT,
+  isSyncEntityType,
   MAX_SYNC_CHANGES_LIMIT,
   MAX_SYNC_PUSH_BATCH_SIZE,
   normalizeSyncDomainScopeList,
   SyncChangeValidationError,
   SyncPayloadSecurityError,
+  type SyncEntityType,
   type SyncHealthResponse,
   type SyncPushChange,
 } from '../domain/sync.js';
 import {
   createSyncStore,
   type ISyncStore,
+  type SyncEntityRecord,
   type SyncStorageDriver,
 } from './storage/index.js';
+import { WEB_UI_CSS, WEB_UI_HTML, WEB_UI_JS } from './web-ui/assets.js';
+import {
+  extractUiSessionIdFromRequest,
+  UiAuthManager,
+  type UiAuthMode,
+} from './web-ui/auth.js';
 
 export const DEFAULT_SYNC_SERVER_HOST = '127.0.0.1';
 export const DEFAULT_SYNC_SERVER_PORT = 8787;
 export const DEFAULT_SYNC_MAX_BODY_BYTES = 2 * 1024 * 1024;
+const UI_LOGIN_MAX_BODY_BYTES = 4096;
+const DEFAULT_UI_PAGE_LIMIT = 50;
+const MAX_UI_PAGE_LIMIT = 200;
+const UI_ENTITY_HISTORY_LIMIT = 50;
+
+const WEB_UI_SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+};
 
 export interface OrcSyncServerOptions {
   /** Bind host (default: `127.0.0.1`). */
@@ -39,6 +61,10 @@ export interface OrcSyncServerOptions {
   readonly store?: ISyncStore;
   /** Required operator bootstrap token used by `POST /api/v1/devices/register`. */
   readonly bootstrapToken: string;
+  /** Optional dedicated read-only Web UI token (when set, UI auth accepts only this token). */
+  readonly uiToken?: string;
+  /** Enable the built-in read-only Web UI and `/api/v1/ui/*` routes (default: `true`). */
+  readonly enableWebUi?: boolean;
   /** Maximum accepted JSON request body size in bytes (default: 2 MiB). */
   readonly maxBodyBytes?: number;
   /** Optional diagnostic logger callback. */
@@ -56,6 +82,9 @@ export interface OrcSyncServerHandle {
   readonly host: string;
   readonly port: number;
   readonly url: string;
+  readonly webUiEnabled: boolean;
+  readonly webUiUrl: string | null;
+  readonly uiAuthMode: UiAuthMode;
   close(): Promise<void>;
 }
 
@@ -180,6 +209,48 @@ function parseOptionalNonNegativeInt(raw: string | null, name: string, fallback:
   return parsed;
 }
 
+function sendStaticAsset(
+  res: ServerResponse,
+  contentType: string,
+  body: string,
+): void {
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    ...WEB_UI_SECURITY_HEADERS,
+  });
+  res.end(body);
+}
+
+function parseOptionalEntityType(raw: string | null): SyncEntityType | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!isSyncEntityType(normalized)) {
+    throw new SyncHttpError(
+      400,
+      'invalid_query',
+      `Query parameter 'type' must be a valid entity type.`,
+    );
+  }
+  return normalized;
+}
+
+function parseOptionalBoolean(raw: string | null): boolean {
+  if (raw === null) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === 'true' || normalized === '1' || normalized === 'yes';
+}
+
+function serializeEntityForUi(entity: SyncEntityRecord): Record<string, unknown> {
+  return {
+    ...entity,
+    payload: entity.payload ?? null,
+    payloadJson:
+      entity.payload === null || entity.payload === undefined
+        ? null
+        : JSON.stringify(entity.payload),
+  };
+}
+
 function parseCsvParam(raw: string | null): string[] {
   if (!raw || !raw.trim()) return [];
   return normalizeSyncDomainScopeList(raw.split(','));
@@ -188,6 +259,8 @@ function parseCsvParam(raw: string | null): string[] {
 export interface OrcSyncRequestHandlerDeps {
   readonly store: ISyncStore;
   readonly bootstrapToken: string;
+  readonly uiToken?: string;
+  readonly enableWebUi?: boolean;
   readonly maxBodyBytes?: number;
   readonly logger?: (message: string) => void;
 }
@@ -199,6 +272,22 @@ export function createOrcSyncRequestHandler(
   deps: OrcSyncRequestHandlerDeps,
 ): (req: IncomingMessage, res: ServerResponse) => void {
   const maxBodyBytes = deps.maxBodyBytes ?? DEFAULT_SYNC_MAX_BODY_BYTES;
+  const webUiEnabled = deps.enableWebUi !== false;
+  const uiAuth = new UiAuthManager({
+    ...(deps.uiToken !== undefined ? { uiToken: deps.uiToken } : {}),
+    bootstrapToken: deps.bootstrapToken,
+    verifyDeviceTokenReadOnly: async (token) => {
+      const device = await deps.store.verifyDeviceToken(token, { touchLastSeen: false });
+      return device !== undefined;
+    },
+  });
+
+  const requireUiAuth = async (req: IncomingMessage): Promise<void> => {
+    const auth = await uiAuth.authenticateRequest(req);
+    if (!auth.authenticated) {
+      throw new SyncHttpError(401, 'unauthorized', 'UI authentication required.');
+    }
+  };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method ?? 'GET').toUpperCase();
@@ -211,6 +300,302 @@ export function createOrcSyncRequestHandler(
     }
 
     const pathname = url.pathname.replace(/\/+$/u, '') || '/';
+
+    // 0. Optional read-only Web UI static shell & /api/v1/ui/* endpoints
+    if (webUiEnabled) {
+      if (pathname === '/' || pathname === '/ui') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: `Use GET for ${pathname}.` },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        sendStaticAsset(res, 'text/html; charset=utf-8', WEB_UI_HTML);
+        return;
+      }
+
+      if (pathname === '/ui/app.css') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use GET for /ui/app.css.' },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        sendStaticAsset(res, 'text/css; charset=utf-8', WEB_UI_CSS);
+        return;
+      }
+
+      if (pathname === '/ui/app.js') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use GET for /ui/app.js.' },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        sendStaticAsset(res, 'application/javascript; charset=utf-8', WEB_UI_JS);
+        return;
+      }
+
+      if (pathname === '/api/v1/ui/auth/status') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use GET for /api/v1/ui/auth/status.' },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        const auth = await uiAuth.authenticateRequest(req);
+        if (auth.authenticated) {
+          sendJson(res, 200, {
+            authenticated: true,
+            authMode: uiAuth.authMode,
+            authKind: auth.authKind,
+          });
+        } else {
+          sendJson(res, 200, {
+            authenticated: false,
+            authMode: uiAuth.authMode,
+          });
+        }
+        return;
+      }
+
+      if (pathname === '/api/v1/ui/auth/login') {
+        if (method !== 'POST') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use POST for /api/v1/ui/auth/login.' },
+            { Allow: 'POST' },
+          );
+          return;
+        }
+        const body = await readJsonBody(req, UI_LOGIN_MAX_BODY_BYTES);
+        const token = typeof body['token'] === 'string' ? body['token'] : '';
+        const verified = await uiAuth.verifyToken(token);
+        if (!verified.ok) {
+          sendJson(res, 401, { error: 'unauthorized', message: 'Invalid token.' });
+          return;
+        }
+        const { sessionId } = uiAuth.createSession(verified.authKind);
+        sendJson(
+          res,
+          200,
+          { ok: true, authMode: uiAuth.authMode, authKind: verified.authKind },
+          { 'Set-Cookie': uiAuth.buildSessionCookie(sessionId, req) },
+        );
+        return;
+      }
+
+      if (pathname === '/api/v1/ui/auth/logout') {
+        if (method !== 'POST') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use POST for /api/v1/ui/auth/logout.' },
+            { Allow: 'POST' },
+          );
+          return;
+        }
+        const sessionId = extractUiSessionIdFromRequest(req);
+        if (sessionId) {
+          uiAuth.revokeSession(sessionId);
+        }
+        sendJson(
+          res,
+          200,
+          { ok: true },
+          { 'Set-Cookie': uiAuth.buildClearSessionCookie(req) },
+        );
+        return;
+      }
+
+      if (pathname === '/api/v1/ui/overview') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use GET for /api/v1/ui/overview.' },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        await requireUiAuth(req);
+        const stats = await deps.store.getStats();
+        sendJson(res, 200, {
+          service: 'orc-sync',
+          protocolVersion: 'v1',
+          dialect: deps.store.driver,
+          latestSeq: stats.latestSeq,
+          stats,
+          authMode: uiAuth.authMode,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/v1/ui/entities') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use GET for /api/v1/ui/entities.' },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        await requireUiAuth(req);
+        const entityType = parseOptionalEntityType(url.searchParams.get('type'));
+        const domainSlug = url.searchParams.get('domain')?.trim() || undefined;
+        const includeDeleted = parseOptionalBoolean(url.searchParams.get('includeDeleted'));
+        const search = url.searchParams.get('q')?.trim() || undefined;
+        const rawLimit = parseOptionalNonNegativeInt(
+          url.searchParams.get('limit'),
+          'limit',
+          DEFAULT_UI_PAGE_LIMIT,
+        );
+        const limit = Math.max(1, Math.min(MAX_UI_PAGE_LIMIT, rawLimit));
+        const offset = parseOptionalNonNegativeInt(url.searchParams.get('offset'), 'offset', 0);
+
+        const result = await deps.store.listEntities({
+          ...(entityType !== undefined ? { entityType } : {}),
+          ...(domainSlug !== undefined ? { domainSlug } : {}),
+          includeDeleted,
+          ...(search !== undefined ? { search } : {}),
+          limit,
+          offset,
+        });
+        sendJson(res, 200, {
+          items: result.items.map(serializeEntityForUi),
+          total: result.total,
+          limit,
+          offset,
+        });
+        return;
+      }
+
+      const entityDetailMatch = /^\/api\/v1\/ui\/entities\/([^/]+)\/([^/]+)$/u.exec(pathname);
+      if (entityDetailMatch) {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use GET for entity detail.' },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        await requireUiAuth(req);
+        let rawType: string;
+        let entityId: string;
+        try {
+          rawType = decodeURIComponent(entityDetailMatch[1]!);
+          entityId = decodeURIComponent(entityDetailMatch[2]!);
+        } catch {
+          throw new SyncHttpError(400, 'invalid_request', 'Malformed URL encoding in entity path.');
+        }
+        const normalizedType = rawType.trim().toLowerCase();
+        if (!isSyncEntityType(normalizedType)) {
+          throw new SyncHttpError(400, 'invalid_entity_type', `Invalid entity type '${rawType}'.`);
+        }
+        const entity = await deps.store.getEntity(normalizedType, entityId);
+        if (!entity) {
+          sendJson(res, 404, { error: 'not_found', message: 'Entity not found.' });
+          return;
+        }
+        const history = await deps.store.listRecentChanges({
+          entityType: normalizedType,
+          entityId,
+          limit: UI_ENTITY_HISTORY_LIMIT,
+        });
+        sendJson(res, 200, {
+          entity: serializeEntityForUi(entity),
+          history: history.items,
+        });
+        return;
+      }
+
+      if (pathname === '/api/v1/ui/devices') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use GET for /api/v1/ui/devices.' },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        await requireUiAuth(req);
+        const devices = await deps.store.listDevices();
+        sendJson(res, 200, {
+          items: devices.map(({ id, name, createdAt, lastSeenAt }) => ({
+            id,
+            name,
+            createdAt,
+            lastSeenAt,
+          })),
+        });
+        return;
+      }
+
+      if (pathname === '/api/v1/ui/changes') {
+        if (method !== 'GET') {
+          sendJson(
+            res,
+            405,
+            { error: 'method_not_allowed', message: 'Use GET for /api/v1/ui/changes.' },
+            { Allow: 'GET' },
+          );
+          return;
+        }
+        await requireUiAuth(req);
+        const rawBeforeSeq = url.searchParams.get('beforeSeq');
+        const beforeSeq =
+          rawBeforeSeq !== null && rawBeforeSeq.trim() !== ''
+            ? parseOptionalNonNegativeInt(rawBeforeSeq, 'beforeSeq', 0)
+            : undefined;
+        const entityType = parseOptionalEntityType(url.searchParams.get('type'));
+        const entityId = url.searchParams.get('entityId')?.trim() || undefined;
+        const domainSlug = url.searchParams.get('domain')?.trim() || undefined;
+        const deviceId = url.searchParams.get('deviceId')?.trim() || undefined;
+        const rawLimit = parseOptionalNonNegativeInt(
+          url.searchParams.get('limit'),
+          'limit',
+          DEFAULT_UI_PAGE_LIMIT,
+        );
+        const limit = Math.max(1, Math.min(MAX_UI_PAGE_LIMIT, rawLimit));
+
+        const result = await deps.store.listRecentChanges({
+          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+          ...(entityType !== undefined ? { entityType } : {}),
+          ...(entityId !== undefined ? { entityId } : {}),
+          ...(domainSlug !== undefined ? { domainSlug } : {}),
+          ...(deviceId !== undefined ? { deviceId } : {}),
+          limit,
+        });
+        const nextBeforeSeq =
+          result.hasMore && result.items.length > 0
+            ? result.items[result.items.length - 1]!.seq
+            : null;
+        sendJson(res, 200, {
+          items: result.items,
+          hasMore: result.hasMore,
+          nextBeforeSeq,
+        });
+        return;
+      }
+    }
 
     // 1. GET /api/v1/healthz (unauthenticated)
     if (pathname === '/api/v1/healthz') {
@@ -452,9 +837,15 @@ export async function createOrcSyncServer(
       ...(options.dataDir !== undefined ? { dataDir: options.dataDir } : {}),
     }));
 
+  const uiToken = options.uiToken?.trim() || undefined;
+  const webUiEnabled = options.enableWebUi !== false;
+  const uiAuthMode: UiAuthMode = uiToken !== undefined ? 'ui_token' : 'server_token';
+
   const handler = createOrcSyncRequestHandler({
     store,
     bootstrapToken,
+    ...(uiToken !== undefined ? { uiToken } : {}),
+    enableWebUi: webUiEnabled,
     ...(options.maxBodyBytes !== undefined ? { maxBodyBytes: options.maxBodyBytes } : {}),
     ...(options.logger !== undefined ? { logger: options.logger } : {}),
   });
@@ -520,6 +911,9 @@ export async function createOrcSyncServer(
     host,
     port: boundPort,
     url,
+    webUiEnabled,
+    webUiUrl: webUiEnabled ? `${url}/ui` : null,
+    uiAuthMode,
     close,
   };
 }

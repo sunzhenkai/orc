@@ -20,7 +20,11 @@ import { generateSyncDeviceToken, hashSyncToken, SqlSyncStore } from './sql-sync
 import {
   SYNC_STORAGE_DRIVERS,
   type ISyncStore,
+  type ListRecentChangesOptions,
+  type ListRecentChangesResult,
   type ListSyncChangesOptions,
+  type ListSyncEntitiesOptions,
+  type ListSyncEntitiesResult,
   type RegisterSyncDeviceInput,
   type SqlDialect,
   type SqlDriver,
@@ -28,10 +32,14 @@ import {
   type SqlParam,
   type SqlRunResult,
   type SqlTransaction,
+  type SyncChangelogRow,
+  type SyncEntityCountStats,
   type SyncEntityRecord,
   type SyncStorageDriver,
   type SyncStoreConfig,
   type SyncStoreOptions,
+  type SyncStoreStats,
+  type VerifyDeviceTokenOptions,
 } from './types.js';
 import { parseSyncStoreConfig, redactDbUrl, resolveSyncServerDbPath } from './url.js';
 
@@ -109,7 +117,11 @@ export {
 
 export type {
   ISyncStore,
+  ListRecentChangesOptions,
+  ListRecentChangesResult,
   ListSyncChangesOptions,
+  ListSyncEntitiesOptions,
+  ListSyncEntitiesResult,
   MysqlPool,
   MysqlPoolConnection,
   MysqlPoolFactory,
@@ -125,8 +137,12 @@ export type {
   SqlParam,
   SqlRunResult,
   SqlTransaction,
+  SyncChangelogRow,
+  SyncEntityCountStats,
   SyncEntityRecord,
   SyncStorageDriver,
   SyncStoreConfig,
   SyncStoreOptions,
+  SyncStoreStats,
+  VerifyDeviceTokenOptions,
 };

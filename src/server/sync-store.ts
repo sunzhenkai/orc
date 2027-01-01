@@ -9,12 +9,20 @@ import {
   SqliteSqlDriver,
   SqlSyncStore,
   type ISyncStore,
+  type ListRecentChangesOptions,
+  type ListRecentChangesResult,
   type ListSyncChangesOptions,
+  type ListSyncEntitiesOptions,
+  type ListSyncEntitiesResult,
   type RegisterSyncDeviceInput,
+  type SyncChangelogRow,
+  type SyncEntityCountStats,
   type SyncEntityRecord,
   type SyncStorageDriver,
   type SyncStoreConfig,
   type SyncStoreOptions,
+  type SyncStoreStats,
+  type VerifyDeviceTokenOptions,
 } from './storage/index.js';
 
 /**
@@ -50,10 +58,18 @@ export {
 
 export type {
   ISyncStore,
+  ListRecentChangesOptions,
+  ListRecentChangesResult,
   ListSyncChangesOptions,
+  ListSyncEntitiesOptions,
+  ListSyncEntitiesResult,
   RegisterSyncDeviceInput,
+  SyncChangelogRow,
+  SyncEntityCountStats,
   SyncEntityRecord,
   SyncStorageDriver,
   SyncStoreConfig,
   SyncStoreOptions,
+  SyncStoreStats,
+  VerifyDeviceTokenOptions,
 };

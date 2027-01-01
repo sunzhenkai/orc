@@ -9,6 +9,8 @@ services:
     environment:
       # Generate with: openssl rand -hex 32
       ORC_SYNC_BOOTSTRAP_TOKEN: ${ORC_SYNC_BOOTSTRAP_TOKEN:?Set ORC_SYNC_BOOTSTRAP_TOKEN before starting}
+      # Optional: dedicated read-only Web UI token (if unset, UI accepts bootstrap or device tokens read-only).
+      ORC_SYNC_UI_TOKEN: "${ORC_SYNC_UI_TOKEN:-}"
       ORC_SYNC_DATA_DIR: /data
       # Optional: override SQLite with PostgreSQL or MySQL (takes precedence over ORC_SYNC_DATA_DIR).
       # Requires the corresponding optional dependency (`pg` or `mysql2`) installed in the image.

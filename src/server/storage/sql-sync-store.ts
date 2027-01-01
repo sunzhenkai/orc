@@ -5,6 +5,7 @@ import {
   MAX_SYNC_CHANGES_LIMIT,
   normalizeSyncDomainScopeList,
   SYNC_DEVICE_TOKEN_PREFIX,
+  SYNC_ENTITY_TYPES,
   validateSyncPushChange,
   type SyncAcceptedChange,
   type SyncChange,
@@ -20,14 +21,67 @@ import {
 } from '../../domain/sync.js';
 import type {
   ISyncStore,
+  ListRecentChangesOptions,
+  ListRecentChangesResult,
   ListSyncChangesOptions,
+  ListSyncEntitiesOptions,
+  ListSyncEntitiesResult,
   RegisterSyncDeviceInput,
   SqlDialect,
   SqlDriver,
   SqlParam,
+  SyncChangelogRow,
+  SyncEntityCountStats,
   SyncEntityRecord,
   SyncStorageDriver,
+  SyncStoreStats,
+  VerifyDeviceTokenOptions,
 } from './types.js';
+
+const DEFAULT_UI_LIST_LIMIT = 50;
+const MAX_UI_LIST_LIMIT = 200;
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[!%_]/gu, (ch) => `!${ch}`);
+}
+
+function clampUiLimit(rawLimit: number | undefined): number {
+  const val = rawLimit ?? DEFAULT_UI_LIST_LIMIT;
+  if (!Number.isFinite(val)) return DEFAULT_UI_LIST_LIMIT;
+  return Math.max(1, Math.min(MAX_UI_LIST_LIMIT, Math.floor(val)));
+}
+
+function clampUiOffset(rawOffset: number | undefined): number {
+  if (rawOffset === undefined || !Number.isFinite(rawOffset) || rawOffset < 0) return 0;
+  return Math.floor(rawOffset);
+}
+
+function mapEntityRow(row: EntityRow): SyncEntityRecord {
+  return {
+    entityType: row.entity_type as SyncEntityType,
+    entityId: row.entity_id,
+    ...(row.domain_slug ? { domainSlug: row.domain_slug } : {}),
+    version: Number(row.version),
+    payload: parseStoredPayload(row.payload_json),
+    ...(row.deleted_at ? { deletedAt: row.deleted_at } : {}),
+    updatedAt: row.updated_at,
+    updatedByDeviceId: row.updated_by_device_id,
+  };
+}
+
+function mapChangelogRow(row: ChangelogRow): SyncChangelogRow {
+  return {
+    seq: Number(row.seq),
+    entityType: row.entity_type as SyncEntityType,
+    entityId: row.entity_id,
+    ...(row.domain_slug ? { domainSlug: row.domain_slug } : {}),
+    version: Number(row.version),
+    op: row.op as SyncOp,
+    payload: row.op === 'delete' ? null : parseStoredPayload(row.payload_json),
+    deviceId: row.device_id,
+    createdAt: row.created_at,
+  };
+}
 
 const DEVICE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u;
 const MAX_DEVICE_NAME_CHARS = 128;
@@ -177,9 +231,13 @@ export class SqlSyncStore implements ISyncStore {
   }
 
   /**
-   * Verifies a Bearer device token against its stored SHA-256 hash and updates `last_seen_at`.
+   * Verifies a Bearer device token against its stored SHA-256 hash.
+   * Updates `last_seen_at` unless `options.touchLastSeen` is `false`.
    */
-  async verifyDeviceToken(token: string): Promise<SyncDeviceInfo | undefined> {
+  async verifyDeviceToken(
+    token: string,
+    options?: VerifyDeviceTokenOptions,
+  ): Promise<SyncDeviceInfo | undefined> {
     const trimmed = token.trim();
     if (!trimmed) return undefined;
 
@@ -193,17 +251,21 @@ export class SqlSyncStore implements ISyncStore {
       return undefined;
     }
 
-    const now = nowIso();
-    await this.sqlDriver.run('UPDATE sync_devices SET last_seen_at = ? WHERE id = ?', [
-      now,
-      row.id,
-    ]);
+    const touchLastSeen = options?.touchLastSeen ?? true;
+    let lastSeenAt = row.last_seen_at;
+    if (touchLastSeen) {
+      lastSeenAt = nowIso();
+      await this.sqlDriver.run('UPDATE sync_devices SET last_seen_at = ? WHERE id = ?', [
+        lastSeenAt,
+        row.id,
+      ]);
+    }
 
     return {
       id: row.id,
       name: row.name,
       createdAt: row.created_at,
-      lastSeenAt: now,
+      lastSeenAt,
     };
   }
 
@@ -245,6 +307,61 @@ export class SqlSyncStore implements ISyncStore {
     return Number(row?.latest_seq ?? 0);
   }
 
+  async getStats(): Promise<SyncStoreStats> {
+    const latestSeq = await this.getLatestSeq();
+    const deviceCountRow = await this.sqlDriver.get<{
+      readonly cnt?: number | bigint | string;
+    }>('SELECT COUNT(*) AS cnt FROM sync_devices');
+    const changelogCountRow = await this.sqlDriver.get<{
+      readonly cnt?: number | bigint | string;
+    }>('SELECT COUNT(*) AS cnt FROM sync_changelog');
+    const entityCountRows = await this.sqlDriver.all<{
+      readonly entity_type: string;
+      readonly active_count?: number | bigint | string;
+      readonly deleted_count?: number | bigint | string;
+    }>(
+      `SELECT
+         entity_type,
+         SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END) AS active_count,
+         SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS deleted_count
+       FROM sync_entities
+       GROUP BY entity_type`,
+    );
+    const domainRows = await this.sqlDriver.all<{
+      readonly domain_slug: string | null;
+    }>(
+      `SELECT DISTINCT domain_slug
+       FROM sync_entities
+       WHERE domain_slug IS NOT NULL AND domain_slug <> ''
+       ORDER BY domain_slug ASC`,
+    );
+
+    const entityCounts = {} as Record<SyncEntityType, SyncEntityCountStats>;
+    for (const entityType of SYNC_ENTITY_TYPES) {
+      entityCounts[entityType] = { active: 0, deleted: 0 };
+    }
+    for (const row of entityCountRows) {
+      if (row.entity_type in entityCounts) {
+        entityCounts[row.entity_type as SyncEntityType] = {
+          active: Number(row.active_count ?? 0),
+          deleted: Number(row.deleted_count ?? 0),
+        };
+      }
+    }
+
+    const domains = domainRows
+      .map((row) => row.domain_slug)
+      .filter((slug): slug is string => typeof slug === 'string' && slug.length > 0);
+
+    return {
+      latestSeq,
+      deviceCount: Number(deviceCountRow?.cnt ?? 0),
+      changelogCount: Number(changelogCountRow?.cnt ?? 0),
+      entityCounts,
+      domains,
+    };
+  }
+
   async getEntity(
     entityType: SyncEntityType,
     entityId: string,
@@ -256,15 +373,109 @@ export class SqlSyncStore implements ISyncStore {
       [entityType, entityId],
     );
     if (!row) return undefined;
+    return mapEntityRow(row);
+  }
+
+  async listEntities(options: ListSyncEntitiesOptions = {}): Promise<ListSyncEntitiesResult> {
+    const limit = clampUiLimit(options.limit);
+    const offset = clampUiOffset(options.offset);
+    const conditions: string[] = [];
+    const params: SqlParam[] = [];
+
+    if (options.entityType !== undefined) {
+      conditions.push('entity_type = ?');
+      params.push(options.entityType);
+    }
+
+    const trimmedDomain = options.domainSlug?.trim().toLowerCase();
+    if (trimmedDomain) {
+      conditions.push('domain_slug = ?');
+      params.push(trimmedDomain);
+    }
+
+    if (options.includeDeleted !== true) {
+      conditions.push('deleted_at IS NULL');
+    }
+
+    const trimmedSearch = options.search?.trim();
+    if (trimmedSearch) {
+      const pattern = `%${escapeLikePattern(trimmedSearch.toLowerCase())}%`;
+      conditions.push(
+        "(LOWER(entity_id) LIKE ? ESCAPE '!' OR LOWER(COALESCE(domain_slug, '')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(payload_json, '')) LIKE ? ESCAPE '!')",
+      );
+      params.push(pattern, pattern, pattern);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const countRow = await this.sqlDriver.get<{ readonly total?: number | bigint | string }>(
+      `SELECT COUNT(*) AS total FROM sync_entities ${whereClause}`,
+      params,
+    );
+    const rows = await this.sqlDriver.all<EntityRow>(
+      `SELECT entity_type, entity_id, domain_slug, version, payload_json, deleted_at, updated_at, updated_by_device_id
+       FROM sync_entities
+       ${whereClause}
+       ORDER BY updated_at DESC, entity_id ASC
+       LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
+    );
+
     return {
-      entityType: row.entity_type as SyncEntityType,
-      entityId: row.entity_id,
-      ...(row.domain_slug ? { domainSlug: row.domain_slug } : {}),
-      version: Number(row.version),
-      payload: parseStoredPayload(row.payload_json),
-      ...(row.deleted_at ? { deletedAt: row.deleted_at } : {}),
-      updatedAt: row.updated_at,
-      updatedByDeviceId: row.updated_by_device_id,
+      items: rows.map(mapEntityRow),
+      total: Number(countRow?.total ?? 0),
+    };
+  }
+
+  async listRecentChanges(
+    options: ListRecentChangesOptions = {},
+  ): Promise<ListRecentChangesResult> {
+    const limit = clampUiLimit(options.limit);
+    const conditions: string[] = [];
+    const params: SqlParam[] = [];
+
+    if (options.beforeSeq !== undefined && Number.isSafeInteger(options.beforeSeq) && options.beforeSeq >= 0) {
+      conditions.push('seq < ?');
+      params.push(options.beforeSeq);
+    }
+
+    if (options.entityType !== undefined) {
+      conditions.push('entity_type = ?');
+      params.push(options.entityType);
+    }
+
+    const trimmedEntityId = options.entityId?.trim();
+    if (trimmedEntityId) {
+      conditions.push('entity_id = ?');
+      params.push(trimmedEntityId);
+    }
+
+    const trimmedDomain = options.domainSlug?.trim().toLowerCase();
+    if (trimmedDomain) {
+      conditions.push('domain_slug = ?');
+      params.push(trimmedDomain);
+    }
+
+    const trimmedDeviceId = options.deviceId?.trim();
+    if (trimmedDeviceId) {
+      conditions.push('device_id = ?');
+      params.push(trimmedDeviceId);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = await this.sqlDriver.all<ChangelogRow>(
+      `SELECT seq, entity_type, entity_id, domain_slug, version, op, payload_json, device_id, created_at
+       FROM sync_changelog
+       ${whereClause}
+       ORDER BY seq DESC
+       LIMIT ?`,
+      [...params, limit + 1],
+    );
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    return {
+      items: pageRows.map(mapChangelogRow),
+      hasMore,
     };
   }
 
@@ -322,17 +533,7 @@ export class SqlSyncStore implements ISyncStore {
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
     const latestSeq = await this.getLatestSeq();
 
-    const changes: SyncChange[] = pageRows.map((row) => ({
-      seq: Number(row.seq),
-      entityType: row.entity_type as SyncEntityType,
-      entityId: row.entity_id,
-      ...(row.domain_slug ? { domainSlug: row.domain_slug } : {}),
-      version: Number(row.version),
-      op: row.op as SyncOp,
-      payload: row.op === 'delete' ? null : parseStoredPayload(row.payload_json),
-      deviceId: row.device_id,
-      createdAt: row.created_at,
-    }));
+    const changes: SyncChange[] = pageRows.map(mapChangelogRow);
 
     const nextSeq = hasMore ? changes[changes.length - 1]!.seq : Math.max(since, latestSeq);
 

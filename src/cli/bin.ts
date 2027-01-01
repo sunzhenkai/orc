@@ -7326,6 +7326,16 @@ export function buildCli(appFactory?: CliAppFactory): Command {
       'Environment variable holding the bootstrap token',
       'ORC_SYNC_BOOTSTRAP_TOKEN',
     )
+    .option(
+      '--ui-token <token>',
+      'Optional dedicated read-only Web UI access token (defaults to bootstrap/device token auth)',
+    )
+    .option(
+      '--ui-token-env <envVar>',
+      'Environment variable holding the Web UI token',
+      'ORC_SYNC_UI_TOKEN',
+    )
+    .option('--no-ui', 'Disable the built-in read-only Web UI and /api/v1/ui/* routes')
     .option('--json', t('cli.opt.json'))
     .action(
       async (opts: {
@@ -7335,6 +7345,9 @@ export function buildCli(appFactory?: CliAppFactory): Command {
         readonly dataDir?: string;
         readonly bootstrapToken?: string;
         readonly bootstrapTokenEnv?: string;
+        readonly uiToken?: string;
+        readonly uiTokenEnv?: string;
+        readonly ui?: boolean;
         readonly json?: boolean;
       }) => {
         const {
@@ -7358,6 +7371,10 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             `Bootstrap token is required. Pass --bootstrap-token <token> or set environment variable '${envVarName}'.`,
           );
         }
+        const uiTokenEnvVar = opts.uiTokenEnv?.trim() || 'ORC_SYNC_UI_TOKEN';
+        const uiToken =
+          (opts.uiToken?.trim() || process.env[uiTokenEnvVar]?.trim() || '').trim() || undefined;
+        const enableWebUi = opts.ui !== false;
         const dbUrl =
           opts.dbUrl?.trim() || process.env['ORC_SYNC_DB_URL']?.trim() || undefined;
         const dataDir =
@@ -7369,6 +7386,8 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           ...(dbUrl ? { dbUrl } : {}),
           ...(dataDir ? { dataDir } : {}),
           bootstrapToken,
+          ...(uiToken ? { uiToken } : {}),
+          enableWebUi,
           logger: (msg) => {
             process.stderr.write(`${msg}\n`);
           },
@@ -7383,6 +7402,9 @@ export function buildCli(appFactory?: CliAppFactory): Command {
             driver: handle.driver,
             db: handle.targetDisplay,
             ...(handle.dbPath !== undefined ? { dbPath: handle.dbPath } : {}),
+            webUiEnabled: handle.webUiEnabled,
+            webUiUrl: handle.webUiUrl,
+            uiAuthMode: handle.uiAuthMode,
           });
         } else {
           process.stdout.write(
@@ -7390,6 +7412,11 @@ export function buildCli(appFactory?: CliAppFactory): Command {
           );
           process.stdout.write(`  db: ${handle.targetDisplay} (${handle.driver})\n`);
           process.stdout.write(`  health: ${handle.url}/api/v1/healthz\n`);
+          if (handle.webUiEnabled && handle.webUiUrl) {
+            process.stdout.write(`  ui: ${handle.webUiUrl} (auth: ${handle.uiAuthMode})\n`);
+          } else {
+            process.stdout.write(`  ui: disabled\n`);
+          }
         }
 
         await new Promise<void>((resolve) => {

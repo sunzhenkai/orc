@@ -62,6 +62,64 @@ export interface SyncEntityRecord {
   readonly updatedByDeviceId: string;
 }
 
+export interface VerifyDeviceTokenOptions {
+  /** When `false`, validates the token without mutating `last_seen_at` (default: `true`). */
+  readonly touchLastSeen?: boolean;
+}
+
+export interface SyncEntityCountStats {
+  readonly active: number;
+  readonly deleted: number;
+}
+
+export interface SyncStoreStats {
+  readonly latestSeq: number;
+  readonly deviceCount: number;
+  readonly changelogCount: number;
+  readonly entityCounts: Record<SyncEntityType, SyncEntityCountStats>;
+  readonly domains: string[];
+}
+
+export interface ListSyncEntitiesOptions {
+  readonly entityType?: SyncEntityType;
+  readonly domainSlug?: string;
+  readonly includeDeleted?: boolean;
+  readonly search?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export interface ListSyncEntitiesResult {
+  readonly items: SyncEntityRecord[];
+  readonly total: number;
+}
+
+export interface SyncChangelogRow {
+  readonly seq: number;
+  readonly entityType: SyncEntityType;
+  readonly entityId: string;
+  readonly domainSlug?: string;
+  readonly version: number;
+  readonly op: 'upsert' | 'delete';
+  readonly payload?: SyncEntityPayload | null;
+  readonly deviceId: string;
+  readonly createdAt: string;
+}
+
+export interface ListRecentChangesOptions {
+  readonly beforeSeq?: number;
+  readonly entityType?: SyncEntityType;
+  readonly entityId?: string;
+  readonly domainSlug?: string;
+  readonly deviceId?: string;
+  readonly limit?: number;
+}
+
+export interface ListRecentChangesResult {
+  readonly items: SyncChangelogRow[];
+  readonly hasMore: boolean;
+}
+
 /**
  * Unified async storage contract for `orc` Tier 1 sync server backends
  * (SQLite, PostgreSQL, and MySQL).
@@ -74,15 +132,21 @@ export interface ISyncStore {
   readonly dbPath?: string;
 
   registerDevice(input: RegisterSyncDeviceInput): Promise<SyncDeviceRegisterResponse>;
-  verifyDeviceToken(token: string): Promise<SyncDeviceInfo | undefined>;
+  verifyDeviceToken(
+    token: string,
+    options?: VerifyDeviceTokenOptions,
+  ): Promise<SyncDeviceInfo | undefined>;
   getDevice(deviceId: string): Promise<SyncDeviceInfo | undefined>;
   listDevices(): Promise<SyncDeviceInfo[]>;
   revokeDevice(deviceId: string): Promise<boolean>;
   getLatestSeq(): Promise<number>;
+  getStats(): Promise<SyncStoreStats>;
   getEntity(
     entityType: SyncEntityType,
     entityId: string,
   ): Promise<SyncEntityRecord | undefined>;
+  listEntities(options?: ListSyncEntitiesOptions): Promise<ListSyncEntitiesResult>;
+  listRecentChanges(options?: ListRecentChangesOptions): Promise<ListRecentChangesResult>;
   listChanges(options?: ListSyncChangesOptions): Promise<SyncChangesResponse>;
   pushChanges(deviceId: string, changes: readonly SyncPushChange[]): Promise<SyncPushResponse>;
   close(): Promise<void>;

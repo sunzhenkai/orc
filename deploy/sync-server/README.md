@@ -22,6 +22,21 @@ docker compose up -d --build
 curl -sS http://127.0.0.1:8787/api/v1/healthz
 ```
 
+## Read-Only Web UI & Token Auth
+
+By default `orc serve` exposes a read-only Web UI at `/` and `/ui` backed by `GET`-only `/api/v1/ui/*` endpoints. Pass `--no-ui` to disable both the UI shell and `/api/v1/ui/*` routes.
+
+Two authentication modes are supported:
+
+- **`ui_token` mode (recommended for shared read-only viewing)**: set `--ui-token <token>` or `ORC_SYNC_UI_TOKEN` (customizable via `--ui-token-env`). Only that dedicated token is accepted by the UI; bootstrap and device tokens are rejected for UI login.
+- **`server_token` mode (default when `ORC_SYNC_UI_TOKEN` is empty)**: UI login accepts either `ORC_SYNC_BOOTSTRAP_TOKEN` or a registered device token (verified read-only without updating `last_seen_at`).
+
+Auth & security notes:
+
+- UI endpoints accept `Authorization: Bearer <token>` or an `HttpOnly; SameSite=Strict` session cookie (`orc_ui_session`, marked `Secure` over HTTPS / `X-Forwarded-Proto: https`). Tokens in URL query parameters are never accepted.
+- Device token hashes (`token_hash`) are never exposed in `/api/v1/ui/devices`.
+- Non-`GET` requests to read-only UI data endpoints return `405 Method Not Allowed`.
+
 ## Reverse Proxy & TLS Termination
 
 By default `docker-compose.yml` binds `127.0.0.1:8787`. Always place a TLS-terminating reverse proxy (such as Caddy, Nginx, or Traefik) in front of `orc-sync` before exposing it across a network.
