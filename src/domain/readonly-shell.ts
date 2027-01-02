@@ -470,7 +470,11 @@ function tokenizeReadOnlySegments(raw: string): TokenizeResult {
  * 1) after `--` (end of options), OR
  * 2) path-prefixed with a literal non-dash prefix containing `/` before the first glob char
  *    (e.g. `/abs/dir/*.py`, `./*.ts`, `src/**\/*.ts`), which POSIX pathname expansion guarantees
- *    can never expand to a token starting with `-`.
+ *    can never expand to a token starting with `-`, OR
+ * 3) prefixed with a safe non-empty literal prefix starting with `[A-Za-z0-9._]` before the first
+ *    glob char (e.g. `vitest*`, `tsconfig*.json`, `package*.json`), which likewise cannot expand
+ *    to a leading-dash option (while still rejecting leading wildcards like `*`, `*.ts`, `?foo`,
+ *    `[a-z]*`, leading `-` globs like `-a*`, and leading `+` globs like `+foo*`).
  */
 function hasSafeGlobPlacement(tokens: readonly ShellToken[]): ReadOnlyShellCheckResult | null {
   let afterDoubleDash = false;
@@ -484,11 +488,12 @@ function hasSafeGlobPlacement(tokens: readonly ShellToken[]): ReadOnlyShellCheck
     if (afterDoubleDash) continue;
     const firstGlobIdx = tok.value.search(/[*?\[]/u);
     const literalPrefix = firstGlobIdx >= 0 ? tok.value.slice(0, firstGlobIdx) : tok.value;
-    if (
-      firstGlobIdx <= 0 ||
-      tok.value.startsWith('-') ||
-      !literalPrefix.includes('/')
-    ) {
+    const hasSafeLiteralPrefix =
+      firstGlobIdx > 0 &&
+      !tok.value.startsWith('-') &&
+      !tok.value.startsWith('+') &&
+      (literalPrefix.includes('/') || /^[A-Za-z0-9._]/u.test(literalPrefix));
+    if (!hasSafeLiteralPrefix) {
       return {
         allowed: false,
         reasonCode: 'unsafe_glob',
@@ -1070,31 +1075,54 @@ const GIT_GREP_VALUE_FLAGS = new Set([
   '--color',
 ]);
 
-function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResult {
-  const args = [...rawArgs];
-  while (args[0] === '-C' || args[0] === '--no-pager') {
-    const flag = args.shift();
-    if (flag === '-C') {
-      const dir = args.shift();
-      if (!dir?.trim() || dir.startsWith('-')) {
+function validateGitSegment(rawTokens: readonly ShellToken[]): ReadOnlyShellCheckResult {
+  const tokens = [...rawTokens];
+  while (tokens[0]?.value === '-C' || tokens[0]?.value === '--no-pager') {
+    const flagTok = tokens.shift()!;
+    if (flagTok.value === '-C') {
+      const dirTok = tokens.shift();
+      if (!dirTok?.value.trim() || dirTok.value.startsWith('-')) {
         return { allowed: false, reasonCode: 'unsafe_arguments', detail: 'git -C 缺少有效目录' };
+      }
+      if (dirTok.hasUnquotedGlob) {
+        return {
+          allowed: false,
+          reasonCode: 'unsafe_glob',
+          detail: `git -C 目录参数禁止未加引号的通配符 '${dirTok.value}'`,
+        };
       }
     }
   }
-  if (args[0]?.startsWith('-')) {
+  if (tokens[0]?.value.startsWith('-')) {
     return {
       allowed: false,
       reasonCode: 'option_not_allowed',
-      detail: `git 不允许全局选项 '${args[0]}'`,
+      detail: `git 不允许全局选项 '${tokens[0].value}'`,
     };
   }
 
-  const sub = args.shift();
-  if (!sub) {
+  const subTok = tokens.shift();
+  if (!subTok) {
     return { allowed: false, reasonCode: 'unsafe_arguments', detail: 'git 缺少只读子命令' };
   }
+  if (subTok.hasUnquotedGlob) {
+    return {
+      allowed: false,
+      reasonCode: 'unsafe_glob',
+      detail: `git 子命令禁止未加引号的通配符 '${subTok.value}'`,
+    };
+  }
+  const sub = subTok.value;
+  const args = tokens.map((t) => t.value);
 
   if (sub === 'remote') {
+    if (tokens.some((t) => t.hasUnquotedGlob)) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_glob',
+        detail: 'git remote 参数禁止未加引号的通配符',
+      };
+    }
     if (args.length === 0) return { allowed: true };
     if (args.length === 1 && (args[0] === '-v' || args[0] === '--verbose')) return { allowed: true };
     if (args[0] === 'show' && args.length <= 2 && (!args[1] || !args[1].startsWith('-'))) {
@@ -1108,6 +1136,13 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
   }
 
   if (sub === 'worktree') {
+    if (tokens.some((t) => t.hasUnquotedGlob)) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_glob',
+        detail: 'git worktree 参数禁止未加引号的通配符',
+      };
+    }
     if (
       args[0] === 'list' &&
       args
@@ -1120,6 +1155,13 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
   }
 
   if (sub === 'submodule') {
+    if (tokens.some((t) => t.hasUnquotedGlob)) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_glob',
+        detail: 'git submodule 参数禁止未加引号的通配符',
+      };
+    }
     if (
       args[0] === 'status' &&
       args
@@ -1134,6 +1176,7 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
   if (sub === 'branch' || sub === 'tag') {
     let sawList = false;
     let positionalCount = 0;
+    let hasUnquotedGlobPositional = false;
     let afterDoubleDash = false;
     const valueFlags = new Set([
       '--contains',
@@ -1146,10 +1189,12 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
       '--color',
       '--abbrev',
     ]);
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      const a = tok.value;
       if (afterDoubleDash) {
         positionalCount += 1;
+        if (tok.hasUnquotedGlob) hasUnquotedGlobPositional = true;
         continue;
       }
       if (a === '--') {
@@ -1164,12 +1209,28 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
         const eqIdx = a.indexOf('=');
         const flagName = eqIdx >= 0 ? a.slice(0, eqIdx) : a;
         if (valueFlags.has(flagName)) {
-          if (eqIdx < 0) {
-            if (i + 1 >= args.length) {
-              return { allowed: false, reasonCode: 'unsafe_arguments', detail: `git ${sub} '${a}' 缺少参数` };
+          if (eqIdx >= 0) {
+            if (tok.hasUnquotedGlob) {
+              return {
+                allowed: false,
+                reasonCode: 'unsafe_glob',
+                detail: `git ${sub} 选项 '${flagName}' 禁止未加引号的通配符`,
+              };
             }
-            i += 1;
+            continue;
           }
+          if (i + 1 >= tokens.length) {
+            return { allowed: false, reasonCode: 'unsafe_arguments', detail: `git ${sub} '${a}' 缺少参数` };
+          }
+          const valTok = tokens[i + 1]!;
+          if (valTok.hasUnquotedGlob) {
+            return {
+              allowed: false,
+              reasonCode: 'unsafe_glob',
+              detail: `git ${sub} 选项 '${a}' 参数禁止未加引号的通配符 '${valTok.value}'`,
+            };
+          }
+          i += 1;
           continue;
         }
         if (
@@ -1193,11 +1254,12 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
         };
       }
       positionalCount += 1;
+      if (tok.hasUnquotedGlob) hasUnquotedGlobPositional = true;
     }
-    if (positionalCount > 0 && !sawList) {
+    if ((positionalCount > 0 || hasUnquotedGlobPositional) && !sawList) {
       return {
         allowed: false,
-        reasonCode: 'unsafe_arguments',
+        reasonCode: hasUnquotedGlobPositional ? 'unsafe_glob' : 'unsafe_arguments',
         detail: `git ${sub} 带位置参数时必须显式指定 -l/--list`,
       };
     }
@@ -1205,6 +1267,13 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
   }
 
   if (sub === 'config') {
+    if (tokens.some((t) => t.hasUnquotedGlob)) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_glob',
+        detail: 'git config 参数禁止未加引号的通配符',
+      };
+    }
     let sawReadFlag = false;
     let sawList = false;
     let positionalCount = 0;
@@ -1351,9 +1420,17 @@ function buildSpecOptionRejectDetail(
 
 function validateSpecCommandSegment(
   cmd: string,
-  args: readonly string[],
+  argTokens: readonly ShellToken[],
   spec: CommandOptionSpec,
 ): ReadOnlyShellCheckResult {
+  if (spec.maxPositionals !== undefined && argTokens.some((t) => t.hasUnquotedGlob)) {
+    return {
+      allowed: false,
+      reasonCode: 'unsafe_glob',
+      detail: `${cmd} 限制位置参数数量，禁止未加引号的通配符展开`,
+    };
+  }
+  const args = argTokens.map((t) => t.value);
   let afterDoubleDash = false;
   let positionalCount = 0;
 
@@ -1765,7 +1842,7 @@ function validateReadOnlySegment(
   }
 
   if (cmd === 'git') {
-    return validateGitSegment(args);
+    return validateGitSegment(argTokens);
   }
 
   if (cmd === 'senv') {
@@ -1781,7 +1858,7 @@ function validateReadOnlySegment(
     };
   }
 
-  return validateSpecCommandSegment(cmd, args, spec);
+  return validateSpecCommandSegment(cmd, argTokens, spec);
 }
 
 /**

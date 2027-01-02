@@ -500,8 +500,8 @@ describe('S-129 Permission Model Hardening (Phase 1 + Phase 2)', () => {
           requestId: 'p1',
           toolName: 'run_command',
           toolKind: 'execute',
-          title: 'rm -rf tmp',
-          input: { CommandLine: 'rm -rf tmp' },
+          title: 'wc -l *.py',
+          input: { CommandLine: 'wc -l *.py' },
         },
       });
       await req.onEvent?.({

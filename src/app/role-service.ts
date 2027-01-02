@@ -12,6 +12,7 @@ import {
   isSingleBindingRoleId,
   normalizeRoleId,
   normalizeRoleProfilesConfig,
+  READONLY_SHELL_GUIDELINE,
   resolveEffectiveRolePermission,
   ROLE_IDS,
   sanitizeRoleBinding,
@@ -1533,6 +1534,11 @@ export class RoleService {
     options?: { readonly domainId?: string; readonly domain?: Domain },
   ): string {
     const spec = BUILT_IN_ROLE_SPECS[roleId];
+    const prependReadOnlyGuideline = (prompt: string): string => {
+      if (!isReadOnlyRole(roleId)) return prompt;
+      if (prompt.includes(READONLY_SHELL_GUIDELINE)) return prompt;
+      return `${READONLY_SHELL_GUIDELINE}\n\n${prompt}`;
+    };
     const effectiveDomain =
       options?.domain ??
       (options?.domainId
@@ -1544,9 +1550,10 @@ export class RoleService {
       : undefined;
 
     if (!this.prompts) {
-      return legacyOverride
+      const prompt = legacyOverride
         ? `${spec.systemPrompt}\n\n## Custom Role Guidance\n${legacyOverride}`
         : spec.systemPrompt;
+      return prependReadOnlyGuideline(prompt);
     }
 
     const baseResolved = this.prompts.resolvePrompt({
@@ -1562,23 +1569,25 @@ export class RoleService {
       baseResolved.globalOverride?.mode === 'replace' ||
       baseResolved.domainOverride?.mode === 'replace';
     if (!usedReplace) {
-      return baseResolved.prompt;
+      return prependReadOnlyGuideline(baseResolved.prompt);
     }
 
     const safetyTail = this.getRoleSafetyTail(roleId);
     if (!safetyTail) {
-      return baseResolved.prompt;
+      return prependReadOnlyGuideline(baseResolved.prompt);
     }
 
-    return this.prompts.resolvePrompt({
-      target: `role:${roleId}`,
-      ...(options?.domain ? { domain: options.domain } : {}),
-      ...(options?.domainId ? { domainId: options.domainId } : {}),
-      basePrompt: spec.systemPrompt,
-      safetyTail,
-      heading: '## Custom Role Guidance',
-      ...(legacyOverride ? { legacyRoleOverride: legacyOverride } : {}),
-    }).prompt;
+    return prependReadOnlyGuideline(
+      this.prompts.resolvePrompt({
+        target: `role:${roleId}`,
+        ...(options?.domain ? { domain: options.domain } : {}),
+        ...(options?.domainId ? { domainId: options.domainId } : {}),
+        basePrompt: spec.systemPrompt,
+        safetyTail,
+        heading: '## Custom Role Guidance',
+        ...(legacyOverride ? { legacyRoleOverride: legacyOverride } : {}),
+      }).prompt,
+    );
   }
 
   private getRoleSafetyTail(roleId: RoleId): string | undefined {
