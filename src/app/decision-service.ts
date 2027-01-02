@@ -234,7 +234,9 @@ interface DecisionSpec<TInput, TOutput> {
   readonly userPrompt: (input: TInput) => string;
   readonly schema: z.ZodType<TOutput, z.ZodTypeDef, unknown>;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly defaultReasoningEffort?: ReasoningEffort;
   readonly maxTokens?: number;
+  readonly diagnosticMetadata?: (input: TInput) => Record<string, unknown> | undefined;
   readonly fastPath?: (input: TInput) => {
     readonly result: TOutput;
     readonly confidence: DecisionConfidence;
@@ -277,6 +279,25 @@ const MUTATION_OR_EXEC_VERB_RE =
 
 const BUG_OR_FIX_CUE_RE =
   /(?:\bbug\b|\bcrash(?:ed|ing)?\b|\bexception\b|\bregression\b|\bfix\b|\b(?:test|tests|build|ci|lint|script|api|server|check)\s+fail(?:ed|ing|s)?\b|\bfailing\s+(?:test|tests|build|ci|check)\b|\berror\b|报错|失败|异常|崩溃|卡住|故障|修复|修一下|排查.*(?:原因|问题|失败|报错))/iu;
+
+const FENCED_CODE_BLOCK_RE = /```[\s\S]*?```/g;
+const MARKDOWN_QUOTE_LINE_RE = /^[ \t]*>.*$/gm;
+const QUOTED_EXAMPLE_SPAN_RE = /“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』|`[^`]*`/g;
+
+/**
+ * Strips quoted/example spans (Chinese/English quotes, corner brackets, inline backticks,
+ * fenced code blocks, and markdown `>` quote lines) before heuristic cue matching so
+ * illustrative examples inside feature requests do not trigger false `$fix` fast-paths.
+ * Falls back to the original text if stripping leaves no alphanumeric/word content.
+ */
+export function stripQuotedExamples(text: string): string {
+  const stripped = text
+    .replace(FENCED_CODE_BLOCK_RE, ' ')
+    .replace(MARKDOWN_QUOTE_LINE_RE, ' ')
+    .replace(QUOTED_EXAMPLE_SPAN_RE, ' ')
+    .trim();
+  return /[\p{L}\p{N}]/u.test(stripped) ? stripped : text;
+}
 
 const EXPLICIT_ALIGN_CUE_RE =
   /(?:先对齐|先梳理|一起讨论|方案设计|架构设计|方案确认|方案取舍|意图.*确认|怎么设计|如何设计|设计一下|帮我规划|探讨.*(?:方案|设计|取舍)|权衡.*(?:方案|设计)|design\s+(?:a|the)\s+(?:new\s+)?(?:system|architecture|workflow|flow|protocol|schema)|architect(?:ure)?\s+(?:design|proposal)|proposal|\brfc\b|trade-?off|brainstorm|confirm(?:ation)?\s+flow)/iu;
@@ -729,7 +750,12 @@ const DEFAULT_ACP_HANDOFF_DISTILL_TIMEOUT_MS = 35_000;
 const DEFAULT_NON_ACP_HANDOFF_DISTILL_TIMEOUT_MS = 20_000;
 const DEFAULT_NON_ACP_LAUNCH_CLASSIFY_TIMEOUT_MS = 2_000;
 const DEFAULT_LAUNCH_CLASSIFY_MAX_TOKENS = 256;
-const MAIN_ROUTE_TIMEOUT_CIRCUIT_THRESHOLD = 2;
+const DEFAULT_DANGER_GUARD_MAX_TOKENS = 256;
+const SCENARIO_TIMEOUT_CIRCUIT_THRESHOLD = 2;
+const TIMEOUT_CIRCUIT_SCENARIOS: ReadonlySet<DecisionScenario> = new Set([
+  'main_route',
+  'danger_guard',
+]);
 const DECISION_CIRCUIT_COOLDOWN_MS = 5 * 60_000;
 const DECISION_PROMPT_BODY_MAX_CHARS = 5_000;
 const DECISION_INVALID_OUTPUT_RAW_TEXT_MAX_CHARS = 400;
@@ -939,8 +965,8 @@ export class DecisionService {
   private readonly warmAcpSlots = new Map<string, WarmAcpDecisionSlot[]>();
   private readonly dangerGuardCache = new Map<string, DangerGuardCacheEntry>();
   private readonly circuitBreakers = new Map<string, DecisionCircuitEntry>();
-  private readonly mainRouteTimeoutStreaks = new Map<string, number>();
-  private readonly mainRouteTimeoutCircuits = new Map<string, DecisionCircuitEntry>();
+  private readonly scenarioTimeoutStreaks = new Map<string, number>();
+  private readonly scenarioTimeoutCircuits = new Map<string, DecisionCircuitEntry>();
   private warmAcpSeq = 0;
 
   constructor(
@@ -978,8 +1004,8 @@ export class DecisionService {
 
   clearCircuitBreakers(): void {
     this.circuitBreakers.clear();
-    this.mainRouteTimeoutStreaks.clear();
-    this.mainRouteTimeoutCircuits.clear();
+    this.scenarioTimeoutStreaks.clear();
+    this.scenarioTimeoutCircuits.clear();
   }
 
   private buildCircuitTargetKey(target: ResolvedDecisionTarget): string {
@@ -1025,38 +1051,52 @@ export class DecisionService {
     return entry;
   }
 
-  private getOpenMainRouteTimeoutCircuit(targetKey: string): DecisionCircuitEntry | undefined {
-    const entry = this.mainRouteTimeoutCircuits.get(targetKey);
+  private buildScenarioTimeoutCircuitKey(targetKey: string, scenario: DecisionScenario): string {
+    return `${targetKey}::${scenario}`;
+  }
+
+  private getOpenScenarioTimeoutCircuit(
+    targetKey: string,
+    scenario: DecisionScenario,
+  ): DecisionCircuitEntry | undefined {
+    const key = this.buildScenarioTimeoutCircuitKey(targetKey, scenario);
+    const entry = this.scenarioTimeoutCircuits.get(key);
     if (!entry) return undefined;
     if (Date.now() >= entry.openUntil) {
-      this.mainRouteTimeoutCircuits.delete(targetKey);
-      this.mainRouteTimeoutStreaks.delete(targetKey);
+      this.scenarioTimeoutCircuits.delete(key);
+      this.scenarioTimeoutStreaks.delete(key);
       return undefined;
     }
     return entry;
   }
 
-  private recordMainRouteTimeout(targetKey: string, timeoutMs: number): DecisionCircuitEntry | undefined {
-    const nextStreak = (this.mainRouteTimeoutStreaks.get(targetKey) ?? 0) + 1;
-    if (nextStreak < MAIN_ROUTE_TIMEOUT_CIRCUIT_THRESHOLD) {
-      this.mainRouteTimeoutStreaks.set(targetKey, nextStreak);
+  private recordScenarioTimeout(
+    targetKey: string,
+    scenario: DecisionScenario,
+    timeoutMs: number,
+  ): DecisionCircuitEntry | undefined {
+    const key = this.buildScenarioTimeoutCircuitKey(targetKey, scenario);
+    const nextStreak = (this.scenarioTimeoutStreaks.get(key) ?? 0) + 1;
+    if (nextStreak < SCENARIO_TIMEOUT_CIRCUIT_THRESHOLD) {
+      this.scenarioTimeoutStreaks.set(key, nextStreak);
       return undefined;
     }
-    this.mainRouteTimeoutStreaks.delete(targetKey);
+    this.scenarioTimeoutStreaks.delete(key);
     const now = Date.now();
     const entry: DecisionCircuitEntry = {
       errorKind: 'consecutive_timeout',
-      message: `main_route timed out ${nextStreak} times consecutively (${timeoutMs}ms)`,
+      message: `${scenario} timed out ${nextStreak} times consecutively (${timeoutMs}ms)`,
       openedAt: now,
       openUntil: now + this.circuitCooldownMs,
     };
-    this.mainRouteTimeoutCircuits.set(targetKey, entry);
+    this.scenarioTimeoutCircuits.set(key, entry);
     return entry;
   }
 
-  private resetMainRouteTimeoutState(targetKey: string): void {
-    this.mainRouteTimeoutStreaks.delete(targetKey);
-    this.mainRouteTimeoutCircuits.delete(targetKey);
+  private resetScenarioTimeoutState(targetKey: string, scenario: DecisionScenario): void {
+    const key = this.buildScenarioTimeoutCircuitKey(targetKey, scenario);
+    this.scenarioTimeoutStreaks.delete(key);
+    this.scenarioTimeoutCircuits.delete(key);
   }
 
   private getCachedDangerGuard(cacheKey: string): DangerGuardCacheEntry | undefined {
@@ -1093,8 +1133,8 @@ export class DecisionService {
     }
     this.warmAcpSlots.clear();
     this.circuitBreakers.clear();
-    this.mainRouteTimeoutStreaks.clear();
-    this.mainRouteTimeoutCircuits.clear();
+    this.scenarioTimeoutStreaks.clear();
+    this.scenarioTimeoutCircuits.clear();
     for (const slot of slots) {
       if (slot.idleTimer) clearTimeout(slot.idleTimer);
     }
@@ -1368,15 +1408,15 @@ export class DecisionService {
         patch.enabled !== undefined
       ) {
         this.circuitBreakers.clear();
-        this.mainRouteTimeoutStreaks.clear();
-        this.mainRouteTimeoutCircuits.clear();
+        this.scenarioTimeoutStreaks.clear();
+        this.scenarioTimeoutCircuits.clear();
       } else if (
         patch.reasoningEffort !== undefined ||
         patch.timeoutMs !== undefined ||
         patch.scenarioTimeouts !== undefined
       ) {
-        this.mainRouteTimeoutStreaks.clear();
-        this.mainRouteTimeoutCircuits.clear();
+        this.scenarioTimeoutStreaks.clear();
+        this.scenarioTimeoutCircuits.clear();
       }
 
       return {
@@ -1483,15 +1523,15 @@ export class DecisionService {
       patch.enabled !== undefined
     ) {
       this.circuitBreakers.clear();
-      this.mainRouteTimeoutStreaks.clear();
-      this.mainRouteTimeoutCircuits.clear();
+      this.scenarioTimeoutStreaks.clear();
+      this.scenarioTimeoutCircuits.clear();
     } else if (
       patch.reasoningEffort !== undefined ||
       patch.timeoutMs !== undefined ||
       patch.scenarioTimeouts !== undefined
     ) {
-      this.mainRouteTimeoutStreaks.clear();
-      this.mainRouteTimeoutCircuits.clear();
+      this.scenarioTimeoutStreaks.clear();
+      this.scenarioTimeoutCircuits.clear();
     }
     return { scope, config: next };
   }
@@ -2086,12 +2126,17 @@ export class DecisionService {
     }
 
     // 3. Target resolution (RoleService / Decision LLM vs Inherited Default Agent)
+    const configForTargetResolve: DecisionConfig =
+      spec.defaultReasoningEffort &&
+      config.reasoningEffort === DEFAULT_DECISION_CONFIG.reasoningEffort
+        ? { ...config, reasoningEffort: spec.defaultReasoningEffort }
+        : config;
     const {
       target,
       fallbackTargets,
       unavailableReason,
       warning: scenarioWarning,
-    } = this.resolveExecutionTarget(domain, ctx.sessionBinding, config, spec.scenario);
+    } = this.resolveExecutionTarget(domain, ctx.sessionBinding, configForTargetResolve, spec.scenario);
     if (scenarioWarning) {
       this.issueLog?.recordRuntimeError({
         level: 'warn',
@@ -2183,7 +2228,7 @@ export class DecisionService {
       const candidate = candidates[idx]!;
       const hasNextCandidate = idx < candidates.length - 1;
       // 3b. Target-scoped circuit breaker for permanent auth/billing errors (401/403/quota)
-      // and consecutive main_route timeouts.
+      // and consecutive timeouts on protected scenarios (main_route, danger_guard).
       // Bypassed when ctx.forceLlm is set (e.g. `$decision test`) so users can probe recovery.
       const circuitTargetKey = this.buildCircuitTargetKey(candidate);
       const openCircuit = ctx.forceLlm ? undefined : this.getOpenCircuit(circuitTargetKey);
@@ -2198,16 +2243,16 @@ export class DecisionService {
         if (hasNextCandidate) continue;
         break;
       }
-      const openMainRouteTimeoutCircuit =
-        !ctx.forceLlm && spec.scenario === 'main_route'
-          ? this.getOpenMainRouteTimeoutCircuit(circuitTargetKey)
+      const openScenarioTimeoutCircuit =
+        !ctx.forceLlm && TIMEOUT_CIRCUIT_SCENARIOS.has(spec.scenario)
+          ? this.getOpenScenarioTimeoutCircuit(circuitTargetKey, spec.scenario)
           : undefined;
-      if (openMainRouteTimeoutCircuit) {
+      if (openScenarioTimeoutCircuit) {
         const remainingSec = Math.max(
           1,
-          Math.ceil((openMainRouteTimeoutCircuit.openUntil - Date.now()) / 1000),
+          Math.ceil((openScenarioTimeoutCircuit.openUntil - Date.now()) / 1000),
         );
-        const reason = `main_route_timeout_circuit_open:${remainingSec}s`;
+        const reason = `${spec.scenario}_timeout_circuit_open:${remainingSec}s`;
         lastFailure = {
           reason,
           bindingLabel: candidate.bindingLabel,
@@ -2261,10 +2306,16 @@ export class DecisionService {
       const ephemeralSessionId =
         acpAcquired?.sessionId ??
         `dec_${spec.scenario}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const explicitBindingEffort = candidate.fromRoleService
+        ? candidate.resolved.binding.reasoningEffort
+        : config.binding?.reasoningEffort;
       const effectiveEffort =
         spec.reasoningEffort ??
-        (candidate.fromRoleService ? candidate.resolved.binding.reasoningEffort : undefined) ??
-        config.reasoningEffort;
+        explicitBindingEffort ??
+        (spec.defaultReasoningEffort &&
+        config.reasoningEffort === DEFAULT_DECISION_CONFIG.reasoningEffort
+          ? spec.defaultReasoningEffort
+          : config.reasoningEffort);
 
       // On reused warm ACP sessions, AcpHarness skips systemPrompt on Turn 2+, so embed the
       // scenario rubric directly in input with a stateless-reset header to prevent cross-turn bleed.
@@ -2318,8 +2369,8 @@ export class DecisionService {
           executePromise.catch(() => {});
           const response = await Promise.race([executePromise, timeoutPromise]);
           this.circuitBreakers.delete(circuitTargetKey);
-          if (spec.scenario === 'main_route') {
-            this.resetMainRouteTimeoutState(circuitTargetKey);
+          if (TIMEOUT_CIRCUIT_SCENARIOS.has(spec.scenario)) {
+            this.resetScenarioTimeoutState(circuitTargetKey, spec.scenario);
           }
 
           const rawText = response.result.text ?? '';
@@ -2424,8 +2475,8 @@ export class DecisionService {
           this.openCircuit(circuitTargetKey, permanentErrorKind, errMessage);
         }
         const openedTimeoutCircuit =
-          isTimeout && spec.scenario === 'main_route'
-            ? this.recordMainRouteTimeout(circuitTargetKey, timeoutMs)
+          isTimeout && TIMEOUT_CIRCUIT_SCENARIOS.has(spec.scenario)
+            ? this.recordScenarioTimeout(circuitTargetKey, spec.scenario, timeoutMs)
             : undefined;
         const reason = controller.signal.aborted
           ? ctx.signal?.aborted
@@ -2435,6 +2486,7 @@ export class DecisionService {
             ? `permanent_auth_error:${permanentErrorKind}:${clipInline(errMessage, 64)}`
             : `execution_error:${clipInline(errMessage, 80)}`;
         if (!isCallerAbort) {
+          const diagnosticMeta = isTimeout ? spec.diagnosticMetadata?.(input) : undefined;
           this.issueLog?.recordRuntimeError({
             level: isTimeout ? 'warn' : 'error',
             source: 'decision',
@@ -2454,6 +2506,12 @@ export class DecisionService {
               scenario: spec.scenario,
               timeoutMs,
               reason,
+              ...(isTimeout
+                ? {
+                    acpReused: Boolean(acpAcquired?.reused),
+                    ...(diagnosticMeta ?? {}),
+                  }
+                : {}),
               ...(permanentErrorKind
                 ? {
                     permanentErrorKind,
@@ -2580,7 +2638,7 @@ export class DecisionService {
         }
         const hasWorkSignal =
           MUTATION_OR_EXEC_VERB_RE.test(trimmed) ||
-          BUG_OR_FIX_CUE_RE.test(trimmed) ||
+          BUG_OR_FIX_CUE_RE.test(stripQuotedExamples(trimmed)) ||
           SHAPE_OR_DESIGN_CUE_RE.test(trimmed) ||
           DEEP_RESEARCH_CUE_RE.test(trimmed);
         const hasFollowUpSignal =
@@ -2873,7 +2931,10 @@ export class DecisionService {
       });
     }
 
-    if (BUG_OR_FIX_CUE_RE.test(trimmed) && !EXPLICIT_READONLY_RESEARCH_CUE_RE.test(trimmed)) {
+    if (
+      BUG_OR_FIX_CUE_RE.test(stripQuotedExamples(trimmed)) &&
+      !EXPLICIT_READONLY_RESEARCH_CUE_RE.test(trimmed)
+    ) {
       return buildFastResult({
         preset: 'fix',
         complexity: 'medium',
@@ -3022,7 +3083,9 @@ export class DecisionService {
       fastPath(inp) {
         const title = extractSuggestedSessionTitle(inp.originalInput);
         if (inp.reason === 'workspace_write_attempt') {
-          const preset: WorkSessionPreset = BUG_OR_FIX_CUE_RE.test(inp.originalInput)
+          const preset: WorkSessionPreset = BUG_OR_FIX_CUE_RE.test(
+            stripQuotedExamples(inp.originalInput),
+          )
             ? 'fix'
             : shouldFastPathShape(inp.originalInput)
               ? 'shape'
@@ -3182,6 +3245,17 @@ export class DecisionService {
 
     const spec: DecisionSpec<DangerGuardDecisionInput, DangerGuardDecision> = {
       scenario: 'danger_guard',
+      defaultReasoningEffort: 'off',
+      maxTokens: DEFAULT_DANGER_GUARD_MAX_TOKENS,
+      diagnosticMetadata(inp) {
+        const toolName = inp.request.toolName;
+        const cmd = resolveCmd(inp);
+        const commandPreview = cmd ? clipInline(redactSensitiveText(cmd), 160) : undefined;
+        return {
+          ...(toolName ? { toolName } : {}),
+          ...(commandPreview ? { commandPreview } : {}),
+        };
+      },
       fastPath: (inp) => {
         // 1. Deterministic danger rules are NEVER bypassed or downgraded by LLM
         const deterministic = assessDangerousAction(

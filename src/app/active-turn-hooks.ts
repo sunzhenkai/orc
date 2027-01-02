@@ -14,6 +14,7 @@ import type { SessionTaskScopeType, WorkSession } from '../domain/types.js';
  */
 export interface ActiveTurnHooks {
   readonly activeMcpProfiles?: readonly string[];
+  readonly includeDeferredTools?: boolean;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly getActiveWorkSessionId?: () => string | undefined;
   readonly getActiveSessionCode?: () => string | undefined;

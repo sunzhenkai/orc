@@ -243,6 +243,7 @@ export interface SendMessageOptions {
   readonly taskKey?: string;
   readonly leaseToken?: string;
   readonly activeMcpProfiles?: readonly string[];
+  readonly includeDeferredTools?: boolean;
   readonly mainReadonlyGuard?: MainReadonlyGuard;
   readonly turnDangerGrants?: TurnDangerGrantStore;
   readonly turnHooks?: ActiveTurnHooks;
@@ -1198,9 +1199,13 @@ export class ChatService {
       ]),
     ];
 
+    const effectiveIncludeDeferredTools =
+      options.includeDeferredTools ?? options.turnHooks?.includeDeferredTools;
+
     const combinedTurnHooks: ActiveTurnHooks = {
       ...(options.turnHooks ?? {}),
       activeMcpProfiles: effectiveActiveMcpProfiles,
+      ...(effectiveIncludeDeferredTools ? { includeDeferredTools: true } : {}),
       ...(options.mainReadonlyGuard ? { mainReadonlyGuard: options.mainReadonlyGuard } : {}),
       ...(resolvedWorkSessionId
         ? {
@@ -1275,6 +1280,7 @@ export class ChatService {
             ...(effectiveActiveMcpProfiles.length > 0
               ? { activeMcpProfiles: effectiveActiveMcpProfiles }
               : {}),
+            ...(effectiveIncludeDeferredTools ? { includeDeferredTools: true } : {}),
             ...(options.mainReadonlyGuard ? { mainReadonlyGuard: options.mainReadonlyGuard } : {}),
             ...(options.processControl ? { processControl: options.processControl } : {}),
             ...(wrappedOnAskPermission ? { onAskPermission: wrappedOnAskPermission } : {}),

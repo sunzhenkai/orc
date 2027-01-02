@@ -8301,6 +8301,7 @@ export class OrcTuiController {
         displayInput: built.displayInput,
         autoCreated: false,
         autoWrapAfterComplete: false,
+        includeDeferredTools: true,
         disposition: {
           actionId: built.actionId,
           actionLabel: built.labelZh,
@@ -8706,10 +8707,15 @@ export class OrcTuiController {
                   selectWorkSession: () => this.refreshUi(),
                   openBoard: () => this.refreshUi(),
                 };
-                const wsHooks =
-                  this.app.turnHooks.get(scope.sessionId ?? scopedWs.transcriptSessionId) ??
-                  liveHooks;
-                const { activeMcpProfiles: _wsIgnoredProfiles, ...wsRestHooks } = wsHooks ?? {};
+                const wsOwnHooks = this.app.turnHooks.get(
+                  scope.sessionId ?? scopedWs.transcriptSessionId,
+                );
+                const wsHooks = wsOwnHooks ?? liveHooks;
+                const {
+                  activeMcpProfiles: _wsIgnoredProfiles,
+                  includeDeferredTools: _wsIgnoredDeferred,
+                  ...wsRestHooks
+                } = wsHooks ?? {};
                 const wsMode: AgentMode = scope.taskKey ? 'task_worker' : 'work_session';
                 const wsActiveMcpProfiles = resolveScopedActiveMcpProfiles(
                   this.app.getSkillPoliciesConfig(),
@@ -8735,6 +8741,7 @@ export class OrcTuiController {
                   processControl: bgProcessControl,
                   onAskPermission: resolveScopedPrompt(scope),
                   ...wsRestHooks,
+                  ...(wsOwnHooks?.includeDeferredTools ? { includeDeferredTools: true } : {}),
                   ...(wsActiveMcpProfiles ? { activeMcpProfiles: wsActiveMcpProfiles } : {}),
                 };
               }
@@ -14489,6 +14496,7 @@ export class OrcTuiController {
       readonly commandText?: string;
       readonly displayInput?: string;
       readonly autoWrapAfterComplete?: boolean;
+      readonly includeDeferredTools?: boolean;
       readonly optimisticMainFeed?: {
         readonly sessionId: string;
         readonly domainId: string;
@@ -14644,6 +14652,7 @@ export class OrcTuiController {
       ...(opts.routeReason ? { routeReason: opts.routeReason } : {}),
       style: opts.style ?? this.defaultSessionStyle,
       autoCreated: opts.autoCreated ?? false,
+      ...(opts.includeDeferredTools ? { includeDeferredTools: true } : {}),
       originSessionId: opts.originSessionId ?? this.mainSession.id,
       input: finalInput,
       displayInput: opts.displayInput ?? userInput,

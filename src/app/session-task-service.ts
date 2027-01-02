@@ -1978,10 +1978,10 @@ export class SessionTaskService {
             .filter((m) => m.role === 'assistant')
             .map((m) => m.content.trim())
             .filter(Boolean);
-          if (sliced.length > 0) return sliced.join('\n\n');
-          break;
+          return sliced.join('\n\n');
         }
       }
+      return task.summary ?? '';
     }
     const allAssistant = messages
       .filter((m) => m.role === 'assistant')
@@ -2721,7 +2721,7 @@ export class SessionTaskService {
     if (!hasRunId || !hasApproveKeys) {
       throw new ContinuousDispatchError(
         'INVALID_CONTINUOUS_ARGS',
-        'INVALID_CONTINUOUS_ARGS: authorizeForRunId and approveKeys must be provided together as a pair.',
+        'INVALID_CONTINUOUS_ARGS: authorizeForRunId and approveKeys must be provided together as a pair, and ONLY apply when authorizing keys into an already-active mode="continuous" run (omit both for normal next_wave/single/batch tasks).',
       );
     }
 
@@ -10478,9 +10478,18 @@ export class SessionTaskService {
         budgetDomain,
         MAX_TASK_ATTEMPTS,
       );
+      let rejectedError: string | undefined;
       if (res.status === 'rejected' && !isAbortError(res.reason, options.signal)) {
         const keyOrId = fresh.key ?? fresh.id;
         failedKeys.push(keyOrId);
+        rejectedError =
+          res.reason instanceof Error
+            ? res.reason.message.trim()
+            : typeof res.reason === 'string'
+              ? res.reason.trim()
+              : res.reason !== undefined && res.reason !== null
+                ? String(res.reason).trim()
+                : undefined;
         if (res.reason instanceof TaskRetryExhaustedError) {
           exhausted = true;
           bindingLabel = res.reason.bindingLabel;
@@ -10494,6 +10503,7 @@ export class SessionTaskService {
           retryBudgetExhaustedKeys.push(keyOrId);
         }
       }
+      const effectiveError = fresh.error?.trim() || rejectedError || undefined;
       const remainingRetries = taskBudget.remainingRetries;
       const outputExcerpt =
         rawOutput && rawOutput.length > 0
@@ -10522,7 +10532,7 @@ export class SessionTaskService {
         artifacts: sanitizeArtifacts(fresh.artifacts),
         ...(preflightWarnings ? { preflightWarnings } : {}),
         ...(prematureProgressWarning ? { prematureProgressWarning } : {}),
-        ...(fresh.error ? { error: fresh.error } : {}),
+        ...(effectiveError ? { error: effectiveError } : {}),
         ...(outcomeDecision?.errorCategory ? { errorCategory: outcomeDecision.errorCategory } : {}),
         ...(fresh.permissionDenials && fresh.permissionDenials.length > 0
           ? { permissionDenials: fresh.permissionDenials }
@@ -10791,13 +10801,21 @@ export class SessionTaskService {
     const nextRunnableKeys = sessionPaused
       ? []
       : this.getGovernanceRunnableTasks(session.id, latestKeyed).map((t) => t.key!);
-    const blockedKeys = latestKeyed
-      .filter(
-        (t) =>
-          t.status === 'blocked' ||
-          (t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed)),
-      )
-      .map((t) => t.key!);
+    const governanceBlocked = sessionPaused
+      ? []
+      : this.collectGovernanceBlockedTasks(session.id, latestKeyed);
+    const blockedKeys = Array.from(
+      new Set([
+        ...latestKeyed
+          .filter(
+            (t) =>
+              t.status === 'blocked' ||
+              (t.status === 'pending' && isSessionTaskBlockedByFailure(t, latestKeyed)),
+          )
+          .map((t) => t.key!),
+        ...governanceBlocked.map((g) => g.key),
+      ]),
+    );
     const remainingTasks: TaskWaveRemainingTaskSummary[] = latestKeyed
       .filter((t) => t.status !== 'done' && t.status !== 'skipped' && t.status !== 'cancelled')
       .map((t) => {
@@ -10838,8 +10856,19 @@ export class SessionTaskService {
         .filter((e) => e.status === 'failed')
         .map((e) => `${e.key ?? e.id} (${e.remainingRetries}/${MAX_TASK_RETRIES} retries left)`)
         .join(', ');
+      const preClaimErrors = executed
+        .filter((e) => e.status !== 'failed' && Boolean(e.error))
+        .map((e) => `${e.key ?? e.id}: ${e.error}`);
       guidanceParts.push(
-        `Failed task(s): ${failedKeys.join(', ')}${budgetSummary ? ` [${budgetSummary}]` : ''}.${blockedKeys.length > 0 ? ` Blocked downstream: ${blockedKeys.join(', ')}.` : ''} Strictly keep each role's configured model — NEVER override with arbitrary providers/models. Diagnose the error and retry with task_retry (max ${MAX_TASK_RETRIES} retries total; exhausting retries will automatically pause the session), or use task_insert(taskKind="remediation") / task_replan / task_skip.`,
+        `Failed task(s): ${failedKeys.join(', ')}${budgetSummary ? ` [${budgetSummary}]` : ''}.${preClaimErrors.length > 0 ? ` Rejection detail(s): ${preClaimErrors.join('; ')}.` : ''}${blockedKeys.length > 0 ? ` Blocked downstream: ${blockedKeys.join(', ')}.` : ''} Strictly keep each role's configured model — NEVER override with arbitrary providers/models. Diagnose the error and retry with task_retry (max ${MAX_TASK_RETRIES} retries total; exhausting retries will automatically pause the session), or use task_insert(taskKind="remediation") / task_replan / task_skip.`,
+      );
+    }
+    if (!sessionPaused && governanceBlocked.length > 0) {
+      const govDetail = governanceBlocked
+        .map((g) => `${g.key} (${g.blockCode}: ${g.reason})`)
+        .join('; ');
+      guidanceParts.push(
+        `Governance-blocked task(s): ${govDetail}. Resolve blocking review findings or complete pending verification/review tasks before dispatching these tasks.`,
       );
     }
     const blockedExecuted = executed
@@ -11050,7 +11079,7 @@ export class SessionTaskService {
       )
       .map((t) => t.key!);
 
-    return this.dispatchManager.startDispatch({
+    const dispatchResult = this.dispatchManager.startDispatch({
       workSessionId: session.id,
       sessionCode: session.code,
       mode: options.mode,
@@ -11094,6 +11123,23 @@ export class SessionTaskService {
         });
       },
     });
+    if (dispatchResult.status === 'idle' && remainingCount > 0) {
+      const governanceBlocked = this.collectGovernanceBlockedTasks(session.id, nonProposalKeyed);
+      if (governanceBlocked.length > 0) {
+        return {
+          ...dispatchResult,
+          blockedReasons: governanceBlocked.map((g) => ({
+            key: g.key,
+            reason: 'waiting_dependencies' as const,
+            detail: `${g.blockCode}: ${g.reason}`,
+          })),
+          waitingReason: `Governance-blocked task(s): ${governanceBlocked
+            .map((g) => `${g.key} (${g.blockCode}: ${g.reason})`)
+            .join('; ')}`,
+        };
+      }
+    }
+    return dispatchResult;
   }
 
   private async dispatchContinuousWave(
@@ -14296,6 +14342,45 @@ export class SessionTaskService {
         this.activeTaskByWorkerSession.delete(workerSid);
       }
     }
+  }
+
+  private collectGovernanceBlockedTasks(
+    workSessionId: string,
+    tasks: readonly SessionTask[],
+  ): Array<{
+    readonly task: SessionTask;
+    readonly key: string;
+    readonly blockCode: string;
+    readonly reason: string;
+  }> {
+    const dagRunnable = getRunnableSessionTasks(tasks).filter(
+      (t) => !isSessionTaskBlockedByFailure(t, tasks),
+    );
+    if (dagRunnable.length === 0) return [];
+    const findings = this.store.listReviewFindings(workSessionId);
+    const allSessionTasks = this.store.listSessionTasks('work_session', workSessionId);
+    const scopeTasks = allSessionTasks.length >= tasks.length ? allSessionTasks : tasks;
+    const blocked: Array<{
+      readonly task: SessionTask;
+      readonly key: string;
+      readonly blockCode: string;
+      readonly reason: string;
+    }> = [];
+    for (const task of dagRunnable) {
+      const gov = evaluateTaskDispatchGovernance({
+        task,
+        allTasks: scopeTasks,
+        findings,
+      });
+      if (!gov.runnable) {
+        const key = task.key ?? task.id;
+        const blockCode = gov.blockCode ?? 'governance_blocked';
+        const reason =
+          gov.reason ?? `Task '${key}' is blocked by review governance (${blockCode}).`;
+        blocked.push({ task, key, blockCode, reason });
+      }
+    }
+    return blocked;
   }
 
   private getGovernanceRunnableTasks(

@@ -673,7 +673,8 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
               if (scopedWs) {
                 const scopedDomain = app.store.getDomainById(scopedWs.domainId) ?? domain;
                 const wsSessionId = scope.sessionId ?? scopedWs.transcriptSessionId;
-                const wsHook = app.turnHooks.get(wsSessionId) ?? hook;
+                const wsOwnHook = app.turnHooks.get(wsSessionId);
+                const wsHook = wsOwnHook ?? hook;
                 const wsMode = scope.taskKey ? 'task_worker' : 'work_session';
                 const activeMcpProfiles = resolveScopedActiveMcpProfiles(
                   app.getSkillPoliciesConfig(),
@@ -698,6 +699,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
                   outputMode,
                   processControl: buildReplProcessControl(),
                   ...(activeMcpProfiles ? { activeMcpProfiles } : {}),
+                  ...(wsOwnHook?.includeDeferredTools ? { includeDeferredTools: true } : {}),
                   ...(wsHook?.mainReadonlyGuard
                     ? { mainReadonlyGuard: wsHook.mainReadonlyGuard }
                     : {}),
@@ -728,6 +730,7 @@ async function startChatReplInner(app: OrcApp, options: ReplOptions = {}): Promi
               outputMode,
               processControl: buildReplProcessControl(),
               ...(activeMcpProfiles ? { activeMcpProfiles } : {}),
+              ...(hook?.includeDeferredTools ? { includeDeferredTools: true } : {}),
               ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
               ...(hook?.onWorkSessionDispatched
                 ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }

@@ -1431,6 +1431,9 @@ export class TaskDispatchManager {
               entry.settledFailedKeys.add(key);
             }
           }
+          for (const fk of waveResult.failedKeys) {
+            entry.settledFailedKeys.add(fk);
+          }
         },
         (err: unknown) => {
           entry.error = err instanceof Error ? err.message : String(err);

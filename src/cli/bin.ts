@@ -296,7 +296,7 @@ interface CliIpcServerOptions {
   readonly onAskPermission?: InteractivePermissionPrompt;
 }
 
-async function withCliIpcServer<T>(
+export async function withCliIpcServer<T>(
   app: OrcApp,
   options: CliIpcServerOptions,
   fn: (ipc: OrcIpcServer) => Promise<T>,
@@ -364,6 +364,7 @@ async function withCliIpcServer<T>(
             ),
             ...(options.outputMode ? { outputMode: options.outputMode } : {}),
             ...(activeMcpProfiles ? { activeMcpProfiles } : {}),
+            ...(hook?.includeDeferredTools ? { includeDeferredTools: true } : {}),
             ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
             ...(hook?.onWorkSessionDispatched
               ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
@@ -412,6 +413,7 @@ async function withCliIpcServer<T>(
                 defaultPermissionMode,
             ...(options.outputMode ? { outputMode: options.outputMode } : {}),
             ...(activeMcpProfiles ? { activeMcpProfiles } : {}),
+            ...(hook?.includeDeferredTools ? { includeDeferredTools: true } : {}),
             ...(hook?.mainReadonlyGuard ? { mainReadonlyGuard: hook.mainReadonlyGuard } : {}),
             ...(hook?.onWorkSessionDispatched
               ? { onWorkSessionDispatched: hook.onWorkSessionDispatched }
@@ -437,6 +439,7 @@ async function withCliIpcServer<T>(
         permissionMode: defaultPermissionMode,
         ...(options.outputMode ? { outputMode: options.outputMode } : {}),
         ...(fallbackActiveMcpProfiles ? { activeMcpProfiles: fallbackActiveMcpProfiles } : {}),
+        ...(fallbackHook?.includeDeferredTools ? { includeDeferredTools: true } : {}),
         ...(fallbackHook?.mainReadonlyGuard
           ? { mainReadonlyGuard: fallbackHook.mainReadonlyGuard }
           : {}),
