@@ -548,6 +548,7 @@ export class PostCompletionService {
       input: built.prompt,
       displayInput: built.displayInput,
       autoCreated: false,
+      includeDeferredTools: true,
       explicitConfirmationMeta: { autoWrapAfterComplete: false },
       ...(options.originSessionId ? { originSessionId: options.originSessionId } : {}),
       ...(options.overrideBinding ? { overrideBinding: options.overrideBinding } : {}),

@@ -471,6 +471,7 @@ export interface DispatchWorkSessionTurnOptions {
   readonly onAskPermission?: (session: WorkSession) => InteractivePermissionPrompt | undefined;
   readonly emitHandoff?: boolean;
   readonly skipUserMessagePersist?: boolean;
+  readonly includeDeferredTools?: boolean;
   readonly explicitConfirmationMeta?: ExplicitConfirmationMeta;
 }
 
@@ -613,6 +614,8 @@ export class WorkSessionRunner {
     Map<string, MilestoneSwitchRecord>
   >();
   private readonly pendingAutoWrapSessionIds = new Set<string>();
+  private readonly activePostCompletionSessionIds = new Set<string>();
+  private readonly lastIncludeDeferredToolsBySession = new Map<string, boolean>();
   private readonly rememberedRepoRootsBySession = new Map<string, Set<string>>();
   private readonly knowledgeRetrieval: KnowledgeRetrievalService | undefined;
   private readonly efficiencyFlags: EfficiencyFlags;
@@ -1748,6 +1751,37 @@ export class WorkSessionRunner {
           ? this.domains.resolveEffectivePolicy(turnDomain)
           : undefined;
 
+        if (currentOptions.includeDeferredTools) {
+          this.activePostCompletionSessionIds.add(currentSession.id);
+        } else if (
+          statusBeforeTurn === 'done' ||
+          statusBeforeTurn === 'failed' ||
+          statusBeforeTurn === 'cancelled'
+        ) {
+          this.activePostCompletionSessionIds.delete(currentSession.id);
+        }
+        const effectiveIncludeDeferredTools = Boolean(
+          currentOptions.includeDeferredTools ||
+            this.activePostCompletionSessionIds.has(currentSession.id),
+        );
+        const prevIncludeDeferredTools = this.lastIncludeDeferredToolsBySession.get(
+          currentSession.id,
+        );
+        if (
+          prevIncludeDeferredTools !== undefined &&
+          prevIncludeDeferredTools !== effectiveIncludeDeferredTools &&
+          currentSession.transcriptSessionId &&
+          typeof this.bridge?.closeSession === 'function'
+        ) {
+          await Promise.resolve(
+            this.bridge.closeSession(currentSession.transcriptSessionId),
+          ).catch(() => {});
+        }
+        this.lastIncludeDeferredToolsBySession.set(
+          currentSession.id,
+          effectiveIncludeDeferredTools,
+        );
+
         try {
           while (true) {
             const layer2RoleId = this.resolveLayer2RoleId(currentSession);
@@ -1790,6 +1824,7 @@ export class WorkSessionRunner {
                 ...(currentOptions.systemPromptOverride
                   ? { systemPromptOverride: currentOptions.systemPromptOverride }
                   : {}),
+                ...(effectiveIncludeDeferredTools ? { includeDeferredTools: true } : {}),
                 ...(currentOptions.processControl
                   ? { processControl: currentOptions.processControl }
                   : {}),
@@ -2162,6 +2197,9 @@ export class WorkSessionRunner {
         } else {
           isInternalYieldResume = false;
           currentOptions = nextFollowUpItem!.options;
+          if (!currentOptions.includeDeferredTools) {
+            this.activePostCompletionSessionIds.delete(currentSession.id);
+          }
         }
         turnStartedAt = turnDoneAt;
         lastDenied = undefined;
@@ -2412,6 +2450,8 @@ export class WorkSessionRunner {
       settledSession.status === 'failed' ||
       settledSession.status === 'cancelled'
     ) {
+      this.activePostCompletionSessionIds.delete(settledSession.id);
+      this.lastIncludeDeferredToolsBySession.delete(settledSession.id);
       this.closeWorkSessionAcpConnections(settledSession);
     }
     if (settledSession.status === 'failed' || settledSession.status === 'cancelled') {
@@ -3015,6 +3055,8 @@ export class WorkSessionRunner {
     this.turnDangerGrants.clearWorkSessionGrants(ws.id);
     if (mode === 'cancel') {
       this.pendingAutoWrapSessionIds.delete(ws.id);
+      this.activePostCompletionSessionIds.delete(ws.id);
+      this.lastIncludeDeferredToolsBySession.delete(ws.id);
       const cancelDetail = reason?.trim();
       this.handoffs.dismissForSession(ws.id, {
         kind: 'cancel',
@@ -3063,6 +3105,8 @@ export class WorkSessionRunner {
     this.delegations.cancelDelegationsForWorkSession(ws.id);
     this.turnDangerGrants.clearWorkSessionGrants(ws.id);
     this.pendingAutoWrapSessionIds.delete(ws.id);
+    this.activePostCompletionSessionIds.delete(ws.id);
+    this.lastIncludeDeferredToolsBySession.delete(ws.id);
     const wt = ws.worktree;
     this.store.deleteWorkSession(ws.id);
     if (wt && this.worktrees) {

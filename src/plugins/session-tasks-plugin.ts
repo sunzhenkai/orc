@@ -38,6 +38,15 @@ const QUICK_PRESET_ALLOWED_TASK_TOOLS = new Set<string>([
   'task_remove',
 ]);
 
+const CONTINUOUS_AUTHORIZE_RUN_ID_DESC =
+  'Continuous dispatch ONLY: active mode="continuous" runId to authorize keys for upon graph commit. MUST be provided together with approveKeys; omit both for normal next_wave/single/batch tasks.';
+const CONTINUOUS_APPROVE_KEYS_DESC =
+  'Continuous dispatch ONLY: explicit post-mutation task keys to authorize for an already-active mode="continuous" run. MUST be provided together with authorizeForRunId; do NOT pass approveKeys alone for normal next_wave/single/batch tasks.';
+const SLIM_AUTHORIZE_RUN_ID_DESC =
+  'Active mode="continuous" runId only; MUST pair with approveKeys (omit for normal waves)';
+const SLIM_APPROVE_KEYS_DESC =
+  'Continuous run only; MUST pair with authorizeForRunId (never pass alone)';
+
 const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride>> = {
   task_list: {
     description: 'List task tree & worker status (prefer view="summary"; taskRef for single-task detail).',
@@ -64,8 +73,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       tasks: 'Task nodes [{ key, title, objective, acceptance?, dependsOn?, roleId?, reuseWorkerFromTaskKey? }]',
       replace: null,
       compact: 'Compact JSON',
@@ -76,8 +85,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       id: null,
       key: null,
       parentId: null,
@@ -103,8 +112,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       taskRef: 'Task key/id',
       compact: 'Compact JSON',
     },
@@ -114,8 +123,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       taskRef: 'Task key/id',
       roleId: null,
       bindingSpec: null,
@@ -137,8 +146,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       tasks: 'Replacement unfinished tasks',
       reason: null,
       compact: 'Compact JSON',
@@ -149,8 +158,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       key: null,
       title: null,
       objective: null,
@@ -173,8 +182,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       taskRef: 'Task key/id',
       subtasks: 'Replacement subtasks',
       compact: 'Compact JSON',
@@ -185,8 +194,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       taskRef: 'Task key/id',
       reason: null,
       compact: 'Compact JSON',
@@ -197,8 +206,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
     paramDescriptions: {
       sessionRef: 'Session code/id',
       expectedGraphVersion: null,
-      authorizeForRunId: null,
-      approveKeys: null,
+      authorizeForRunId: SLIM_AUTHORIZE_RUN_ID_DESC,
+      approveKeys: SLIM_APPROVE_KEYS_DESC,
       proposalId: null,
       decision: null,
       key: null,
@@ -1047,14 +1056,12 @@ export function createSessionTasksPlugin(
                 },
                 authorizeForRunId: {
                   type: 'string',
-                  description:
-                    'Optional active continuous runId in this WorkSession to authorize immediately after commit (must pair with approveKeys).',
+                  description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
                 },
                 approveKeys: {
                   type: 'array',
                   items: { type: 'string' },
-                  description:
-                    'Explicit post-mutation task keys to approve for authorizeForRunId.',
+                  description: CONTINUOUS_APPROVE_KEYS_DESC,
                 },
                 replaceCompleted: {
                   type: 'boolean',
@@ -1149,13 +1156,12 @@ export function createSessionTasksPlugin(
               },
               authorizeForRunId: {
                 type: 'string',
-                description:
-                  'Optional active continuous runId in this WorkSession to authorize immediately after commit (must pair with approveKeys).',
+                description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
               },
               approveKeys: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Explicit post-mutation task keys to approve for authorizeForRunId.',
+                description: CONTINUOUS_APPROVE_KEYS_DESC,
               },
               id: { type: 'string' },
               key: { type: 'string', description: 'Optional short DAG key like T1, T2' },
@@ -1381,13 +1387,12 @@ export function createSessionTasksPlugin(
               },
               authorizeForRunId: {
                 type: 'string',
-                description:
-                  'Optional active continuous runId in this WorkSession to authorize immediately after commit (must pair with approveKeys).',
+                description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
               },
               approveKeys: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Explicit post-mutation task keys to approve for authorizeForRunId.',
+                description: CONTINUOUS_APPROVE_KEYS_DESC,
               },
               taskRef: { type: 'string', description: 'Task id or key (e.g. T1)' },
               compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
@@ -1468,13 +1473,12 @@ export function createSessionTasksPlugin(
               },
               authorizeForRunId: {
                 type: 'string',
-                description:
-                  'Optional active continuous runId in this WorkSession to authorize immediately after commit (must pair with approveKeys).',
+                description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
               },
               approveKeys: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Explicit post-mutation task keys to approve for authorizeForRunId.',
+                description: CONTINUOUS_APPROVE_KEYS_DESC,
               },
               taskRef: { type: 'string', description: 'Task key or id' },
               spec: {
@@ -1696,14 +1700,12 @@ export function createSessionTasksPlugin(
                 },
                 authorizeForRunId: {
                   type: 'string',
-                  description:
-                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                  description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
                 },
                 approveKeys: {
                   type: 'array',
                   items: { type: 'string' },
-                  description:
-                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                  description: CONTINUOUS_APPROVE_KEYS_DESC,
                 },
                 keepFailed: {
                   type: 'boolean',
@@ -1884,14 +1886,12 @@ export function createSessionTasksPlugin(
                 note: { type: 'string' },
                 authorizeForRunId: {
                   type: 'string',
-                  description:
-                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                  description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
                 },
                 approveKeys: {
                   type: 'array',
                   items: { type: 'string' },
-                  description:
-                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                  description: CONTINUOUS_APPROVE_KEYS_DESC,
                 },
                 compact: { type: 'boolean', description: 'Return compact changed fields and validation result.' },
               },
@@ -2005,14 +2005,12 @@ export function createSessionTasksPlugin(
                 },
                 authorizeForRunId: {
                   type: 'string',
-                  description:
-                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                  description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
                 },
                 approveKeys: {
                   type: 'array',
                   items: { type: 'string' },
-                  description:
-                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                  description: CONTINUOUS_APPROVE_KEYS_DESC,
                 },
                 compact: { type: 'boolean', description: 'Return compact changed keys and validation result.' },
                 subTasks: {
@@ -2115,14 +2113,12 @@ export function createSessionTasksPlugin(
                 cascade: { type: 'boolean' },
                 authorizeForRunId: {
                   type: 'string',
-                  description:
-                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                  description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
                 },
                 approveKeys: {
                   type: 'array',
                   items: { type: 'string' },
-                  description:
-                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                  description: CONTINUOUS_APPROVE_KEYS_DESC,
                 },
                 compact: { type: 'boolean', description: 'Return compact confirmation payload.' },
               },
@@ -2202,14 +2198,12 @@ export function createSessionTasksPlugin(
                 },
                 authorizeForRunId: {
                   type: 'string',
-                  description:
-                    'Optional active continuous runId to authorize keys for upon graph commit (must be paired with approveKeys).',
+                  description: CONTINUOUS_AUTHORIZE_RUN_ID_DESC,
                 },
                 approveKeys: {
                   type: 'array',
                   items: { type: 'string' },
-                  description:
-                    'Explicit post-mutation task keys to authorize for authorizeForRunId (must be paired with authorizeForRunId).',
+                  description: CONTINUOUS_APPROVE_KEYS_DESC,
                 },
                 compact: { type: 'boolean', description: 'Return compact confirmation and pending approvals count.' },
               },

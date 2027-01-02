@@ -239,13 +239,18 @@ const GLOB_RE = /[*?{}[\]]/u;
 const DELETION_MARKER_RE =
   /(?:\((?:deleted|removed|已删除|已移除|删除)\)|\[(?:deleted|removed|已删除|已移除)\]|^(?:deleted|removed|rm|已删除|已移除)\s*[:：-]|\s+(?:—|–|-)\s*(?:deleted|removed|已删除|已移除)\b|\b(?:deleted|removed)\s*$)/iu;
 const NON_ARTIFACT_PLACEHOLDER_RE = /^(?:none|n\/a|\(none\)|无|-|—)$/iu;
+const NO_LOCAL_CHANGES_PROSE_RE =
+  /^(?:[（(]\s*)?(?:(?:(?:本次|本任务|当前)?(?:无|没有)(?:任何)?(?:本地|仓库|代码)?(?:文件)?(?:修改|改动|变更|新增|产出|产物)|未(?:修改|改动|变更|新增|产出)(?:任何)?(?:本地|仓库|代码)?(?:文件|代码|产物)?)(?:$|[\s（(）)【】\[：:，,。.;；—–-]|(?:或|及|与))|no\s+(?:local\s+|repo(?:sitory)?\s+)?(?:files?\s+)?(?:modified|changed|changes|created|added|updated|generated|produced|artifacts?|local\s+(?:changes?|modifications?|edits?))\b)/iu;
+const CJK_PROSE_PUNCT_RE = /[（）【】《》「」『』。，；：！？、]/u;
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const FILE_EXTENSION_RE = /\.[a-z0-9]{1,8}$/iu;
 
-function extractCheckableArtifactPath(rawEntry: string): string | null {
+export function extractCheckableArtifactPath(rawEntry: string): string | null {
   const trimmed = rawEntry.trim();
   if (!trimmed || NON_ARTIFACT_PLACEHOLDER_RE.test(trimmed)) return null;
   if (URL_RE.test(trimmed)) return null;
   if (DELETION_MARKER_RE.test(trimmed)) return null;
+  if (NO_LOCAL_CHANGES_PROSE_RE.test(trimmed)) return null;
 
   let candidate = trimmed;
 
@@ -262,11 +267,14 @@ function extractCheckableArtifactPath(rawEntry: string): string | null {
 
   candidate = candidate.replace(/^['"`]+|['"`]+$/gu, '').trim();
 
-  // Strip trailing parenthetical annotations like `src/a.ts (updated)` or `src/a.ts （新增）`
-  candidate = candidate.replace(/\s+(?:\([^)]*\)|（[^）]*）)\s*$/u, '').trim();
-
   // Strip trailing description suffixes like `src/a.ts — added helper` or `src/a.ts - updated`
   candidate = candidate.replace(/\s+(?:—|–|-|:)\s+.*$/u, '').trim();
+
+  // Strip trailing parenthetical annotations like `src/a.ts (updated)`, `src/a.ts（新增）`, or `None (pushed origin/main).`
+  candidate = candidate.replace(/(?:\s+\([^)]*\)|\s*（[^）]*）)[\s.。;；]*$/u, '').trim();
+
+  // Re-strip surrounding quotes/backticks in case annotations followed a quoted path
+  candidate = candidate.replace(/^['"`]+|['"`]+$/gu, '').trim();
 
   // Strip line/column anchors like `src/a.ts:12`, `src/a.ts:12-30`, `src/a.ts#L10-L20`
   candidate = candidate
@@ -275,11 +283,22 @@ function extractCheckableArtifactPath(rawEntry: string): string | null {
     .trim();
 
   if (!candidate || NON_ARTIFACT_PLACEHOLDER_RE.test(candidate)) return null;
+  if (NO_LOCAL_CHANGES_PROSE_RE.test(candidate)) return null;
   if (URL_RE.test(candidate)) return null;
   if (GLOB_RE.test(candidate)) return null;
 
+  // Skip non-path prose sentences containing CJK sentence punctuation or brackets
+  if (CJK_PROSE_PUNCT_RE.test(candidate)) {
+    return null;
+  }
+
   // Skip prose sentences that do not look like file paths (contain whitespace and no path separators)
   if (/\s/u.test(candidate) && !candidate.includes('/') && !candidate.includes('\\')) {
+    return null;
+  }
+
+  // Skip CJK prose containing whitespace and an embedded slash (e.g. `已推送 origin/main`) without a file extension
+  if (/\s/u.test(candidate) && CJK_CHAR_RE.test(candidate) && !FILE_EXTENSION_RE.test(candidate)) {
     return null;
   }
 
