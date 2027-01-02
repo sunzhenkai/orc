@@ -173,7 +173,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
       stepId: null,
       priority: null,
       note: null,
-      reuseWorkerFromTaskKey: 'Prior task key to reuse',
+      reuseWorkerFromTaskKey:
+        'Prior task key to reuse (defaults to recent same-role completed task; "" to opt out)',
       compact: 'Compact JSON',
     },
   },
@@ -274,7 +275,8 @@ const SESSION_TASKS_SLIM_SCHEMAS: Readonly<Record<string, SlimToolSchemaOverride
       acceptance: null,
       note: null,
       checksOnly: 'Run only missing acceptanceSpec.checks without re-running worker edits',
-      reuseWorkerFromTaskKey: null,
+      reuseWorkerFromTaskKey:
+        'Prior task key to reuse (defaults to recent same-role completed task when unset; "" to opt out)',
       compact: 'Compact JSON',
     },
   },
@@ -657,7 +659,7 @@ export function createSessionTasksPlugin(
         ? '- **Compact Write-Backs & On-Demand Queries**: Prefer `compact: true` on `task_insert`, `task_replan`, `task_adopt_proposal`, `task_upsert`, `task_skip`, and `task_set_tree`. Skip redundant `task_list` calls when `task_dispatch` / `task_wait` already returned complete conclusions; when details are missing, query `task_list({ taskRef })` or `task_list({ view: "summary" })` first and use `task_get_output({ taskRef })` for complete worker evidence.'
         : undefined;
       const standardCheckHintLine = sessionTasks.isStandardCheckEnabled()
-        ? '- **Controlled Standard Checks**: For mechanical read-only checks (`tsc_noemit`, `vitest_run`, `git_readonly_inspect`, `node_check_syntax`), prefer explicit `standard_check: <templateId> [args]` objectives so `StandardCheckExecutor` runs them directly without spawning an LLM worker (never auto-executes push/deploy/write commands; rejected/failed checks stop without model fallback).'
+        ? '- **Controlled Standard Checks**: For mechanical read-only checks (`tsc_noemit`, `vitest_run`, `git_readonly_inspect`, `node_check_syntax`, `secret_scan`, `git_delivery_audit`, `build_check`), prefer explicit `standard_check: <templateId> [args]` objectives so `StandardCheckExecutor` runs them directly without spawning an LLM worker (never auto-executes push/deploy/write commands; rejected/failed checks stop without model fallback).'
         : undefined;
       if (sessionTasks.isPromptSlimEnabled()) {
         return [
@@ -1881,7 +1883,7 @@ export function createSessionTasksPlugin(
                 reuseWorkerFromTaskKey: {
                   type: 'string',
                   description:
-                    'Optional prior task key whose worker session/context should be reused in the same worktree',
+                    'Optional prior task key whose worker session/context should be reused in the same worktree. Defaults to the most recent compatible completed task of the same roleId; pass "" to opt out.',
                 },
                 note: { type: 'string' },
                 authorizeForRunId: {
@@ -1947,10 +1949,11 @@ export function createSessionTasksPlugin(
                     ? { priority: Math.floor(args['priority']) }
                     : {}),
                   ...(roleId ? { roleId } : {}),
-                  ...(typeof args['reuseWorkerFromTaskKey'] === 'string' &&
-                  args['reuseWorkerFromTaskKey'].trim()
-                    ? { reuseWorkerFromTaskKey: args['reuseWorkerFromTaskKey'].trim() }
-                    : {}),
+                  ...(args['reuseWorkerFromTaskKey'] === null
+                    ? { reuseWorkerFromTaskKey: null }
+                    : typeof args['reuseWorkerFromTaskKey'] === 'string'
+                      ? { reuseWorkerFromTaskKey: args['reuseWorkerFromTaskKey'].trim() }
+                      : {}),
                   ...(typeof args['note'] === 'string' ? { note: args['note'] } : {}),
                   ...(expectedGraphVersion !== undefined ? { expectedGraphVersion } : {}),
                   ...(auth ?? {}),
@@ -3213,6 +3216,11 @@ export function createSessionTasksPlugin(
                   type: 'string',
                   description: 'Optional @role reference (e.g. "@designer"). Raw provider/model binding specs are prohibited.',
                 },
+                reuseWorkerFromTaskKey: {
+                  type: 'string',
+                  description:
+                    'Optional prior task key whose worker session/context should be reused. Defaults to the most recent compatible completed task of the same roleId when unset; pass "" to opt out.',
+                },
                 objective: { type: 'string', description: 'Optional revised task objective' },
                 acceptance: { type: 'string', description: 'Optional revised acceptance criteria' },
                 note: {
@@ -3283,6 +3291,11 @@ export function createSessionTasksPlugin(
                   const dispatched = sessionTasks.dispatchRetryTask(scope.scopeId, taskRef, {
                     ...(requestId ? { requestId } : {}),
                     ...(roleId ? { roleId, newBinding: null } : {}),
+                    ...(args['reuseWorkerFromTaskKey'] === null
+                      ? { reuseWorkerFromTaskKey: null }
+                      : typeof args['reuseWorkerFromTaskKey'] === 'string'
+                        ? { reuseWorkerFromTaskKey: args['reuseWorkerFromTaskKey'].trim() }
+                        : {}),
                     ...(typeof args['objective'] === 'string'
                       ? { objective: args['objective'] }
                       : {}),
@@ -3300,6 +3313,11 @@ export function createSessionTasksPlugin(
 
                 const res = await sessionTasks.retryTask(scope.scopeId, taskRef, {
                   ...(roleId ? { roleId, newBinding: null } : {}),
+                  ...(args['reuseWorkerFromTaskKey'] === null
+                    ? { reuseWorkerFromTaskKey: null }
+                    : typeof args['reuseWorkerFromTaskKey'] === 'string'
+                      ? { reuseWorkerFromTaskKey: args['reuseWorkerFromTaskKey'].trim() }
+                      : {}),
                   ...(typeof args['objective'] === 'string'
                     ? { objective: args['objective'] }
                     : {}),

@@ -1779,6 +1779,77 @@ export function isSafeSenvEnvExportArgs(args: readonly string[]): boolean {
   return false;
 }
 
+const GREPOM_READONLY_BOOL_FLAGS = new Set([
+  '--changed',
+  '--history',
+  '--strict',
+  '--show-ignored',
+]);
+
+function validateReadOnlyGrepomArgs(argTokens: readonly ShellToken[]): ReadOnlyShellCheckResult {
+  const subTok = argTokens[0];
+  if (!subTok) {
+    return {
+      allowed: false,
+      reasonCode: 'unsafe_arguments',
+      detail: 'grepom 缺少只读子命令',
+    };
+  }
+  if (subTok.hasUnquotedGlob || subTok.value !== 'scan') {
+    return {
+      allowed: false,
+      reasonCode: 'unsafe_arguments',
+      detail: `grepom 子命令 '${subTok.value}' 不在只读白名单中（仅允许 scan）`,
+    };
+  }
+
+  for (let i = 1; i < argTokens.length; i += 1) {
+    const tok = argTokens[i]!;
+    const a = tok.value;
+    if (tok.hasUnquotedGlob) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_arguments',
+        detail: `grepom scan 参数 '${a}' 禁止未加引号的通配符`,
+      };
+    }
+    if (GREPOM_READONLY_BOOL_FLAGS.has(a)) continue;
+    if (a === '--format=table' || a === '--format=json') continue;
+    if (a === '-f' || a === '--format') {
+      const valTok = argTokens[i + 1];
+      if (!valTok || valTok.hasUnquotedGlob || (valTok.value !== 'table' && valTok.value !== 'json')) {
+        return {
+          allowed: false,
+          reasonCode: 'unsafe_arguments',
+          detail: `grepom scan '${a}' 仅允许 table 或 json`,
+        };
+      }
+      i += 1;
+      continue;
+    }
+    if (a === '-p' || a === '--path' || a === '--files') {
+      const valTok = argTokens[i + 1];
+      if (!valTok || valTok.hasUnquotedGlob || !valTok.value || valTok.value.startsWith('-')) {
+        return {
+          allowed: false,
+          reasonCode: 'unsafe_arguments',
+          detail: `grepom scan '${a}' 缺少有效路径参数`,
+        };
+      }
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('-')) {
+      return {
+        allowed: false,
+        reasonCode: 'unsafe_arguments',
+        detail: `grepom scan 不允许选项 '${a}'`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 function validateReadOnlySegment(
   tokens: readonly ShellToken[],
   options?: ReadOnlyShellOptions,
@@ -1847,6 +1918,10 @@ function validateReadOnlySegment(
 
   if (cmd === 'senv') {
     return validateReadOnlySenvArgs(args);
+  }
+
+  if (cmd === 'grepom') {
+    return validateReadOnlyGrepomArgs(argTokens);
   }
 
   const spec = COMMAND_SPECS.get(cmd);

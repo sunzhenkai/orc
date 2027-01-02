@@ -93,6 +93,7 @@ import { inspectWorkspaceFileVersion } from '../domain/symbol-reader.js';
 import {
   evaluateWorkerOutcome,
   extractReviewVerdictAndFindings,
+  hasWriteToolExecution,
   isMutatingDeniedPermission,
   isReviewerRoleOrStep,
   type EvaluatedStandardCheckEvidence,
@@ -392,6 +393,7 @@ export interface DispatchRetryTaskOptions {
   readonly requestId?: string;
   readonly newBinding?: AgentBinding | null;
   readonly roleId?: SpecialistRoleId | null;
+  readonly reuseWorkerFromTaskKey?: string | null;
   readonly objective?: string;
   readonly acceptance?: string;
   readonly note?: string | null;
@@ -416,6 +418,12 @@ function buildRetryRequestFingerprint(options?: DispatchRetryTaskOptions): strin
       : options.note === null
         ? null
         : options.note.trim();
+  const normalizedReuseWorkerFromTaskKey =
+    options?.reuseWorkerFromTaskKey === undefined
+      ? undefined
+      : options.reuseWorkerFromTaskKey === null
+        ? null
+        : options.reuseWorkerFromTaskKey.trim();
   const normalizedBinding =
     options?.newBinding === undefined
       ? undefined
@@ -423,6 +431,9 @@ function buildRetryRequestFingerprint(options?: DispatchRetryTaskOptions): strin
         ? null
         : bindingFingerprint(options.newBinding);
   return JSON.stringify({
+    ...(normalizedReuseWorkerFromTaskKey !== undefined
+      ? { reuseWorkerFromTaskKey: normalizedReuseWorkerFromTaskKey }
+      : {}),
     roleId: options?.roleId,
     newBinding: normalizedBinding,
     objective: normalizedObjective,
@@ -547,7 +558,7 @@ export interface InsertDynamicTaskInput {
   readonly priority?: number;
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
-  readonly reuseWorkerFromTaskKey?: string;
+  readonly reuseWorkerFromTaskKey?: string | null;
   readonly parentId?: string;
   readonly note?: string;
   /** Phase 5 Q1 (P1-5): explicit user opt-in to supersede & replay a side-effecting failed/blocked task. */
@@ -3786,7 +3797,11 @@ export class SessionTaskService {
           ...(typeof input.reuseWorkerFromTaskKey === 'string' &&
           input.reuseWorkerFromTaskKey.trim()
             ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
-            : {}),
+            : input.reuseWorkerFromTaskKey === null ||
+                (typeof input.reuseWorkerFromTaskKey === 'string' &&
+                  !input.reuseWorkerFromTaskKey.trim())
+              ? { reuseWorkerOptOut: true }
+              : {}),
           status: status ?? 'pending',
           ...(input.note ? { note: input.note.trim() } : {}),
           artifacts: [],
@@ -3849,6 +3864,9 @@ export class SessionTaskService {
                   input.reuseWorkerFromTaskKey === null
                     ? null
                     : input.reuseWorkerFromTaskKey.trim() || null,
+                reuseWorkerOptOut:
+                  input.reuseWorkerFromTaskKey === null ||
+                  !input.reuseWorkerFromTaskKey.trim(),
               }
             : {}),
           ...(status !== undefined ? { status } : {}),
@@ -3888,7 +3906,11 @@ export class SessionTaskService {
           ...(typeof input.reuseWorkerFromTaskKey === 'string' &&
           input.reuseWorkerFromTaskKey.trim()
             ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
-            : {}),
+            : input.reuseWorkerFromTaskKey === null ||
+                (typeof input.reuseWorkerFromTaskKey === 'string' &&
+                  !input.reuseWorkerFromTaskKey.trim())
+              ? { reuseWorkerOptOut: true }
+              : {}),
           status: status ?? 'pending',
           ...(input.note ? { note: input.note.trim() } : {}),
         });
@@ -4471,6 +4493,16 @@ export class SessionTaskService {
         }
       }
 
+      const normalizedObjective = (input.objective ?? title).trim();
+      const explicitReuseKey =
+        typeof input.reuseWorkerFromTaskKey === 'string'
+          ? input.reuseWorkerFromTaskKey.trim() || undefined
+          : undefined;
+      const reuseWorkerOptOut =
+        input.reuseWorkerFromTaskKey === null ||
+        (typeof input.reuseWorkerFromTaskKey === 'string' &&
+          !input.reuseWorkerFromTaskKey.trim());
+
       const createdCandidate: SessionTask = {
         id: newId,
         scopeType: 'work_session',
@@ -4483,15 +4515,14 @@ export class SessionTaskService {
         taskKind: input.taskKind ?? 'task',
         ...(input.priority !== undefined && input.priority !== 0 ? { priority: input.priority } : {}),
         title,
-        objective: (input.objective ?? title).trim(),
+        objective: normalizedObjective,
         acceptance: (input.acceptance ?? '').trim(),
         ...(validatedInsertSpec ? { acceptanceSpec: validatedInsertSpec } : {}),
         dependsOn: [...dagPlan.dependsOn],
         ...(input.roleId ? { roleId: input.roleId } : {}),
         ...(input.binding ? { binding: input.binding } : {}),
-        ...(input.reuseWorkerFromTaskKey?.trim()
-          ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
-          : {}),
+        ...(explicitReuseKey ? { reuseWorkerFromTaskKey: explicitReuseKey } : {}),
+        ...(reuseWorkerOptOut ? { reuseWorkerOptOut: true } : {}),
         status: 'pending',
         ...(input.note ? { note: input.note.trim() } : {}),
         artifacts: [],
@@ -4554,9 +4585,8 @@ export class SessionTaskService {
         dependsOn: dagPlan.dependsOn,
         ...(input.roleId ? { roleId: input.roleId } : {}),
         ...(input.binding ? { binding: input.binding } : {}),
-        ...(input.reuseWorkerFromTaskKey?.trim()
-          ? { reuseWorkerFromTaskKey: input.reuseWorkerFromTaskKey.trim() }
-          : {}),
+        ...(explicitReuseKey ? { reuseWorkerFromTaskKey: explicitReuseKey } : {}),
+        ...(reuseWorkerOptOut ? { reuseWorkerOptOut: true } : {}),
         ...(input.note ? { note: input.note.trim() } : {}),
         ...(inheritedAttempts > 0 ? { attempts: inheritedAttempts } : {}),
         status: 'pending',
@@ -6753,13 +6783,31 @@ export class SessionTaskService {
     return outcome.task;
   }
 
+  private resolveTaskEffectiveCwd(
+    session: WorkSession,
+    task: Pick<SessionTask, 'acceptanceSpec'>,
+  ): string {
+    const baseRoot =
+      session.worktree?.status === 'active' ? session.worktree.worktreePath : session.cwd;
+    const resolvedBase = path.resolve(baseRoot);
+    const specCwd = task.acceptanceSpec?.cwd?.trim();
+    if (!specCwd) return resolvedBase;
+    return path.isAbsolute(specCwd)
+      ? path.resolve(specCwd)
+      : path.resolve(resolvedBase, specCwd);
+  }
+
   private canReuseWorkerSession(
     candidate: SessionTask,
     session: WorkSession,
     effectiveRoleId?: SpecialistRoleId,
     binding?: AgentBinding,
     allTasks?: readonly SessionTask[],
-    options?: { readonly ignoreTaskCap?: boolean; readonly excludeTaskIdFromActiveCheck?: string },
+    options?: {
+      readonly ignoreTaskCap?: boolean;
+      readonly excludeTaskIdFromActiveCheck?: string;
+      readonly targetTask?: Pick<SessionTask, 'acceptanceSpec'>;
+    },
   ): boolean {
     const sid = candidate.workerSessionId;
     if (!sid) return false;
@@ -6810,6 +6858,11 @@ export class SessionTaskService {
       bindingFingerprint(candidateBinding) !== bindingFingerprint(binding)
     ) {
       return false;
+    }
+    if (options?.targetTask) {
+      const candidateCwd = this.resolveTaskEffectiveCwd(session, candidate);
+      const targetCwd = this.resolveTaskEffectiveCwd(session, options.targetTask);
+      if (candidateCwd !== targetCwd) return false;
     }
     if (!options?.ignoreTaskCap) {
       const executedCount = this.stickyWorkerTaskHistory.get(sid)?.length ?? 1;
@@ -7025,6 +7078,7 @@ export class SessionTaskService {
             stickyOpts.effectiveRoleId,
             stickyOpts.binding,
             candidatesPool,
+            { targetTask: task },
           )
         ) {
           reusedCandidate = explicit;
@@ -7052,8 +7106,8 @@ export class SessionTaskService {
       }
 
       const autoStickyEnabled =
-        stickyOpts.stickyWorker === true ||
-        (session.worktree?.status === 'active' && stickyOpts.stickyWorker !== false);
+        !task.reuseWorkerOptOut &&
+        (stickyOpts.stickyWorker === true || stickyOpts.stickyWorker !== false);
       if (!reusedCandidate && autoStickyEnabled) {
         const doneCandidates = candidatesPool
           .filter(
@@ -7066,6 +7120,7 @@ export class SessionTaskService {
                 stickyOpts.effectiveRoleId,
                 stickyOpts.binding,
                 candidatesPool,
+                { targetTask: task },
               ),
           )
           .sort((a, b) => {
@@ -9502,19 +9557,46 @@ export class SessionTaskService {
         standardCheckResultRows = [...ranChecks.resultRows];
         outcomeDecision = evaluateCurrentOutcome();
       }
-      const shouldRunReadOnlyProgressContinuation =
+      const isReviewerTask =
+        isReviewerRoleOrStep({ roleId: effectiveRoleId, stepId: started.stepId }) ||
+        isReviewerRoleOrStep(started);
+      const hasAnyWriteToolExecuted = hasWriteToolExecution(
+        observedToolExecutions as readonly WorkerToolExecutionRecord[],
+      );
+      const isReviewerPrematureProgress =
+        isReviewerTask &&
         outcomeDecision.outcome === 'blocked' &&
-        outcomeDecision.eligibleForReadOnlyContinuation === true &&
+        outcomeDecision.errorCategory === 'premature_progress' &&
+        !prematureContinuationAttempted &&
+        !hasAnyWriteToolExecuted &&
         !options.signal?.aborted &&
         started.attempts <= maxAttempts &&
-        (!effectiveRoleId || PREMATURE_PROGRESS_GUARD_ROLES.has(effectiveRoleId));
+        (allDeniedPermissions.length === 0 ||
+          isOnlyBenignReadOnlyShellDenials(allDeniedPermissions));
+      const shouldRunReadOnlyProgressContinuation =
+        isReviewerPrematureProgress ||
+        (outcomeDecision.outcome === 'blocked' &&
+          outcomeDecision.eligibleForReadOnlyContinuation === true &&
+          !options.signal?.aborted &&
+          started.attempts <= maxAttempts &&
+          (!effectiveRoleId || PREMATURE_PROGRESS_GUARD_ROLES.has(effectiveRoleId)));
 
       if (shouldRunReadOnlyProgressContinuation) {
         prematureContinuationAttempted = true;
-        const progressContinuationPrompt = [
-          'Your previous response looks like an intermediate progress announcement rather than the final deliverable.',
-          'Complete your inspection/analysis now and provide the final conclusion, findings/issues list (with file/line evidence if applicable), and end with `## Summary` and `## Artifacts`.',
-        ].join('\n');
+        const progressContinuationPrompt = isReviewerPrematureProgress
+          ? [
+              'Your previous response stopped with intermediate progress instead of the required final structured review result.',
+              'Do NOT repeat exploration or narrate further steps. Emit your final review result directly now:',
+              '- Include `## Summary` and `## Artifacts`.',
+              '- End with a fenced `orc-review-result` JSON block matching this exact schema:',
+              '```orc-review-result',
+              '{"verdict":"PASS|FAIL|WARN","summary":"...","findings":[{"id":"F-1","severity":"P0|P1|P2","summary":"...","targetKeys":["TASK_KEY"]}],"verifiesFindingIds":[]}',
+              '```',
+            ].join('\n')
+          : [
+              'Your previous response looks like an intermediate progress announcement rather than the final deliverable.',
+              'Complete your inspection/analysis now and provide the final conclusion, findings/issues list (with file/line evidence if applicable), and end with `## Summary` and `## Artifacts`.',
+            ].join('\n');
         try {
           const contResult = await this.chat.sendMessage({
             ...workerOptions,
@@ -9564,6 +9646,59 @@ export class SessionTaskService {
         }
 
         outcomeDecision = evaluateCurrentOutcome();
+        if (isReviewerPrematureProgress) {
+          const hasParsedStructuredReview =
+            outcomeDecision.reviewVerdict !== undefined ||
+            (outcomeDecision.structuredFindings?.length ?? 0) > 0 ||
+            (outcomeDecision.verifiesFindingIds?.length ?? 0) > 0;
+          if (outcomeDecision.outcome === 'done' && !hasParsedStructuredReview) {
+            outcomeDecision = {
+              outcome: 'blocked',
+              errorCategory: 'premature_progress',
+              reason: `[premature_progress] Reviewer task '${taskKeyOrId}' continuation did not produce a valid structured orc-review-result JSON block (verdict/findings missing). Task marked blocked; inspect via task_get_output before continuing.`,
+              missingItems: ['terminal_review_verdict'],
+              hasExternalSideEffect: false,
+              eligibleForReadOnlyContinuation: false,
+            };
+          }
+          const recovered = outcomeDecision.outcome === 'done' && hasParsedStructuredReview;
+          const recoveryDomainSlug = this.store.getDomainById(session.domainId)?.slug;
+          this.issueLog?.recordRuntimeError({
+            level: 'warn',
+            source: 'session_task',
+            code: 'REVIEWER_PREMATURE_PROGRESS_RECOVERY',
+            message: recovered
+              ? `Reviewer task '${taskKeyOrId}' recovered from premature_progress via 1 automatic continuation turn (${outcomeDecision.reviewVerdict ?? 'structured_findings'}).`
+              : `Reviewer task '${taskKeyOrId}' remained ${outcomeDecision.outcome} (${outcomeDecision.errorCategory ?? 'premature_progress'}) after 1 automatic continuation turn.`,
+            ...(recoveryDomainSlug ? { domainSlug: recoveryDomainSlug } : {}),
+            ...(started.workerSessionId ? { sessionId: started.workerSessionId } : {}),
+            workSessionId: session.id,
+            workSessionCode: session.code,
+            ...(started.key ? { taskKey: started.key } : {}),
+            agentRef: resolved.agentRef,
+            ...(resolved.binding.model ? { model: resolved.binding.model } : {}),
+            metadata: {
+              taskId: started.id,
+              attempts: started.attempts,
+              ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+              continuationTurns: 1,
+              recovered,
+              hasParsedStructuredReview,
+              finalOutcome: outcomeDecision.outcome,
+              ...(outcomeDecision.reviewVerdict
+                ? { reviewVerdict: outcomeDecision.reviewVerdict }
+                : {}),
+              ...(outcomeDecision.errorCategory
+                ? { errorCategory: outcomeDecision.errorCategory }
+                : {}),
+            },
+          });
+          if (recovered) {
+            allWarnings.push(
+              `[recovery:reviewer_premature_progress] Reviewer task '${taskKeyOrId}' recovered via 1 automatic continuation turn (${outcomeDecision.reviewVerdict ?? 'structured_findings'}).`,
+            );
+          }
+        }
         if (
           outcomeDecision.outcome === 'blocked' &&
           outcomeDecision.errorCategory === 'premature_progress'
@@ -13438,6 +13573,15 @@ export class SessionTaskService {
       }
     }
 
+    let nextAsyncRetryReuseKey: string | null | undefined;
+    let nextAsyncRetryReuseOptOut: boolean | undefined;
+    if (options?.reuseWorkerFromTaskKey !== undefined) {
+      const trimmed =
+        options.reuseWorkerFromTaskKey === null ? '' : options.reuseWorkerFromTaskKey.trim();
+      nextAsyncRetryReuseKey = trimmed || null;
+      nextAsyncRetryReuseOptOut = !trimmed;
+    }
+
     this.store.updateSessionTask(task.id, {
       status: 'pending',
       error: null,
@@ -13446,6 +13590,12 @@ export class SessionTaskService {
       ...(shouldResetUserAttempts ? { attempts: 0 } : {}),
       ...(options?.newBinding !== undefined ? { binding: options.newBinding } : {}),
       ...(options?.roleId !== undefined ? { roleId: options.roleId } : {}),
+      ...(nextAsyncRetryReuseKey !== undefined
+        ? { reuseWorkerFromTaskKey: nextAsyncRetryReuseKey }
+        : {}),
+      ...(nextAsyncRetryReuseOptOut !== undefined
+        ? { reuseWorkerOptOut: nextAsyncRetryReuseOptOut }
+        : {}),
       ...(options?.objective !== undefined && options.objective.trim()
         ? { objective: options.objective.trim() }
         : {}),
@@ -13574,6 +13724,7 @@ export class SessionTaskService {
     options?: {
       readonly newBinding?: AgentBinding | null;
       readonly roleId?: SpecialistRoleId | null;
+      readonly reuseWorkerFromTaskKey?: string | null;
       readonly objective?: string;
       readonly acceptance?: string;
       readonly note?: string | null;
@@ -13729,6 +13880,15 @@ export class SessionTaskService {
       }
     }
 
+    let nextRetryReuseKey: string | null | undefined;
+    let nextRetryReuseOptOut: boolean | undefined;
+    if (options?.reuseWorkerFromTaskKey !== undefined) {
+      const trimmed =
+        options.reuseWorkerFromTaskKey === null ? '' : options.reuseWorkerFromTaskKey.trim();
+      nextRetryReuseKey = trimmed || null;
+      nextRetryReuseOptOut = !trimmed;
+    }
+
     this.store.updateSessionTask(task.id, {
       status: 'pending',
       error: null,
@@ -13737,6 +13897,10 @@ export class SessionTaskService {
       ...(shouldResetUserAttempts ? { attempts: 0 } : {}),
       ...(options?.newBinding !== undefined ? { binding: options.newBinding } : {}),
       ...(options?.roleId !== undefined ? { roleId: options.roleId } : {}),
+      ...(nextRetryReuseKey !== undefined ? { reuseWorkerFromTaskKey: nextRetryReuseKey } : {}),
+      ...(nextRetryReuseOptOut !== undefined
+        ? { reuseWorkerOptOut: nextRetryReuseOptOut }
+        : {}),
       ...(options?.objective !== undefined && options.objective.trim()
         ? { objective: options.objective.trim() }
         : {}),

@@ -1407,6 +1407,17 @@ export const MIGRATIONS: readonly {
         ON config_audit_logs (batch_id);
     `,
   },
+  {
+    version: 29,
+    ensureColumns: [
+      {
+        table: 'session_tasks',
+        column: 'reuse_worker_opt_out',
+        definition: 'INTEGER NOT NULL DEFAULT 0',
+      },
+    ],
+    sql: '',
+  },
 ];
 
 export const LATEST_MIGRATION_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

@@ -1224,7 +1224,10 @@ export type AcceptanceCheckTemplateId =
   | 'git_readonly_inspect'
   | 'eslint_readonly'
   | 'go_test_vet'
-  | 'node_check_syntax';
+  | 'node_check_syntax'
+  | 'secret_scan'
+  | 'git_delivery_audit'
+  | 'build_check';
 
 export interface AcceptanceCheckSpec {
   readonly id: string;
@@ -1338,6 +1341,7 @@ export interface SessionTask {
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
   readonly reuseWorkerFromTaskKey?: string;
+  readonly reuseWorkerOptOut?: boolean;
   readonly status: SessionTaskStatus;
   readonly workerSessionId?: string;
   readonly note?: string;
@@ -1375,6 +1379,7 @@ export interface SessionTaskTreeInput {
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
   readonly reuseWorkerFromTaskKey?: string;
+  readonly reuseWorkerOptOut?: boolean;
   readonly status?: SessionTaskStatus;
   readonly note?: string;
   readonly children?: readonly SessionTaskTreeInput[];

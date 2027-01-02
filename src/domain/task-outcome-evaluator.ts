@@ -563,6 +563,25 @@ export function isMutatingDeniedPermission(denial: WorkerDeniedPermissionInput):
  * 5. Active uncompleted commands or premature intermediate-progress replies -> `blocked` (or eligible for 1 read-only continuation)
  * 6. Otherwise -> `done`
  */
+export function hasWriteToolExecution(
+  toolExecutions?: readonly WorkerToolExecutionRecord[],
+): boolean {
+  if (!toolExecutions || toolExecutions.length === 0) return false;
+  for (const exec of toolExecutions) {
+    const toolNameLower = exec.toolName.trim().toLowerCase();
+    if (WRITE_TOOL_NAMES.has(toolNameLower)) {
+      return true;
+    }
+    const cmdText = exec.command?.trim() || exec.title?.trim() || '';
+    if (COMMAND_TOOL_NAMES.has(toolNameLower) && cmdText) {
+      if (detectExternalSideEffect({ command: cmdText }).hasSideEffect) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): WorkerOutcomeDecision {
   const taskKey = input.taskKey;
   const replyText = (input.replyText ?? '').trim();

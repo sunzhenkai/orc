@@ -221,6 +221,7 @@ export interface SyncWorkSessionTaskPayload {
   readonly roleId?: SpecialistRoleId;
   readonly binding?: AgentBinding;
   readonly reuseWorkerFromTaskKey?: string;
+  readonly reuseWorkerOptOut?: boolean;
   readonly status: SessionTaskStatus;
   readonly note?: string;
   readonly summary?: string;

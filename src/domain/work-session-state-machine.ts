@@ -728,6 +728,7 @@ const MUTATING_SHELL_DENIAL_RE =
  */
 export function isBenignReadOnlyShellDenial(denial: {
   readonly toolName?: string;
+  readonly title?: string;
   readonly toolTitle?: string;
   readonly commandSummary?: string;
   readonly reason?: string;
@@ -741,17 +742,18 @@ export function isBenignReadOnlyShellDenial(denial: {
   if (toolLower && WRITE_TOOL_NAMES_FOR_DENIAL.has(toolLower)) {
     return false;
   }
+  const effectiveTitle = denial.toolTitle ?? denial.title;
   if (
     isMutatingDeniedPermission({
       toolName: denial.toolName,
-      title: denial.toolTitle,
+      title: effectiveTitle,
       commandSummary: denial.commandSummary,
       reason: denial.reason,
     })
   ) {
     return false;
   }
-  const cmdText = `${denial.commandSummary ?? ''} ${denial.toolTitle ?? ''}`.trim();
+  const cmdText = `${denial.commandSummary ?? ''} ${denial.toolTitle ?? ''} ${denial.title ?? ''}`.trim();
   if (cmdText && MUTATING_SHELL_DENIAL_RE.test(cmdText)) {
     return false;
   }
@@ -768,6 +770,7 @@ export function isBenignReadOnlyShellDenial(denial: {
 export function isOnlyBenignReadOnlyShellDenials(
   deniedPermissions?: readonly {
     readonly toolName?: string;
+    readonly title?: string;
     readonly toolTitle?: string;
     readonly commandSummary?: string;
     readonly reason?: string;

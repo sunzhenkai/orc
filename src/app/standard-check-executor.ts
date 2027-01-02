@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { captureWorkspaceSnapshotSync } from '../adapters/git/workspace-snapshot.js';
@@ -35,7 +36,10 @@ export type StandardCheckTemplateId =
   | 'git_readonly_inspect'
   | 'eslint_readonly'
   | 'go_test_vet'
-  | 'node_check_syntax';
+  | 'node_check_syntax'
+  | 'secret_scan'
+  | 'git_delivery_audit'
+  | 'build_check';
 
 export interface StandardCheckSpec {
   readonly templateId: StandardCheckTemplateId;
@@ -222,6 +226,83 @@ const SAFE_TEST_NAME_PATTERN_RE = /^[A-Za-z0-9 ._:/@()[\]|+?^$-]+$/u;
 const FORBIDDEN_COMMIT_PUSH_DEPLOY_RE =
   /\b(?:commit|push|deploy|publish|release|reset|checkout|clean|rebase|merge|cherry-pick|tag|rm|mv|chmod|chown|sudo|curl|wget)\b/iu;
 
+function isLikelyRepoFilePath(token: string): boolean {
+  if (!token || token.startsWith('-')) return false;
+  return token.includes('/') || /\.[A-Za-z0-9]{1,8}$/u.test(token);
+}
+
+/**
+ * Checks template arguments for forbidden mutating/publish/deploy command tokens while
+ * avoiding false positives on contained repo file paths (e.g. `tests/s261-push-lock.test.ts`,
+ * `tsconfig.release.json`) and test-name filter patterns (`-t` / `--testNamePattern`, `-run`).
+ * Mutating git templates (`git_readonly_inspect`, `git_delivery_audit`) remain strictly blocked
+ * on every argument position.
+ */
+function findForbiddenArgToken(
+  templateId: StandardCheckTemplateId,
+  args: readonly string[],
+): string | undefined {
+  if (templateId === 'git_readonly_inspect' || templateId === 'git_delivery_audit') {
+    for (const arg of args) {
+      if (FORBIDDEN_COMMIT_PUSH_DEPLOY_RE.test(arg)) return arg;
+    }
+    return undefined;
+  }
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (templateId === 'vitest_run' && (arg === '-t' || arg === '--testNamePattern')) {
+      i += 1;
+      continue;
+    }
+    if (templateId === 'go_test_vet' && arg === '-run') {
+      i += 1;
+      continue;
+    }
+    if (
+      (templateId === 'tsc_noemit' || templateId === 'build_check') &&
+      (arg === '-p' || arg === '--project')
+    ) {
+      const next = args[i + 1];
+      if (next !== undefined) {
+        if (!isLikelyRepoFilePath(next) && FORBIDDEN_COMMIT_PUSH_DEPLOY_RE.test(next)) {
+          return next;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (templateId === 'secret_scan' && (arg === '-p' || arg === '--path' || arg === '--files')) {
+      const next = args[i + 1];
+      if (next !== undefined) {
+        const parts = arg === '--files' ? next.split(',').filter(Boolean) : [next];
+        for (const part of parts) {
+          if (part !== '.' && !isLikelyRepoFilePath(part) && FORBIDDEN_COMMIT_PUSH_DEPLOY_RE.test(part)) {
+            return part;
+          }
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    const acceptsPositionalPaths =
+      templateId === 'vitest_run' ||
+      templateId === 'node_check_syntax' ||
+      templateId === 'eslint_readonly' ||
+      templateId === 'secret_scan' ||
+      (templateId === 'go_test_vet' && i > 0);
+    if (acceptsPositionalPaths && isLikelyRepoFilePath(arg)) {
+      continue;
+    }
+
+    if (FORBIDDEN_COMMIT_PUSH_DEPLOY_RE.test(arg)) {
+      return arg;
+    }
+  }
+  return undefined;
+}
+
 const FORBIDDEN_SCRIPT_RUNNERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'make', 'just', 'sh', 'bash', 'zsh', 'dash']);
 
 const ALLOWED_SAFE_ENV_KEYS = new Set([
@@ -390,6 +471,11 @@ function validateAndBuildCommandPlan(
   }
 
   const referencedFiles: string[] = [];
+  const toWorkspaceRel = (cwdRelativeFile: string): string => {
+    if (cwdCheck.relativePath === '.') return cwdRelativeFile;
+    if (cwdRelativeFile === '.') return cwdCheck.relativePath;
+    return path.posix.join(cwdCheck.relativePath, cwdRelativeFile);
+  };
 
   switch (spec.templateId) {
     case 'tsc_noemit': {
@@ -419,7 +505,7 @@ function validateAndBuildCommandPlan(
           if (!pCheck.relativePath.endsWith('.json')) {
             return { ok: false, reason: `tsc --project must target a .json file, got '${proj}'.` };
           }
-          referencedFiles.push(pCheck.relativePath);
+          referencedFiles.push(toWorkspaceRel(pCheck.relativePath));
           normalizedArgs.push('--project', pCheck.relativePath);
           i += 1;
           continue;
@@ -481,7 +567,7 @@ function validateAndBuildCommandPlan(
         }
         const fCheck = resolveContainedPath(cwdCheck.realPath, a, { mustExist: true });
         if (!fCheck.ok) return fCheck;
-        referencedFiles.push(fCheck.relativePath);
+        referencedFiles.push(toWorkspaceRel(fCheck.relativePath));
         normalizedArgs.push(fCheck.relativePath);
       }
       const cmd = resolveLocalBin(workspaceRoot, 'vitest');
@@ -577,7 +663,7 @@ function validateAndBuildCommandPlan(
         }
         const fCheck = resolveContainedPath(cwdCheck.realPath, a, { mustExist: true });
         if (!fCheck.ok) return fCheck;
-        referencedFiles.push(fCheck.relativePath);
+        referencedFiles.push(toWorkspaceRel(fCheck.relativePath));
         normalizedArgs.push(fCheck.relativePath);
       }
       if (referencedFiles.length === 0) {
@@ -657,13 +743,214 @@ function validateAndBuildCommandPlan(
       if (!/\.(?:js|mjs|cjs)$/iu.test(fCheck.relativePath)) {
         return { ok: false, reason: `node_check_syntax only supports .js/.mjs/.cjs files, got '${target}'.` };
       }
-      referencedFiles.push(fCheck.relativePath);
+      referencedFiles.push(toWorkspaceRel(fCheck.relativePath));
       return {
         ok: true,
         plan: {
           command: process.execPath,
           displayCommand: `node --check ${fCheck.relativePath}`,
           args: ['--check', fCheck.relativePath],
+          cwdRealPath: cwdCheck.realPath,
+          cwdRelative: cwdCheck.relativePath,
+          referencedFiles,
+        },
+      };
+    }
+
+    case 'secret_scan': {
+      const safeFlags: string[] = [];
+      const fileTargets: string[] = [];
+      let pathTarget: string | undefined;
+      let i = rawArgs[0] === 'scan' ? 1 : 0;
+
+      for (; i < rawArgs.length; i += 1) {
+        const a = rawArgs[i]!;
+        if (a === '--changed' || a === '--history' || a === '--strict' || a === '--show-ignored') {
+          safeFlags.push(a);
+          continue;
+        }
+        if (a === '--format=table' || a === '--format=json') {
+          safeFlags.push(a);
+          continue;
+        }
+        if (a === '-f' || a === '--format') {
+          const fmt = rawArgs[i + 1];
+          if (fmt !== 'table' && fmt !== 'json') {
+            return {
+              ok: false,
+              reason: `Invalid secret_scan --format value '${fmt ?? ''}' (only table or json allowed).`,
+            };
+          }
+          safeFlags.push('--format', fmt);
+          i += 1;
+          continue;
+        }
+        if (a === '-p' || a === '--path') {
+          const target = rawArgs[i + 1];
+          if (!target) {
+            return { ok: false, reason: 'Missing value after secret_scan --path.' };
+          }
+          if (pathTarget !== undefined) {
+            return { ok: false, reason: 'secret_scan allows at most one --path target.' };
+          }
+          const pCheck = resolveContainedPath(cwdCheck.realPath, target, {
+            allowEqual: true,
+            mustExist: true,
+          });
+          if (!pCheck.ok) return pCheck;
+          pathTarget = pCheck.relativePath;
+          if (pCheck.relativePath !== '.') {
+            referencedFiles.push(toWorkspaceRel(pCheck.relativePath));
+          }
+          i += 1;
+          continue;
+        }
+        if (a === '--files') {
+          const rawList = rawArgs[i + 1];
+          if (!rawList) {
+            return { ok: false, reason: 'Missing value after secret_scan --files.' };
+          }
+          const entries = rawList
+            .split(',')
+            .map((entry) => entry.trim())
+            .filter(Boolean);
+          if (entries.length === 0) {
+            return { ok: false, reason: 'secret_scan --files requires at least one file path.' };
+          }
+          for (const entry of entries) {
+            const fCheck = resolveContainedPath(cwdCheck.realPath, entry, { mustExist: true });
+            if (!fCheck.ok) return fCheck;
+            fileTargets.push(fCheck.relativePath);
+            referencedFiles.push(toWorkspaceRel(fCheck.relativePath));
+          }
+          i += 1;
+          continue;
+        }
+        if (a.startsWith('-')) {
+          return {
+            ok: false,
+            reason: `Disallowed secret_scan flag '${a}' (only read-only scan flags --changed, --history, --strict, --show-ignored, --format, --path, --files are allowed).`,
+          };
+        }
+        const tCheck = resolveContainedPath(cwdCheck.realPath, a, {
+          allowEqual: true,
+          mustExist: true,
+        });
+        if (!tCheck.ok) return tCheck;
+        let isDir = false;
+        try {
+          isDir = fs.statSync(tCheck.realPath).isDirectory();
+        } catch {
+          isDir = false;
+        }
+        if (isDir) {
+          if (pathTarget !== undefined) {
+            return { ok: false, reason: `secret_scan allows at most one directory target (got extra '${a}').` };
+          }
+          pathTarget = tCheck.relativePath;
+        } else {
+          fileTargets.push(tCheck.relativePath);
+          referencedFiles.push(toWorkspaceRel(tCheck.relativePath));
+        }
+      }
+
+      const normalizedArgs: string[] = ['scan', '-p', pathTarget ?? '.'];
+      if (fileTargets.length > 0) {
+        normalizedArgs.push('--files', Array.from(new Set(fileTargets)).join(','));
+      }
+      normalizedArgs.push(...safeFlags);
+
+      return {
+        ok: true,
+        plan: {
+          command: 'grepom',
+          displayCommand: `grepom ${normalizedArgs.join(' ')}`,
+          args: normalizedArgs,
+          cwdRealPath: cwdCheck.realPath,
+          cwdRelative: cwdCheck.relativePath,
+          referencedFiles,
+        },
+      };
+    }
+
+    case 'git_delivery_audit': {
+      if (rawArgs.length > 0) {
+        return {
+          ok: false,
+          reason: `Disallowed git_delivery_audit argument '${rawArgs[0]}' (git_delivery_audit takes no arguments and runs a fixed read-only git inspection).`,
+        };
+      }
+      return {
+        ok: true,
+        plan: {
+          command: 'git',
+          displayCommand:
+            "git rev-parse --abbrev-ref HEAD && git status --short --branch && git rev-list --left-right --count '@{u}...HEAD' && git remote -v",
+          args: ['status', '--short', '--branch'],
+          cwdRealPath: cwdCheck.realPath,
+          cwdRelative: cwdCheck.relativePath,
+          referencedFiles,
+        },
+      };
+    }
+
+    case 'build_check': {
+      const normalizedArgs: string[] = [];
+      let sawProject = false;
+      for (let i = 0; i < rawArgs.length; i += 1) {
+        const a = rawArgs[i]!;
+        if (a === '--noEmit') {
+          normalizedArgs.push(a);
+          continue;
+        }
+        if (a === '--pretty') {
+          const val = rawArgs[i + 1];
+          if (val !== 'false' && val !== 'true') {
+            return { ok: false, reason: `Invalid build_check --pretty value '${val ?? ''}'.` };
+          }
+          normalizedArgs.push(a, val);
+          i += 1;
+          continue;
+        }
+        if (a === '-p' || a === '--project') {
+          const proj = rawArgs[i + 1];
+          if (!proj) return { ok: false, reason: 'Missing value after build_check --project.' };
+          const pCheck = resolveContainedPath(cwdCheck.realPath, proj, { mustExist: true });
+          if (!pCheck.ok) return pCheck;
+          if (!pCheck.relativePath.endsWith('.json')) {
+            return { ok: false, reason: `build_check --project must target a .json file, got '${proj}'.` };
+          }
+          sawProject = true;
+          referencedFiles.push(toWorkspaceRel(pCheck.relativePath));
+          normalizedArgs.push('--project', pCheck.relativePath);
+          i += 1;
+          continue;
+        }
+        return {
+          ok: false,
+          reason: `Disallowed build_check flag '${a}' (only --project <json>, --noEmit, --pretty allowed).`,
+        };
+      }
+      if (!sawProject) {
+        const defaultTsconfig = resolveContainedPath(cwdCheck.realPath, 'tsconfig.json', {
+          mustExist: true,
+        });
+        if (!defaultTsconfig.ok) {
+          return {
+            ok: false,
+            reason: `build_check requires 'tsconfig.json' in working directory '${cwdCheck.relativePath}' or an explicit --project <tsconfig.json>.`,
+          };
+        }
+        referencedFiles.push(toWorkspaceRel(defaultTsconfig.relativePath));
+        normalizedArgs.unshift('--project', defaultTsconfig.relativePath);
+      }
+      const cmd = resolveLocalBin(workspaceRoot, 'tsc');
+      return {
+        ok: true,
+        plan: {
+          command: cmd,
+          displayCommand: `tsc ${normalizedArgs.join(' ')}`,
+          args: normalizedArgs,
           cwdRealPath: cwdCheck.realPath,
           cwdRelative: cwdCheck.relativePath,
           referencedFiles,
@@ -680,6 +967,9 @@ const VALID_TEMPLATES = new Set<StandardCheckTemplateId>([
   'eslint_readonly',
   'go_test_vet',
   'node_check_syntax',
+  'secret_scan',
+  'git_delivery_audit',
+  'build_check',
 ]);
 
 /**
@@ -715,11 +1005,14 @@ export function parseStandardCheckFromTask(
           reason: 'Shell metacharacters or control characters are forbidden in standard-check JSON args.',
         };
       }
-      if (args && FORBIDDEN_COMMIT_PUSH_DEPLOY_RE.test(args.join(' '))) {
-        return {
-          kind: 'rejected',
-          reason: 'Write/commit/push/deploy tokens are forbidden in standard-check JSON block.',
-        };
+      if (args) {
+        const forbiddenToken = findForbiddenArgToken(templateId, args);
+        if (forbiddenToken) {
+          return {
+            kind: 'rejected',
+            reason: `[${templateId}] Write/commit/push/deploy token '${forbiddenToken}' is forbidden in standard-check JSON block.`,
+          };
+        }
       }
       const inputFiles = Array.isArray(parsed['inputFiles'])
         ? parsed['inputFiles'].map((x) => String(x))
@@ -761,8 +1054,12 @@ export function parseStandardCheckFromTask(
       return { kind: 'rejected', reason: `Unknown standard_check template '${tokens[0] ?? ''}'.` };
     }
     const args = tokens.slice(1);
-    if (FORBIDDEN_COMMIT_PUSH_DEPLOY_RE.test(args.join(' '))) {
-      return { kind: 'rejected', reason: 'Write/commit/push/deploy tokens are forbidden in standard_check.' };
+    const forbiddenToken = findForbiddenArgToken(templateId, args);
+    if (forbiddenToken) {
+      return {
+        kind: 'rejected',
+        reason: `[${templateId}] Write/commit/push/deploy token '${forbiddenToken}' is forbidden in standard_check.`,
+      };
     }
     return {
       kind: 'matched',
@@ -824,9 +1121,47 @@ export function parseStandardCheckFromTask(
         },
       };
     }
+    if (head === 'grepom' && tokens[1] === 'scan' && isSupportedSecretScanPath3Args(tokens.slice(2))) {
+      return {
+        kind: 'matched',
+        spec: {
+          templateId: 'secret_scan',
+          args: tokens.slice(1),
+          ...(task.stepId === 'verify' ? { isFinalVerification: true } : {}),
+        },
+      };
+    }
   }
 
   return { kind: 'unknown', reason: 'Task objective is not a whitelisted standard check.' };
+}
+
+function isSupportedSecretScanPath3Args(scanArgs: readonly string[]): boolean {
+  for (let i = 0; i < scanArgs.length; i += 1) {
+    const a = scanArgs[i]!;
+    if (a === '--changed' || a === '--history' || a === '--strict' || a === '--show-ignored') {
+      continue;
+    }
+    if (a === '--format=table' || a === '--format=json') {
+      continue;
+    }
+    if (a === '-f' || a === '--format') {
+      const fmt = scanArgs[i + 1];
+      if (fmt !== 'table' && fmt !== 'json') return false;
+      i += 1;
+      continue;
+    }
+    if (a === '-p' || a === '--path' || a === '--files') {
+      const val = scanArgs[i + 1];
+      if (!val || val.startsWith('-')) return false;
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('-')) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function buildSanitizedEnv(
@@ -957,6 +1292,7 @@ function resolveToolVersion(
   if (override) return override;
   const pkgMap: Partial<Record<StandardCheckTemplateId, string>> = {
     tsc_noemit: 'typescript',
+    build_check: 'typescript',
     vitest_run: 'vitest',
     eslint_readonly: 'eslint',
   };
@@ -1072,13 +1408,18 @@ export function computeVerificationFingerprint(options: {
     cfgRes.reason ??
     (!workspaceSnap.ok ? workspaceSnap.reason : undefined);
 
-  if (options.templateId === 'git_readonly_inspect') {
-    // git status/diff/rev-parse depend on live .git HEAD/index/ref state (and worktree gitdir/commondir),
-    // which are excluded from working-tree hashing; disable incremental caching so git add/commit never hit stale cache.
+  if (options.templateId === 'git_readonly_inspect' || options.templateId === 'git_delivery_audit') {
+    // git status/diff/rev-parse/remote depend on live .git HEAD/index/ref/remote state (and worktree gitdir/commondir),
+    // which are excluded from working-tree hashing; disable incremental caching so git state changes never hit stale cache.
+    inputFilePaths = [];
+    proofComplete = false;
+    missingProofReason = `${options.templateId} depends on live .git HEAD/index/ref/remote state; incremental caching is disabled.`;
+  } else if (options.templateId === 'build_check') {
+    // build_check may emit build artifacts outside source hash (e.g. dist/); disable incremental caching.
     inputFilePaths = [];
     proofComplete = false;
     missingProofReason =
-      'git_readonly_inspect depends on live .git HEAD/index/ref state; incremental caching is disabled.';
+      'build_check verifies emitted project build output outside source hash; incremental caching is disabled.';
   } else if (options.explicitInputFiles !== undefined) {
     if (options.explicitInputFiles.length === 0) {
       inputFilePaths = [];
@@ -1799,9 +2140,156 @@ export function planPartialRerun(options: PlanPartialRerunOptions): PartialRerun
   }
 }
 
+function inspectTsconfigBuildFlags(
+  cwdRealPath: string,
+  planArgs: readonly string[],
+): { readonly composite: boolean; readonly hasDeclarationDir: boolean } {
+  const projIdx = planArgs.indexOf('--project');
+  const projRel = projIdx >= 0 ? planArgs[projIdx + 1] : undefined;
+  if (!projRel) return { composite: false, hasDeclarationDir: false };
+  try {
+    const raw = fs.readFileSync(path.resolve(cwdRealPath, projRel), 'utf8');
+    // Strip JSONC comments/trailing commas lightly for compilerOptions inspection
+    const stripped = raw
+      .replace(/\/\*[\s\S]*?\*\//gu, '')
+      .replace(/^\s*\/\/.*$/gmu, '')
+      .replace(/,\s*([}\]])/gu, '$1');
+    const parsed = JSON.parse(stripped) as {
+      compilerOptions?: { composite?: boolean; declarationDir?: string };
+    };
+    return {
+      composite: parsed.compilerOptions?.composite === true,
+      hasDeclarationDir: Boolean(parsed.compilerOptions?.declarationDir),
+    };
+  } catch {
+    return { composite: false, hasDeclarationDir: false };
+  }
+}
+
 interface SessionCachedCheckEntry {
   readonly workSessionId: string;
   readonly result: StandardCheckExecutionResult;
+}
+
+/**
+ * Runs a consolidated read-only Git delivery inspection using sequential shell:false invocations:
+ * 1. `git rev-parse --abbrev-ref HEAD`
+ * 2. `git status --short --branch`
+ * 3. `git rev-list --left-right --count @{u}...HEAD` (tolerates missing upstream)
+ * 4. `git remote -v`
+ */
+async function runGitDeliveryAudit(options: {
+  readonly processRunner: StandardCheckProcessRunner;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly timeoutMs: number;
+  readonly maxOutputBytes: number;
+  readonly signal?: AbortSignal;
+}): Promise<StandardCheckProcessOutput> {
+  const startedAt = Date.now();
+  const runGit = (args: readonly string[]): Promise<StandardCheckProcessOutput> => {
+    const remainingMs = Math.max(500, options.timeoutMs - (Date.now() - startedAt));
+    return options.processRunner({
+      command: 'git',
+      args,
+      cwd: options.cwd,
+      env: options.env,
+      timeoutMs: remainingMs,
+      maxOutputBytes: options.maxOutputBytes,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  };
+
+  const branchProc = await runGit(['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (branchProc.timedOut || branchProc.exitCode !== 0) {
+    return {
+      exitCode: branchProc.exitCode,
+      stdout: branchProc.stdout,
+      stderr: branchProc.stderr || 'Failed to resolve current git branch (rev-parse --abbrev-ref HEAD).',
+      timedOut: branchProc.timedOut,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+  const branch = branchProc.stdout.trim() || '(unknown)';
+
+  const statusProc = await runGit(['status', '--short', '--branch']);
+  if (statusProc.timedOut || statusProc.exitCode !== 0) {
+    return {
+      exitCode: statusProc.exitCode,
+      stdout: statusProc.stdout,
+      stderr: statusProc.stderr || 'Failed to inspect git status (--short --branch).',
+      timedOut: statusProc.timedOut,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+  const statusLines = statusProc.stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trimEnd())
+    .filter(Boolean);
+  const dirtyLines = statusLines.filter((line) => !line.startsWith('## '));
+  const dirtyCount = dirtyLines.length;
+
+  let hasUpstream = false;
+  let ahead = 'n/a';
+  let behind = 'n/a';
+  const revListProc = await runGit(['rev-list', '--left-right', '--count', '@{u}...HEAD']);
+  if (revListProc.timedOut) {
+    return {
+      exitCode: revListProc.exitCode,
+      stdout: revListProc.stdout,
+      stderr: revListProc.stderr || 'Timed out checking ahead/behind against upstream.',
+      timedOut: true,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+  if (revListProc.exitCode === 0) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/u.exec(revListProc.stdout.trim());
+    if (match?.[1] !== undefined && match[2] !== undefined) {
+      hasUpstream = true;
+      behind = match[1];
+      ahead = match[2];
+    }
+  }
+
+  const remoteProc = await runGit(['remote', '-v']);
+  if (remoteProc.timedOut || remoteProc.exitCode !== 0) {
+    return {
+      exitCode: remoteProc.exitCode,
+      stdout: remoteProc.stdout,
+      stderr: remoteProc.stderr || 'Failed to inspect git remotes (remote -v).',
+      timedOut: remoteProc.timedOut,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+  const remoteLines = remoteProc.stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const remoteNames = Array.from(
+    new Set(remoteLines.map((line) => line.split(/\s+/u)[0]).filter((name): name is string => Boolean(name))),
+  );
+
+  const consolidatedStdout = [
+    '[git_delivery_audit]',
+    `branch: ${branch}`,
+    `dirty_count: ${dirtyCount}`,
+    `upstream: ${hasUpstream ? 'configured' : 'none'}`,
+    `ahead: ${ahead}`,
+    `behind: ${behind}`,
+    `remotes: ${remoteNames.length > 0 ? remoteNames.join(', ') : 'none'}`,
+    '--- status ---',
+    statusLines.length > 0 ? statusLines.join('\n') : '(clean)',
+    '--- remotes ---',
+    remoteLines.length > 0 ? remoteLines.join('\n') : '(none)',
+  ].join('\n');
+
+  return {
+    exitCode: 0,
+    stdout: consolidatedStdout,
+    stderr: '',
+    timedOut: false,
+    durationMs: Date.now() - startedAt,
+  };
 }
 
 /**
@@ -2004,6 +2492,7 @@ export class StandardCheckExecutor {
     // 1. Strict template, argument, and workspace containment validation (zero side effects on failure)
     const validated = validateAndBuildCommandPlan(ctx.workspaceRoot, spec);
     if (!validated.ok) {
+      const validationReason = `[${spec.templateId}] ${validated.reason}`;
       this.issueLog?.recordRuntimeError({
         level: 'warn',
         source: 'check',
@@ -2026,7 +2515,7 @@ export class StandardCheckExecutor {
         durationMs: 0,
         resourceBounds,
         redactedLog: '',
-        reason: validated.reason,
+        reason: validationReason,
         cacheHit: false,
         dedupedInFlight: false,
         forcedFullVerify,
@@ -2036,7 +2525,7 @@ export class StandardCheckExecutor {
 
     // 2. Role validation
     if (ctx.effectiveRoleId && !ALLOWED_CHECK_ROLES.has(ctx.effectiveRoleId)) {
-      const roleReason = `Role '${ctx.effectiveRoleId}' is not permitted to execute standard checks.`;
+      const roleReason = `[${spec.templateId}] Role '${ctx.effectiveRoleId}' is not permitted to execute standard checks.`;
       this.issueLog?.recordRuntimeError({
         level: 'warn',
         source: 'check',
@@ -2095,7 +2584,7 @@ export class StandardCheckExecutor {
     );
 
     if (decision.outcome !== 'allow') {
-      const policyDenyReason = `Denied by permission policy (${decision.reason ?? decision.outcome}).`;
+      const policyDenyReason = `[${spec.templateId}] Denied by permission policy (${decision.reason ?? decision.outcome}).`;
       this.issueLog?.recordRuntimeError({
         level: 'warn',
         source: 'check',
@@ -2185,15 +2674,52 @@ export class StandardCheckExecutor {
 
     // 7. Execute controlled process directly (shell: false)
     const runPromise = (async (): Promise<StandardCheckExecutionResult> => {
-      const proc = await this.processRunner({
-        command: plan.command,
-        args: plan.args,
-        cwd: plan.cwdRealPath,
-        env: sanitizedEnv,
-        timeoutMs,
-        maxOutputBytes,
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
-      });
+      let proc: StandardCheckProcessOutput;
+      if (spec.templateId === 'git_delivery_audit') {
+        proc = await runGitDeliveryAudit({
+          processRunner: this.processRunner,
+          cwd: plan.cwdRealPath,
+          env: sanitizedEnv,
+          timeoutMs,
+          maxOutputBytes,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        });
+      } else if (spec.templateId === 'build_check' && !plan.args.includes('--noEmit')) {
+        const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orc-build-check-'));
+        try {
+          const tsFlags = inspectTsconfigBuildFlags(plan.cwdRealPath, plan.args);
+          const isolatedArgs: string[] = [...plan.args, '--outDir', tmpOutDir];
+          if (tsFlags.hasDeclarationDir) {
+            isolatedArgs.push('--declarationDir', tmpOutDir);
+          }
+          if (tsFlags.composite) {
+            isolatedArgs.push('--tsBuildInfoFile', path.join(tmpOutDir, '.tsbuildinfo'));
+          } else {
+            isolatedArgs.push('--incremental', 'false');
+          }
+          proc = await this.processRunner({
+            command: plan.command,
+            args: isolatedArgs,
+            cwd: plan.cwdRealPath,
+            env: sanitizedEnv,
+            timeoutMs,
+            maxOutputBytes,
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
+          });
+        } finally {
+          fs.rmSync(tmpOutDir, { recursive: true, force: true });
+        }
+      } else {
+        proc = await this.processRunner({
+          command: plan.command,
+          args: plan.args,
+          cwd: plan.cwdRealPath,
+          env: sanitizedEnv,
+          timeoutMs,
+          maxOutputBytes,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        });
+      }
 
       const fullRedactedLog = redactFullCheckLog(proc.stdout, proc.stderr);
       const redactedLog = redactCheckLog(proc.stdout, proc.stderr);
@@ -2249,6 +2775,17 @@ export class StandardCheckExecutor {
         });
       }
 
+      const missingGrepomBinary =
+        spec.templateId === 'secret_scan' &&
+        proc.exitCode === null &&
+        !proc.timedOut &&
+        /\bENOENT\b/iu.test(proc.stderr);
+      const failureReason = proc.timedOut
+        ? `Standard check timed out after ${timeoutMs}ms. (template=${spec.templateId}, duration=${proc.durationMs}ms)`
+        : missingGrepomBinary
+          ? `Standard check exited with code null. (template=secret_scan, duration=${proc.durationMs}ms; 'grepom' binary not found in PATH — install grepom or ensure it is on PATH)`
+          : `Standard check exited with code ${proc.exitCode ?? 'null'}. (template=${spec.templateId}, duration=${proc.durationMs}ms)`;
+
       const result: StandardCheckExecutionResult = {
         status: passed ? 'passed' : 'failed',
         executed: true,
@@ -2264,9 +2801,7 @@ export class StandardCheckExecutor {
         fullRedactedLog,
         ...(!passed
           ? {
-              reason: proc.timedOut
-                ? `Standard check timed out after ${timeoutMs}ms.`
-                : `Standard check exited with code ${proc.exitCode ?? 'null'}.`,
+              reason: failureReason,
               ...(failureEvidence ? { failureEvidence } : {}),
             }
           : {}),

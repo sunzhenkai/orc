@@ -2783,6 +2783,7 @@ export class SqliteStore {
     const roleId = asOptString(row['role_id']) as SpecialistRoleId | undefined;
     const binding = parseJson<AgentBinding>(row['binding_json']);
     const reuseWorkerFromTaskKey = asOptString(row['reuse_worker_from_task_key']);
+    const reuseWorkerOptOut = asNumber(row['reuse_worker_opt_out']) === 1;
     const workerSessionId = asOptString(row['worker_session_id']);
     const note = asOptString(row['note']);
     const summary = asOptString(row['summary']);
@@ -2814,6 +2815,7 @@ export class SqliteStore {
       ...(roleId !== undefined ? { roleId } : {}),
       ...(binding !== undefined ? { binding } : {}),
       ...(reuseWorkerFromTaskKey !== undefined ? { reuseWorkerFromTaskKey } : {}),
+      ...(reuseWorkerOptOut ? { reuseWorkerOptOut: true } : {}),
       status: normalizeSessionTaskStatus(row['status']),
       ...(workerSessionId !== undefined ? { workerSessionId } : {}),
       ...(note !== undefined ? { note } : {}),
@@ -2878,6 +2880,7 @@ export class SqliteStore {
     readonly roleId?: SpecialistRoleId;
     readonly binding?: AgentBinding;
     readonly reuseWorkerFromTaskKey?: string;
+    readonly reuseWorkerOptOut?: boolean;
     readonly status?: SessionTaskStatus;
     readonly note?: string;
     readonly attempts?: number;
@@ -2932,9 +2935,9 @@ export class SqliteStore {
           id, scope_type, scope_id, key, parent_id, position,
           step_id, origin, task_kind, priority, proposed_by_task_id,
           title, objective, acceptance, acceptance_spec_json,
-          depends_on_json, role_id, binding_json, reuse_worker_from_task_key, status, worker_session_id, note,
+          depends_on_json, role_id, binding_json, reuse_worker_from_task_key, reuse_worker_opt_out, status, worker_session_id, note,
           artifacts_json, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
       `)
       .run(
         id,
@@ -2956,6 +2959,7 @@ export class SqliteStore {
         input.roleId ?? null,
         input.binding ? JSON.stringify(input.binding) : null,
         input.reuseWorkerFromTaskKey?.trim() || null,
+        input.reuseWorkerOptOut ? 1 : 0,
         input.status ?? 'pending',
         workerSessionId,
         input.note ?? null,
@@ -3006,6 +3010,7 @@ export class SqliteStore {
       readonly roleId?: SpecialistRoleId | null;
       readonly binding?: AgentBinding | null;
       readonly reuseWorkerFromTaskKey?: string | null;
+      readonly reuseWorkerOptOut?: boolean;
       readonly status?: SessionTaskStatus;
       readonly workerSessionId?: string | null;
       readonly note?: string | null;
@@ -3060,6 +3065,14 @@ export class SqliteStore {
         : patch.reuseWorkerFromTaskKey !== undefined
           ? patch.reuseWorkerFromTaskKey.trim() || null
           : (existing.reuseWorkerFromTaskKey ?? null);
+    const nextReuseWorkerOptOut =
+      patch.reuseWorkerOptOut !== undefined
+        ? patch.reuseWorkerOptOut
+          ? 1
+          : 0
+        : existing.reuseWorkerOptOut
+          ? 1
+          : 0;
     const nextWorkerSessionId =
       patch.workerSessionId === null
         ? null
@@ -3112,7 +3125,7 @@ export class SqliteStore {
         UPDATE session_tasks
         SET key = ?, parent_id = ?, position = ?, step_id = ?, origin = ?, task_kind = ?, priority = ?, proposed_by_task_id = ?,
             title = ?, objective = ?, acceptance = ?, acceptance_spec_json = ?,
-            depends_on_json = ?, role_id = ?, binding_json = ?, reuse_worker_from_task_key = ?, status = ?, worker_session_id = ?,
+            depends_on_json = ?, role_id = ?, binding_json = ?, reuse_worker_from_task_key = ?, reuse_worker_opt_out = ?, status = ?, worker_session_id = ?,
             note = ?, summary = ?, artifacts_json = ?, error = ?, permission_denials_json = ?, attempts = ?,
             started_at = ?, finished_at = ?, updated_at = ?
         WHERE id = ?
@@ -3134,6 +3147,7 @@ export class SqliteStore {
         nextRoleId,
         nextBinding,
         nextReuseWorkerFromTaskKey,
+        nextReuseWorkerOptOut,
         patch.status ?? existing.status,
         nextWorkerSessionId,
         nextNote,
@@ -3288,6 +3302,7 @@ export class SqliteStore {
       readonly roleId?: SpecialistRoleId;
       readonly binding?: AgentBinding;
       readonly reuseWorkerFromTaskKey?: string;
+      readonly reuseWorkerOptOut?: boolean;
       readonly status: SessionTaskStatus;
       readonly note?: string;
     }[],
@@ -3308,8 +3323,8 @@ export class SqliteStore {
         id, scope_type, scope_id, key, parent_id, position,
         step_id, origin, task_kind, priority, proposed_by_task_id,
         title, objective, acceptance,
-        depends_on_json, role_id, binding_json, reuse_worker_from_task_key, status, note, artifacts_json, attempts, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
+        depends_on_json, role_id, binding_json, reuse_worker_from_task_key, reuse_worker_opt_out, status, note, artifacts_json, attempts, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?, ?)
     `);
     for (const item of items) {
       insert.run(
@@ -3331,6 +3346,7 @@ export class SqliteStore {
         item.roleId ?? null,
         item.binding ? JSON.stringify(item.binding) : null,
         item.reuseWorkerFromTaskKey?.trim() || null,
+        item.reuseWorkerOptOut ? 1 : 0,
         item.status,
         item.note ?? null,
         now,
@@ -3363,6 +3379,7 @@ export class SqliteStore {
       readonly roleId?: SpecialistRoleId;
       readonly binding?: AgentBinding;
       readonly reuseWorkerFromTaskKey?: string;
+      readonly reuseWorkerOptOut?: boolean;
       readonly status: SessionTaskStatus;
       readonly note?: string;
     }[],
@@ -7402,10 +7419,10 @@ export class SqliteStore {
            id, scope_type, scope_id, key, parent_id, position,
            step_id, origin, task_kind, priority, proposed_by_task_id,
            title, objective, acceptance, acceptance_spec_json,
-           depends_on_json, role_id, binding_json, reuse_worker_from_task_key,
+           depends_on_json, role_id, binding_json, reuse_worker_from_task_key, reuse_worker_opt_out,
            status, worker_session_id, note, summary, artifacts_json, error, permission_denials_json,
            attempts, started_at, finished_at, created_at, updated_at
-         ) VALUES (?, 'work_session', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, 'work_session', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const insertedMappedIds = new Set<string>();
       for (const t of orderedTasks) {
@@ -7448,6 +7465,7 @@ export class SqliteStore {
           t.roleId ?? null,
           t.binding ? JSON.stringify(t.binding) : null,
           t.reuseWorkerFromTaskKey ?? null,
+          t.reuseWorkerOptOut ? 1 : 0,
           taskStatus,
           preservedWorker,
           t.note ?? null,

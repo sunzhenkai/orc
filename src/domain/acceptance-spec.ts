@@ -28,6 +28,9 @@ export const VALID_ACCEPTANCE_CHECK_TEMPLATES: ReadonlySet<AcceptanceCheckTempla
   'eslint_readonly',
   'go_test_vet',
   'node_check_syntax',
+  'secret_scan',
+  'git_delivery_audit',
+  'build_check',
 ]);
 
 const CHECK_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/u;
