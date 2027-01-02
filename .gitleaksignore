@@ -3,3 +3,23 @@
 # i18n 消息键 danger.reason.infraK8s（22 字符）被 generic-api-key 误报，并非真实密钥。
 e54fd5330dd9af073eae4b74a417374282898195:src/domain/dangerous-actions.ts:generic-api-key:393
 e54fd5330dd9af073eae4b74a417374282898195:src/i18n/messages/common.ts:generic-api-key:47
+513ba9b9fe19789c51e796a2cec7a2c01ab05ecc:src/domain/dangerous-actions.ts:generic-api-key:393
+513ba9b9fe19789c51e796a2cec7a2c01ab05ecc:src/i18n/messages/common.ts:generic-api-key:47
+# Kimi Code 公开 OAuth client_id（非密钥）。
+f7da4d58d123f725fa296e09e19d7d8a72e76f64:src/adapters/usage/usage-adapters.ts:generic-api-key:1113
+# 单元测试 curl 权限拒绝用例中的占位 header token（secret-token-value-123），非真实密钥。
+e85902543ae3420d1fed2c10dbcaeefd6db28b8b:tests/s231-issue8-permission-denials.test.ts:curl-auth-header:297
+# 单元测试脱敏/日志过滤/fixture 占位密钥与场景 ID（非真实密钥）。
+e86813bce22e36d2429af05c4c2cf902168ba1e7:tests/helpers/s199-phase5-baseline-fixtures.ts:generic-api-key:527
+b53c03a572415f89bcdca3f2dd4209127179c7a3:tests/s158-flow-confirm-and-unified-wrap.test.ts:generic-api-key:1543
+b53c03a572415f89bcdca3f2dd4209127179c7a3:tests/s158-flow-confirm-and-unified-wrap.test.ts:generic-api-key:1545
+604daba7502c9f33e2d0adaebfa9ab5da77f5ea4:tests/s185-o1-o2-task-output-and-approval-timeout.test.ts:generic-api-key:411
+a534164351af1ba4660b067108a936420af66077:tests/s187-sync-server-and-client.test.ts:generic-api-key:120
+cdd2b0d8ba83b0533eb247ba6e5ad8a5e9f6d2a3:tests/s196-runtime-error-logging.test.ts:generic-api-key:246
+cdd2b0d8ba83b0533eb247ba6e5ad8a5e9f6d2a3:tests/s196-runtime-error-logging.test.ts:generic-api-key:1161
+e86813bce22e36d2429af05c4c2cf902168ba1e7:tests/s199-phase5-b0-baseline.test.ts:generic-api-key:480
+e86813bce22e36d2429af05c4c2cf902168ba1e7:tests/s199-phase5-q1-outcome.test.ts:generic-api-key:624
+e86813bce22e36d2429af05c4c2cf902168ba1e7:tests/s199-phase5-q1-outcome.test.ts:generic-api-key:852
+f0fc61b0db589f3722a4dbc80736ee90d904552f:tests/s213-verify-evidence-p0-p1-p2.test.ts:generic-api-key:88
+fa31f58f2bbd447cc698ba8849342cfb4feecea7:tests/s376-delivery.test.ts:generic-api-key:76
+fa31f58f2bbd447cc698ba8849342cfb4feecea7:tests/s376-evidence.test.ts:generic-api-key:92
