@@ -15,6 +15,7 @@ import {
 } from '../app/worktree-service.js';
 import { inspectGitWorktreeStatus } from '../adapters/git/git-worktree.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
+import { isVerificationOrReviewTask } from '../domain/review-governance.js';
 import {
   buildDangerousActionGuardLines,
   buildDeliveryWrapupProtocolLines,
@@ -2184,6 +2185,32 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                   label: isUnverifiedEarlyClose ? '手动结束（未完成验收）' : '验收完成',
                   ...(completed.verificationSummary ? { detail: completed.verificationSummary } : {}),
                 });
+                const waivedVerifications = app.store
+                  .listSessionTasks('work_session', completed.id)
+                  .filter(
+                    (t) =>
+                      t.status === 'skipped' &&
+                      (isVerificationOrReviewTask(t) ||
+                        Boolean(t.note?.includes('[waived_verification]'))),
+                  )
+                  .map((t) => ({
+                    key: t.key ?? t.id,
+                    title: t.title,
+                    ...(t.roleId ? { roleId: t.roleId } : {}),
+                    ...(t.stepId ? { stepId: t.stepId } : {}),
+                    ...(t.taskKind ? { taskKind: t.taskKind } : {}),
+                    reason:
+                      (t.note ?? '').replace(/^\[waived_verification\]\s*/iu, '').trim() ||
+                      'Skipped',
+                    waivedVerification: true as const,
+                  }));
+                const completionWarnings = [
+                  ...deliveryWarnings,
+                  ...waivedVerifications.map(
+                    (w) =>
+                      `[waived_verification] Skipped verification/review task '${w.key}' (${w.title}): ${w.reason}`,
+                  ),
+                ];
                 notifyState();
                 if (args['compact'] === true && app.sessionTasks.isCompactToolsEnabled()) {
                   return {
@@ -2195,6 +2222,8 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                       changed: ['status'],
                       validation: { valid: true, gated: false },
                       ...(deliveryWarnings.length > 0 ? { deliveryWarnings } : {}),
+                      ...(waivedVerifications.length > 0 ? { waivedVerifications } : {}),
+                      ...(completionWarnings.length > 0 ? { warnings: completionWarnings } : {}),
                       nextStep: `WorkSession ${completed.code} completed.`,
                     }),
                     isError: false,
@@ -2206,6 +2235,8 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                       ok: true,
                       ...completed,
                       ...(deliveryWarnings.length > 0 ? { deliveryWarnings } : {}),
+                      ...(waivedVerifications.length > 0 ? { waivedVerifications } : {}),
+                      ...(completionWarnings.length > 0 ? { warnings: completionWarnings } : {}),
                     },
                     null,
                     2,

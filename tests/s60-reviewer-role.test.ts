@@ -295,7 +295,7 @@ describe('s60: Reviewer specialist role, SQLite v14 migration & ReviewService in
       '```',
     ].join('\n');
     const bridge = new FakeBridge(async (req) => {
-      if (req.systemPrompt?.includes('way2cr')) {
+      if (req.systemPrompt?.includes('way2cr review methodology')) {
         return { text: cleanReviewJson };
       }
       return { text: `ok from ${req.binding.model ?? req.binding.acpAgentId}` };

@@ -25,6 +25,7 @@ import {
   evaluateTaskDispatchGovernance,
   findingMatchesRef,
   isDesignReviewTask,
+  isVerificationOrReviewTask,
 } from '../domain/review-governance.js';
 import {
   buildContinuousTaskApprovalSnapshot,
@@ -594,6 +595,7 @@ export type SessionTaskServiceEvent =
       readonly sessionCode: string;
       readonly task: SessionTask;
       readonly effectiveRoleId?: SpecialistRoleId;
+      readonly reviewVerdict?: ReviewVerdict;
     }
   | {
       readonly kind: 'task_failed';
@@ -5585,6 +5587,7 @@ export class SessionTaskService {
     readonly cascadedKeys: readonly string[];
     readonly graphVersion: string;
     readonly affectedKeys: readonly string[];
+    readonly waivedVerification?: boolean;
   } {
     const session = this.workSessions.getWorkSession(sessionRef);
 
@@ -5611,17 +5614,6 @@ export class SessionTaskService {
         );
       }
       // P3 D3: Protect governed tasks (enforced acceptanceSpec, machine checks, design review, or active remediation)
-      const isGovernedCheckTask =
-        Boolean(task.acceptanceSpec?.enforced) ||
-        (task.acceptanceSpec?.checks?.length ?? 0) > 0 ||
-        isDesignReviewTask(task);
-      if (isGovernedCheckTask) {
-        throw new DynamicDagError(
-          'PROTECTED_TASK',
-          `cannot_skip_governed_task: Cannot skip governed task '${task.key ?? task.id}' with required acceptance checks or design review gate.`,
-          { conflictKeys: [task.key ?? task.id] },
-        );
-      }
       const openSessionFindings = this.store
         .listReviewFindings(session.id)
         .filter(
@@ -5630,25 +5622,56 @@ export class SessionTaskService {
             f.status !== 'verified' &&
             f.status !== 'waived',
         );
-      const taskFindingRefs = [
-        ...(task.acceptanceSpec?.remediationForFindingIds ?? []),
-        ...(task.acceptanceSpec?.verifiesFindingIds ?? []),
-      ];
-      if (
-        taskFindingRefs.length > 0 &&
-        taskFindingRefs.some((ref) => openSessionFindings.some((f) => findingMatchesRef(f, ref)))
-      ) {
-        throw new DynamicDagError(
-          'PROTECTED_TASK',
-          `cannot_skip_governed_task: Cannot skip task '${task.key ?? task.id}' while bound P0/P1 review finding(s) remain unresolved.`,
-          { conflictKeys: [task.key ?? task.id] },
-        );
-      }
+      const trimmedReason = reason?.trim() ?? '';
+      const assertCanSkipTask = (target: SessionTask, actionLabel: string): boolean => {
+        const isGovernedCheckTask =
+          Boolean(target.acceptanceSpec?.enforced) ||
+          (target.acceptanceSpec?.checks?.length ?? 0) > 0 ||
+          isDesignReviewTask(target);
+        if (isGovernedCheckTask) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `cannot_skip_governed_task: Cannot ${actionLabel} governed task '${target.key ?? target.id}' with required acceptance checks or design review gate.`,
+            { conflictKeys: [task.key ?? task.id, target.key ?? target.id] },
+          );
+        }
+        const targetFindingRefs = [
+          ...(target.acceptanceSpec?.remediationForFindingIds ?? []),
+          ...(target.acceptanceSpec?.verifiesFindingIds ?? []),
+        ];
+        if (
+          targetFindingRefs.length > 0 &&
+          targetFindingRefs.some((ref) => openSessionFindings.some((f) => findingMatchesRef(f, ref)))
+        ) {
+          throw new DynamicDagError(
+            'PROTECTED_TASK',
+            `cannot_skip_governed_task: Cannot ${actionLabel} task '${target.key ?? target.id}' while bound P0/P1 review finding(s) remain unresolved.`,
+            { conflictKeys: [task.key ?? task.id, target.key ?? target.id] },
+          );
+        }
+        const isVerOrRev = isVerificationOrReviewTask(target);
+        if (isVerOrRev && !trimmedReason) {
+          throw new DynamicDagError(
+            'INVALID_DAG',
+            `validation_error: Skipping verification/review task '${target.key ?? target.id}' requires a non-empty reason.`,
+            { conflictKeys: [task.key ?? task.id, target.key ?? target.id] },
+          );
+        }
+        return isVerOrRev;
+      };
+
+      const isVerificationOrReview = assertCanSkipTask(task, 'skip');
+      let anyWaivedVerification = isVerificationOrReview;
 
       const now = new Date().toISOString();
-      const skipNote = reason?.trim() || task.note || 'Skipped dynamically';
+      const skipNote = isVerificationOrReview
+        ? trimmedReason.startsWith('[waived_verification]')
+          ? trimmedReason
+          : `[waived_verification] ${trimmedReason}`
+        : trimmedReason || task.note || 'Skipped dynamically';
       const cascadedIds = new Set<string>();
       const cascadedKeys: string[] = [];
+      const cascadedNotesById = new Map<string, string>();
       const downstreamDepUpdates = new Map<string, string[]>();
 
       if (options?.cascade && task.key) {
@@ -5672,6 +5695,19 @@ export class SessionTaskService {
                   `PROTECTED_TASK: Cascade skip from '${task.key}' cannot skip protected downstream task '${item.key}' (status=${item.status}).`,
                   { conflictKeys: [task.key, item.key] },
                 );
+              }
+              const cascadedIsVerOrRev = assertCanSkipTask(
+                item,
+                `cascade skip from '${task.key}'`,
+              );
+              if (cascadedIsVerOrRev) {
+                anyWaivedVerification = true;
+                const waivedCascadedNote = trimmedReason.startsWith('[waived_verification]')
+                  ? `${trimmedReason} (cascaded skip from ${task.key})`
+                  : `[waived_verification] ${trimmedReason} (cascaded skip from ${task.key})`;
+                cascadedNotesById.set(item.id, waivedCascadedNote);
+              } else {
+                cascadedNotesById.set(item.id, `Cascaded skip from ${task.key}`);
               }
               skippedKeys.add(item.key.toUpperCase());
               cascadedIds.add(item.id);
@@ -5710,7 +5746,7 @@ export class SessionTaskService {
           return {
             ...item,
             status: 'skipped' as const,
-            note: `Cascaded skip from ${task.key}`,
+            note: cascadedNotesById.get(item.id) ?? `Cascaded skip from ${task.key}`,
             finishedAt: now,
           };
         }
@@ -5747,7 +5783,7 @@ export class SessionTaskService {
       for (const id of cascadedIds) {
         this.store.updateSessionTask(id, {
           status: 'skipped',
-          note: `Cascaded skip from ${skipped.key}`,
+          note: cascadedNotesById.get(id) ?? `Cascaded skip from ${skipped.key}`,
           finishedAt: now,
         });
       }
@@ -5778,6 +5814,7 @@ export class SessionTaskService {
         persisted,
         graphVersion: computeSessionTaskGraphVersion(persisted),
         affectedKeys,
+        waivedVerification: anyWaivedVerification,
         ...(validatedAuth ? { validatedAuth } : {}),
       };
     });
@@ -5800,6 +5837,7 @@ export class SessionTaskService {
       cascadedKeys: committed.cascadedKeys,
       graphVersion: committed.graphVersion,
       affectedKeys: committed.affectedKeys,
+      ...(committed.waivedVerification ? { waivedVerification: true } : {}),
     };
   }
 
@@ -9809,6 +9847,7 @@ export class SessionTaskService {
         sessionCode: session.code,
         task: completed,
         ...(effectiveRoleId ? { effectiveRoleId } : {}),
+        ...(outcomeDecision.reviewVerdict ? { reviewVerdict: outcomeDecision.reviewVerdict } : {}),
       });
       this.surfaceAsyncReviewFailureIfUnattended({
         session,

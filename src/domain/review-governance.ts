@@ -5,6 +5,124 @@ import type { ReviewFindingRecord, SessionTask } from './types.js';
 const DESIGN_REVIEW_KEY_RE = /(?:^|[-_])DESIGN[-_]?REVIEW(?:[-_]|$)/iu;
 const DESIGN_REVIEW_TITLE_RE = /(?:design\s+review|设计评审|架构评审)/iu;
 const DELIVERY_STEP_RE = /^(?:deliver|ship|release)$/iu;
+const STANDARD_CHECK_DIRECTIVE_RE = /^standard_check\s*:/iu;
+const STANDARD_CHECK_FENCE_RE = /```standard-check\s*\n[\s\S]*?\n```/u;
+const STANDARD_CHECK_SHELL_METACHAR_RE = /[;&|<>`$\r\n]/u;
+const STANDARD_CHECK_CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u;
+const REMEDIATION_HINT_RE =
+  /\b(?:fix(?:es|ed|ing)?|rem|remediat(?:e|ed|es|ing|ion))\b|整改|修复/iu;
+
+export function isVerificationOrReviewTask(
+  task: Pick<SessionTask, 'taskKind' | 'roleId' | 'stepId' | 'acceptanceSpec'>,
+): boolean {
+  return (
+    task.taskKind === 'verification' ||
+    isReviewerRoleOrStep(task) ||
+    task.stepId?.trim().toLowerCase() === 'verify' ||
+    task.acceptanceSpec?.kind === 'review' ||
+    task.acceptanceSpec?.kind === 'verification'
+  );
+}
+
+function isStandardCheckTask(task: Pick<SessionTask, 'objective' | 'title'>): boolean {
+  const rawObj = task.objective.trim();
+  const rawTitle = task.title.trim();
+  if (
+    STANDARD_CHECK_DIRECTIVE_RE.test(rawObj) ||
+    STANDARD_CHECK_DIRECTIVE_RE.test(rawTitle) ||
+    STANDARD_CHECK_FENCE_RE.test(rawObj)
+  ) {
+    return true;
+  }
+  if (
+    rawObj &&
+    !rawObj.includes('\n') &&
+    !STANDARD_CHECK_SHELL_METACHAR_RE.test(rawObj) &&
+    !STANDARD_CHECK_CONTROL_CHAR_RE.test(rawObj)
+  ) {
+    const tokens = rawObj.split(/\s+/u).filter(Boolean);
+    const head = tokens[0]?.toLowerCase() ?? '';
+    if (head === 'tsc' && tokens.includes('--noEmit')) return true;
+    if (head === 'vitest' && tokens[1] === 'run') return true;
+    if (
+      head === 'git' &&
+      (tokens[1] === 'status' || tokens[1] === 'diff' || tokens[1] === 'rev-parse')
+    ) {
+      return true;
+    }
+    if (head === 'node' && tokens[1] === '--check' && tokens.length === 3) return true;
+  }
+  return false;
+}
+
+function isRemediationTask(
+  candidate: SessionTask,
+  remediationTaskIds: ReadonlySet<string>,
+  matchingFindings: readonly ReviewFindingRecord[],
+  options?: { readonly includeTitleHint?: boolean },
+): boolean {
+  if (
+    candidate.taskKind === 'remediation' ||
+    candidate.acceptanceSpec?.kind === 'remediation' ||
+    remediationTaskIds.has(candidate.id)
+  ) {
+    return true;
+  }
+  const remRefs = candidate.acceptanceSpec?.remediationForFindingIds ?? [];
+  if (
+    remRefs.length > 0 &&
+    remRefs.some((ref) => matchingFindings.some((f) => findingMatchesRef(f, ref)))
+  ) {
+    return true;
+  }
+  if (options?.includeTitleHint) {
+    return REMEDIATION_HINT_RE.test(`${candidate.key ?? ''} ${candidate.title}`);
+  }
+  return false;
+}
+
+function isPostRemediationVerificationTask(
+  task: SessionTask,
+  transitiveDepKeys: ReadonlySet<string>,
+  byUpperKey: ReadonlyMap<string, SessionTask>,
+  allTasks: readonly SessionTask[],
+  matchingFindings: readonly ReviewFindingRecord[],
+): boolean {
+  if (task.taskKind !== 'verification' && !isStandardCheckTask(task)) {
+    return false;
+  }
+
+  const remediationTaskIds = new Set(
+    matchingFindings
+      .map((f) => f.remediationTaskId)
+      .filter((id): id is string => Boolean(id)),
+  );
+
+  let hasRemediationLineage = false;
+  for (const depKey of transitiveDepKeys) {
+    const dep = byUpperKey.get(depKey);
+    if (!dep) continue;
+    if (isRemediationTask(dep, remediationTaskIds, matchingFindings, { includeTitleHint: true })) {
+      hasRemediationLineage = true;
+      break;
+    }
+  }
+  if (!hasRemediationLineage) {
+    return false;
+  }
+
+  // Block post-remediation verification while any remediation task for the finding/session is still active
+  const hasActiveRemediation = allTasks.some(
+    (t) =>
+      t.id !== task.id &&
+      t.taskKind !== 'proposal' &&
+      (t.status === 'pending' ||
+        t.status === 'in_progress' ||
+        t.status === 'waiting_approval') &&
+      isRemediationTask(t, remediationTaskIds, matchingFindings),
+  );
+  return !hasActiveRemediation;
+}
 
 export function isDeliveryTask(
   task: Pick<SessionTask, 'taskKind' | 'stepId' | 'acceptanceSpec'>,
@@ -104,7 +222,11 @@ export function isRemediationOrReviewTaskForFindings(
     task.acceptanceSpec?.kind === 'remediation' ||
     task.acceptanceSpec?.kind === 'review' ||
     task.roleId === 'reviewer' ||
-    /\b(?:fix|rem|remediat|re-?review)\b|整改|修复|复审/iu.test(`${task.key ?? ''} ${task.title}`);
+    (task.taskKind !== 'verification' &&
+      !isStandardCheckTask(task) &&
+      /\b(?:fix(?:es|ed|ing)?|rem|remediat(?:e|ed|es|ing|ion)|re-?review(?:ed|ing|s)?)\b|整改|修复|复审/iu.test(
+        `${task.key ?? ''} ${task.title}`,
+      ));
   if (!isRemOrRevKind) return false;
 
   const transitive = collectTransitiveDependencies(task, byUpperKey);
@@ -239,6 +361,16 @@ export function evaluateTaskDispatchGovernance(params: {
       return false;
     });
     if (matchingFindings.length > 0) {
+      const allFixedPendingReview = matchingFindings.every(
+        (f) => f.status === 'fixed_pending_review',
+      );
+      if (
+        !deliveryTask &&
+        allFixedPendingReview &&
+        isPostRemediationVerificationTask(task, transitive, byUpperKey, allTasks, matchingFindings)
+      ) {
+        return { runnable: true };
+      }
       return {
         runnable: false,
         blockCode: 'unresolved_review_findings',
@@ -255,7 +387,7 @@ export function evaluateTaskDispatchGovernance(params: {
         t.id !== task.id &&
         t.taskKind !== 'proposal' &&
         !isDesignReviewTask(t) &&
-        (t.taskKind === 'verification' || isReviewerRoleOrStep(t)) &&
+        isVerificationOrReviewTask(t) &&
         (t.status === 'pending' ||
           t.status === 'in_progress' ||
           t.status === 'waiting_approval'),

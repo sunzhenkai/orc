@@ -43,6 +43,13 @@ export interface MissionRoleCount {
   readonly count: number;
 }
 
+export interface MissionReviewFindingsAlert {
+  readonly count: number;
+  readonly taskLabel?: string;
+  readonly reviewVerdict?: string;
+  readonly summaries: readonly string[];
+}
+
 export interface MissionStripState {
   readonly session?: WorkSession;
   readonly plan?: SessionPlan;
@@ -55,6 +62,7 @@ export interface MissionStripState {
   readonly activeToolByTaskKey: ReadonlyMap<string, string>;
   readonly activeDelegations?: readonly MissionActiveDelegation[];
   readonly roleSummary?: readonly MissionRoleCount[];
+  readonly reviewFindingsAlert?: MissionReviewFindingsAlert;
   readonly taskTree?: SessionTaskTreeSnapshot;
   readonly taskScopeLabel?: string;
   readonly expandDetails?: boolean;
@@ -687,6 +695,7 @@ export class MissionStripComponent implements Component {
       activeToolByTaskKey,
       activeDelegations,
       roleSummary,
+      reviewFindingsAlert,
       taskTree,
       taskScopeLabel,
       expandDetails,
@@ -848,10 +857,12 @@ export class MissionStripComponent implements Component {
       const taskHeader = `${bar} ${palette.bold(palette.chat(t('tui.mission.todosTitle')))}${palette.subtle(scopeNote)} ${palette.ok(`${summary.done}/${summary.total}`)}${summary.inProgress > 0 ? palette.warn(t('tui.mission.todosActive', { count: summary.inProgress })) : ''}${summary.failed > 0 ? palette.err(t('tui.mission.todosFailed', { count: summary.failed })) : ''}${summary.blocked > 0 ? palette.err(t('tui.mission.todosBlocked', { count: summary.blocked })) : ''}${summary.skipped > 0 ? palette.subtle(t('tui.mission.todosSkipped', { count: summary.skipped })) : ''} ${palette.subtle(t(controlsKey))}`;
       lines.push(fitWidth(taskHeader, safeWidth));
 
+      const hasReviewFindingsBanner = Boolean(session && reviewFindingsAlert);
       const nonTodoChromeRows =
         (session && visualState ? 1 : 0) +
         1 + // todos header
         (session && roleSummary && roleSummary.length > 0 ? 1 : 0) +
+        (hasReviewFindingsBanner ? 1 : 0) +
         (session ? 1 : 0) +
         1; // trailing blank line
       const boundedMaxHeight =
@@ -928,6 +939,31 @@ export class MissionStripComponent implements Component {
         .map((r) => `${palette.info(`@${r.roleId}`)}${palette.subtle(`×${r.count}`)}`)
         .join(' ');
       lines.push(fitWidth(`${bar} ${palette.subtle('roles')} ${rolesText}`, safeWidth));
+    }
+
+    if (session && reviewFindingsAlert) {
+      const verdict = reviewFindingsAlert.reviewVerdict ?? 'FAIL';
+      const taskSuffix = reviewFindingsAlert.taskLabel
+        ? ` [${sanitizeInlineText(reviewFindingsAlert.taskLabel)}]`
+        : '';
+      const countText =
+        reviewFindingsAlert.count > 0
+          ? `${reviewFindingsAlert.count} open P0/P1 finding(s)`
+          : 'blocking review findings';
+      const firstSummary = reviewFindingsAlert.summaries[0]
+        ? ` · ${sanitizeInlineText(reviewFindingsAlert.summaries[0])}`
+        : '';
+      const moreSuffix =
+        reviewFindingsAlert.summaries.length > 1
+          ? ` (+${reviewFindingsAlert.summaries.length - 1} more)`
+          : '';
+      const bannerText = `Review ${verdict}${taskSuffix}: ${countText}${firstSummary}${moreSuffix}`;
+      lines.push(
+        fitWidth(
+          `${bar} ${palette.bold(palette.stuck('▲'))} ${palette.bold(palette.stuck(bannerText))}`,
+          safeWidth,
+        ),
+      );
     }
 
     if (session) {

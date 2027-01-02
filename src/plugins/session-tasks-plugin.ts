@@ -2156,6 +2156,7 @@ export function createSessionTasksPlugin(
                       graphVersion: res.graphVersion,
                       changed: ['status'],
                       validation: { valid: true },
+                      ...(res.waivedVerification ? { waivedVerification: true } : {}),
                     }),
                     isError: false,
                   };

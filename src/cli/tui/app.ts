@@ -335,6 +335,7 @@ import {
 import {
   MissionStripComponent,
   type MissionActiveDelegation,
+  type MissionReviewFindingsAlert,
   type MissionRoleCount,
 } from './components/mission-strip.js';
 import { FuzzyPickerModal, type PickerItem } from './components/pickers.js';
@@ -556,6 +557,7 @@ interface CachedMissionStripSnapshot {
   readonly tasks: readonly SessionTask[];
   readonly activeDelegations?: readonly MissionActiveDelegation[];
   readonly roleSummary?: readonly MissionRoleCount[];
+  readonly reviewFindingsAlert?: MissionReviewFindingsAlert;
 }
 
 interface CachedActiveBindingSnapshot {
@@ -767,6 +769,18 @@ export class OrcTuiController {
     | undefined;
   private readonly cachedSessionDurationById = new Map<string, WorkSessionDurationSummary>();
   private readonly dirtySessionDurationIds = new Set<string>();
+  private readonly surfacedReviewFindingsBySessionId = new Map<
+    string,
+    {
+      readonly sessionCode: string;
+      readonly taskId: string;
+      readonly taskLabel: string;
+      readonly reviewVerdict?: string;
+      readonly findingIds: readonly string[];
+      readonly summaries: readonly string[];
+      readonly reason: string;
+    }
+  >();
   private cachedWorkSessionTokenUsageForId = '';
   private workSessionTokenUsageDirty = true;
   private cachedWorkSessionTokenUsage: WorkSessionTokenUsageSummary =
@@ -1163,8 +1177,47 @@ export class OrcTuiController {
             this.loadActiveSessionHistory({ forceReload: true, skipSavePrevious: true });
           }
         }
+        if (ev.kind === 'task_finished' && ev.reviewVerdict === 'PASS') {
+          this.surfacedReviewFindingsBySessionId.delete(ev.workSessionId);
+        }
         this.syncWorkingIndicators();
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+      } else if (ev.kind === 'review_findings_surfaced') {
+        const taskLabel = ev.task.key ?? ev.task.id;
+        this.surfacedReviewFindingsBySessionId.set(ev.workSessionId, {
+          sessionCode: ev.sessionCode,
+          taskId: ev.task.id,
+          taskLabel,
+          ...(ev.reviewVerdict ? { reviewVerdict: ev.reviewVerdict } : {}),
+          findingIds: ev.findingIds,
+          summaries: ev.summaries,
+          reason: ev.reason,
+        });
+        const { title, body } = this.formatReviewFindingsNotice({
+          sessionCode: ev.sessionCode,
+          taskLabel,
+          ...(ev.reviewVerdict ? { reviewVerdict: ev.reviewVerdict } : {}),
+          findingCount: ev.findingIds.length,
+          summaries: ev.summaries,
+          reason: ev.reason,
+        });
+        const ws = this.app.store.getWorkSessionById(ev.workSessionId);
+        if (ws?.transcriptSessionId) {
+          this.appendToSessionFeed(
+            ws.transcriptSessionId,
+            (feed) => {
+              feed.addNotice('warn', title, body, {
+                dedupKey: `review-findings:${ev.workSessionId}:${ev.task.id}`,
+              });
+            },
+            {
+              historyLabel: ws.code,
+              excludeSessionCode: ws.code,
+              scrollActiveToBottom: false,
+            },
+          );
+        }
+        this.refreshUi({ dirtySessions: true, dirtyInbox: true, dirtyCompletions: false });
       } else if (ev.kind === 'tasks_changed') {
         this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
       }
@@ -2316,6 +2369,70 @@ export class OrcTuiController {
     return { activeDelegations, roleSummary };
   }
 
+  private formatReviewFindingsNotice(params: {
+    readonly sessionCode: string;
+    readonly taskLabel: string;
+    readonly reviewVerdict?: string;
+    readonly findingCount: number;
+    readonly summaries: readonly string[];
+    readonly reason: string;
+  }): { readonly title: string; readonly body: string } {
+    const verdict = params.reviewVerdict ?? 'FAIL';
+    const countLabel =
+      params.findingCount > 0
+        ? `${params.findingCount} open P0/P1 finding(s)`
+        : 'blocking review findings';
+    const title = `▲ [${params.sessionCode}/${params.taskLabel}] Review ${verdict} · ${countLabel}`;
+    if (params.summaries.length === 0) {
+      return { title, body: params.reason };
+    }
+    const maxShown = 4;
+    const lines = params.summaries.slice(0, maxShown).map((s) => `- ${s}`);
+    if (params.summaries.length > maxShown) {
+      lines.push(`- … (+${params.summaries.length - maxShown} more)`);
+    }
+    return { title, body: lines.join('\n') };
+  }
+
+  private resolveReviewFindingsAlert(
+    session: WorkSession,
+  ): MissionReviewFindingsAlert | undefined {
+    if (session.status === 'done' || session.status === 'cancelled') {
+      this.surfacedReviewFindingsBySessionId.delete(session.id);
+      return undefined;
+    }
+    const surfaced = this.surfacedReviewFindingsBySessionId.get(session.id);
+    const openBlocking = this.app.store
+      .listReviewFindings(session.id)
+      .filter(
+        (f) =>
+          (f.severity === 'P0' || f.severity === 'P1') &&
+          f.status !== 'verified' &&
+          f.status !== 'waived',
+      );
+    if (openBlocking.length > 0) {
+      const summaries = openBlocking.map((f) => `[${f.severity}] ${f.localId}: ${f.summary}`);
+      return {
+        count: openBlocking.length,
+        ...(surfaced?.taskLabel ? { taskLabel: surfaced.taskLabel } : {}),
+        reviewVerdict: surfaced?.reviewVerdict ?? 'FAIL',
+        summaries,
+      };
+    }
+    if (surfaced && surfaced.findingIds.length === 0) {
+      return {
+        count: 0,
+        taskLabel: surfaced.taskLabel,
+        reviewVerdict: surfaced.reviewVerdict ?? 'FAIL',
+        summaries: surfaced.summaries.length > 0 ? surfaced.summaries : [surfaced.reason],
+      };
+    }
+    if (surfaced) {
+      this.surfacedReviewFindingsBySessionId.delete(session.id);
+    }
+    return undefined;
+  }
+
   private buildWorkSessionCollaborationSummary(workSessionId: string): string | undefined {
     const ov = this.app.sessionTasks.getOverview(workSessionId);
     const parts: string[] = [];
@@ -2388,6 +2505,7 @@ export class OrcTuiController {
         ...(snap?.roleSummary && snap.roleSummary.length > 0
           ? { roleSummary: snap.roleSummary }
           : {}),
+        ...(snap?.reviewFindingsAlert ? { reviewFindingsAlert: snap.reviewFindingsAlert } : {}),
         ...(snap?.taskTree ? { taskTree: snap.taskTree } : {}),
         taskScopeLabel: snap?.taskScopeLabel ?? scope.label,
         expandDetails: this.expandDetails,
@@ -2431,6 +2549,7 @@ export class OrcTuiController {
     const liveMeta = effectiveLiveByWorkSessionId.get(ov.session.id);
     const shapeFlags = this.computeShapeAlignmentFlags(ov.session);
     const { activeDelegations, roleSummary } = this.summarizeDelegations(ov.delegations);
+    const reviewFindingsAlert = this.resolveReviewFindingsAlert(ov.session);
     this.cachedMissionStripSnapshot = {
       scopeKey,
       taskTree,
@@ -2443,6 +2562,7 @@ export class OrcTuiController {
       tasks: ov.tasks,
       ...(activeDelegations.length > 0 ? { activeDelegations } : {}),
       ...(roleSummary.length > 0 ? { roleSummary } : {}),
+      ...(reviewFindingsAlert ? { reviewFindingsAlert } : {}),
     };
     const duration = this.resolveWorkSessionTotalDuration(
       ov.session.id,
@@ -2467,6 +2587,7 @@ export class OrcTuiController {
       activeToolByTaskKey: this.activeToolByTaskKey,
       ...(activeDelegations.length > 0 ? { activeDelegations } : {}),
       ...(roleSummary.length > 0 ? { roleSummary } : {}),
+      ...(reviewFindingsAlert ? { reviewFindingsAlert } : {}),
       taskTree,
       taskScopeLabel: scope.label,
       expandDetails: this.expandDetails,
@@ -4154,6 +4275,31 @@ export class OrcTuiController {
               this.scheduleMainUserMessageSummary(this.mainSession.id, item),
           },
         );
+      }
+    }
+
+    if (
+      this.activeWorkSession &&
+      !this.attachedTask &&
+      this.activeWorkSession.status !== 'done' &&
+      this.activeWorkSession.status !== 'cancelled'
+    ) {
+      const alert = this.resolveReviewFindingsAlert(this.activeWorkSession);
+      if (alert) {
+        const surfaced = this.surfacedReviewFindingsBySessionId.get(this.activeWorkSession.id);
+        const { title, body } = this.formatReviewFindingsNotice({
+          sessionCode: this.activeWorkSession.code,
+          taskLabel: alert.taskLabel ?? 'review',
+          ...(alert.reviewVerdict ? { reviewVerdict: alert.reviewVerdict } : {}),
+          findingCount: alert.count,
+          summaries: alert.summaries,
+          reason:
+            surfaced?.reason ??
+            `Session '${this.activeWorkSession.code}' has ${alert.count} unresolved P0/P1 review finding(s). Remediate and re-verify before delivery or completion.`,
+        });
+        this.feed.addNotice('warn', title, body, {
+          dedupKey: `review-findings:${this.activeWorkSession.id}:${surfaced?.taskId ?? 'open'}`,
+        });
       }
     }
 
@@ -20616,6 +20762,7 @@ export class OrcTuiController {
     }
     this.clearSelection();
     this.queuedInputs.length = 0;
+    this.surfacedReviewFindingsBySessionId.clear();
     if (this.activeAbort) {
       this.activeAbort.abort();
     }
