@@ -23,3 +23,6 @@ e86813bce22e36d2429af05c4c2cf902168ba1e7:tests/s199-phase5-q1-outcome.test.ts:ge
 f0fc61b0db589f3722a4dbc80736ee90d904552f:tests/s213-verify-evidence-p0-p1-p2.test.ts:generic-api-key:88
 fa31f58f2bbd447cc698ba8849342cfb4feecea7:tests/s376-delivery.test.ts:generic-api-key:76
 fa31f58f2bbd447cc698ba8849342cfb4feecea7:tests/s376-evidence.test.ts:generic-api-key:92
+# S-261 单元测试 taskKey 字符串（S261-TRUNC-COMPOUND / S261-TRUNC-STANDALONE），非真实密钥。
+c67b7f7a4bf692a038d82444131b251641725430:tests/s261-push-lock-and-worktree-reconcile.test.ts:generic-api-key:96
+c67b7f7a4bf692a038d82444131b251641725430:tests/s261-push-lock-and-worktree-reconcile.test.ts:generic-api-key:140
