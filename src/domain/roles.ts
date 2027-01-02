@@ -53,6 +53,9 @@ export const READONLY_ROLE_IDS: ReadonlySet<RoleId> = new Set<RoleId>([
   'council',
 ]);
 
+export const READONLY_SHELL_GUIDELINE =
+  'Read-Only Shell Rules: Prefer `read_file` / `code_outline` / `read_symbol`; for shell, use only single whitelisted read-only commands, and avoid `for`/`while` loops, `$VAR`/`$()`/backticks in double quotes, redirections other than `2>/dev/null`, and bare leading wildcards like `*.ts` unless prefixed with `./` or placed after `--`.';
+
 export type RolePermissionPolicy = 'readonly' | 'workspace';
 
 export interface RoleSpec {

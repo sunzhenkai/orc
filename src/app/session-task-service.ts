@@ -87,7 +87,7 @@ import {
   resolveToolSchemaSlimEnabled,
   type EfficiencyFlags,
 } from '../domain/efficiency-flags.js';
-import { isReadOnlyRole } from '../domain/roles.js';
+import { isReadOnlyRole, READONLY_SHELL_GUIDELINE } from '../domain/roles.js';
 import { inspectWorkspaceFileVersion } from '../domain/symbol-reader.js';
 import {
   evaluateWorkerOutcome,
@@ -9044,6 +9044,16 @@ export class SessionTaskService {
           })()
         : undefined;
 
+      const baseWorkerSystemPrompt = roleResolution?.roleSystemPrompt;
+      const workerSystemPromptOverride =
+        resolved.binding.permissionMode === 'readonly'
+          ? baseWorkerSystemPrompt
+            ? baseWorkerSystemPrompt.includes(READONLY_SHELL_GUIDELINE)
+              ? baseWorkerSystemPrompt
+              : `${READONLY_SHELL_GUIDELINE}\n\n${baseWorkerSystemPrompt}`
+            : READONLY_SHELL_GUIDELINE
+          : baseWorkerSystemPrompt;
+
       const workerOptions: SendMessageOptions = {
         sessionId: started.workerSessionId!,
         workSessionId: session.id,
@@ -9063,13 +9073,20 @@ export class SessionTaskService {
         ...(roleResolution
           ? {
               reasoningEffort: roleResolution.effectiveReasoningEffort,
-              systemPromptOverride: roleResolution.roleSystemPrompt,
+              ...(workerSystemPromptOverride
+                ? { systemPromptOverride: workerSystemPromptOverride }
+                : {}),
             }
-          : resolved.binding.reasoningEffort
-            ? { reasoningEffort: resolved.binding.reasoningEffort }
-            : options.reasoningEffort
-              ? { reasoningEffort: options.reasoningEffort }
-              : {}),
+          : {
+              ...(resolved.binding.reasoningEffort
+                ? { reasoningEffort: resolved.binding.reasoningEffort }
+                : options.reasoningEffort
+                  ? { reasoningEffort: options.reasoningEffort }
+                  : {}),
+              ...(workerSystemPromptOverride
+                ? { systemPromptOverride: workerSystemPromptOverride }
+                : {}),
+            }),
         ...(options.signal ? { signal: options.signal } : {}),
         onEvent: async (ev) => {
           recordToolEvent(ev);

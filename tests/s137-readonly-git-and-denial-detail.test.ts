@@ -295,7 +295,10 @@ describe('S-137: Read-only git allowlist expansion & untruncated denial detail p
 
     let multiErr: unknown;
     try {
-      await executeBridgeWithPermissionRecovery(bridge, baseReq, { maxRecoveries: 1 });
+      await executeBridgeWithPermissionRecovery(bridge, baseReq, {
+        maxRecoveries: 1,
+        canRecover: () => true,
+      });
     } catch (err) {
       multiErr = err;
     }

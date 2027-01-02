@@ -30,7 +30,7 @@ import {
   type RuntimeErrorLogger,
 } from './issue-log-service.js';
 
-export const DEFAULT_MAX_PERMISSION_DENIAL_RECOVERIES = 1;
+export const DEFAULT_MAX_PERMISSION_DENIAL_RECOVERIES = 3;
 
 function sanitizeSummary(text: string): string {
   const clean = redactSensitiveText(text)
@@ -286,6 +286,8 @@ export interface BridgePermissionRecoveryOptions {
   readonly workSessionCode?: string;
   readonly taskKey?: string;
   readonly agentRef?: string;
+  /** Optional predicate to gate whether an empty turn after permission denials is eligible for auto-recovery. */
+  readonly canRecover?: (denied: readonly DeniedPermissionRecord[]) => boolean;
 }
 
 function isBridgeShellLikeTool(toolName: string): boolean {
@@ -601,9 +603,13 @@ export async function executeBridgeWithPermissionRecovery(
           : emptyOrInterrupted.reason;
     }
 
+    const isReadOnlyRequest = baseRequest.binding.permissionMode === 'readonly';
+    const recoveryAllowed = options.canRecover
+      ? options.canRecover(deniedPermissions)
+      : isReadOnlyRequest && isOnlyBenignReadOnlyShellDenials(deniedPermissions);
     const fp = denialFingerprint(deniedPermissions);
     const isRepeat = fp.length > 0 && seenFingerprints.has(fp);
-    if (recoveries >= maxRecoveries || isRepeat) {
+    if (!recoveryAllowed || recoveries >= maxRecoveries || isRepeat) {
       const err = new Error(
         formatFinalRecoveryFailure(
           emptyOrInterrupted.reason,
