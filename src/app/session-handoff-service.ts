@@ -1114,6 +1114,7 @@ export function buildQuickActionsForHandoff(args: {
   readonly hasPendingDraftPlan?: boolean;
   readonly hasApprovedPlan?: boolean;
   readonly isShapeAwaitingConfirm?: boolean;
+  readonly hasPendingApproval?: boolean;
   readonly contextualReplies?: readonly SessionQuickAction[];
   readonly includeDonePostCompletionActions?: boolean;
 }): SessionQuickAction[] {
@@ -1251,7 +1252,9 @@ export function buildQuickActionsForHandoff(args: {
       args.phaseGate === 'plan_approval' &&
       !args.hasApprovedPlan);
   const omitCompleteAction =
-    !canTransitionWorkSession(args.workSessionStatus, 'done') || isPlanApprovalPending;
+    !canTransitionWorkSession(args.workSessionStatus, 'done') ||
+    isPlanApprovalPending ||
+    Boolean(args.hasPendingApproval);
   const effectiveContextual = omitCompleteAction
     ? contextual.filter((a) => a.kind !== 'complete')
     : contextual;
@@ -1331,7 +1334,10 @@ function isEndedHandoffState(handoff: SessionHandoffView): boolean {
  */
 export function resolveEffectiveQuickActions(
   handoff: SessionHandoffView,
-  options?: { readonly includeDonePostCompletionActions?: boolean },
+  options?: {
+    readonly includeDonePostCompletionActions?: boolean;
+    readonly hasPendingApproval?: boolean;
+  },
 ): readonly SessionQuickAction[] {
   const includeDonePost = options?.includeDonePostCompletionActions !== false;
   const recoverFromStructuredOnly = (): SessionQuickAction[] => {
@@ -1347,6 +1353,7 @@ export function resolveEffectiveQuickActions(
   const hasPendingDraftPlan = isHandoffDraftPlanPending(handoff);
   const hasApprovedPlan = handoff.activePlanStatus === 'approved';
   const isShapeAwaitingConfirm = isHandoffShapeAwaitingConfirm(handoff);
+  const hasPendingApproval = Boolean(options?.hasPendingApproval);
   const buildLiveActions = (replies: readonly SessionQuickAction[]): SessionQuickAction[] =>
     buildQuickActionsForHandoff({
       workSessionStatus: handoff.currentSessionStatus,
@@ -1355,6 +1362,7 @@ export function resolveEffectiveQuickActions(
       hasPendingDraftPlan,
       hasApprovedPlan,
       isShapeAwaitingConfirm,
+      ...(hasPendingApproval ? { hasPendingApproval: true } : {}),
       contextualReplies: replies,
       includeDonePostCompletionActions: includeDonePost,
     });
@@ -1429,7 +1437,8 @@ export function resolveEffectiveQuickActions(
     }
     const disallowComplete =
       !canTransitionWorkSession(handoff.currentSessionStatus, 'done') ||
-      isHandoffPlanApprovalPending(handoff);
+      isHandoffPlanApprovalPending(handoff) ||
+      hasPendingApproval;
     if (disallowComplete && handoff.quickActions.some((a) => a.kind === 'complete')) {
       return buildLiveActions(effectiveReplies);
     }

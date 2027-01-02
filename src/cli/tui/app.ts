@@ -354,6 +354,7 @@ import {
 import { StatusLineComponent, type StatusLineState } from './components/status-line.js';
 import {
   TaskInboxOverlayComponent,
+  type InboxPendingApprovalInfo,
   type TaskInboxAction,
   type TaskInboxData,
 } from './components/task-inbox-overlay.js';
@@ -2937,7 +2938,11 @@ export class OrcTuiController {
           handoffId: selectedHandoff.id,
           sessionCode: selectedHandoff.sessionCode,
           sessionTitle: selectedHandoff.sessionTitle,
-          actions: resolveEffectiveQuickActions(selectedHandoff),
+          actions: resolveEffectiveQuickActions(selectedHandoff, {
+            includeDonePostCompletionActions:
+              this.app.postCompletion.getConfig().showDoneQuickActions,
+            hasPendingApproval: this.hasPendingApprovalOrWaitingTask(selectedHandoff.workSessionId),
+          }),
         }
       : undefined;
     return this.buildCompletionSources({
@@ -3542,15 +3547,103 @@ export class OrcTuiController {
     };
   }
 
+  private findLiveApprovalEntryByWorkSessionId(
+    workSessionId: string,
+  ): PendingApprovalEntry | undefined {
+    if (
+      this.activeApprovalEntry &&
+      !this.activeApprovalEntry.settled &&
+      !this.activeApprovalEntry.expired &&
+      this.activeApprovalEntry.workSessionId === workSessionId
+    ) {
+      return this.activeApprovalEntry;
+    }
+    return this.approvalQueue.find(
+      (e) => !e.settled && !e.expired && e.workSessionId === workSessionId,
+    );
+  }
+
+  private findLiveApprovalEntryByRequestId(requestId: string): PendingApprovalEntry | undefined {
+    if (this.activeApprovalEntry?.request.requestId === requestId) {
+      return this.activeApprovalEntry;
+    }
+    return this.approvalQueue.find((e) => e.request.requestId === requestId);
+  }
+
+  private hasPendingApprovalOrWaitingTask(workSessionId: string): boolean {
+    if (this.findLiveApprovalEntryByWorkSessionId(workSessionId)) {
+      return true;
+    }
+    const tasks = this.app.store.listSessionTasks('work_session', workSessionId);
+    return tasks.some((task) => isTaskWaitingUserApproval(task));
+  }
+
+  private buildInboxPendingApprovalInfo(
+    workSessionId: string,
+    wsCwd?: string,
+    tasks?: readonly SessionTask[],
+  ): InboxPendingApprovalInfo | undefined {
+    const liveEntry = this.findLiveApprovalEntryByWorkSessionId(workSessionId);
+    if (liveEntry) {
+      const danger = assessDangerousAction(
+        liveEntry.request,
+        wsCwd ? { cwd: wsCwd } : undefined,
+      );
+      const dangerCategory =
+        danger?.category ?? parseDangerousCategoryFromKind(liveEntry.inferredKind);
+      const dangerReason = danger?.reasonKey;
+      const targetSummary = this.formatApprovalRedactedTarget(liveEntry.request);
+      const matchedTask =
+        tasks?.find(
+          (task) =>
+            isTaskWaitingUserApproval(task) &&
+            (!liveEntry.sessionId || task.workerSessionId === liveEntry.sessionId),
+        ) ?? tasks?.find((task) => isTaskWaitingUserApproval(task));
+      const taskKey = matchedTask ? (matchedTask.key ?? matchedTask.id) : undefined;
+      return {
+        requestId: liveEntry.request.requestId,
+        toolName: liveEntry.request.toolName,
+        ...(dangerCategory ? { dangerCategory } : {}),
+        ...(dangerReason ? { dangerReason } : {}),
+        targetSummary,
+        ...(taskKey ? { taskKey } : {}),
+        ...(liveEntry.expiresAtMs !== undefined ? { expiresAtMs: liveEntry.expiresAtMs } : {}),
+        isLive: true,
+      };
+    }
+
+    const waitingTask = tasks?.find((task) => isTaskWaitingUserApproval(task));
+    if (waitingTask) {
+      const targetSummary =
+        waitingTask.summary?.replace(/\s+/gu, ' ').trim().slice(0, 120) || waitingTask.title;
+      return {
+        requestId: waitingTask.id,
+        toolName: 'worker_task',
+        targetSummary,
+        taskKey: waitingTask.key ?? waitingTask.id,
+        isLive: false,
+      };
+    }
+
+    return undefined;
+  }
+
   private buildInboxData(): TaskInboxData {
     const handoffs = this.getPendingHandoffs(true);
     const liveBySessionId = this.buildLiveSessionMetaMap();
     const fullReplyByWorkSessionId = new Map<string, string>();
     const contextMarkdownByWorkSessionId = new Map<string, string>();
+    const pendingApprovalByWorkSessionId = new Map<string, InboxPendingApprovalInfo>();
     for (const h of handoffs) {
       if (fullReplyByWorkSessionId.has(h.workSessionId)) continue;
       const ws = this.app.store.getWorkSessionById(h.workSessionId);
-      if (!ws) continue;
+      if (!ws) {
+        const liveOnlyApproval = this.buildInboxPendingApprovalInfo(h.workSessionId);
+        if (liveOnlyApproval) {
+          pendingApprovalByWorkSessionId.set(h.workSessionId, liveOnlyApproval);
+        }
+        continue;
+      }
       const messages = this.app.store.listMessages(ws.transcriptSessionId);
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const m = messages[i]!;
@@ -3562,6 +3655,10 @@ export class OrcTuiController {
 
       const checkpoint = this.app.store.getLatestSessionCheckpoint(ws.id);
       const tasks = this.app.store.listSessionTasks('work_session', ws.id);
+      const pendingApproval = this.buildInboxPendingApprovalInfo(ws.id, ws.cwd, tasks);
+      if (pendingApproval) {
+        pendingApprovalByWorkSessionId.set(ws.id, pendingApproval);
+      }
       const totalDurationMs = this.app.workSessions.getWorkSessionTotalDurationMs(
         ws.id,
         this.collectWorkSessionActiveStartTimes(ws.id, liveBySessionId.get(ws.id)),
@@ -3662,6 +3759,7 @@ export class OrcTuiController {
       busy: this.busy,
       fullReplyByWorkSessionId,
       contextMarkdownByWorkSessionId,
+      pendingApprovalByWorkSessionId,
       hasPendingShellContext: Boolean(this.pendingShellContext),
       showDonePostCompletionActions: this.app.postCompletion.getConfig().showDoneQuickActions,
     };
@@ -5822,10 +5920,12 @@ export class OrcTuiController {
   }
 
   private cancelPendingApprovalsForWorkSession(workSessionId: string): void {
+    let removedQueued = false;
     for (let i = this.approvalQueue.length - 1; i >= 0; i -= 1) {
       if (this.approvalQueue[i]!.workSessionId === workSessionId) {
         const [removed] = this.approvalQueue.splice(i, 1);
         if (removed) {
+          removedQueued = true;
           this.cleanupApprovalEntryTimers(removed);
           this.releaseApprovalBlocked(removed);
           if (!removed.settled) {
@@ -5850,6 +5950,9 @@ export class OrcTuiController {
       }
       this.refreshUi({ dirtySessions: false, dirtyInbox: false, dirtyCompletions: false });
       this.pumpApprovalQueue();
+    } else if (removedQueued && this.activeInboxOverlay) {
+      this.activeInboxOverlay.updateData(this.buildInboxData());
+      this.tui.requestRender();
     }
   }
 
@@ -5899,6 +6002,10 @@ export class OrcTuiController {
       if (!this.hasPendingApprovalForWorkSession(workSessionId)) {
         this.app.workSessionRunner.setWaitingApproval(workSessionId, false);
       }
+    }
+    if (affectedWorkSessionIds.size > 0 && this.activeInboxOverlay) {
+      this.activeInboxOverlay.updateData(this.buildInboxData());
+      this.tui.requestRender();
     }
   }
 
@@ -7870,7 +7977,161 @@ export class OrcTuiController {
         void this.handleInboxInlineCommand(action.sessionCode, action.rawInput);
         return;
       }
+
+      case 'approve_pending':
+      case 'deny_pending': {
+        const overlay = this.activeInboxOverlay;
+        const outcome: ApprovalOutcome =
+          action.type === 'approve_pending' ? 'allow_once' : 'deny';
+        const res = this.settlePendingApprovalFromInbox(
+          action.requestId,
+          action.workSessionId,
+          outcome,
+        );
+        if (this.activeInboxOverlay === overlay) {
+          if (res.ok) {
+            const prefix = this.formatInboxTargetPrefix(res.sessionCode ?? action.sessionCode);
+            overlay?.setFeedback({
+              level: outcome === 'allow_once' ? 'ok' : 'info',
+              message:
+                outcome === 'allow_once'
+                  ? `${prefix} ${t('tui.inbox.approvalApprovedFeedback', { target: res.target })}`
+                  : `${prefix} ${t('tui.inbox.approvalDeniedFeedback', { target: res.target })}`,
+            });
+          } else {
+            overlay?.updateData(this.buildInboxData());
+            overlay?.setFeedback({
+              level: 'warn',
+              message:
+                res.reason === 'expired'
+                  ? t('tui.inbox.approvalExpiredFeedback')
+                  : t('tui.inbox.approvalAlreadySettledFeedback'),
+            });
+          }
+        }
+        return;
+      }
+
+      case 'open_approval_card': {
+        const overlay = this.activeInboxOverlay;
+        const res = this.openApprovalCardFromInbox(action.requestId);
+        if (!res.ok && this.activeInboxOverlay === overlay) {
+          overlay?.updateData(this.buildInboxData());
+          overlay?.setFeedback({
+            level: 'warn',
+            message:
+              res.reason === 'expired'
+                ? t('tui.inbox.approvalExpiredFeedback')
+                : t('tui.inbox.approvalAlreadySettledFeedback'),
+          });
+        }
+        return;
+      }
     }
+  }
+
+  private settlePendingApprovalFromInbox(
+    requestId: string,
+    workSessionId: string,
+    outcome: 'allow_once' | 'deny',
+  ):
+    | { readonly ok: true; readonly target: string; readonly sessionCode?: string }
+    | { readonly ok: false; readonly reason: 'expired' | 'not_found'; readonly target?: string } {
+    const entry = this.findLiveApprovalEntryByRequestId(requestId);
+    if (!entry) {
+      const expiredRec = this.recentlyExpiredApprovals.get(requestId);
+      if (expiredRec) {
+        return { ok: false, reason: 'expired', target: expiredRec.target };
+      }
+      return { ok: false, reason: 'not_found' };
+    }
+
+    const isExpiredByClock = entry.expiresAtMs !== undefined && Date.now() >= entry.expiresAtMs;
+    if (entry.expired || entry.settled || isExpiredByClock) {
+      const target = this.formatApprovalRedactedTarget(entry.request);
+      if (!entry.settled) {
+        this.expireOrInvalidateApproval(
+          entry,
+          isExpiredByClock ? 'approval_wait_timeout' : 'approval_invalidated',
+        );
+      }
+      return { ok: false, reason: 'expired', target };
+    }
+
+    const target = this.formatApprovalRedactedTarget(entry.request);
+    this.cleanupApprovalEntryTimers(entry);
+    entry.settled = true;
+    if (this.activeApprovalEntry === entry) {
+      this.activeApprovalEntry = undefined;
+    } else {
+      const idx = this.approvalQueue.indexOf(entry);
+      if (idx >= 0) {
+        this.approvalQueue.splice(idx, 1);
+      }
+    }
+    this.releaseApprovalBlocked(entry);
+    this.syncWaitingApprovalFlagsAfterRemoval(entry);
+    entry.resolve(outcome);
+
+    const affectedWorkSessionId = entry.workSessionId ?? workSessionId;
+    this.refreshUi({
+      dirtySessions: Boolean(affectedWorkSessionId),
+      dirtyInbox: false,
+      dirtyCompletions: false,
+    });
+    if (affectedWorkSessionId) {
+      queueMicrotask(() => {
+        if (!this.closed && !this.app.isClosed()) {
+          this.refreshUi({ dirtySessions: true, dirtyInbox: false, dirtyCompletions: false });
+        }
+      });
+    }
+    return {
+      ok: true,
+      target,
+      ...(entry.sessionCode ? { sessionCode: entry.sessionCode } : {}),
+    };
+  }
+
+  private openApprovalCardFromInbox(
+    requestId: string,
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: 'expired' | 'not_found' } {
+    const entry = this.findLiveApprovalEntryByRequestId(requestId);
+    if (!entry) {
+      return {
+        ok: false,
+        reason: this.recentlyExpiredApprovals.has(requestId) ? 'expired' : 'not_found',
+      };
+    }
+    const isExpiredByClock = entry.expiresAtMs !== undefined && Date.now() >= entry.expiresAtMs;
+    if (entry.expired || entry.settled || isExpiredByClock) {
+      if (!entry.settled) {
+        this.expireOrInvalidateApproval(
+          entry,
+          isExpiredByClock ? 'approval_wait_timeout' : 'approval_invalidated',
+        );
+      }
+      return { ok: false, reason: 'expired' };
+    }
+
+    if (this.activeApprovalEntry === entry) {
+      this.activeApprovalEntry = undefined;
+      this.approvalQueue.unshift(entry);
+    } else {
+      if (this.activeApprovalEntry) {
+        this.approvalQueue.unshift(this.activeApprovalEntry);
+        this.activeApprovalEntry = undefined;
+      }
+      const idx = this.approvalQueue.indexOf(entry);
+      if (idx >= 0) {
+        this.approvalQueue.splice(idx, 1);
+      }
+      this.approvalQueue.unshift(entry);
+    }
+
+    this.closeOverlay({ replacingOverlay: true });
+    this.pumpApprovalQueue();
+    return { ok: true };
   }
 
   private executeMultiReplyQuickActionsInUi(
