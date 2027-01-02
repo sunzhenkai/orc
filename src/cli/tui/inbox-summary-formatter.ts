@@ -21,8 +21,19 @@ import type {
   WorkSessionStatus,
 } from '../../domain/types.js';
 import { normalizeMarkdownForTerminal } from './markdown-utils.js';
-import { t } from '../../i18n/index.js';
-import { buildMarkdownTheme, palette } from './theme.js';
+import { hasMessageKey, t } from '../../i18n/index.js';
+import { buildMarkdownTheme, palette, sanitizeInlineText } from './theme.js';
+
+export interface InboxPendingApprovalInfo {
+  readonly requestId: string;
+  readonly toolName: string;
+  readonly dangerCategory?: string;
+  readonly dangerReason?: string;
+  readonly targetSummary: string;
+  readonly taskKey?: string;
+  readonly expiresAtMs?: number;
+  readonly isLive: boolean;
+}
 
 type SummarySectionKind =
   | 'conclusion'
@@ -1457,8 +1468,113 @@ export function renderInboxSummaryLines(options: {
   return out;
 }
 
+function resolveDangerCategoryLabel(category: string | undefined): string | undefined {
+  const raw = category?.trim();
+  if (!raw) return undefined;
+  const key = raw.startsWith('danger.cat.') ? raw : `danger.cat.${raw}`;
+  if (hasMessageKey(key)) return t(key);
+  if (raw.startsWith('danger.cat.')) return undefined;
+  return raw;
+}
+
+function resolveDangerReasonLabel(reason: string | undefined): string | undefined {
+  const raw = reason?.trim();
+  if (!raw) return undefined;
+  if (hasMessageKey(raw)) return t(raw);
+  if (!raw.includes('.')) {
+    const prefixed = `danger.reason.${raw}`;
+    if (hasMessageKey(prefixed)) return t(prefixed);
+  }
+  // Never expose raw i18n keys to the user
+  if (/^danger\.(?:cat|reason)\./u.test(raw)) return undefined;
+  return raw;
+}
+
+function renderPendingApprovalCardLines(
+  pendingApproval: InboxPendingApprovalInfo,
+  width: number,
+): string[] {
+  const out: string[] = [];
+  const catLabel = resolveDangerCategoryLabel(pendingApproval.dangerCategory);
+  const reasonLabel = resolveDangerReasonLabel(pendingApproval.dangerReason);
+  const noColor = isNoColorMode();
+  const catBadge = catLabel
+    ? noColor
+      ? `[${catLabel}]`
+      : palette.dangerPill(` ${catLabel} `)
+    : '';
+  const readonlySuffix = !pendingApproval.isLive
+    ? ` ${palette.muted(`(${t('tui.inboxFmt.approvalReadonlyTag')})`)}`
+    : '';
+  const headerLine = `${palette.bold(palette.stuck('▌'))} ${palette.bold(palette.stuck(t('tui.inboxFmt.secPendingApproval')))}${catBadge ? ` ${catBadge}` : ''}${readonlySuffix}`;
+  out.push(...wrapPrefixedLines('', '  ', headerLine, width));
+
+  if (reasonLabel) {
+    out.push(
+      ...wrapPrefixedLines(
+        `  ${palette.subtle(t('tui.inboxFmt.approvalReasonLabel'))}`,
+        '    ',
+        palette.brightInk(sanitizeInlineText(reasonLabel)),
+        width,
+      ),
+    );
+  }
+
+  const targetClean = sanitizeInlineText(pendingApproval.targetSummary || pendingApproval.toolName);
+  out.push(
+    ...wrapPrefixedLines(
+      `  ${palette.subtle(t('tui.inboxFmt.approvalTargetLabel'))}`,
+      '    ',
+      palette.code(targetClean),
+      width,
+    ),
+  );
+
+  const metaParts: string[] = [];
+  if (pendingApproval.toolName) {
+    metaParts.push(
+      `${palette.subtle(t('tui.inboxFmt.approvalToolLabel'))}${palette.ink(sanitizeInlineText(pendingApproval.toolName))}`,
+    );
+  }
+  if (pendingApproval.taskKey) {
+    metaParts.push(
+      `${palette.subtle(t('tui.inboxFmt.approvalTaskLabel'))}${palette.bold(palette.task(sanitizeInlineText(pendingApproval.taskKey)))}`,
+    );
+  }
+  if (pendingApproval.requestId) {
+    metaParts.push(
+      `${palette.subtle(t('tui.inboxFmt.approvalReqLabel'))}${palette.muted(sanitizeInlineText(pendingApproval.requestId))}`,
+    );
+  }
+  if (metaParts.length > 0) {
+    out.push(...wrapPrefixedLines('  ', '  ', metaParts.join(` ${palette.subtle('·')} `), width));
+  }
+
+  if (pendingApproval.isLive) {
+    const hints = [
+      `${palette.bold(palette.ok('[y]'))} ${palette.ink(t('tui.inboxFmt.approvalHintApprove'))}`,
+      `${palette.bold(palette.err('[n]'))} ${palette.ink(t('tui.inboxFmt.approvalHintDeny'))}`,
+      `${palette.bold(palette.stuck('[o]'))} ${palette.ink(t('tui.inboxFmt.approvalHintCard'))}`,
+      palette.subtle(t('tui.inboxFmt.approvalHintFocus')),
+    ].join('  ');
+    out.push(...wrapPrefixedLines(`  ${palette.bold(palette.stuck('↳'))} `, '    ', hints, width));
+  } else {
+    out.push(
+      ...wrapPrefixedLines(
+        `  ${palette.muted('↳')} `,
+        '    ',
+        palette.muted(t('tui.inboxFmt.approvalReadonlyHint')),
+        width,
+      ),
+    );
+  }
+
+  return out;
+}
+
 /**
  * Renders the direct Task Inbox Reply view:
+ * - Optional highlighted Pending Approval summary card (pinned at top when awaiting approval)
  * - Optional compact Deliverables bar (OSC 8 clickable full URLs)
  * - Untruncated raw reply Markdown (stripping machine-readable `orc-quick-actions` blocks)
  * - Compact Quick Actions list (`$1/$2/$3`) when contextual reply actions exist
@@ -1469,6 +1585,7 @@ export function renderInboxReplyLines(options: {
   readonly fallbackSummaryMarkdown?: string;
   readonly artifacts?: readonly string[];
   readonly quickActions?: readonly SessionQuickAction[];
+  readonly pendingApproval?: InboxPendingApprovalInfo;
   readonly width: number;
   readonly markdownTheme?: MarkdownTheme;
 }): string[] {
@@ -1481,6 +1598,10 @@ export function renderInboxReplyLines(options: {
     .trim();
 
   const blocks: string[][] = [];
+
+  if (options.pendingApproval) {
+    blocks.push(renderPendingApprovalCardLines(options.pendingApproval, width));
+  }
 
   const structuredDeliverables = (options.structuredSummary?.deliverables ?? [])
     .filter((d) => d.url.trim().length > 0)
