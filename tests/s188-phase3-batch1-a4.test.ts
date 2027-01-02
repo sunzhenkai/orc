@@ -157,6 +157,7 @@ describe('S-188 Phase 3 Batch 1 A4: Immediate deterministic handoff delivery, ve
         title: '8秒延迟测试',
         goal: '验证确定性结果 1 秒内可见',
         input: '分析磁盘空间并给出结论',
+        cwd: dir,
         style: 'sage',
       });
       const finished = await handle.promise;
@@ -241,6 +242,7 @@ describe('S-188 Phase 3 Batch 1 A4: Immediate deterministic handoff delivery, ve
       title: '摘要失败可操作验证',
       goal: '摘要报错不影响交付操作',
       input: '检查代码',
+      cwd: dir,
       style: 'sage',
     });
     const finished = await handle.promise;
@@ -301,6 +303,7 @@ describe('S-188 Phase 3 Batch 1 A4: Immediate deterministic handoff delivery, ve
       title: '用户先响应场景',
       goal: 'Case 1',
       input: 'Case 1 input',
+      cwd: dir,
     });
     const f1 = await h1.promise;
     const v1Before = app.handoffs.getHandoffVersion(f1.session.id);
@@ -321,6 +324,7 @@ describe('S-188 Phase 3 Batch 1 A4: Immediate deterministic handoff delivery, ve
       title: '新轮次覆盖防护',
       goal: 'Case 2',
       input: 'Case 2 turn 1',
+      cwd: dir,
     });
     const f2a = await h2a.promise;
 
@@ -411,6 +415,7 @@ describe('S-188 Phase 3 Batch 1 A4: Immediate deterministic handoff delivery, ve
         title: '审批卡权威性验证',
         goal: '验证审批卡不受摘要篡改',
         input: '起草方案并等待审批',
+        cwd: dir,
         preset: 'epic',
       });
       const finished = await handle.promise;
@@ -568,6 +573,7 @@ describe('S-188 Phase 3 Batch 1 A4: Immediate deterministic handoff delivery, ve
       title: '快速路径审批卡一致性',
       goal: '验证 <50ms 路径保留 approve_plan',
       input: '起草方案等待审批',
+      cwd: dir,
       preset: 'epic',
     });
     const finished = await handle.promise;

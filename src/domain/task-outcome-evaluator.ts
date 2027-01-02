@@ -72,6 +72,18 @@ export interface WorkerDeniedPermissionInput {
   readonly commandSummary?: string | undefined;
 }
 
+export interface RemotePushVerificationInput {
+  readonly status: 'synced' | 'not_synced' | 'unknown';
+  readonly detail?: string;
+}
+
+export interface AmbiguousPushOutcome {
+  readonly reason: string;
+  readonly truncatedOutput: boolean;
+  readonly compoundCommand: boolean;
+  readonly command?: string;
+}
+
 export interface EvaluateWorkerOutcomeInput {
   readonly taskKey: string;
   readonly taskTitle?: string;
@@ -89,6 +101,7 @@ export interface EvaluateWorkerOutcomeInput {
   readonly prematureProgressContinuationAttempted?: boolean;
   readonly declaredArtifacts?: readonly string[];
   readonly preflight?: DeliveryPreflightCheckResult;
+  readonly remotePushVerification?: RemotePushVerificationInput;
 }
 
 export interface WorkerOutcomeDecision {
@@ -98,6 +111,7 @@ export interface WorkerOutcomeDecision {
   readonly missingItems?: readonly string[];
   readonly hasExternalSideEffect: boolean;
   readonly sideEffectReason?: string;
+  readonly ambiguousPushOutcome?: AmbiguousPushOutcome;
   readonly reviewVerdict?: ReviewVerdict;
   readonly blockingFindings?: readonly string[];
   readonly structuredFindings?: readonly ParsedReviewFinding[];
@@ -397,7 +411,7 @@ const HARMLESS_FD_OR_DEVNULL_REDIR_RE =
   /(^|[\s;|&])(?:[0-9]?>&[0-9-]+|&>[0-9-]+|(?:[0-9]?>|>>|&>)\s*\/dev\/null)(?=$|[\s;|&>])/gu;
 
 const MUTATING_DENIAL_CMD_RE =
-  /(?:\b(?:git\s+(?:push|commit|merge|rebase|reset|checkout|cherry-pick|tag|clean)|rm\s+|mv\s+|cp\s+|chmod\s+|chown\s+|sudo\s+|sed\s+(?:[^\n]*\s)?(?:-[^\s]*i|--in-place\b)|tee\b|sqlite3\b|docker\s+(?:push|compose\s+up|rm)|kubectl\s+(?:apply|delete|rollout)|pnpm\s+publish|npm\s+publish|curl\s+[^|\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s))|(?:^|[^-=<>])(?:[0-9]?>|>>)\s*[^\s=>])/iu;
+  /(?:\b(?:git\s+(?:push|commit|merge|rebase|reset|checkout|cherry-pick|tag|clean)|rm\s+|mv\s+|cp\s+|touch\s+|mkdir\s+|rmdir\s+|ln\s+|chmod\s+|chown\s+|sudo\s+|sed\s+(?:[^\n]*\s)?(?:-[^\s]*i|--in-place\b)|tee\b|sqlite3\b|docker\s+(?:push|compose\s+up|rm)|kubectl\s+(?:apply|delete|rollout)|pnpm\s+publish|npm\s+publish|curl\s+[^|\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|-d\s))|(?:^|[^-=<>])(?:[0-9]?>|>>)\s*[^\s=>])/iu;
 
 function stripHarmlessRedirections(command: string): string {
   return command.replace(HARMLESS_FD_OR_DEVNULL_REDIR_RE, '$1');
@@ -416,6 +430,9 @@ const GIT_PUSH_FATAL_RE =
 
 const GIT_FETCH_HEADER_RE = /^\s*From\s+\S+/imu;
 const GIT_PUSH_HEADER_RE = /^\s*To\s+\S+/imu;
+
+const TOOL_OUTPUT_TRUNCATED_RE =
+  /(?:The tool's output was truncated|output was truncated(?:\s+due to|\s+at)?|<truncated\s+\d+\s+of\s+\d+\s+bytes|\[\s*(?:\.\.\.|…)?\s*truncated\s*(?:\.\.\.|…)?\s*\])/iu;
 
 const COMMAND_TOOL_NAMES = new Set([
   'bash',
@@ -561,6 +578,7 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
   let sideEffectReason: string | undefined;
 
   let unresolvedPushRejection: string | undefined;
+  let ambiguousPushOutcome: AmbiguousPushOutcome | undefined;
 
   for (const exec of toolExecutions) {
     if (exec.started && !exec.completed) {
@@ -597,6 +615,8 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
       (isPushCmd || (!hasExplicitCommand && execFailed)) &&
       GIT_PUSH_REJECTION_RE.test(outText);
     const hasPushFatal = GIT_PUSH_FATAL_RE.test(outText);
+    const isTruncatedOutput =
+      TOOL_OUTPUT_TRUNCATED_RE.test(outText) || TOOL_OUTPUT_TRUNCATED_RE.test(exec.output ?? '');
     const isFetchOnlyOutput =
       !isPushCmd &&
       GIT_FETCH_HEADER_RE.test(outText) &&
@@ -614,16 +634,37 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
     if (isPushCmd || explicitRejection || isSuccessfulPushByOutput) {
       const isCompoundCmd = /(?:&&|\|\||;|\n)/u.test(cmdText);
       const pushSucceededBeforeLaterFailure = isPushCmd && isCompoundCmd && hasPushSuccessEvidence;
+      const confirmedPushFailure =
+        explicitRejection ||
+        (isPushCmd && hasPushFatal) ||
+        (isPushCmd && execFailed && !isCompoundCmd && !isTruncatedOutput);
+
       if (pushSucceededBeforeLaterFailure || isSuccessfulPushByOutput) {
         unresolvedPushRejection = undefined;
-      } else if (execFailed || explicitRejection) {
+        ambiguousPushOutcome = undefined;
+      } else if (confirmedPushFailure) {
         hasExternalSideEffect = true;
         sideEffectReason = sideEffectReason ?? 'Git push rejected (external remote mutation)';
         unresolvedPushRejection =
           outText.trim().slice(0, 240) ||
           `Git push command failed (${cmdText || exec.toolName}).`;
+        ambiguousPushOutcome = undefined;
+      } else if (isPushCmd && execFailed) {
+        // Compound command failed on a non-push segment or tool output was truncated
+        // without confirmed push rejection/fatal evidence: treat as ambiguous rather
+        // than a confirmed git_push_rejected, so delivery/outcome paths can reconcile
+        // via read-only git rev-parse / ls-remote.
+        ambiguousPushOutcome = {
+          reason:
+            outText.trim().slice(0, 240) ||
+            `Ambiguous git push outcome (${cmdText || exec.toolName}).`,
+          truncatedOutput: isTruncatedOutput,
+          compoundCommand: isCompoundCmd,
+          ...(cmdText ? { command: cmdText } : {}),
+        };
       } else if (exec.completed && !execFailed && isPushCmd) {
         unresolvedPushRejection = undefined;
+        ambiguousPushOutcome = undefined;
       }
     }
   }
@@ -758,10 +799,18 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
     }
   }
 
-  // 5) Structured external side-effect failure (git push rejection).
+  // 5) Structured external side-effect failure (git push rejection or verified remote mismatch).
   //    Intermediate non-zero check commands during development are NOT failed here;
   //    verification requirements are enforced against explicit acceptance criteria in step 7.5
   //    or dedicated final-snapshot check tasks.
+  let resolvedAmbiguousPush: AmbiguousPushOutcome | undefined = ambiguousPushOutcome;
+  if (resolvedAmbiguousPush && input.remotePushVerification?.status === 'synced') {
+    // A subsequent push command (whose output was ambiguous/truncated) was reconciled as synced
+    // with the remote ref — clear both the ambiguous flag and any earlier push rejection.
+    unresolvedPushRejection = undefined;
+    resolvedAmbiguousPush = undefined;
+  }
+
   if (unresolvedPushRejection) {
     return {
       outcome: 'failed',
@@ -769,7 +818,29 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
       reason: `[git_push_rejected] Task '${taskKey}' git push was rejected: ${unresolvedPushRejection}`,
       hasExternalSideEffect: true,
       sideEffectReason: sideEffectReason ?? 'Git push rejected; read-only remote inspection required before retry.',
+      ...(resolvedAmbiguousPush ? { ambiguousPushOutcome: resolvedAmbiguousPush } : {}),
     };
+  }
+
+  let ambiguousPushAdvisory: string | undefined;
+  if (resolvedAmbiguousPush) {
+    if (input.remotePushVerification?.status === 'not_synced') {
+      const detail = input.remotePushVerification.detail || resolvedAmbiguousPush.reason;
+      return {
+        outcome: 'failed',
+        errorCategory: 'remote_mismatch',
+        reason: `[remote_mismatch] Task '${taskKey}' push output was ambiguous and remote ref is not synced: ${detail}`,
+        hasExternalSideEffect: true,
+        sideEffectReason:
+          sideEffectReason ?? 'Remote ref does not match local HEAD after ambiguous push command.',
+        ambiguousPushOutcome: resolvedAmbiguousPush,
+      };
+    } else {
+      const kindLabel = resolvedAmbiguousPush.truncatedOutput
+        ? 'truncated tool output'
+        : 'compound command failure';
+      ambiguousPushAdvisory = `[advisory:ambiguous_push_outcome] Task '${taskKey}' had ${kindLabel} without confirmed push rejection; verify remote ref via read-only git rev-parse/ls-remote.`;
+    }
   }
 
   // 6) Active commands or premature intermediate-progress reply without terminal verification result
@@ -892,5 +963,7 @@ export function evaluateWorkerOutcome(input: EvaluateWorkerOutcomeInput): Worker
     outcome: 'done',
     hasExternalSideEffect,
     ...(sideEffectReason ? { sideEffectReason } : {}),
+    ...(resolvedAmbiguousPush ? { ambiguousPushOutcome: resolvedAmbiguousPush } : {}),
+    ...(ambiguousPushAdvisory ? { advisoryWarnings: [ambiguousPushAdvisory] } : {}),
   };
 }

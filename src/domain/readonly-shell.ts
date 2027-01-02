@@ -308,7 +308,14 @@ function tokenizeReadOnlySegments(raw: string): TokenizeResult {
         if (i + 1 >= trimmed.length) {
           return { ok: false, reasonCode: 'unclosed_quote', detail: '双引号内存在悬空转义符' };
         }
-        currentToken += trimmed[i + 1]!;
+        const next = trimmed[i + 1]!;
+        // POSIX double-quote semantics: backslash only escapes `"`, `\`, `$`, `` ` ``.
+        // For all other characters (e.g. `\-`, `\s`, `\d`), the backslash is preserved literally.
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          currentToken += next;
+        } else {
+          currentToken += `\\${next}`;
+        }
         i += 1;
         continue;
       }
@@ -345,7 +352,8 @@ function tokenizeReadOnlySegments(raw: string): TokenizeResult {
       return {
         ok: false,
         reasonCode: 'forbidden_metachar',
-        detail: '禁止未加引号的反斜杠转义（仅允许 find 的 \\( \\) 分组）',
+        detail:
+          '禁止未加引号的反斜杠转义（仅允许 find 的 \\( \\) 分组；搜索带短横线模式请用引号包裹或置于 -- 之后）',
       };
     }
 
@@ -495,6 +503,14 @@ interface CommandOptionSpec {
   readonly flagPattern: RegExp;
   /** Flags that consume the immediately following token as a non-option value (e.g. `-e`, `-C`, `-n`). */
   readonly valueFlags?: ReadonlySet<string>;
+  /** Short boolean flags allowed in combined short-option clusters (e.g. `-rl`, `-rnE`). */
+  readonly shortBoolFlags?: string;
+  /** Short flags taking a numeric value, allowed at end of cluster with separate or attached digits (e.g. `-nC 2`, `-rnA3`). */
+  readonly shortNumericValueFlags?: string;
+  /** Short flags taking a string/pattern value, allowed at end of cluster with separate or attached value (e.g. `-ne "--yes"`, `-e"--yes"`). */
+  readonly shortStringValueFlags?: string;
+  /** Whether this command is a text search tool (`rg`/`grep`/`egrep`/`fgrep`) for targeted rewrite hints. */
+  readonly isSearchCommand?: boolean;
   readonly maxPositionals?: number;
 }
 
@@ -503,12 +519,14 @@ const COMMAND_SPECS = new Map<string, CommandOptionSpec>([
     'rg',
     {
       flagPattern:
-        /^-(?:[niwslLHFUouSvqczI0]+|[ABCm]\d*|[getT]|-(?:files|hidden|no-ignore|no-ignore-vcs|line-number|glob|iglob|type|type-not|fixed-strings|smart-case|ignore-case|case-sensitive|no-heading|no-config|no-filename|with-filename|count|count-matches|files-with-matches|files-without-match|json|max-count|max-depth|context|before-context|after-context|only-matching|invert-match|word-regexp|multiline|sort|color|regexp)(?:=.+)?)$/u,
+        /^-(?:[niwslLHFUouSvqczI0pNxabPVh.]+|[ABCmdM]\d*|[getT]|-(?:files|hidden|no-ignore|no-ignore-vcs|line-number|no-line-number|glob|iglob|type|type-not|fixed-strings|smart-case|ignore-case|case-sensitive|no-heading|no-config|no-filename|with-filename|count|count-matches|files-with-matches|files-without-match|json|max-count|max-depth|max-columns|context|before-context|after-context|only-matching|invert-match|word-regexp|line-regexp|multiline|pretty|text|byte-offset|pcre2|sort|color|regexp)(?:=.*)?)$/u,
       valueFlags: new Set([
         '-A',
         '-B',
         '-C',
         '-m',
+        '-d',
+        '-M',
         '-g',
         '-e',
         '-t',
@@ -519,6 +537,7 @@ const COMMAND_SPECS = new Map<string, CommandOptionSpec>([
         '--type-not',
         '--max-count',
         '--max-depth',
+        '--max-columns',
         '--context',
         '--before-context',
         '--after-context',
@@ -526,13 +545,17 @@ const COMMAND_SPECS = new Map<string, CommandOptionSpec>([
         '--color',
         '--regexp',
       ]),
+      shortBoolFlags: 'niwslLHFUouSvqczI0pNxabPVh.',
+      shortNumericValueFlags: 'ABCmdM',
+      shortStringValueFlags: 'getT',
+      isSearchCommand: true,
     },
   ],
   [
     'grep',
     {
       flagPattern:
-        /^-(?:[rinREFlLHwsvocIhxquPza]+|[ABCm]\d*|e|-(?:recursive|dereference-recursive|line-number|fixed-strings|extended-regexp|basic-regexp|perl-regexp|ignore-case|invert-match|word-regexp|line-regexp|only-matching|count|files-with-matches|files-without-match|with-filename|no-filename|quiet|silent|no-messages|max-count|context|before-context|after-context|include|exclude|exclude-dir|regexp|color)(?:=.+)?)$/u,
+        /^-(?:[rinREFlLHwsvocIhxquPzabGZTU]+|[ABCm]\d*|e|-(?:recursive|dereference-recursive|line-number|fixed-strings|extended-regexp|basic-regexp|perl-regexp|ignore-case|invert-match|word-regexp|line-regexp|only-matching|count|files-with-matches|files-without-match|with-filename|no-filename|quiet|silent|no-messages|byte-offset|null|initial-tab|binary|text|max-count|context|before-context|after-context|include|exclude|exclude-dir|regexp|color)(?:=.*)?)$/u,
       valueFlags: new Set([
         '-A',
         '-B',
@@ -549,13 +572,17 @@ const COMMAND_SPECS = new Map<string, CommandOptionSpec>([
         '--regexp',
         '--color',
       ]),
+      shortBoolFlags: 'rinREFlLHwsvocIhxquPzabGZTU',
+      shortNumericValueFlags: 'ABCm',
+      shortStringValueFlags: 'e',
+      isSearchCommand: true,
     },
   ],
   [
     'egrep',
     {
       flagPattern:
-        /^-(?:[rinRFlLHwsvocIhxquza]+|[ABCm]\d*|e|-(?:recursive|line-number|ignore-case|invert-match|word-regexp|only-matching|count|files-with-matches|with-filename|no-filename|quiet|max-count|context|before-context|after-context|include|exclude|exclude-dir|regexp|color)(?:=.+)?)$/u,
+        /^-(?:[rinRFlLHwsvocIhxquzabGZTU]+|[ABCm]\d*|e|-(?:recursive|dereference-recursive|line-number|ignore-case|invert-match|word-regexp|line-regexp|only-matching|count|files-with-matches|files-without-match|with-filename|no-filename|quiet|silent|no-messages|byte-offset|null|initial-tab|binary|text|max-count|context|before-context|after-context|include|exclude|exclude-dir|regexp|color)(?:=.*)?)$/u,
       valueFlags: new Set([
         '-A',
         '-B',
@@ -572,13 +599,17 @@ const COMMAND_SPECS = new Map<string, CommandOptionSpec>([
         '--regexp',
         '--color',
       ]),
+      shortBoolFlags: 'rinRFlLHwsvocIhxquzabGZTU',
+      shortNumericValueFlags: 'ABCm',
+      shortStringValueFlags: 'e',
+      isSearchCommand: true,
     },
   ],
   [
     'fgrep',
     {
       flagPattern:
-        /^-(?:[rinRlLHwsvocIhxquza]+|[ABCm]\d*|e|-(?:recursive|line-number|ignore-case|invert-match|word-regexp|only-matching|count|files-with-matches|with-filename|no-filename|quiet|max-count|context|before-context|after-context|include|exclude|exclude-dir|regexp|color)(?:=.+)?)$/u,
+        /^-(?:[rinRlLHwsvocIhxquzabGZTU]+|[ABCm]\d*|e|-(?:recursive|dereference-recursive|line-number|ignore-case|invert-match|word-regexp|line-regexp|only-matching|count|files-with-matches|files-without-match|with-filename|no-filename|quiet|silent|no-messages|byte-offset|null|initial-tab|binary|text|max-count|context|before-context|after-context|include|exclude|exclude-dir|regexp|color)(?:=.*)?)$/u,
       valueFlags: new Set([
         '-A',
         '-B',
@@ -595,6 +626,10 @@ const COMMAND_SPECS = new Map<string, CommandOptionSpec>([
         '--regexp',
         '--color',
       ]),
+      shortBoolFlags: 'rinRlLHwsvocIhxquzabGZTU',
+      shortNumericValueFlags: 'ABCm',
+      shortStringValueFlags: 'e',
+      isSearchCommand: true,
     },
   ],
   [
@@ -1272,6 +1307,48 @@ function validateGitSegment(rawArgs: readonly string[]): ReadOnlyShellCheckResul
   return { allowed: true };
 }
 
+function matchShortFlagCluster(
+  arg: string,
+  spec: CommandOptionSpec,
+): { readonly matched: boolean; readonly consumesNext: boolean } {
+  if (!arg.startsWith('-') || arg.startsWith('--') || arg.length < 2) {
+    return { matched: false, consumesNext: false };
+  }
+  const bools = spec.shortBoolFlags ?? '';
+  const numVals = spec.shortNumericValueFlags ?? '';
+  const strVals = spec.shortStringValueFlags ?? '';
+  if (!bools && !numVals && !strVals) {
+    return { matched: false, consumesNext: false };
+  }
+  for (let j = 1; j < arg.length; j += 1) {
+    const c = arg[j]!;
+    if (bools.includes(c)) continue;
+    if (strVals.includes(c)) {
+      return { matched: true, consumesNext: j === arg.length - 1 };
+    }
+    if (numVals.includes(c)) {
+      if (j === arg.length - 1) {
+        return { matched: true, consumesNext: true };
+      }
+      const rest = arg.slice(j + 1);
+      return { matched: /^\d+$/u.test(rest), consumesNext: false };
+    }
+    return { matched: false, consumesNext: false };
+  }
+  return { matched: true, consumesNext: false };
+}
+
+function buildSpecOptionRejectDetail(
+  cmd: string,
+  option: string,
+  spec: CommandOptionSpec,
+): string {
+  if (spec.isSearchCommand) {
+    return `${cmd} 不允许选项 '${option}'（若 '${option}' 是搜索模式，请改用 ${cmd} -- '${option}' 或 ${cmd} -e '${option}'；也可改用 read_file / code_outline）`;
+  }
+  return `${cmd} 不允许选项 '${option}'（请移除该选项或改用 read_file / code_outline 等只读工具）`;
+}
+
 function validateSpecCommandSegment(
   cmd: string,
   args: readonly string[],
@@ -1295,11 +1372,25 @@ function validateSpecCommandSegment(
       continue;
     }
     if (a.startsWith('-')) {
+      const cluster = matchShortFlagCluster(a, spec);
+      if (cluster.matched) {
+        if (cluster.consumesNext) {
+          if (i + 1 >= args.length) {
+            return {
+              allowed: false,
+              reasonCode: 'unsafe_arguments',
+              detail: `${cmd} 选项 '${a}' 缺少参数`,
+            };
+          }
+          i += 1;
+        }
+        continue;
+      }
       if (!spec.flagPattern.test(a)) {
         return {
           allowed: false,
           reasonCode: 'option_not_allowed',
-          detail: `${cmd} 不允许选项 '${a}'`,
+          detail: buildSpecOptionRejectDetail(cmd, a, spec),
         };
       }
       if (spec.valueFlags?.has(a)) {

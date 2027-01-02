@@ -4,6 +4,7 @@ import {
   captureWorkspaceSnapshotSync,
   formatProofIncompleteToken,
 } from '../adapters/git/workspace-snapshot.js';
+import { reconcileAbsentActiveWorktreeSync } from './worktree-service.js';
 import type {
   AgentExecutionPort,
   InteractivePermissionPrompt,
@@ -216,6 +217,14 @@ export class WorkSessionService {
     readonly currentWorkspaceSnapshot?: string;
     readonly currentWorkspaceContentDigest?: string;
   } {
+    // Reconcile stale 'active' worktree when its path is already absent on disk before evaluating snapshot.
+    if (
+      ws.worktree?.status === 'active' &&
+      ws.worktree.worktreePath &&
+      !fs.existsSync(ws.worktree.worktreePath)
+    ) {
+      ws = reconcileAbsentActiveWorktreeSync(this.store, ws).session;
+    }
     // Once a session's dedicated worktree has been cleanly merged and removed (`status === 'cleaned'`),
     // do NOT fall back to scanning the shared main repository (`ws.cwd`): concurrent sessions advance
     // and modify the main repo independently, which would falsely invalidate this session's verified evidence.
@@ -1214,6 +1223,14 @@ export class WorkSessionService {
   }
 
   completeWorkSession(sessionRef: string, options: CompleteWorkSessionOptions = {}): WorkSession {
+    const existing = this.getWorkSession(sessionRef);
+    if (
+      existing.worktree?.status === 'active' &&
+      existing.worktree.worktreePath &&
+      !fs.existsSync(existing.worktree.worktreePath)
+    ) {
+      reconcileAbsentActiveWorktreeSync(this.store, existing);
+    }
     return this.transitionWorkSession(sessionRef, 'done', {
       ...(options.verificationSummary ? { verificationSummary: options.verificationSummary } : {}),
       reason: options.reason ?? 'Work session verified and completed',

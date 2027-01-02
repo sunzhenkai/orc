@@ -379,6 +379,7 @@ describe('CLI config change confirmation (strict mode)', () => {
       const ws = seedApp.workSessions.createWorkSession({
         title: 'Readonly Policy Check',
         goal: 'Check read-only session policy exemption',
+        cwd: orcHome,
       });
       await seedApp.close();
 
@@ -423,6 +424,7 @@ describe('CLI config change confirmation (strict mode)', () => {
       const ws = seedApp.workSessions.createWorkSession({
         title: 'Compat Archive/Rm Session',
         goal: 'Check -y compatibility with session archive and rm',
+        cwd: wsDir,
       });
       await seedApp.close();
 

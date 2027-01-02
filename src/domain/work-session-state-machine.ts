@@ -1,4 +1,5 @@
 import type { SpecialistRoleId } from './roles.js';
+import { isMutatingDeniedPermission } from './task-outcome-evaluator.js';
 
 export const SESSION_STYLES = ['sage', 'orchestrator'] as const;
 export type SessionStyle = (typeof SESSION_STYLES)[number];
@@ -693,8 +694,87 @@ export interface EmptyOrInterruptedTurnInput {
     readonly toolTitle?: string;
     readonly commandSummary?: string;
     readonly reason?: string;
+    readonly denyDetail?: string;
   }[];
   readonly hasProgress?: boolean;
+}
+
+const NON_BENIGN_PERMISSION_DENIAL_REASONS = new Set([
+  'approval_wait_timeout',
+  'non_interactive_ask_denied',
+]);
+
+const WRITE_TOOL_NAMES_FOR_DENIAL = new Set([
+  'write_file',
+  'edit_file',
+  'create_file',
+  'delete_file',
+  'remove_file',
+  'patch_file',
+  'apply_patch',
+  'multi_edit',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+]);
+
+const MUTATING_SHELL_DENIAL_RE =
+  /(?:\b(?:git\s+(?:push|commit|merge|rebase|reset|checkout|cherry-pick|tag|clean)\b|rm\s+|mv\s+|cp\s+|chmod\s+|chown\s+|sudo\s+|sed\s+(?:[^\n]*\s)?(?:-[^\s]*i|--in-place\b)|tee\b|sqlite3\b|docker\s+(?:push|compose\s+up|rm)\b|kubectl\s+(?:apply|delete|rollout)\b|pnpm\s+publish\b|npm\s+publish\b))/iu;
+
+/**
+ * Returns true when a permission denial record represents a benign read-only gate denial
+ * (e.g. `readonly_shell_denied` on a non-mutating inspection attempt), rather than a user denial
+ * or an attempted write/mutating action.
+ */
+export function isBenignReadOnlyShellDenial(denial: {
+  readonly toolName?: string;
+  readonly toolTitle?: string;
+  readonly commandSummary?: string;
+  readonly reason?: string;
+}): boolean {
+  const reason = denial.reason?.trim().toLowerCase();
+  if (!reason) return false;
+  if (reason.startsWith('user_denied') || NON_BENIGN_PERMISSION_DENIAL_REASONS.has(reason)) {
+    return false;
+  }
+  const toolLower = denial.toolName?.trim().toLowerCase() ?? '';
+  if (toolLower && WRITE_TOOL_NAMES_FOR_DENIAL.has(toolLower)) {
+    return false;
+  }
+  if (
+    isMutatingDeniedPermission({
+      toolName: denial.toolName,
+      title: denial.toolTitle,
+      commandSummary: denial.commandSummary,
+      reason: denial.reason,
+    })
+  ) {
+    return false;
+  }
+  const cmdText = `${denial.commandSummary ?? ''} ${denial.toolTitle ?? ''}`.trim();
+  if (cmdText && MUTATING_SHELL_DENIAL_RE.test(cmdText)) {
+    return false;
+  }
+  return (
+    reason === 'readonly_shell_denied' ||
+    reason === 'work_session_orchestration_only' ||
+    reason === 'workspace_readonly_phase_gate'
+  );
+}
+
+/**
+ * Returns true when `deniedPermissions` is non-empty and EVERY entry is a benign read-only gate denial.
+ */
+export function isOnlyBenignReadOnlyShellDenials(
+  deniedPermissions?: readonly {
+    readonly toolName?: string;
+    readonly toolTitle?: string;
+    readonly commandSummary?: string;
+    readonly reason?: string;
+  }[],
+): boolean {
+  if (!deniedPermissions || deniedPermissions.length === 0) return false;
+  return deniedPermissions.every((d) => isBenignReadOnlyShellDenial(d));
 }
 
 export function detectEmptyOrInterruptedTurn(
@@ -702,6 +782,7 @@ export function detectEmptyOrInterruptedTurn(
 ): {
   readonly reason: string;
   readonly code?: 'empty_output_after_permission_denial' | 'empty_output' | 'interrupted';
+  readonly benignReadOnlyShellOnly?: boolean;
 } | null {
   const stop = input.stopReason?.trim().toLowerCase();
   if (stop === 'cancelled') {
@@ -720,6 +801,7 @@ export function detectEmptyOrInterruptedTurn(
       return {
         code: 'empty_output_after_permission_denial',
         reason: `Execution turn returned empty output after permission denial (${summary}).`,
+        benignReadOnlyShellOnly: isOnlyBenignReadOnlyShellDenials(denied),
       };
     }
     return {

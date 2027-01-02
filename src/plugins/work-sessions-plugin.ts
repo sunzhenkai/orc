@@ -10,6 +10,10 @@ import {
   repoDirtyPathsIntersectTouched,
   type GitRepoDeliveryStatus,
 } from '../adapters/git/git-delivery-inspector.js';
+import {
+  reconcileAbsentActiveWorktree,
+} from '../app/worktree-service.js';
+import { inspectGitWorktreeStatus } from '../adapters/git/git-worktree.js';
 import { parseAndValidatePlan } from '../domain/plan-parser.js';
 import {
   buildDangerousActionGuardLines,
@@ -1812,7 +1816,7 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
           },
           async execute(args) {
             try {
-              const ws = resolveWorkSessionRef(app, ctx, args);
+              let ws = resolveWorkSessionRef(app, ctx, args);
               const force = args['force'] === true;
               const allowIncompleteClosureArg = args['allowIncompleteClosure'] === true;
               const verificationSummary =
@@ -1829,8 +1833,63 @@ export function createWorkSessionsPlugin(app: OrcApp): AgentPlugin {
                 };
               }
 
+              // Reconcile stale 'active' worktree status when the worktree path is already absent on disk.
+              // Uses inspectGitWorktreeStatus so unmerged commits on a surviving branch mark 'missing'
+              // instead of silently marking 'cleaned'.
+              const wtReconcile = await reconcileAbsentActiveWorktree(app.store, ws);
+              ws = wtReconcile.session;
+
               const deliveryWarnings: string[] = [];
               if (!force && !allowIncompleteClosureArg && ctx.mode !== 'main') {
+                // If worktree was marked 'missing' because its directory was removed while unmerged
+                // commits remain on the session branch, fail closed with delivery_gate_pending_git_changes.
+                if (ws.worktree?.status === 'missing') {
+                  const missingLive =
+                    wtReconcile.live ?? (await inspectGitWorktreeStatus(ws.worktree).catch(() => undefined));
+                  if (
+                    missingLive &&
+                    missingLive.branchExists &&
+                    missingLive.commitsAheadOfBase > 0 &&
+                    !missingLive.isMergedIntoDefault
+                  ) {
+                    const held =
+                      ws.status === 'active'
+                        ? app.workSessions.transitionWorkSession(ws.id, 'waiting', {
+                            ...(verificationSummary ? { verificationSummary } : {}),
+                            reason: `Delivery gate: worktree directory is missing on disk while branch '${ws.worktree.branch}' still has ${missingLive.unmergedIntoDefault} unmerged commit(s).`,
+                            actor: 'system',
+                          }).session
+                        : ws;
+                    notifyState();
+                    return {
+                      content: JSON.stringify(
+                        {
+                          ok: false,
+                          gated: true,
+                          reason: 'delivery_gate_pending_git_changes',
+                          status: held.status,
+                          sessionCode: held.code,
+                          deliverySummary: `${path.basename(ws.worktree.repoRoot)} (${ws.worktree.branch}): unmerged_branch (${missingLive.unmergedIntoDefault} unmerged commit(s))`,
+                          pendingRepos: [
+                            {
+                              repo: path.basename(ws.worktree.repoRoot),
+                              path: ws.worktree.repoRoot,
+                              branch: ws.worktree.branch,
+                              isWorktree: true,
+                              unmergedCount: missingLive.unmergedIntoDefault,
+                              pendingItems: ['unmerged_branch'],
+                            },
+                          ],
+                          guidance: `Worktree directory '${ws.worktree.worktreePath}' is missing on disk, but branch '${ws.worktree.branch}' still has ${missingLive.unmergedIntoDefault} unmerged commit(s) not merged into '${ws.worktree.baseBranch}'. Merge or confirm discarding before calling session_complete (or pass force=true if explicitly approved).`,
+                          message: `Blocked premature session_complete: worktree '${ws.worktree.branch}' is missing on disk with ${missingLive.unmergedIntoDefault} unmerged commit(s).`,
+                        },
+                        null,
+                        2,
+                      ),
+                      isError: false,
+                    };
+                  }
+                }
                 const liveTools = app.workSessionRunner.getLiveView(ws.id)?.stream.tools ?? [];
                 const toolPaths = extractTouchedPathsFromTools(liveTools, ws.cwd);
                 const sessionRuns = app.store.listRuns({ workSessionId: ws.id, limit: 200 });

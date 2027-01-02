@@ -1,4 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   createGitWorktree,
@@ -29,6 +32,180 @@ import {
   type MutationScopeOptions,
 } from './mutation-scope.js';
 import type { WorkSessionService } from './work-session-service.js';
+
+export interface ReconcileAbsentWorktreeResult {
+  readonly session: WorkSession;
+  readonly reconciled: boolean;
+  readonly nextStatus?: 'cleaned' | 'missing';
+  readonly live?: GitWorktreeLiveStatus;
+}
+
+/**
+ * Shared predicate deciding whether an active worktree whose directory is absent on disk
+ * should be reconciled to `'cleaned'` or `'missing'`.
+ *
+ * Only mark `'cleaned'` when the branch is gone, has 0 commits ahead of base, or is merged
+ * into the default/base branch. If unmerged commits remain on a surviving branch, mark `'missing'`
+ * so the delivery gate blocks `unmerged_branch`.
+ */
+export function resolveAbsentWorktreeReconcileStatus(live: {
+  readonly branchExists: boolean;
+  readonly commitsAheadOfBase: number;
+  readonly isMergedIntoDefault: boolean;
+}): 'cleaned' | 'missing' {
+  return !live.branchExists || live.commitsAheadOfBase === 0 || live.isMergedIntoDefault
+    ? 'cleaned'
+    : 'missing';
+}
+
+/**
+ * Async shared helper used by `session_complete` and worktree inspection paths to reconcile
+ * a stale `'active'` worktree whose directory is already absent on disk.
+ */
+export async function reconcileAbsentActiveWorktree(
+  store: SqliteStore,
+  ws: WorkSession,
+): Promise<ReconcileAbsentWorktreeResult> {
+  if (
+    ws.worktree?.status !== 'active' ||
+    !ws.worktree.worktreePath ||
+    fsSync.existsSync(ws.worktree.worktreePath)
+  ) {
+    return { session: ws, reconciled: false };
+  }
+
+  const live = await inspectGitWorktreeStatus(ws.worktree);
+  if (live.existsOnDisk) {
+    return { session: ws, reconciled: false, live };
+  }
+
+  const nextStatus = resolveAbsentWorktreeReconcileStatus(live);
+  const updatedWorktree: WorktreeInfo = {
+    ...ws.worktree,
+    status: nextStatus,
+    ...(nextStatus === 'cleaned'
+      ? { cleanedAt: ws.worktree.cleanedAt ?? new Date().toISOString() }
+      : {}),
+  };
+  const restoreCwd =
+    ws.worktree.sourceCwd && fsSync.existsSync(ws.worktree.sourceCwd)
+      ? ws.worktree.sourceCwd
+      : ws.worktree.repoRoot && fsSync.existsSync(ws.worktree.repoRoot)
+        ? ws.worktree.repoRoot
+        : ws.cwd;
+  const updated = store.updateWorkSessionWorktreeBinding(ws.id, restoreCwd, updatedWorktree);
+  return { session: updated, reconciled: true, nextStatus, live };
+}
+
+function execGitSyncSafe(cwd: string, args: readonly string[]): { ok: boolean; stdout: string } {
+  try {
+    const stdout = execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5_000,
+    });
+    return { ok: true, stdout: stdout.trim() };
+  } catch {
+    return { ok: false, stdout: '' };
+  }
+}
+
+/**
+ * Synchronous counterpart of `reconcileAbsentActiveWorktree` for synchronous completion paths
+ * (`WorkSessionService.completeWorkSession` / `local-delivery-executor` via `completeSessionFromMain`).
+ */
+export function reconcileAbsentActiveWorktreeSync(
+  store: SqliteStore,
+  ws: WorkSession,
+): { readonly session: WorkSession; readonly reconciled: boolean; readonly nextStatus?: 'cleaned' | 'missing' } {
+  if (
+    ws.worktree?.status !== 'active' ||
+    !ws.worktree.worktreePath ||
+    fsSync.existsSync(ws.worktree.worktreePath)
+  ) {
+    return { session: ws, reconciled: false };
+  }
+
+  const repoRoot = ws.worktree.repoRoot;
+  const repoAvailable = Boolean(repoRoot && fsSync.existsSync(repoRoot));
+  let hasBranch = false;
+  let commitsAheadOfBase = 0;
+  let unmergedIntoDefault = 0;
+
+  if (repoAvailable) {
+    hasBranch = execGitSyncSafe(repoRoot, [
+      'show-ref',
+      '--verify',
+      '--quiet',
+      `refs/heads/${ws.worktree.branch}`,
+    ]).ok;
+
+    if (hasBranch) {
+      const branchRef = `refs/heads/${ws.worktree.branch}`;
+      if (ws.worktree.baseCommit) {
+        const ahead = execGitSyncSafe(repoRoot, [
+          'rev-list',
+          '--count',
+          `${ws.worktree.baseCommit}..${branchRef}`,
+        ]);
+        if (ahead.ok && ahead.stdout) {
+          commitsAheadOfBase = Number.parseInt(ahead.stdout, 10) || 0;
+        }
+      }
+
+      let mergeTarget: string | undefined;
+      if (
+        ws.worktree.baseBranch &&
+        ws.worktree.baseBranch !== 'HEAD' &&
+        execGitSyncSafe(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${ws.worktree.baseBranch}`]).ok
+      ) {
+        mergeTarget = ws.worktree.baseBranch;
+      } else {
+        const sym = execGitSyncSafe(repoRoot, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']);
+        if (sym.ok && sym.stdout.includes('/')) {
+          mergeTarget = sym.stdout.split('/').slice(1).join('/');
+        } else if (execGitSyncSafe(repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/main']).ok) {
+          mergeTarget = 'main';
+        } else if (execGitSyncSafe(repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/master']).ok) {
+          mergeTarget = 'master';
+        }
+      }
+
+      if (mergeTarget && mergeTarget !== ws.worktree.branch) {
+        const unmerged = execGitSyncSafe(repoRoot, [
+          'rev-list',
+          '--count',
+          `${mergeTarget}..${branchRef}`,
+        ]);
+        if (unmerged.ok && unmerged.stdout) {
+          unmergedIntoDefault = Number.parseInt(unmerged.stdout, 10) || 0;
+        }
+      }
+    }
+  }
+
+  const nextStatus = resolveAbsentWorktreeReconcileStatus({
+    branchExists: hasBranch,
+    commitsAheadOfBase,
+    isMergedIntoDefault: unmergedIntoDefault === 0,
+  });
+  const updatedWorktree: WorktreeInfo = {
+    ...ws.worktree,
+    status: nextStatus,
+    ...(nextStatus === 'cleaned'
+      ? { cleanedAt: ws.worktree.cleanedAt ?? new Date().toISOString() }
+      : {}),
+  };
+  const restoreCwd =
+    ws.worktree.sourceCwd && fsSync.existsSync(ws.worktree.sourceCwd)
+      ? ws.worktree.sourceCwd
+      : repoAvailable
+        ? repoRoot
+        : ws.cwd;
+  const updated = store.updateWorkSessionWorktreeBinding(ws.id, restoreCwd, updatedWorktree);
+  return { session: updated, reconciled: true, nextStatus };
+}
 
 const UI_PREFERENCES_KEY = 'ui_preferences';
 
@@ -277,6 +454,30 @@ export class WorktreeService {
     const gitCtx = await inspectGitWorktreeContext(targetCwd);
     if (!gitCtx.isGitRepo) {
       return { session: ws, status: 'skipped', reason: gitCtx.reason };
+    }
+
+    // Structural Vitest guardrail: prevent tests (even those passing `createOrcApp({ env: {} })`)
+    // from accidentally provisioning worktrees or `session/s-1-*` branches inside the host orc repo.
+    if (process.env['VITEST'] === 'true' || process.env['ORC_VITEST_HOST_REPO_ROOT']) {
+      const tmpRoot = path.resolve(os.tmpdir());
+      const hostRepoRoot = path.resolve(process.env['ORC_VITEST_HOST_REPO_ROOT'] || process.cwd());
+      const candidateRoots = [
+        path.resolve(gitCtx.primaryRepoRoot),
+        path.resolve(gitCtx.checkoutRoot),
+      ];
+      const touchesHostRepoOutsideTmp = candidateRoots.some((resolvedRoot) => {
+        const isInTmp =
+          resolvedRoot === tmpRoot || resolvedRoot.startsWith(`${tmpRoot}${path.sep}`);
+        if (isInTmp) return false;
+        return (
+          resolvedRoot === hostRepoRoot ||
+          resolvedRoot.startsWith(`${hostRepoRoot}${path.sep}`) ||
+          hostRepoRoot.startsWith(`${resolvedRoot}${path.sep}`)
+        );
+      });
+      if (touchesHostRepoOutsideTmp) {
+        return { session: ws, status: 'skipped', reason: 'vitest_host_repo_guard' };
+      }
     }
 
     const workspaceContainerRoot = options.targetRepoCwd?.trim() ? ws.cwd : undefined;

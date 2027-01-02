@@ -1821,6 +1821,21 @@ export class ChatService {
                 );
                 const commandSummary = meta?.commandSummary;
                 if (isReadOnlyShellMsg) {
+                  const detailMatch =
+                    /Blocked non-readonly command in readonly mode:\s*(.+)$/iu.exec(
+                      redactedContent.trim(),
+                    );
+                  const extractedDetail = detailMatch?.[1]?.trim();
+                  deniedPermissions.push({
+                    requestId: event.toolCallId,
+                    toolName,
+                    ...(meta?.toolTitle ? { toolTitle: meta.toolTitle } : {}),
+                    ...(commandSummary ? { commandSummary } : {}),
+                    ...(extractedDetail
+                      ? { denyDetail: redactPermissionSummary(extractedDetail) }
+                      : {}),
+                    reason: 'readonly_shell_denied',
+                  });
                   this.issueLog?.recordRuntimeError({
                     level: 'warn',
                     source: 'permission',

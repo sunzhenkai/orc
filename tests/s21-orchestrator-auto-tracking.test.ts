@@ -452,6 +452,8 @@ describe('S21: SQLite v1→v12 migration, gated 7-state WorkSession lifecycle & 
       'Test CLI WorkSession workflow',
       '--preset',
       'epic',
+      '--cwd',
+      dir,
       '--json',
     ])) as {
       code: string;

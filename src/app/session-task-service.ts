@@ -5,6 +5,7 @@ import type { HarnessEvent, HarnessUsage } from 'harnix';
 import { z } from 'zod';
 import { captureWorkspaceSnapshotSync } from '../adapters/git/workspace-snapshot.js';
 import { resolveGitCommonRepoRoot } from '../adapters/git/git-delivery-inspector.js';
+import { verifyRemoteRefSynced } from '../adapters/git/remote-sync.js';
 import type { AgentExecutionPort, InteractivePermissionPrompt } from '../adapters/harnix/bridge.js';
 import { isWorkSessionWriteGatedForStore } from '../adapters/ipc/ipc-scope-policy.js';
 import {
@@ -128,6 +129,7 @@ import {
   canTransitionWorkSession,
   DEFAULT_KNOWLEDGE_RETRIEVAL_CONFIG,
   detectEmptyOrInterruptedTurn,
+  isOnlyBenignReadOnlyShellDenials,
   evaluateWorkSessionTransition,
   formatBinding,
   formatKnowledgeRetrievalWorkerBriefBlock,
@@ -9224,6 +9226,8 @@ export class SessionTaskService {
           ...(options.signal ? { signal: options.signal } : {}),
           ...(this.issueLog ? { issueLog: this.issueLog } : {}),
           ...(taskDomainSlug ? { domainSlug: taskDomainSlug } : {}),
+          canRecover: (denied) =>
+            isTaskReadOnlyForRecovery && isOnlyBenignReadOnlyShellDenials(denied),
         },
       );
       const { result, emptyOrInterrupted } = recovered;
@@ -9246,7 +9250,17 @@ export class SessionTaskService {
 
       if (emptyOrInterrupted) {
         const reason = recovered.failureReason ?? emptyOrInterrupted.reason;
-        throw new Error(reason);
+        const emptyErr = new Error(reason);
+        if (
+          observedDeniedPermissions.length === 0 &&
+          result.deniedPermissions &&
+          result.deniedPermissions.length > 0
+        ) {
+          (
+            emptyErr as { __permissionDenials?: readonly TaskPermissionDenial[] | null }
+          ).__permissionDenials = normalizeTaskPermissionDenials(result.deniedPermissions) ?? null;
+        }
+        throw emptyErr;
       }
 
       let finalOutput = result.reply.content;
@@ -9358,6 +9372,10 @@ export class SessionTaskService {
         readonly details: Readonly<Record<string, unknown>>;
       }> = [];
 
+      let remotePushVerification:
+        | { readonly status: 'synced' | 'not_synced' | 'unknown'; readonly detail?: string }
+        | undefined;
+
       const evaluateCurrentOutcome = (): WorkerOutcomeDecision =>
         evaluateWorkerOutcome({
           taskKey: taskKeyOrId,
@@ -9377,10 +9395,30 @@ export class SessionTaskService {
           hasPendingApproval: checkPendingApproval(),
           prematureProgressContinuationAttempted: prematureContinuationAttempted,
           declaredArtifacts: extractArtifactsFromOutput(finalOutput),
+          ...(remotePushVerification ? { remotePushVerification } : {}),
         });
 
       const resolvedTaskRootsBeforeChecks = this.resolveTaskWorkspaceRoots(session, started);
       let outcomeDecision = evaluateCurrentOutcome();
+
+      // Reconcile ambiguous/truncated push outcomes via read-only git rev-parse / ls-remote.
+      if (outcomeDecision.ambiguousPushOutcome && !options.signal?.aborted) {
+        const fallbackCwd = session.worktree?.repoRoot ?? session.cwd;
+        const verifiedRemote = await verifyRemoteRefSynced(
+          resolvedTaskRootsBeforeChecks.primaryRoot,
+          {
+            ...(outcomeDecision.ambiguousPushOutcome.command
+              ? { command: outcomeDecision.ambiguousPushOutcome.command }
+              : {}),
+            ...(fallbackCwd ? { fallbackCwd } : {}),
+          },
+        ).catch(() => ({ status: 'unknown' as const, detail: 'Remote sync check failed.' }));
+        remotePushVerification = {
+          status: verifiedRemote.status,
+          detail: verifiedRemote.detail,
+        };
+        outcomeDecision = evaluateCurrentOutcome();
+      }
 
       // P2 A4: When structured acceptanceSpec.checks exist and the worker finished without
       // fatal failure/waiting/premature progress, execute missing checks via StandardCheckExecutor

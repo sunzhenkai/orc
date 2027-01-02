@@ -1,5 +1,10 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
+import {
+  RepoDeliveryLockTimeoutError,
+  withRepoDeliveryLocks,
+  type AcquireRepoDeliveryLockOptions,
+} from '../adapters/git/delivery-lock.js';
 import type { SessionQuickAction, WorkSession } from '../domain/types.js';
 import type { SessionHandoffService } from './session-handoff-service.js';
 import type { WorkSessionService } from './work-session-service.js';
@@ -52,6 +57,7 @@ export interface ExecuteLocalDeliveryOptions {
   readonly fallbackRepoPaths?: readonly string[];
   readonly note?: string;
   readonly runCommand?: LocalDeliveryCommandRunner;
+  readonly deliveryLockOptions?: AcquireRepoDeliveryLockOptions;
   readonly triggerAutoWrap?: (session: WorkSession) => Promise<void> | void;
 }
 
@@ -316,38 +322,81 @@ export async function executeLocalDeliveryAction(
     }
   }
 
-  // Phase 3: Execute git push (NEVER --force).
+  // Phase 3: Execute git push (NEVER --force) serialized by per-repo delivery lock (.git/.orc-delivery.lock).
   const repoResults: LocalDeliveryRepoResult[] = [];
-  for (const plan of verifiedPlans) {
-    const scanner = scannerByRepo.get(plan.repoRoot);
-    if (doPush) {
-      const pushArgs = plan.hasUpstream
-        ? ['push']
-        : ['push', '-u', plan.primaryRemote!, plan.branch];
-      const pushRes = await run('git', pushArgs, {
-        cwd: plan.repoRoot,
-        timeoutMs: GIT_PUSH_TIMEOUT_MS,
-      });
-      if (pushRes.exitCode !== 0) {
-        const detail = clipSnippet(pushRes.stderr || pushRes.stdout || '远端拒绝推送');
-        const error = `git push 在 ${plan.repoName}（${plan.branch}）失败：${detail}。可改用回复会话排查后重试。`;
-        return {
-          ok: false,
-          stage: 'git_push',
-          error,
-          summary: error,
-          repos: repoResults,
-        };
-      }
+  if (doPush) {
+    let pushFailureResult: LocalDeliveryExecutionResult | undefined;
+    try {
+      await withRepoDeliveryLocks(
+        verifiedPlans.map((p) => p.repoRoot),
+        async () => {
+          for (const plan of verifiedPlans) {
+            const scanner = scannerByRepo.get(plan.repoRoot);
+            const pushArgs = plan.hasUpstream
+              ? ['push']
+              : ['push', '-u', plan.primaryRemote!, plan.branch];
+            const pushRes = await run('git', pushArgs, {
+              cwd: plan.repoRoot,
+              timeoutMs: GIT_PUSH_TIMEOUT_MS,
+            });
+            if (pushRes.exitCode !== 0) {
+              const detail = clipSnippet(pushRes.stderr || pushRes.stdout || '远端拒绝推送');
+              const error = `git push 在 ${plan.repoName}（${plan.branch}）失败：${detail}。可改用回复会话排查后重试。`;
+              pushFailureResult = {
+                ok: false,
+                stage: 'git_push',
+                error,
+                summary: error,
+                repos: repoResults,
+              };
+              return;
+            }
+            repoResults.push({
+              repoPath: plan.repoRoot,
+              repoName: plan.repoName,
+              branch: plan.branch,
+              ...(scanner ? { scanner } : {}),
+              pushed: true,
+              aheadCountBeforePush: plan.aheadCountBeforePush,
+            });
+          }
+        },
+        {
+          owner: `session:${workSession.code}`,
+          ...options.deliveryLockOptions,
+        },
+      );
+    } catch (err) {
+      const detail =
+        err instanceof RepoDeliveryLockTimeoutError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      const error = `获取仓库交付锁失败，已中止推送：${detail}`;
+      return {
+        ok: false,
+        stage: 'git_push',
+        error,
+        summary: error,
+        repos: repoResults,
+      };
     }
-    repoResults.push({
-      repoPath: plan.repoRoot,
-      repoName: plan.repoName,
-      branch: plan.branch,
-      ...(scanner ? { scanner } : {}),
-      pushed: doPush,
-      aheadCountBeforePush: plan.aheadCountBeforePush,
-    });
+    if (pushFailureResult) {
+      return pushFailureResult;
+    }
+  } else {
+    for (const plan of verifiedPlans) {
+      const scanner = scannerByRepo.get(plan.repoRoot);
+      repoResults.push({
+        repoPath: plan.repoRoot,
+        repoName: plan.repoName,
+        branch: plan.branch,
+        ...(scanner ? { scanner } : {}),
+        pushed: false,
+        aheadCountBeforePush: plan.aheadCountBeforePush,
+      });
+    }
   }
 
   const pushedDesc = repoResults.map((r) => `${r.repoName}(${r.branch})`).join('、');

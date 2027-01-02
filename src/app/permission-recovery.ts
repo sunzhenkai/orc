@@ -10,7 +10,11 @@ import {
 } from '../domain/readonly-shell.js';
 import { extractCollapsedToolErrorLine } from '../domain/tool-error-summary.js';
 import { redactPermissionSummary } from '../domain/types.js';
-import { detectEmptyOrInterruptedTurn } from '../domain/work-session-state-machine.js';
+import {
+  detectEmptyOrInterruptedTurn,
+  isBenignReadOnlyShellDenial,
+  isOnlyBenignReadOnlyShellDenials,
+} from '../domain/work-session-state-machine.js';
 import {
   computeRedactedReadOnlyDenyDetail,
   isReadOnlyGateDenialReason,
@@ -93,7 +97,7 @@ export function buildReadOnlyDenialRecoveryPrompt(
 
   lines.push(
     '保持原只读权限继续完成任务，严禁重试被拒命令。',
-    '可用方式：优先使用 `read_file`；若需 shell，仅使用白名单只读命令（如 `cd <dir> && ...`、`find <dir> -type f`、`rg`/`grep`、`ls`、`git -C <dir> status/log/diff/show`、`wc`/`head`/`tail`/`sort`/`sed -n`），禁止写操作、`$()`/反引号/`$VAR`、非 `2>/dev/null` 重定向及当前目录裸通配符（通配符请加路径前缀如 `./*.ts` 或放在 `--` 之后）。',
+    '可用方式：优先使用 `read_file` / `code_outline` / `read_symbol`；若需 shell，仅使用白名单只读命令（如 `cd <dir> && ...`、`find <dir> -type f`、`rg`/`grep`、`ls`、`git -C <dir> status/log/diff/show`、`wc`/`head`/`tail`/`sort`/`sed -n`）。搜索以 `-` 开头的模式请使用 `rg -- \'<pattern>\'` 或 `rg -e \'<pattern>\'`；禁止写操作、`$()`/反引号/`$VAR`、非 `2>/dev/null` 重定向及当前目录裸通配符（通配符请加路径前缀如 `./*.ts` 或放在 `--` 之后）。',
     '若仍受限，请直接基于已有证据完整作答并说明缺口，切勿空回复结束。',
   );
   return lines.join('\n');
@@ -133,6 +137,8 @@ export interface ChatPermissionRecoveryOptions {
   readonly signal?: AbortSignal;
   readonly issueLog?: RuntimeErrorLogger;
   readonly domainSlug?: string;
+  /** Optional predicate to gate whether an empty turn after permission denials is eligible for auto-recovery. */
+  readonly canRecover?: (denied: readonly DeniedPermissionRecord[]) => boolean;
 }
 
 export interface ChatPermissionRecoveryResult {
@@ -149,9 +155,36 @@ export async function runChatWithPermissionRecovery(
 ): Promise<ChatPermissionRecoveryResult> {
   const maxRecoveries = Math.max(0, options.maxRecoveries ?? DEFAULT_MAX_PERMISSION_DENIAL_RECOVERIES);
   const seenFingerprints = new Set<string>();
+  const preservedNonBenignDenials: DeniedPermissionRecord[] = [];
+  const preservedDenialKeys = new Set<string>();
   let recoveries = 0;
   let firstDenialSummary: string | undefined;
   let recoveryInput: string | undefined;
+
+  const recordNonBenignDenials = (denials?: readonly DeniedPermissionRecord[]): void => {
+    if (!denials || denials.length === 0) return;
+    for (const d of denials) {
+      if (isBenignReadOnlyShellDenial(d)) continue;
+      const key = `${d.toolName ?? ''}|${d.commandSummary ?? ''}|${d.toolTitle ?? ''}|${d.reason ?? ''}`;
+      if (preservedDenialKeys.has(key)) continue;
+      preservedDenialKeys.add(key);
+      preservedNonBenignDenials.push(d);
+    }
+  };
+
+  const withPreservedDenials = (res: SendMessageResult): SendMessageResult => {
+    if (preservedNonBenignDenials.length === 0) return res;
+    const current = res.deniedPermissions ?? [];
+    const merged: DeniedPermissionRecord[] = [...preservedNonBenignDenials];
+    const seen = new Set(preservedDenialKeys);
+    for (const d of current) {
+      const key = `${d.toolName ?? ''}|${d.commandSummary ?? ''}|${d.toolTitle ?? ''}|${d.reason ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(d);
+    }
+    return { ...res, deniedPermissions: merged };
+  };
 
   while (true) {
     const result = await sendMessage(
@@ -168,6 +201,8 @@ export async function runChatWithPermissionRecovery(
           },
     );
 
+    recordNonBenignDenials(result.deniedPermissions);
+
     const emptyOrInterrupted = detectEmptyOrInterruptedTurn({
       ...(result.stopReason ? { stopReason: result.stopReason } : {}),
       replyContent: result.reply.content,
@@ -179,10 +214,11 @@ export async function runChatWithPermissionRecovery(
       options.signal?.aborted ||
       emptyOrInterrupted.code !== 'empty_output_after_permission_denial'
     ) {
+      const finalResult = withPreservedDenials(result);
       if (!emptyOrInterrupted) {
-        return { result, emptyOrInterrupted: null, recoveries };
+        return { result: finalResult, emptyOrInterrupted: null, recoveries };
       }
-      const denied = result.deniedPermissions ?? [];
+      const denied = finalResult.deniedPermissions ?? [];
       const latestDenyDetail = extractLatestDenyDetail(denied);
       const failureReason =
         (recoveries > 0 && emptyOrInterrupted.code !== 'interrupted') ||
@@ -194,7 +230,7 @@ export async function runChatWithPermissionRecovery(
               latestDenyDetail,
             )
           : emptyOrInterrupted.reason;
-      return { result, emptyOrInterrupted, failureReason, recoveries };
+      return { result: finalResult, emptyOrInterrupted, failureReason, recoveries };
     }
 
     const denied = result.deniedPermissions ?? [];
@@ -203,14 +239,18 @@ export async function runChatWithPermissionRecovery(
         denied.length > 0 ? summarizeSingleDenial(denied[0]!) : emptyOrInterrupted.reason;
     }
 
+    const recoveryAllowed = options.canRecover
+      ? options.canRecover(denied)
+      : isOnlyBenignReadOnlyShellDenials(denied);
     const fp = denialFingerprint(denied);
     const isRepeat = fp.length > 0 && seenFingerprints.has(fp);
-    if (recoveries >= maxRecoveries || isRepeat) {
+    if (!recoveryAllowed || recoveries >= maxRecoveries || isRepeat) {
+      const finalResult = withPreservedDenials(result);
       const failureReason = formatFinalRecoveryFailure(
         emptyOrInterrupted.reason,
         firstDenialSummary,
         recoveries + 1,
-        extractLatestDenyDetail(denied),
+        extractLatestDenyDetail(finalResult.deniedPermissions ?? denied),
       );
       options.issueLog?.recordRuntimeError({
         level: 'warn',
@@ -225,11 +265,11 @@ export async function runChatWithPermissionRecovery(
         metadata: {
           recoveries,
           isRepeat,
-          deniedCount: denied.length,
+          deniedCount: (finalResult.deniedPermissions ?? denied).length,
           ...(firstDenialSummary ? { firstDenialSummary } : {}),
         },
       });
-      return { result, emptyOrInterrupted, failureReason, recoveries };
+      return { result: finalResult, emptyOrInterrupted, failureReason, recoveries };
     }
 
     if (fp.length > 0) seenFingerprints.add(fp);
@@ -326,6 +366,20 @@ export async function executeBridgeWithPermissionRecovery(
               rawContent,
             );
             if (isReadOnlyShellMsg) {
+              const detailMatch = /Blocked non-readonly command in readonly mode:\s*(.+)$/iu.exec(
+                redactedContent.trim(),
+              );
+              const extractedDetail = detailMatch?.[1]?.trim();
+              deniedPermissions.push({
+                requestId: event.toolCallId,
+                toolName,
+                ...(meta?.toolTitle ? { toolTitle: meta.toolTitle } : {}),
+                ...(commandSummary ? { commandSummary } : {}),
+                ...(extractedDetail
+                  ? { denyDetail: redactPermissionSummary(extractedDetail) }
+                  : {}),
+                reason: 'readonly_shell_denied',
+              });
               options.issueLog?.recordRuntimeError({
                 level: 'warn',
                 source: 'permission',
